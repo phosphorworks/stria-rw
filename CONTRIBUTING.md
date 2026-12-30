@@ -27,7 +27,8 @@ A maintainer reviews each pull request and merges it when all its checks pass.
 
 | Part of stria-rw | License |
 | --- | --- |
-| The engine, its tools, its tests and its documentation | `GPL-3.0-or-later` |
+| The engine, its tools, its tests and its documentation | GPL-3.0-or-later |
+| The configuration files, such as `.editorconfig` and `lefthook.yml` | CC0-1.0 |
 
 The header of each file gives its license. A file that cannot hold a header, such as a JSON file, gets its license
 from `REUSE.toml` where the repository has one. When this table and a file disagree, the file is correct. The license

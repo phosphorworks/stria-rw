@@ -6,11 +6,16 @@
 Pure-Stria Rain World engine, offline asset compiler (`rwassets`), and room-sharded SoA simulation.
 This repository contains engine code only and ships no copyrighted game assets.
 
-## Overview
+## Features
 
-`stria-rw` builds a clean-room Rain World runtime in Stria on top of `stria-pkgs`.
-It compiles local game installations into zero-copy binary packs (`rwassets`), loads immutable `Scenario` data via
-`mmap`, and runs a deterministic room-sharded SoA simulation.
+- Compiles local Rain World installations and mod overlays into zero-copy binary packs with `rwassets`.
+- Loads immutable `Scenario` world, atlas, audio, image, and screen data via `mmap`.
+- Targets deterministic room-sharded SoA simulation, Vulkan SPIR-V rendering, and hard-RT audio on `stria-pkgs`.
+
+## Install
+
+`stria-rw` is under active development and has no release packages yet.
+Build from source using the steps in [Build](#build).
 
 ## Build
 
