@@ -17,3 +17,7 @@ All notable changes to `stria-rw` appear in this file.
 - Deterministic room-sharded SoA simulation kernel (`rw-sim`) with `BodyChunkTable`, terrain proximity early-out, water waves, rain cycles, shortcuts, doors, items, Slugcat physics, and XDG saves.
 - Multi-threaded parallel room stepping with ascending-order `RoomCmd` commits and bit-exact 64-bit `state_hash` verification in `rw-sim`.
 - Headless simulation, determinism verification, and benchmark CLI (`tools/rwsim`).
+- O(1) procedural music and name read accessors in `rw-pack/src/audio.stria`.
+- Deterministic `SoundHintCmd` constants and per-tick ascending-order sound hint drain in `rw-sim`.
+- Hard real-time audio engine (`rw-audio`) with `VirtualMicrophone`, `MenuMicrophone`, `SoundLoader`, `ThreatTracker`, phase-locked `ProceduralMusic`, `MusicPlayer`, and `RwAudioSystem`.
+- Offline audio pack inspector, PCM/WAV renderer, determinism verifier, and mixer benchmark CLI (`tools/rwaudio`).
