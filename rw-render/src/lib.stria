@@ -10,6 +10,12 @@ import camera/room_camera as cam_mod
 import codecs as codecs
 import core/error as err_mod
 import core/types as types_mod
+import creatures/helpers as cr_helpers
+import creatures/slugcat as cr_slugcat
+import creatures/story as cr_story
+import creatures/tier1 as cr_tier1
+import creatures/tier2 as cr_tier2
+import creatures/tier3 as cr_tier3
 import font/atlas/glyph_atlas as fgatlas
 import font/core/error as ferr
 import gpu/renderer as gpu_mod
@@ -27,12 +33,26 @@ import platform/gpu/device as pgpu
 import platform/gpu/types as pgt
 import scenario as scen
 import shaders/rw_shaders as sh_mod
+import sim/ai/static_world as rw_sw
 import sim/entities/items as rw_items
 import sim/entities/player as rw_player
+import sim/entities/tier1/lizard as rw_liz
+import sim/entities/tier2/specialists as rw_spec
+import sim/entities/tier2/spiders as rw_spid
+import sim/entities/tier3/apex as rw_apex
+import sim/entities/tier3/scavengers as rw_scav
 import sim/math/rw_custom as rwc
 import sim/session/game as rw_game
 import sim/session/save as rw_save
+import sim/story/echo as rw_echo
+import sim/story/effects as rw_fx
+import sim/story/oracle as rw_ora
+import sim/story/overseer as rw_ov
+import sim/story/void_sea as rw_void
+import sim/world/environment as rw_env
+import sim/world/room_cmd as rw_rcmd
 import stage/stage as stg_mod
+import std/mem as mem
 import stria2d/core/math as m2
 import stria2d/core/types as s2t
 
@@ -83,8 +103,9 @@ pub type Mat3x2 = m2.Mat3x2
 // GPU renderer re-exports.
 pub type VulkanStageRenderer = gpu_mod.VulkanStageRenderer
 
-// Camera re-exports.
+// Camera & Creature graphics re-exports.
 pub type RoomCamera = cam_mod.RoomCamera
+pub type DrawCtx = cr_helpers.DrawCtx
 
 // HUD re-exports.
 pub type FoodMeter = hud_mod.FoodMeter
@@ -656,4 +677,565 @@ test "vulkan stage renderer compiles all 19 shaders Sampler2DArray fade vkCmdCop
         }
         assert(count_non_black_pixels(Vec.as_slice(mpx)) > 5000usize)
     }
+}
+
+fn run_world_draw_frames(in world: rw_game.SimWorld, in sc: scen.Scenario, frame_count: u32) -> (usize, usize) needs Alloc {
+    var cam = RoomCamera.new()
+    var stage = Stage.new()
+    var verts: usize = 0usize
+    var batches: usize = 0usize
+    for _ in 0u32..frame_count {
+        RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
+        Stage.begin_frame(inout stage)
+        RoomCamera.draw_world(inout cam, in world, in sc, inout stage)
+        Stage.compile_batches(inout stage)
+        verts = Stage.vertex_count(in stage)
+        batches = Stage.batch_count(in stage)
+    }
+    (verts, batches)
+}
+
+test "procedural creatures slugcat items story effects zero steady-state alloc and gpu determinism" {
+    var sc = build_synthetic_demo_scenario() catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc)
+
+    // 1. Verify Slugcat (Survivor, Monk, Hunter + Mark + back-spear) and all 17 ItemKinds emit geometry cleanly.
+    var world = rw_game.SimWorld.load_region(in sc, 0u32, rw_player.SlugcatClass.Hunter, 1200i32)
+    world.meta.save.has_mark_of_communication = true
+    let all_items: [rw_items.ItemKind; 17] = [
+        rw_items.ItemKind.Rock,
+        rw_items.ItemKind.Spear,
+        rw_items.ItemKind.ExplosiveSpear,
+        rw_items.ItemKind.DangleFruit,
+        rw_items.ItemKind.SlimeMold,
+        rw_items.ItemKind.KarmaFlower,
+        rw_items.ItemKind.BubbleGrass,
+        rw_items.ItemKind.Lantern,
+        rw_items.ItemKind.Pearl,
+        rw_items.ItemKind.ScavengerBomb,
+        rw_items.ItemKind.SporePuff,
+        rw_items.ItemKind.FlashBang,
+        rw_items.ItemKind.VultureMask,
+        rw_items.ItemKind.KingVultureMask,
+        rw_items.ItemKind.OverseerEye,
+        rw_items.ItemKind.NeuronFly,
+        rw_items.ItemKind.GreenNeuron,
+    ]
+    var back_spear_h = rw_items.ItemHandle.invalid()
+    for ii in 0usize..17usize {
+        let ih = rw_game.SimWorld.spawn_item_in_room(inout world, 0u32, all_items[ii], 120.0f32 + (f32.from(u32.trunc(ii)) * 55.0f32), 260.0f32)
+        if ii == 1usize {
+            match ih {
+                .Some(h) => {
+                    let hu = usize.from(h)
+                    if hu < Vec.len(world.rooms[0usize].items.gen) {
+                        back_spear_h = rw_items.ItemHandle.{ idx: h, gen: world.rooms[0usize].items.gen[hu] }
+                    }
+                }
+                .None => {},
+            }
+        }
+    }
+    // Give Hunter a back-spear and also add Survivor + Monk players so all 3 campaigns render.
+    let _ = rw_game.RoomSim.spawn_player(inout world.rooms[0usize], 10u32, rw_player.SlugcatClass.Survivor, 240.0f32, 260.0f32, 2i32)
+    let _ = rw_game.RoomSim.spawn_player(inout world.rooms[0usize], 11u32, rw_player.SlugcatClass.Monk, 310.0f32, 260.0f32, 2i32)
+    if (Vec.len(world.rooms[0usize].players.players) > 0usize) and rw_items.ItemHandle.is_valid(back_spear_h) {
+        world.rooms[0usize].players.players[0usize].spear_on_back = back_spear_h
+    }
+
+    // 2. Spawn representative Tier 1 (all 9 Lizards, Centipedes, Cicada, Fly, Leech, DropBug, Rot),
+    // Tier 2 (PoleMimic, TentaclePlant, NeedleWorms, JetFish, LanternMouse, Snail, Spiders, TubeWorm, GarbageWorm, EggBug, Hazer, VultureGrub),
+    // and Tier 3 (Scavenger, Vulture, KingVulture, MirosBird, RainDeer, Leviathan, Overseer) creatures!
+    let roster: [rw_sw.CreatureKind; 34] = [
+        rw_sw.CreatureKind.GreenLizard,
+        rw_sw.CreatureKind.PinkLizard,
+        rw_sw.CreatureKind.BlueLizard,
+        rw_sw.CreatureKind.WhiteLizard,
+        rw_sw.CreatureKind.YellowLizard,
+        rw_sw.CreatureKind.BlackLizard,
+        rw_sw.CreatureKind.Salamander,
+        rw_sw.CreatureKind.CyanLizard,
+        rw_sw.CreatureKind.RedLizard,
+        rw_sw.CreatureKind.Centipede,
+        rw_sw.CreatureKind.Centiwing,
+        rw_sw.CreatureKind.CicadaA,
+        rw_sw.CreatureKind.Fly,
+        rw_sw.CreatureKind.Leech,
+        rw_sw.CreatureKind.SeaLeech,
+        rw_sw.CreatureKind.DropBug,
+        rw_sw.CreatureKind.DaddyLongLegs,
+        rw_sw.CreatureKind.BrotherLongLegs,
+        rw_sw.CreatureKind.PoleMimic,
+        rw_sw.CreatureKind.TentaclePlant,
+        rw_sw.CreatureKind.BigNeedleWorm,
+        rw_sw.CreatureKind.SmallNeedleWorm,
+        rw_sw.CreatureKind.JetFish,
+        rw_sw.CreatureKind.LanternMouse,
+        rw_sw.CreatureKind.Snail,
+        rw_sw.CreatureKind.Spider,
+        rw_sw.CreatureKind.BigSpider,
+        rw_sw.CreatureKind.SpitterSpider,
+        rw_sw.CreatureKind.TubeWorm,
+        rw_sw.CreatureKind.GarbageWorm,
+        rw_sw.CreatureKind.EggBug,
+        rw_sw.CreatureKind.Hazer,
+        rw_sw.CreatureKind.VultureGrub,
+        rw_sw.CreatureKind.Scavenger,
+    ]
+    for ci in 0usize..34usize {
+        let cx = 140.0f32 + (f32.from(u32.trunc(ci % 12usize)) * 90.0f32)
+        let cy = 240.0f32 + (f32.from(u32.trunc(ci / 12usize)) * 120.0f32)
+        let _ = rw_game.SimWorld.spawn_creature_in_room(inout world, 0u32, roster[ci], cx, cy, 0u32)
+    }
+    let tier3_apex: [rw_sw.CreatureKind; 6] = [
+        rw_sw.CreatureKind.Vulture,
+        rw_sw.CreatureKind.KingVulture,
+        rw_sw.CreatureKind.MirosBird,
+        rw_sw.CreatureKind.Deer,
+        rw_sw.CreatureKind.BigEel,
+        rw_sw.CreatureKind.Overseer,
+    ]
+    for ai in 0usize..6usize {
+        let _ = rw_game.SimWorld.spawn_creature_in_room(inout world, 0u32, tier3_apex[ai], 220.0f32 + (f32.from(u32.trunc(ai)) * 170.0f32), 460.0f32, 0u32)
+    }
+
+    // Activate WormGrass, ScavengerToll, SLOracle (Moon + 5 Neurons), SSOracle (Pebbles + CoralBrain),
+    // Echo, VoidSea, Smoke/Spore/FlashBang, SplashWater, SpitterDart, and VultureHarpoon!
+    let _ = rw_spec.WormGrassStore.add_patch(inout world.rooms[0usize].worm_grass, 360.0f32, 480.0f32, 180.0f32)
+    world.rooms[0usize].scavenger_toll = rw_scav.ScavengerToll.new(540.0f32, 1i8)
+    world.rooms[0usize].sl_oracle = rw_ora.SLOracleState.new(860.0f32, 320.0f32, 760.0f32, 980.0f32, 5u8, false)
+    world.rooms[0usize].ss_oracle = rw_ora.SSOracleState.new(540.0f32, 440.0f32, false)
+    world.rooms[0usize].echo = rw_echo.EchoState.new(0u8, 280.0f32, 520.0f32, false)
+    world.rooms[0usize].echo.stage = rw_echo.EchoStage.FadingIn
+    world.rooms[0usize].echo.fade_progress = 0.85f32
+    world.rooms[0usize].void_sea = rw_void.VoidSeaState.new(120.0f32, 90.0f32, 640.0f32)
+    world.rooms[0usize].void_sea.guardian_active = true
+    world.rooms[0usize].void_sea.stage = rw_void.VoidSeaStage.VoidWorm
+    let _ = rw_fx.SmokePool.spawn_smoke(inout world.rooms[0usize].smoke, 400.0f32, 300.0f32, 0.2f32, 0.5f32, 55.0f32, 40u16)
+    var dummy_cmds = Vec.[rw_rcmd.RoomCmd].new()
+    let _ = rw_fx.SmokePool.spawn_spore_cloud(inout world.rooms[0usize].smoke, 0u32, 480.0f32, 300.0f32, inout dummy_cmds)
+    let _ = rw_fx.SmokePool.spawn_flash_bang(inout world.rooms[0usize].smoke, 0u32, 560.0f32, 300.0f32, inout dummy_cmds)
+    let _ = rw_fx.SplashWaterPool.spawn_splash(inout world.rooms[0usize].splashes, 980.0f32, 120.0f32, 0.85f32, true)
+    var dart = rw_spid.SpitterDart.inactive()
+    dart.active = true
+    dart.life_ticks = 30u16
+    dart.pos_x = 320.0f32
+    dart.pos_y = 340.0f32
+    dart.vel_x = 12.0f32
+    dart.vel_y = 1.0f32
+    let _ = rw_spid.SpitterDartPool.spawn(inout world.rooms[0usize].creatures.tier2.spitter_darts, dart)
+    var harp = rw_apex.VultureHarpoon.inactive()
+    harp.active = true
+    harp.state = rw_apex.VultureHarpoonState.Flying
+    harp.life_ticks = 40u16
+    harp.pos_x = 660.0f32
+    harp.pos_y = 380.0f32
+    harp.vel_x = 10.0f32
+    harp.vel_y = -6.0f32
+    let _ = rw_apex.VultureHarpoonPool.spawn(inout world.rooms[0usize].creatures.tier3.vulture_harpoons, harp)
+    if Vec.len(world.rooms[0usize].creatures.tier3.overseers.states) > 0usize {
+        world.rooms[0usize].creatures.tier3.overseers.states[0usize].retracted = false
+        world.rooms[0usize].creatures.tier3.overseers.states[0usize].hologram = rw_ov.HologramKind.Moon
+    }
+
+    // Exercise special states: WhiteLizard camo, BlueLizard tongue, RedLizard spit, PoleMimic revealed, Snail pop, Hazer ink, VultureGrub beacon!
+    for li in 0usize..Vec.len(world.rooms[0usize].creatures.lizards.states) {
+        if li == 2usize {
+            world.rooms[0usize].creatures.lizards.states[li].tongue.state = rw_liz.TongueState.ShootingOut
+            world.rooms[0usize].creatures.lizards.states[li].tongue.tip_x = 420.0f32
+            world.rooms[0usize].creatures.lizards.states[li].tongue.tip_y = 260.0f32
+        } else if li == 3usize {
+            world.rooms[0usize].creatures.lizards.states[li].camo_progress = 0.75f32
+        } else if li == 8usize {
+            world.rooms[0usize].creatures.lizards.states[li].spit_dart.active = true
+            world.rooms[0usize].creatures.lizards.states[li].spit_dart.pos_x = 940.0f32
+            world.rooms[0usize].creatures.lizards.states[li].spit_dart.pos_y = 280.0f32
+        }
+    }
+    if Vec.len(world.rooms[0usize].creatures.tier2.pole_mimics.states) > 0usize {
+        world.rooms[0usize].creatures.tier2.pole_mimics.states[0usize].mimic_progress = 0.1f32
+    }
+    if Vec.len(world.rooms[0usize].creatures.tier2.snails.states) > 0usize {
+        world.rooms[0usize].creatures.tier2.snails.states[0usize].pop_cooldown = 85u16
+    }
+    if Vec.len(world.rooms[0usize].creatures.tier2.hazers.states) > 0usize {
+        world.rooms[0usize].creatures.tier2.hazers.states[0usize].ink_cloud_ticks = 40u16
+        world.rooms[0usize].creatures.tier2.hazers.states[0usize].ink_cloud_x = 680.0f32
+        world.rooms[0usize].creatures.tier2.hazers.states[0usize].ink_cloud_y = 300.0f32
+    }
+    if Vec.len(world.rooms[0usize].creatures.tier2.vulture_grubs.states) > 0usize {
+        world.rooms[0usize].creatures.tier2.vulture_grubs.states[0usize].beacon_active = true
+        world.rooms[0usize].creatures.tier2.vulture_grubs.states[0usize].beacon_ticks = 40u16
+    }
+
+    // 3. Zero steady-state heap allocations test using TestingAllocator!
+    var ta_short = mem.TestingAllocator.with_capacity(16777216usize, 16384usize)
+    var v_short: usize = 0usize
+    var b_short: usize = 0usize
+    with Alloc = ta_short {
+        let (vs, bs) = run_world_draw_frames(in world, in sc, 2u32)
+        v_short = vs
+        b_short = bs
+    }
+    var ta_long = mem.TestingAllocator.with_capacity(16777216usize, 16384usize)
+    var v_long: usize = 0usize
+    var b_long: usize = 0usize
+    with Alloc = ta_long {
+        let (vl, bl) = run_world_draw_frames(in world, in sc, 6u32)
+        v_long = vl
+        b_long = bl
+    }
+    assert((v_short > 2000usize) and (b_short > 6usize) and (v_long > 2000usize) and (b_long > 6usize))
+    let s_short = mem.TestingAllocator.stats(in ta_short)
+    let s_long = mem.TestingAllocator.stats(in ta_long)
+    // Zero extra heap allocations across steady-state frames 3..6 and zero memory leaks!
+    assert(s_long.alloc_count == s_short.alloc_count)
+    assert((s_long.live_allocs == 0usize) and (s_long.live_bytes == 0usize))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_short) catch |_| assert(false))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_long) catch |_| assert(false))
+
+    var cam = RoomCamera.new()
+    RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
+    var stage = Stage.new()
+    Stage.begin_frame(inout stage)
+    RoomCamera.draw_world(inout cam, in world, in sc, inout stage)
+    Stage.compile_batches(inout stage)
+
+    // 4. Real-Vulkan GPU readback determinism & Water-layer grab coalescing test!
+    let cfg = papp.PlatformConfig.headless("rw_m5d_creatures_gpu_test", 320, 180)
+    var plat = papp.Platform.create_headless(in cfg) catch |e| {
+        match e {
+            .InitFailed | .Unsupported | .ResourceNotFound => {
+                io.println("SKIP: Vulkan GPU unavailable on host")
+                return
+            }
+            _ => {
+                assert(false)
+                return
+            }
+        }
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var renderer = VulkanStageRenderer.create(in plat.gpu, 320u32, 180u32, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer VulkanStageRenderer.destroy(inout renderer, in plat.gpu)
+    RoomCamera.sync_gpu_assets(inout cam, in sc, inout renderer, in plat.gpu) catch |_| {
+        assert(false)
+        return
+    }
+
+    let u = RoomCamera.build_uniforms(in cam, in world)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u) catch |_| {
+        assert(false)
+        return
+    }
+    let rpx1 = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u) catch |_| {
+        assert(false)
+        return
+    }
+    let rpx2 = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    let rh1 = framebuffer_hash_fnv1a64(Vec.as_slice(rpx1))
+    let rh2 = framebuffer_hash_fnv1a64(Vec.as_slice(rpx2))
+    assert((rh1 != 0u64) and (rh1 == rh2))
+    assert(count_non_black_pixels(Vec.as_slice(rpx1)) > 40000usize)
+
+    // Verify Water-layer grab coalescing: DeepWater + WaterSurface in ContainerLayer.Water perform exactly 1 grab,
+    // followed by 1 fresh grab for Bloom in ContainerLayer.Bloom (= 2 grabs total, down from 3!).
+    var coal_ren = VulkanStageRenderer.create(in plat.gpu, 160u32, 90u32, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer VulkanStageRenderer.destroy(inout coal_ren, in plat.gpu)
+    Stage.begin_frame(inout stage)
+    Stage.add_rect(inout stage, ContainerLayer.Shadows, ShaderId.Basic, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.rgba(0.2f32, 0.3f32, 0.4f32, 1.0f32))
+    Stage.add_rect(inout stage, ContainerLayer.Water, ShaderId.DeepWater, 0.0f32, 400.0f32, CANONICAL_WIDTH, 368.0f32, Color4.white())
+    Stage.add_rect(inout stage, ContainerLayer.Water, ShaderId.WaterSurface, 0.0f32, 392.0f32, CANONICAL_WIDTH, 26.0f32, Color4.white())
+    Stage.add_rect_params(inout stage, ContainerLayer.Bloom, ShaderId.Bloom, TEX_WHITE, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.rgba(1.0f32, 1.0f32, 1.0f32, 0.5f32), [0.55f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.compile_batches(inout stage)
+    VulkanStageRenderer.render_to_texture(inout coal_ren, in plat.gpu, in stage, in u) catch |_| {
+        assert(false)
+        return
+    }
+    assert(VulkanStageRenderer.grab_copy_count(in coal_ren) == 2u64)
+
+    // Verify interleaved [ShockWave, Smoke, ShockWave] within the SAME ContainerLayer triggers 2 grabs
+    // because Smoke (needs_grab = false) dirties scene_tex and resets grab_layer_idx!
+    var inter_ren = VulkanStageRenderer.create(in plat.gpu, 160u32, 90u32, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer VulkanStageRenderer.destroy(inout inter_ren, in plat.gpu)
+    Stage.begin_frame(inout stage)
+    Stage.add_rect(inout stage, ContainerLayer.Shadows, ShaderId.Basic, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.rgba(0.2f32, 0.3f32, 0.4f32, 1.0f32))
+    Stage.add_rect_params(inout stage, ContainerLayer.GrabShaders, ShaderId.ShockWave, TEX_WHITE, 100.0f32, 100.0f32, 120.0f32, 120.0f32, Color4.white(), [0.4f32, 0.2f32, 0.0f32, 0.0f32])
+    Stage.add_rect_params(inout stage, ContainerLayer.GrabShaders, ShaderId.Smoke, TEX_WHITE, 200.0f32, 100.0f32, 120.0f32, 120.0f32, Color4.white(), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.add_rect_params(inout stage, ContainerLayer.GrabShaders, ShaderId.ShockWave, TEX_WHITE, 300.0f32, 100.0f32, 120.0f32, 120.0f32, Color4.white(), [0.4f32, 0.2f32, 0.0f32, 0.0f32])
+    Stage.compile_batches(inout stage)
+    VulkanStageRenderer.render_to_texture(inout inter_ren, in plat.gpu, in stage, in u) catch |_| {
+        assert(false)
+        return
+    }
+    assert(VulkanStageRenderer.grab_copy_count(in inter_ren) == 2u64)
+}
+
+test "r1 regressions vessel hiding carried items dead states and nan guards" {
+    var sc = build_synthetic_demo_scenario() catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc)
+
+    var world = rw_game.SimWorld.load_region(in sc, 0u32, rw_player.SlugcatClass.Hunter, 1200i32)
+    let ctx = DrawCtx.{
+        cam_x: 0.0f32,
+        cam_y: 0.0f32,
+        ov_x: 0.0f32,
+        ov_y: 0.0f32,
+        room_h_px: 780.0f32,
+        time_sec: 1.0f32,
+        darkness: 0.0f32,
+        has_mark_of_communication: false,
+    }
+    var stage = Stage.new()
+
+    // 1. Shortcut-vessel & pending_transfer hiding for Slugcat and creatures!
+    let _ = rw_game.SimWorld.spawn_creature_in_room(inout world, 0u32, rw_sw.CreatureKind.GreenLizard, 300.0f32, 260.0f32, 0u32)
+    let _ = rw_game.SimWorld.spawn_creature_in_room(inout world, 0u32, rw_sw.CreatureKind.PoleMimic, 360.0f32, 260.0f32, 0u32)
+    let _ = rw_game.SimWorld.spawn_creature_in_room(inout world, 0u32, rw_sw.CreatureKind.KingVulture, 420.0f32, 340.0f32, 0u32)
+    let _ = rw_game.SimWorld.spawn_creature_in_room(inout world, 0u32, rw_sw.CreatureKind.Overseer, 480.0f32, 300.0f32, 0u32)
+    if Vec.len(world.rooms[0usize].creatures.tier3.overseers.states) > 0usize {
+        world.rooms[0usize].creatures.tier3.overseers.states[0usize].retracted = false
+    }
+    let pid = world.rooms[0usize].players.players[0usize].player_id
+    Vec.push(inout world.rooms[0usize].shortcuts.vessels, rw_env.ShortcutVessel.{
+        active: true,
+        entity_kind: rw_env.VESSEL_ENTITY_PLAYER,
+        item_kind: 0u8,
+        item_bites: 0u8,
+        entity_idx: pid,
+        shortcut_idx: 0u32,
+        shortcut_type: 0u8,
+        pad0: 0u8,
+        pad1: 0u16,
+        path_first: 0u32,
+        path_len: 1u32,
+        path_pos: 0u32,
+        wait_ticks: 0u8,
+        pad2: 0u8,
+        pad3: 0u16,
+        dest_x: 0i32,
+        dest_y: 0i32,
+        dest_node_idx: 0i32,
+    })
+    for ci in 0usize..Vec.len(world.rooms[0usize].creatures.slots) {
+        let cid = world.rooms[0usize].creatures.slots[ci].creature_id
+        Vec.push(inout world.rooms[0usize].shortcuts.vessels, rw_env.ShortcutVessel.{
+            active: true,
+            entity_kind: rw_env.VESSEL_ENTITY_CREATURE,
+            item_kind: 0u8,
+            item_bites: 0u8,
+            entity_idx: cid,
+            shortcut_idx: 0u32,
+            shortcut_type: 0u8,
+            pad0: 0u8,
+            pad1: 0u16,
+            path_first: 0u32,
+            path_len: 1u32,
+            path_pos: 0u32,
+            wait_ticks: 0u8,
+            pad2: 0u8,
+            pad3: 0u16,
+            dest_x: 0i32,
+            dest_y: 0i32,
+            dest_node_idx: 0i32,
+        })
+    }
+    Stage.begin_frame(inout stage)
+    cr_slugcat.draw_slugcat(in ctx, in world.rooms[0usize].players.players[0usize], in world.rooms[0usize], inout stage)
+    cr_tier1.draw_tier1_creatures(in ctx, in world.rooms[0usize], inout stage)
+    cr_tier2.draw_tier2_creatures(in ctx, in world.rooms[0usize], inout stage)
+    cr_tier3.draw_tier3_creatures(in ctx, in world.rooms[0usize], inout stage)
+    cr_story.draw_overseers(in ctx, in world.rooms[0usize], inout stage)
+    Stage.compile_batches(inout stage)
+    assert(Stage.vertex_count(in stage) == 0usize)
+
+    // Pending-transfer player must also emit zero geometry.
+    Vec.clear(inout world.rooms[0usize].shortcuts.vessels)
+    world.rooms[0usize].players.players[0usize].pending_transfer = true
+    Stage.begin_frame(inout stage)
+    cr_slugcat.draw_slugcat(in ctx, in world.rooms[0usize].players.players[0usize], in world.rooms[0usize], inout stage)
+    Stage.compile_batches(inout stage)
+    assert(Stage.vertex_count(in stage) == 0usize)
+    world.rooms[0usize].players.players[0usize].pending_transfer = false
+
+    // 2. Carried & OnBack items are skipped by draw_items and drawn once on Slugcat grasps/back and GarbageWorm tip!
+    let ih0 = rw_game.SimWorld.spawn_item_in_room(inout world, 0u32, rw_items.ItemKind.Rock, 260.0f32, 260.0f32)
+    let ih1 = rw_game.SimWorld.spawn_item_in_room(inout world, 0u32, rw_items.ItemKind.Spear, 280.0f32, 260.0f32)
+    let ih2 = rw_game.SimWorld.spawn_item_in_room(inout world, 0u32, rw_items.ItemKind.Pearl, 300.0f32, 260.0f32)
+    match (ih0, ih1, ih2) {
+        (.Some(i0), .Some(i1), .Some(i2)) => {
+            let u0 = usize.from(i0)
+            let u1 = usize.from(i1)
+            let u2 = usize.from(i2)
+            world.rooms[0usize].items.mode[u0] = rw_items.ItemMode.Carried
+            world.rooms[0usize].items.mode[u1] = rw_items.ItemMode.OnBack
+            world.rooms[0usize].items.mode[u2] = rw_items.ItemMode.Carried
+            let h0 = rw_items.ItemHandle.{ idx: i0, gen: world.rooms[0usize].items.gen[u0] }
+            let h1 = rw_items.ItemHandle.{ idx: i1, gen: world.rooms[0usize].items.gen[u1] }
+            let h2 = rw_items.ItemHandle.{ idx: i2, gen: world.rooms[0usize].items.gen[u2] }
+
+            // draw_items skips all 3 (Carried + OnBack).
+            Stage.begin_frame(inout stage)
+            cr_slugcat.draw_items(in ctx, in world.rooms[0usize], inout stage)
+            Stage.compile_batches(inout stage)
+            assert(Stage.vertex_count(in stage) == 0usize)
+
+            // Slugcat draws grasps[0] + spear_on_back, increasing vertex count over bare Slugcat!
+            Stage.begin_frame(inout stage)
+            cr_slugcat.draw_slugcat(in ctx, in world.rooms[0usize].players.players[0usize], in world.rooms[0usize], inout stage)
+            Stage.compile_batches(inout stage)
+            let bare_v = Stage.vertex_count(in stage)
+
+            world.rooms[0usize].players.players[0usize].grasps[0usize] = h0
+            world.rooms[0usize].players.players[0usize].spear_on_back = h1
+            Stage.begin_frame(inout stage)
+            cr_slugcat.draw_slugcat(in ctx, in world.rooms[0usize].players.players[0usize], in world.rooms[0usize], inout stage)
+            Stage.compile_batches(inout stage)
+            assert(Stage.vertex_count(in stage) > bare_v)
+
+            // GarbageWorm draws stolen_item when Carried!
+            let _ = rw_game.SimWorld.spawn_creature_in_room(inout world, 0u32, rw_sw.CreatureKind.GarbageWorm, 500.0f32, 200.0f32, 0u32)
+            if Vec.len(world.rooms[0usize].creatures.tier2.garbage_worms.states) > 0usize {
+                Stage.begin_frame(inout stage)
+                cr_tier2.draw_tier2_creatures(in ctx, in world.rooms[0usize], inout stage)
+                Stage.compile_batches(inout stage)
+                let gw_bare = Stage.vertex_count(in stage)
+                world.rooms[0usize].creatures.tier2.garbage_worms.states[0usize].stolen_item = h2
+                Stage.begin_frame(inout stage)
+                cr_tier2.draw_tier2_creatures(in ctx, in world.rooms[0usize], inout stage)
+                Stage.compile_batches(inout stage)
+                assert(Stage.vertex_count(in stage) > gw_bare)
+            }
+        }
+        _ => assert(false),
+    }
+
+    // 3. Dead-state visual fidelity: dead Overseer emits 0 verts, dead KingVulture emits no lasers,
+    // retracted/dead PoleMimic emits no fronds, and dead WhiteLizard renders opaque!
+    for si in 0usize..Vec.len(world.rooms[0usize].creatures.slots) {
+        world.rooms[0usize].creatures.slots[si].health_state.dead = true
+    }
+    Stage.begin_frame(inout stage)
+    cr_story.draw_overseers(in ctx, in world.rooms[0usize], inout stage)
+    Stage.compile_batches(inout stage)
+    assert(Stage.vertex_count(in stage) == 0usize)
+
+    if Vec.len(world.rooms[0usize].creatures.tier2.pole_mimics.states) > 0usize {
+        world.rooms[0usize].creatures.tier2.pole_mimics.states[0usize].mimic_progress = 0.01f32
+        world.rooms[0usize].creatures.tier2.pole_mimics.states[0usize].revealed = true
+        // Hide other tier2 creatures so we check PoleMimic alone.
+        for si in 0usize..Vec.len(world.rooms[0usize].creatures.slots) {
+            if rw_sw.creature_kind_to_u8(world.rooms[0usize].creatures.slots[si].kind) != rw_sw.creature_kind_to_u8(rw_sw.CreatureKind.PoleMimic) {
+                world.rooms[0usize].creatures.slots[si].in_den = true
+            }
+        }
+        Stage.begin_frame(inout stage)
+        cr_tier2.draw_tier2_creatures(in ctx, in world.rooms[0usize], inout stage)
+        Stage.compile_batches(inout stage)
+        assert(Stage.vertex_count(in stage) == 0usize)
+    }
+
+    if Vec.len(world.rooms[0usize].creatures.tier3.vultures.states) > 0usize {
+        world.rooms[0usize].creatures.tier3.vultures.states[0usize].flight_state = rw_apex.VultureFlightState.Hunting
+        world.rooms[0usize].creatures.tier3.vultures.states[0usize].laser_aim_ticks[0usize] = 16u16
+        world.rooms[0usize].creatures.tier3.vultures.states[0usize].laser_aim_ticks[1usize] = 16u16
+        for si in 0usize..Vec.len(world.rooms[0usize].creatures.slots) {
+            if rw_sw.creature_kind_is_vulture(world.rooms[0usize].creatures.slots[si].kind) {
+                world.rooms[0usize].creatures.slots[si].in_den = false
+                world.rooms[0usize].creatures.slots[si].health_state.dead = true
+            }
+        }
+        Stage.begin_frame(inout stage)
+        cr_tier3.draw_tier3_creatures(in ctx, in world.rooms[0usize], inout stage)
+        Stage.compile_batches(inout stage)
+        let dead_kv_verts = Stage.vertex_count(in stage)
+        assert(dead_kv_verts > 0usize)
+        for si in 0usize..Vec.len(world.rooms[0usize].creatures.slots) {
+            if rw_sw.creature_kind_is_vulture(world.rooms[0usize].creatures.slots[si].kind) {
+                world.rooms[0usize].creatures.slots[si].health_state.dead = false
+            }
+        }
+        Stage.begin_frame(inout stage)
+        cr_tier3.draw_tier3_creatures(in ctx, in world.rooms[0usize], inout stage)
+        Stage.compile_batches(inout stage)
+        assert(Stage.vertex_count(in stage) > dead_kv_verts)
+    }
+
+    // Dead WhiteLizard with max camouflage (camo_progress = 1.0) must render opaque (alpha == 1.0)!
+    let _ = rw_game.SimWorld.spawn_creature_in_room(inout world, 0u32, rw_sw.CreatureKind.WhiteLizard, 320.0f32, 260.0f32, 0u32)
+    for si in 0usize..Vec.len(world.rooms[0usize].creatures.slots) {
+        let is_wl = rw_sw.creature_kind_to_u8(world.rooms[0usize].creatures.slots[si].kind) == rw_sw.creature_kind_to_u8(rw_sw.CreatureKind.WhiteLizard)
+        world.rooms[0usize].creatures.slots[si].in_den = !is_wl
+        if is_wl {
+            world.rooms[0usize].creatures.slots[si].health_state.dead = true
+            let ti = usize.from(world.rooms[0usize].creatures.slots[si].tier1_idx)
+            if ti < Vec.len(world.rooms[0usize].creatures.lizards.states) {
+                world.rooms[0usize].creatures.lizards.states[ti].camo_progress = 1.0f32
+            }
+        }
+    }
+    Stage.begin_frame(inout stage)
+    cr_tier1.draw_tier1_creatures(in ctx, in world.rooms[0usize], inout stage)
+    Stage.compile_batches(inout stage)
+    assert(Stage.vertex_count(in stage) > 0usize)
+    assert(stage.vertices[0usize].a > 0.99f32)
+
+    // 4. NaN/Inf safety across DrawCtx, VoidSea, SmokePool, Stage.add_sprite, Stage.add_ring, and Vec2F.normalized!
+    let nan_f = 0.0f32 / 0.0f32
+    let inf_f = 1.0f32 / 0.0f32
+    let bad_p = DrawCtx.world_to_screen(in ctx, nan_f, 100.0f32)
+    assert(!cr_helpers.is_finite_pt(bad_p))
+    assert(!DrawCtx.in_view(bad_p, 100000.0f32))
+
+    let n_nan = Vec2F.normalized(Vec2F.new(nan_f, 1.0f32))
+    let n_inf = Vec2F.normalized(Vec2F.new(inf_f, inf_f))
+    let n_zero = Vec2F.normalized(Vec2F.new(0.0f32, 0.0f32))
+    assert((n_nan.x == 0.0f32) and (n_nan.y == 0.0f32))
+    assert((n_inf.x == 0.0f32) and (n_inf.y == 0.0f32))
+    assert((n_zero.x == 0.0f32) and (n_zero.y == 0.0f32))
+
+    var nan_vs = rw_void.VoidSeaState.new(120.0f32, 90.0f32, 640.0f32)
+    nan_vs.sea_surface_y = nan_f
+    nan_vs.guardian_y = nan_f
+    nan_vs.worm_x = nan_f
+    nan_vs.worm_y = nan_f
+    nan_vs.guardian_active = true
+    nan_vs.stage = rw_void.VoidSeaStage.VoidWorm
+    nan_vs.ascension_progress = nan_f
+
+    var nan_smoke = rw_fx.SmokePool.new()
+    nan_smoke.active_count = 1u8
+    nan_smoke.entries[0usize].active = true
+    nan_smoke.entries[0usize].kind = rw_fx.SmokeKind.FlashBang
+    nan_smoke.entries[0usize].pos_x = 300.0f32
+    nan_smoke.entries[0usize].pos_y = 300.0f32
+    nan_smoke.entries[0usize].radius = 60.0f32
+    nan_smoke.entries[0usize].intensity = nan_f
+
+    Stage.begin_frame(inout stage)
+    cr_story.draw_void_sea(in ctx, in nan_vs, inout stage)
+    cr_story.draw_smoke_pool(in ctx, in nan_smoke, inout stage)
+    let bad_spr = SpriteDraw.quad(ContainerLayer.Foreground, ShaderId.Basic, TEX_WHITE, nan_f, 10.0f32, 20.0f32, 20.0f32, Color4.white())
+    Stage.add_sprite(inout stage, in bad_spr)
+    Stage.add_ring(inout stage, ContainerLayer.Foreground, ShaderId.Basic, 50.0f32, 50.0f32, -5.0f32, 10.0f32, 12u32, Color4.white())
+    Stage.compile_batches(inout stage)
+    assert(Stage.vertex_count(in stage) == 0usize)
+    assert(Stage.batch_count(in stage) == 0usize)
 }
