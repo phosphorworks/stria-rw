@@ -1,0 +1,813 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// SoA ItemStore with generational ItemHandle, kinematic carried/stuck chunks, throw rays, and wall-pin poles.
+
+module entities/items
+
+import math/rw_custom as rwc
+import pack/atlases as pa_t
+import pack/audio as pau_t
+import pack/images as pi_t
+import pack/screens as ps_t
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/environment as env_mod
+import world/room_cmd as rcmd
+
+pub const INVALID_ITEM: u32 = 0xFFFF_FFFFu32
+
+// Generational item handle preventing stale-slot aliasing when an item slot is despawned and reused.
+@flat
+pub struct ItemHandle {
+    idx: u32,
+    gen: u32,
+}
+
+impl ItemHandle {
+    pub fn invalid() -> Self {
+        Self.{ idx: INVALID_ITEM, gen: 0u32 }
+    }
+
+    pub fn is_valid(h: Self) -> bool {
+        (h.idx != INVALID_ITEM) and (h.gen != 0u32)
+    }
+
+    pub fn eq(a: Self, b: Self) -> bool {
+        (a.idx == b.idx) and (a.gen == b.gen)
+    }
+}
+
+@flat
+pub enum ItemKind {
+    Rock,
+    Spear,
+    DangleFruit,
+    SlimeMold,
+    KarmaFlower,
+    BubbleGrass,
+    Lantern,
+    Pearl,
+}
+
+pub fn item_kind_to_u8(k: ItemKind) -> u8 {
+    match k {
+        .Rock => 0u8,
+        .Spear => 1u8,
+        .DangleFruit => 2u8,
+        .SlimeMold => 3u8,
+        .KarmaFlower => 4u8,
+        .BubbleGrass => 5u8,
+        .Lantern => 6u8,
+        .Pearl => 7u8,
+    }
+}
+
+pub fn item_kind_from_u8(v: u8) -> ItemKind {
+    if v == 1u8 { return ItemKind.Spear }
+    if v == 2u8 { return ItemKind.DangleFruit }
+    if v == 3u8 { return ItemKind.SlimeMold }
+    if v == 4u8 { return ItemKind.KarmaFlower }
+    if v == 5u8 { return ItemKind.BubbleGrass }
+    if v == 6u8 { return ItemKind.Lantern }
+    if v == 7u8 { return ItemKind.Pearl }
+    ItemKind.Rock
+}
+
+pub fn item_is_edible(k: ItemKind) -> bool {
+    match k {
+        .DangleFruit => true,
+        .SlimeMold => true,
+        .KarmaFlower => true,
+        _ => false,
+    }
+}
+
+pub fn item_default_bites(k: ItemKind) -> u8 {
+    match k {
+        .DangleFruit => 3u8,
+        .SlimeMold => 3u8,
+        .KarmaFlower => 3u8,
+        _ => 0u8,
+    }
+}
+
+pub fn item_food_points(k: ItemKind) -> i32 {
+    match k {
+        .DangleFruit => 1i32,
+        .SlimeMold => 1i32,
+        .KarmaFlower => 0i32,
+        _ => 0i32,
+    }
+}
+
+pub fn item_radius(k: ItemKind) -> f32 {
+    match k {
+        .Spear => 5.0f32,
+        .Rock => 5.0f32,
+        .Pearl => 4.5f32,
+        .Lantern => 6.0f32,
+        _ => 5.5f32,
+    }
+}
+
+pub fn item_mass(k: ItemKind) -> f32 {
+    match k {
+        .Spear => 0.15f32,
+        .Rock => 0.25f32,
+        .Pearl => 0.08f32,
+        .Lantern => 0.2f32,
+        _ => 0.12f32,
+    }
+}
+
+@flat
+pub enum ItemMode {
+    Free,
+    Carried,
+    Thrown,
+    StuckInWall,
+    StuckInCreature,
+    OnBack,
+}
+
+pub fn item_mode_to_u8(m: ItemMode) -> u8 {
+    match m {
+        .Free => 0u8,
+        .Carried => 1u8,
+        .Thrown => 2u8,
+        .StuckInWall => 3u8,
+        .StuckInCreature => 4u8,
+        .OnBack => 5u8,
+    }
+}
+
+pub struct ItemStore {
+    kind: Vec[ItemKind],
+    mode: Vec[ItemMode],
+    chunk_idx: Vec[u32],
+    gen: Vec[u32],
+    throw_dir_x: Vec[f32],
+    throw_dir_y: Vec[f32],
+    throw_timer: Vec[u16],
+    thrower_id: Vec[u32],
+    pin_x: Vec[f32],
+    pin_y: Vec[f32],
+    pin_tile_x: Vec[i32],
+    pin_tile_y: Vec[i32],
+    bites: Vec[u8],
+    food_points: Vec[i32],
+    alive: Vec[bool],
+}
+
+fn next_gen(g: u32) -> u32 {
+    let n = g +% 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+impl ItemStore {
+    pub fn new() -> Self {
+        Self.{
+            kind: Vec.[ItemKind].new(),
+            mode: Vec.[ItemMode].new(),
+            chunk_idx: Vec.[u32].new(),
+            gen: Vec.[u32].new(),
+            throw_dir_x: Vec.[f32].new(),
+            throw_dir_y: Vec.[f32].new(),
+            throw_timer: Vec.[u16].new(),
+            thrower_id: Vec.[u32].new(),
+            pin_x: Vec.[f32].new(),
+            pin_y: Vec.[f32].new(),
+            pin_tile_x: Vec.[i32].new(),
+            pin_tile_y: Vec.[i32].new(),
+            bites: Vec.[u8].new(),
+            food_points: Vec.[i32].new(),
+            alive: Vec.[bool].new(),
+        }
+    }
+
+    pub fn spawn_with_bites(
+        inout self: Self,
+        inout chunks: pchunks.BodyChunkTable,
+        k: ItemKind,
+        x: f32,
+        y: f32,
+        bites: u8,
+    ) -> u32 needs Alloc {
+        let rad = item_radius(k)
+        let mass = item_mass(k)
+        let fp = item_food_points(k)
+
+        let n = Vec.len(self.alive)
+        for i in 0usize..n {
+            if !self.alive[i] {
+                let cidx = pchunks.BodyChunkTable.add_chunk(
+                    inout chunks,
+                    x,
+                    y,
+                    rad,
+                    mass,
+                    pchunks.OWNER_ITEM,
+                    u32.trunc(i),
+                    0u8,
+                )
+                self.kind[i] = k
+                self.mode[i] = ItemMode.Free
+                self.chunk_idx[i] = cidx
+                self.gen[i] = next_gen(self.gen[i])
+                self.throw_dir_x[i] = 1.0f32
+                self.throw_dir_y[i] = 0.0f32
+                self.throw_timer[i] = 0u16
+                self.thrower_id[i] = 0xFFFF_FFFFu32
+                self.pin_x[i] = x
+                self.pin_y[i] = y
+                self.pin_tile_x[i] = 0i32
+                self.pin_tile_y[i] = 0i32
+                self.bites[i] = bites
+                self.food_points[i] = fp
+                self.alive[i] = true
+                return u32.trunc(i)
+            }
+        }
+
+        let idx = u32.trunc(n)
+        let cidx = pchunks.BodyChunkTable.add_chunk(
+            inout chunks,
+            x,
+            y,
+            rad,
+            mass,
+            pchunks.OWNER_ITEM,
+            idx,
+            0u8,
+        )
+        Vec.push(inout self.kind, k)
+        Vec.push(inout self.mode, ItemMode.Free)
+        Vec.push(inout self.chunk_idx, cidx)
+        Vec.push(inout self.gen, 1u32)
+        Vec.push(inout self.throw_dir_x, 1.0f32)
+        Vec.push(inout self.throw_dir_y, 0.0f32)
+        Vec.push(inout self.throw_timer, 0u16)
+        Vec.push(inout self.thrower_id, 0xFFFF_FFFFu32)
+        Vec.push(inout self.pin_x, x)
+        Vec.push(inout self.pin_y, y)
+        Vec.push(inout self.pin_tile_x, 0i32)
+        Vec.push(inout self.pin_tile_y, 0i32)
+        Vec.push(inout self.bites, bites)
+        Vec.push(inout self.food_points, fp)
+        Vec.push(inout self.alive, true)
+        idx
+    }
+
+    pub fn spawn(
+        inout self: Self,
+        inout chunks: pchunks.BodyChunkTable,
+        k: ItemKind,
+        x: f32,
+        y: f32,
+    ) -> u32 needs Alloc {
+        Self.spawn_with_bites(inout self, inout chunks, k, x, y, item_default_bites(k))
+    }
+
+    pub fn handle_of(in self: Self, item_idx: u32) -> ItemHandle {
+        let i = usize.from(item_idx)
+        if (i >= Vec.len(self.alive)) or (!self.alive[i]) {
+            return ItemHandle.invalid()
+        }
+        ItemHandle.{ idx: item_idx, gen: self.gen[i] }
+    }
+
+    pub fn is_handle_valid(in self: Self, h: ItemHandle) -> bool {
+        if !ItemHandle.is_valid(h) {
+            return false
+        }
+        let i = usize.from(h.idx)
+        if i >= Vec.len(self.alive) {
+            return false
+        }
+        self.alive[i] and (self.gen[i] == h.gen)
+    }
+
+    pub fn is_handle_mode(in self: Self, h: ItemHandle, expected: ItemMode) -> bool {
+        if !Self.is_handle_valid(in self, h) {
+            return false
+        }
+        item_mode_to_u8(self.mode[usize.from(h.idx)]) == item_mode_to_u8(expected)
+    }
+
+    pub fn despawn(inout self: Self, inout chunks: pchunks.BodyChunkTable, item_idx: u32) {
+        let i = usize.from(item_idx)
+        if (i >= Vec.len(self.alive)) or (!self.alive[i]) {
+            return
+        }
+        pchunks.BodyChunkTable.kill_chunk(inout chunks, self.chunk_idx[i])
+        self.chunk_idx[i] = pchunks.INVALID_CHUNK
+        self.gen[i] = next_gen(self.gen[i])
+        self.alive[i] = false
+    }
+
+    pub fn set_carried(inout self: Self, inout chunks: pchunks.BodyChunkTable, item_idx: u32) {
+        let i = usize.from(item_idx)
+        if (i >= Vec.len(self.alive)) or (!self.alive[i]) {
+            return
+        }
+        self.mode[i] = ItemMode.Carried
+        self.throw_timer[i] = 0u16
+        let ci = usize.from(self.chunk_idx[i])
+        if ci < Vec.len(chunks.alive) {
+            chunks.collide_with_terrain[ci] = false
+            chunks.collide_with_objects[ci] = false
+            chunks.kinematic[ci] = true
+            chunks.vel_x[ci] = 0.0f32
+            chunks.vel_y[ci] = 0.0f32
+        }
+    }
+
+    pub fn set_on_back(inout self: Self, inout chunks: pchunks.BodyChunkTable, item_idx: u32) {
+        let i = usize.from(item_idx)
+        if (i >= Vec.len(self.alive)) or (!self.alive[i]) {
+            return
+        }
+        self.mode[i] = ItemMode.OnBack
+        self.throw_timer[i] = 0u16
+        let ci = usize.from(self.chunk_idx[i])
+        if ci < Vec.len(chunks.alive) {
+            chunks.collide_with_terrain[ci] = false
+            chunks.collide_with_objects[ci] = false
+            chunks.kinematic[ci] = true
+            chunks.vel_x[ci] = 0.0f32
+            chunks.vel_y[ci] = 0.0f32
+        }
+    }
+
+    pub fn set_free(inout self: Self, inout chunks: pchunks.BodyChunkTable, item_idx: u32, vx: f32, vy: f32) {
+        let i = usize.from(item_idx)
+        if (i >= Vec.len(self.alive)) or (!self.alive[i]) {
+            return
+        }
+        self.mode[i] = ItemMode.Free
+        let ci = usize.from(self.chunk_idx[i])
+        if ci < Vec.len(chunks.alive) {
+            chunks.collide_with_terrain[ci] = true
+            chunks.collide_with_objects[ci] = true
+            chunks.kinematic[ci] = false
+            chunks.vel_x[ci] = vx
+            chunks.vel_y[ci] = vy
+        }
+    }
+
+    pub fn throw_item(
+        inout self: Self,
+        inout chunks: pchunks.BodyChunkTable,
+        item_idx: u32,
+        thrower_id: u32,
+        start_x: f32,
+        start_y: f32,
+        dir_x: f32,
+        dir_y: f32,
+        power: f32,
+    ) {
+        let i = usize.from(item_idx)
+        if (i >= Vec.len(self.alive)) or (!self.alive[i]) {
+            return
+        }
+        let d = rwc.Vec2.normalized(rwc.Vec2.new(dir_x, dir_y))
+        let nx = if (d.x == 0.0f32) and (d.y == 0.0f32) { 1.0f32 } else { d.x }
+        let ny = d.y
+        let speed: f32 = match self.kind[i] {
+            .Spear => 40.0f32 * power,
+            .Rock => 32.0f32 * power,
+            _ => 18.0f32 * power,
+        }
+        self.mode[i] = ItemMode.Thrown
+        self.throw_dir_x[i] = nx
+        self.throw_dir_y[i] = ny
+        self.throw_timer[i] = match self.kind[i] {
+            .Spear => 24u16,
+            .Rock => 20u16,
+            _ => 10u16,
+        }
+        self.thrower_id[i] = thrower_id
+        let ci = usize.from(self.chunk_idx[i])
+        if ci < Vec.len(chunks.alive) {
+            pchunks.BodyChunkTable.set_pos(inout chunks, self.chunk_idx[i], start_x, start_y)
+            chunks.vel_x[ci] = nx * speed
+            chunks.vel_y[ci] = (ny * speed) + (if math.abs_f32(ny) > 0.5f32 { 0.0f32 } else { 1.5f32 })
+            chunks.collide_with_terrain[ci] = true
+            chunks.collide_with_objects[ci] = true
+            chunks.kinematic[ci] = false
+        }
+    }
+
+    // Takes one bite from an edible item. Returns food pips gained on the final bite (and despawns it).
+    pub fn take_bite(
+        inout self: Self,
+        inout chunks: pchunks.BodyChunkTable,
+        room_idx: u32,
+        item_idx: u32,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> (i32, bool) needs Alloc {
+        let i = usize.from(item_idx)
+        if (i >= Vec.len(self.alive)) or (!self.alive[i]) or (!item_is_edible(self.kind[i])) {
+            return (0i32, false)
+        }
+        if self.bites[i] > 1u8 {
+            self.bites[i] = self.bites[i] - 1u8
+            return (0i32, false)
+        }
+        let k = self.kind[i]
+        let fp = self.food_points[i]
+        let ci = usize.from(self.chunk_idx[i])
+        let px = if ci < Vec.len(chunks.alive) { chunks.pos_x[ci] } else { 0.0f32 }
+        let py = if ci < Vec.len(chunks.alive) { chunks.pos_y[ci] } else { 0.0f32 }
+        match k {
+            .KarmaFlower => {
+                Vec.push(inout out_cmds, rcmd.RoomCmd.ReinforceKarma(rcmd.ReinforceKarmaCmd.{
+                    room_idx: room_idx,
+                    pos_x: px,
+                    pos_y: py,
+                }))
+            }
+            _ => {},
+        }
+        Self.despawn(inout self, inout chunks, item_idx)
+        (fp, true)
+    }
+
+    // Finds the closest free/pickable item within pickup_rad of (x, y) and returns its generational ItemHandle.
+    pub fn find_nearest_free(
+        in self: Self,
+        in chunks: pchunks.BodyChunkTable,
+        x: f32,
+        y: f32,
+        pickup_rad: f32,
+        allow_pull_spear: bool,
+    ) -> ItemHandle {
+        var best = ItemHandle.invalid()
+        var best_d2 = pickup_rad * pickup_rad
+        let n = Vec.len(self.alive)
+        for i in 0usize..n {
+            if !self.alive[i] {
+                continue
+            }
+            let pickable = match self.mode[i] {
+                .Free => true,
+                .StuckInWall => allow_pull_spear,
+                _ => false,
+            }
+            if !pickable {
+                continue
+            }
+            let ci = usize.from(self.chunk_idx[i])
+            if (ci >= Vec.len(chunks.alive)) or (!chunks.alive[ci]) {
+                continue
+            }
+            let dx = chunks.pos_x[ci] - x
+            let dy = chunks.pos_y[ci] - y
+            let d2 = (dx * dx) + (dy * dy)
+            if d2 < best_d2 {
+                best_d2 = d2
+                best = ItemHandle.{ idx: u32.trunc(i), gen: self.gen[i] }
+            }
+        }
+        best
+    }
+
+    // Returns true if a wall-pinned spear occupies Y-up simulation tile (tx, ty), creating a climbable horizontal pole.
+    pub fn has_stuck_spear_pole_at(in self: Self, tx: i32, ty: i32) -> bool {
+        let n = Vec.len(self.alive)
+        for i in 0usize..n {
+            if !self.alive[i] {
+                continue
+            }
+            match self.mode[i] {
+                .StuckInWall => {
+                    match self.kind[i] {
+                        .Spear => {
+                            if (self.pin_tile_y[i] == ty) and ((self.pin_tile_x[i] == tx) or ((self.pin_tile_x[i] + 1i32) == tx) or ((self.pin_tile_x[i] - 1i32) == tx)) {
+                                return true
+                            }
+                        }
+                        _ => {},
+                    }
+                }
+                _ => {},
+            }
+        }
+        false
+    }
+
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        let n = Vec.len(self.alive)
+        for i in 0usize..n {
+            if !self.alive[i] {
+                continue
+            }
+            let ci = usize.from(self.chunk_idx[i])
+            if (ci >= Vec.len(chunks.alive)) or (!chunks.alive[ci]) {
+                continue
+            }
+            match self.mode[i] {
+                .Carried => {
+                    chunks.kinematic[ci] = true
+                    chunks.vel_x[ci] = 0.0f32
+                    chunks.vel_y[ci] = 0.0f32
+                }
+                .OnBack => {
+                    chunks.kinematic[ci] = true
+                    chunks.vel_x[ci] = 0.0f32
+                    chunks.vel_y[ci] = 0.0f32
+                }
+                .StuckInWall => {
+                    chunks.pos_x[ci] = self.pin_x[i]
+                    chunks.pos_y[ci] = self.pin_y[i]
+                    chunks.last_pos_x[ci] = self.pin_x[i]
+                    chunks.last_pos_y[ci] = self.pin_y[i]
+                    chunks.vel_x[ci] = 0.0f32
+                    chunks.vel_y[ci] = 0.0f32
+                    chunks.collide_with_terrain[ci] = false
+                    chunks.collide_with_objects[ci] = false
+                    chunks.kinematic[ci] = true
+                }
+                .Thrown => {
+                    let start = rwc.Vec2.new(chunks.last_pos_x[ci], chunks.last_pos_y[ci])
+                    let end = rwc.Vec2.new(chunks.pos_x[ci] + chunks.vel_x[ci], chunks.pos_y[ci] + chunks.vel_y[ci])
+                    let hit = pchunks.trace_projectile_ray(
+                        in scenario,
+                        in rm,
+                        in chunks,
+                        start,
+                        end,
+                        pchunks.OWNER_PLAYER,
+                        self.thrower_id[i],
+                        self.chunk_idx[i],
+                    )
+                    match hit.kind {
+                        .Terrain => {
+                            match self.kind[i] {
+                                .Spear => {
+                                    if math.abs_f32(self.throw_dir_x[i]) > 0.5f32 {
+                                        let dir_sign: f32 = if self.throw_dir_x[i] >= 0.0f32 { -1.0f32 } else { 1.0f32 }
+                                        let pin_x = hit.hit_pos.x + (dir_sign * 10.0f32)
+                                        let pin_y = hit.hit_pos.y
+                                        self.mode[i] = ItemMode.StuckInWall
+                                        self.pin_x[i] = pin_x
+                                        self.pin_y[i] = pin_y
+                                        self.pin_tile_x[i] = f32.to_i32_sat(math.floor_f32(pin_x * rwc.INV_TILE_SIZE))
+                                        self.pin_tile_y[i] = f32.to_i32_sat(math.floor_f32(pin_y * rwc.INV_TILE_SIZE))
+                                        chunks.pos_x[ci] = pin_x
+                                        chunks.pos_y[ci] = pin_y
+                                        chunks.vel_x[ci] = 0.0f32
+                                        chunks.vel_y[ci] = 0.0f32
+                                        chunks.collide_with_terrain[ci] = false
+                                        chunks.kinematic[ci] = true
+                                        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                                            room_idx: room_idx,
+                                            sound_kind: 10u16,
+                                            pad0: 0u16,
+                                            pos_x: pin_x,
+                                            pos_y: pin_y,
+                                            volume: 0.9f32,
+                                        }))
+                                    } else {
+                                        self.mode[i] = ItemMode.Free
+                                        chunks.vel_x[ci] = -chunks.vel_x[ci] * 0.25f32
+                                        chunks.vel_y[ci] = -chunks.vel_y[ci] * 0.25f32
+                                    }
+                                }
+                                .Rock => {
+                                    self.mode[i] = ItemMode.Free
+                                    chunks.pos_x[ci] = hit.hit_pos.x - (self.throw_dir_x[i] * 5.0f32)
+                                    chunks.pos_y[ci] = hit.hit_pos.y - (self.throw_dir_y[i] * 5.0f32)
+                                    chunks.vel_x[ci] = -chunks.vel_x[ci] * 0.4f32
+                                    chunks.vel_y[ci] = math.abs_f32(chunks.vel_y[ci] * 0.3f32) + 3.0f32
+                                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                                        room_idx: room_idx,
+                                        sound_kind: 11u16,
+                                        pad0: 0u16,
+                                        pos_x: hit.hit_pos.x,
+                                        pos_y: hit.hit_pos.y,
+                                        volume: 1.0f32,
+                                    }))
+                                }
+                                _ => {
+                                    self.mode[i] = ItemMode.Free
+                                }
+                            }
+                        }
+                        .Chunk => {
+                            let hci = usize.from(hit.chunk_idx)
+                            if (hci < Vec.len(chunks.alive)) and chunks.alive[hci] and !chunks.kinematic[hci] {
+                                let imp: f32 = match self.kind[i] {
+                                    .Spear => 11.0f32,
+                                    .Rock => 9.0f32,
+                                    _ => 4.0f32,
+                                }
+                                chunks.vel_x[hci] = chunks.vel_x[hci] + (self.throw_dir_x[i] * imp)
+                                chunks.vel_y[hci] = chunks.vel_y[hci] + (self.throw_dir_y[i] * imp) + 2.0f32
+                            }
+                            self.mode[i] = ItemMode.Free
+                            chunks.vel_x[ci] = -chunks.vel_x[ci] * 0.25f32
+                            chunks.vel_y[ci] = 4.0f32
+                            Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                                room_idx: room_idx,
+                                sound_kind: 12u16,
+                                pad0: 0u16,
+                                pos_x: hit.hit_pos.x,
+                                pos_y: hit.hit_pos.y,
+                                volume: 0.85f32,
+                            }))
+                        }
+                        .None => {
+                            if self.throw_timer[i] > 0u16 {
+                                self.throw_timer[i] = self.throw_timer[i] - 1u16
+                                chunks.vel_y[ci] = chunks.vel_y[ci] + 0.78f32
+                            } else {
+                                self.mode[i] = ItemMode.Free
+                            }
+                        }
+                    }
+                }
+                _ => {},
+            }
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.alive)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            rwc.StateHasher.write_bool(inout h, self.alive[i])
+            rwc.StateHasher.write_u32(inout h, self.gen[i])
+            if self.alive[i] {
+                rwc.StateHasher.write_u8(inout h, item_kind_to_u8(self.kind[i]))
+                rwc.StateHasher.write_u8(inout h, item_mode_to_u8(self.mode[i]))
+                rwc.StateHasher.write_u32(inout h, self.chunk_idx[i])
+                rwc.StateHasher.write_u8(inout h, self.bites[i])
+                rwc.StateHasher.write_f32(inout h, self.throw_dir_x[i])
+                rwc.StateHasher.write_f32(inout h, self.throw_dir_y[i])
+                rwc.StateHasher.write_u32(inout h, u32.from(self.throw_timer[i]))
+                rwc.StateHasher.write_u32(inout h, self.thrower_id[i])
+                rwc.StateHasher.write_f32(inout h, self.pin_x[i])
+                rwc.StateHasher.write_f32(inout h, self.pin_y[i])
+                rwc.StateHasher.write_i32(inout h, self.pin_tile_x[i])
+                rwc.StateHasher.write_i32(inout h, self.pin_tile_y[i])
+            }
+        }
+    }
+}
+
+fn empty_atlas() -> Vec[u8] needs Alloc {
+    let b = pa_t.AtlasPackBuilder.new()
+    pa_t.AtlasPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_audio() -> Vec[u8] needs Alloc {
+    let b = pau_t.AudioPackBuilder.new()
+    pau_t.AudioPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_images() -> Vec[u8] needs Alloc {
+    let b = pi_t.ImagePackBuilder.new()
+    pi_t.ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_screens() -> Vec[u8] needs Alloc {
+    let b = ps_t.ScreenPackBuilder.new()
+    ps_t.ScreenPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+test "spear wall pinning creates climbable pole fruit eating and kinematic carried items" {
+    var wb = pworld.WorldPackBuilder.new()
+    // 12x6 room in pack Y-order: solid bottom sim_ty=0 (pack_y=5), solid right wall x=10, water level 1 (y=30).
+    for x in 0u32..12u32 {
+        for pack_y in 0u32..6u32 {
+            let sim_ty = rwc.pack_y_to_sim_ty(i32.trunc(pack_y), 6u32)
+            var cell = pworld.TileCell.air()
+            if (sim_ty == 0i32) or (x == 10u32) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SYN_ITEM", pworld.RoomEntry.{
+        name_off: 0u32,
+        name_len: 0u32,
+        region_idx: 0u32,
+        subregion_idx: 0xFFFF_FFFFu32,
+        width: 12u32,
+        height: 6u32,
+        water_level: 1i32,
+        default_water: 1i32,
+        flags: pworld.ROOM_FLAG_HAS_WATER,
+        camera_first: 0u32,
+        camera_count: 0u32,
+        tile_offset: 0u32,
+        tile_len: 72u32,
+        exit_first: 0u32,
+        exit_count: 0u32,
+        shortcut_first: 0u32,
+        shortcut_count: 0u32,
+        node_first: 0u32,
+        node_count: 0u32,
+        placed_obj_first: 0u32,
+        placed_obj_count: 0u32,
+        effect_first: 0u32,
+        effect_count: 0u32,
+        ambient_sound_first: 0u32,
+        ambient_sound_count: 0u32,
+        spawn_first: 0u32,
+        spawn_count: 0u32,
+        settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32,
+        terrain_prox_offset: 0u32,
+        aimap_offset: 0u32,
+        reserved: 0u32,
+    }) catch |_| 0u32
+
+    var sc = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas(),
+        empty_audio(),
+        empty_images(),
+        empty_screens(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+
+    var chunks = pchunks.BodyChunkTable.new()
+    var items = ItemStore.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    let spear = ItemStore.spawn(inout items, inout chunks, ItemKind.Spear, 60.0f32, 60.0f32)
+    ItemStore.throw_item(inout items, inout chunks, spear, 0u32, 60.0f32, 60.0f32, 1.0f32, 0.0f32, 1.0f32)
+    for _ in 0u32..10u32 {
+        ItemStore.step(inout items, 0u32, inout chunks, in sc, in rm, inout cmds)
+        pchunks.step_chunk_terrain(inout chunks, usize.from(items.chunk_idx[usize.from(spear)]), in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+    }
+    match items.mode[usize.from(spear)] {
+        .StuckInWall => {},
+        _ => assert(false),
+    }
+    assert(ItemStore.has_stuck_spear_pole_at(in items, 9i32, 3i32))
+
+    // Regression (Finding 7): carried Rock 60px above water for 120 ticks keeps vel_y == 0, stays at hand_y, 0 water splashes!
+    var water = env_mod.Water.new_for_room(in rm, 0.75f32)
+    let hand_y = 90.0f32
+    let rock = ItemStore.spawn(inout items, inout chunks, ItemKind.Rock, 80.0f32, hand_y)
+    ItemStore.set_carried(inout items, inout chunks, rock)
+    let rci = usize.from(items.chunk_idx[usize.from(rock)])
+    for _ in 0u32..120u32 {
+        pchunks.BodyChunkTable.set_pos(inout chunks, items.chunk_idx[usize.from(rock)], 80.0f32, hand_y)
+        env_mod.Water.apply_to_chunks(inout water, inout chunks)
+        env_mod.Water.step(inout water)
+        ItemStore.step(inout items, 0u32, inout chunks, in sc, in rm, inout cmds)
+        pchunks.step_chunk_terrain(inout chunks, rci, in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+    }
+    assert(chunks.vel_y[rci] == 0.0f32)
+    assert(math.abs_f32(chunks.pos_y[rci] - hand_y) < 1.0f32)
+    for wi in 0usize..Vec.len(water.points) {
+        assert(water.points[wi].height == 0.0f32)
+    }
+
+    // Test fruit eating (3 bites -> 1 food pip + despawned).
+    let fruit = ItemStore.spawn(inout items, inout chunks, ItemKind.DangleFruit, 40.0f32, 40.0f32)
+    let (fp1, done1) = ItemStore.take_bite(inout items, inout chunks, 0u32, fruit, inout cmds)
+    assert((fp1 == 0i32) and !done1)
+    let (fp2, done2) = ItemStore.take_bite(inout items, inout chunks, 0u32, fruit, inout cmds)
+    assert((fp2 == 0i32) and !done2)
+    let (fp3, done3) = ItemStore.take_bite(inout items, inout chunks, 0u32, fruit, inout cmds)
+    assert((fp3 == 1i32) and done3 and !items.alive[usize.from(fruit)])
+
+    // Test KarmaFlower emits ReinforceKarma on final bite.
+    let flower = ItemStore.spawn(inout items, inout chunks, ItemKind.KarmaFlower, 50.0f32, 50.0f32)
+    let _ = ItemStore.take_bite(inout items, inout chunks, 0u32, flower, inout cmds)
+    let _ = ItemStore.take_bite(inout items, inout chunks, 0u32, flower, inout cmds)
+    let (_, done_f) = ItemStore.take_bite(inout items, inout chunks, 0u32, flower, inout cmds)
+    assert(done_f)
+    var saw_reinf = false
+    for ci in 0usize..Vec.len(cmds) {
+        match cmds[ci] {
+            .ReinforceKarma(_) => { saw_reinf = true },
+            _ => {},
+        }
+    }
+    assert(saw_reinf)
+    scen.Scenario.close(inout sc)
+}

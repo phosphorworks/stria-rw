@@ -14,3 +14,6 @@ All notable changes to `stria-rw` appear in this file.
 - Immutable zero-copy `mmap` frozen `Scenario` loader and O(1) query API in `rw-scenario`.
 - Pure-Stria offline asset compiler CLI (`tools/rwassets`) supporting layered mod `modify/` merging, shortcut BFS, and precomputed terrain proximity and `AImap`.
 - Unity `resources.assets` atlas extraction, AssetBundle audio extraction, PNG packing, and planar M77 room screen encoding in `tools/rwassets`.
+- Deterministic room-sharded SoA simulation kernel (`rw-sim`) with `BodyChunkTable`, terrain proximity early-out, water waves, rain cycles, shortcuts, doors, items, Slugcat physics, and XDG saves.
+- Multi-threaded parallel room stepping with ascending-order `RoomCmd` commits and bit-exact 64-bit `state_hash` verification in `rw-sim`.
+- Headless simulation, determinism verification, and benchmark CLI (`tools/rwsim`).
