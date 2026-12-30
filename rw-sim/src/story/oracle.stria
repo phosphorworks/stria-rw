@@ -1,0 +1,747 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Story Oracles: Looks to the Moon (SLOracleState in SL_AI: 5 orbiting NeuronFly swarmers, rail movement,
+// colored/data Pearl reading, neuron distress/seizure/collapse, Hunter green neuron revival) and
+// Five Pebbles (SSOracleState in SS_AI: zero-gravity chamber, CoralBrain neuron field, Mark of Communication +
+// Karma cap raise to 9 + Hunter +5 bonus cycles, and trespass_count escalation -> warning -> lethal psychic crush).
+
+module story/oracle
+
+import ai/static_world as sw
+import entities/items as items_mod
+import entities/player as player_mod
+import math/rw_custom as rwc
+import physics/chunks as pchunks
+import std/math as math
+import world/room_cmd as rcmd
+
+pub const MAX_ORACLE_DIALOGUE: usize = 8usize
+pub const MOON_MAX_NEURONS: usize = 5usize
+pub const PEBBLES_KILLER_ID: u32 = 0xFFFF_FFFDu32
+
+@flat
+pub enum OracleDialogueKind {
+    None,
+    Greeting,
+    PearlRead,
+    NeuronDistress,
+    HunterRevival,
+    GrantMark,
+    TrespassWarn,
+    TrespassKill,
+}
+
+@no_drop_alloc
+pub fn oracle_dialogue_kind_to_u8(k: OracleDialogueKind) -> u8 {
+    match k {
+        .None => 0u8,
+        .Greeting => 1u8,
+        .PearlRead => 2u8,
+        .NeuronDistress => 3u8,
+        .HunterRevival => 4u8,
+        .GrantMark => 5u8,
+        .TrespassWarn => 6u8,
+        .TrespassKill => 7u8,
+    }
+}
+
+@flat
+pub struct OracleDialogueEntry {
+    kind: OracleDialogueKind,
+    pad0: u8,
+    pearl_id: u16,
+    ticks_remaining: u16,
+    pad1: u16,
+}
+
+impl OracleDialogueEntry {
+    @no_drop_alloc
+    pub fn empty() -> Self {
+        Self.{
+            kind: OracleDialogueKind.None,
+            pad0: 0u8,
+            pearl_id: 0u16,
+            ticks_remaining: 0u16,
+            pad1: 0u16,
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_u8(inout h, oracle_dialogue_kind_to_u8(self.kind))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.pearl_id))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.ticks_remaining))
+    }
+}
+
+@flat
+pub struct OracleNeuron {
+    alive: bool,
+    eaten: bool,
+    pad0: u16,
+    angle: f32,
+    orbit_radius: f32,
+    pos_x: f32,
+    pos_y: f32,
+}
+
+impl OracleNeuron {
+    @no_drop_alloc
+    pub fn new(idx: usize, cx: f32, cy: f32, alive: bool) -> Self {
+        let ang = f32.from(u32.trunc(idx)) * 1.256637f32
+        let rad = 26.0f32 + (f32.from(u32.trunc(idx % 2usize)) * 8.0f32)
+        Self.{
+            alive: alive,
+            eaten: !alive,
+            pad0: 0u16,
+            angle: ang,
+            orbit_radius: rad,
+            pos_x: cx + (math.cos_f32(ang) * rad),
+            pos_y: cy + (math.sin_f32(ang) * rad),
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        rwc.StateHasher.write_bool(inout h, self.eaten)
+        rwc.StateHasher.write_f32(inout h, self.angle)
+        rwc.StateHasher.write_f32(inout h, self.orbit_radius)
+        rwc.StateHasher.write_f32(inout h, self.pos_x)
+        rwc.StateHasher.write_f32(inout h, self.pos_y)
+    }
+}
+
+@flat
+pub struct OracleDialogueQueue {
+    entries: [OracleDialogueEntry; 8],
+    len: u8,
+    pad0: u8,
+    pad1: u16,
+}
+
+impl OracleDialogueQueue {
+    @no_drop_alloc
+    pub fn empty() -> Self {
+        let e = OracleDialogueEntry.empty()
+        Self.{
+            entries: [e, e, e, e, e, e, e, e],
+            len: 0u8,
+            pad0: 0u8,
+            pad1: 0u16,
+        }
+    }
+
+    pub fn push(inout self: Self, kind: OracleDialogueKind, pearl_id: u16, ticks: u16) {
+        let n = usize.from(self.len)
+        if n < MAX_ORACLE_DIALOGUE {
+            self.entries[n] = OracleDialogueEntry.{
+                kind: kind,
+                pad0: 0u8,
+                pearl_id: pearl_id,
+                ticks_remaining: ticks,
+                pad1: 0u16,
+            }
+            self.len = self.len + 1u8
+        }
+    }
+
+    pub fn step(inout self: Self) -> bool {
+        if self.len == 0u8 {
+            return false
+        }
+        if self.entries[0usize].ticks_remaining > 1u16 {
+            self.entries[0usize].ticks_remaining = self.entries[0usize].ticks_remaining - 1u16
+            return true
+        }
+        let n = usize.from(self.len)
+        for i in 1usize..n {
+            self.entries[i - 1usize] = self.entries[i]
+        }
+        self.entries[n - 1usize] = OracleDialogueEntry.empty()
+        self.len = self.len - 1u8
+        self.len > 0u8
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_u8(inout h, self.len)
+        for i in 0usize..MAX_ORACLE_DIALOGUE {
+            OracleDialogueEntry.hash_into(in self.entries[i], inout h)
+        }
+    }
+}
+
+// ---- Looks to the Moon (SLOracleState in SL_AI) ----
+
+@flat
+pub struct SLOracleState {
+    enabled: bool,
+    collapsed: bool,
+    revived_by_hunter: bool,
+    neurons_remaining: u8,
+    greeted: bool,
+    pad_g: u8,
+    seizure_ticks: u16,
+    last_read_pearl_id: u16,
+    read_cooldown: u16,
+    voice_cooldown: u16,
+    pad0: u16,
+    pos_x: f32,
+    pos_y: f32,
+    rail_min_x: f32,
+    rail_max_x: f32,
+    rail_vel_x: f32,
+    neurons: [OracleNeuron; 5],
+    dialogue: OracleDialogueQueue,
+}
+
+impl SLOracleState {
+    @no_drop_alloc
+    pub fn none() -> Self {
+        let n0 = OracleNeuron.new(0usize, 0.0f32, 0.0f32, false)
+        Self.{
+            enabled: false,
+            collapsed: false,
+            revived_by_hunter: false,
+            neurons_remaining: 5u8,
+            greeted: false,
+            pad_g: 0u8,
+            seizure_ticks: 0u16,
+            last_read_pearl_id: 0u16,
+            read_cooldown: 0u16,
+            voice_cooldown: 0u16,
+            pad0: 0u16,
+            pos_x: 0.0f32,
+            pos_y: 0.0f32,
+            rail_min_x: 0.0f32,
+            rail_max_x: 0.0f32,
+            rail_vel_x: 0.0f32,
+            neurons: [n0, n0, n0, n0, n0],
+            dialogue: OracleDialogueQueue.empty(),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn new(pos_x: f32, pos_y: f32, rail_min_x: f32, rail_max_x: f32, neurons_remaining: u8, revived: bool) -> Self {
+        let px = if math.is_finite_f32(pos_x) { pos_x } else { 200.0f32 }
+        let py = if math.is_finite_f32(pos_y) { pos_y } else { 80.0f32 }
+        let rlo = if math.is_finite_f32(rail_min_x) { rail_min_x } else { px - 60.0f32 }
+        let rhi = if math.is_finite_f32(rail_max_x) { rail_max_x } else { px + 60.0f32 }
+        let lo = if rlo <= rhi { rlo } else { rhi }
+        let hi = if rlo <= rhi { rhi } else { rlo }
+        let nr = if neurons_remaining > 5u8 { 5u8 } else { neurons_remaining }
+        let n0 = OracleNeuron.new(0usize, px, py, 0u8 < nr)
+        let n1 = OracleNeuron.new(1usize, px, py, 1u8 < nr)
+        let n2 = OracleNeuron.new(2usize, px, py, 2u8 < nr)
+        let n3 = OracleNeuron.new(3usize, px, py, 3u8 < nr)
+        let n4 = OracleNeuron.new(4usize, px, py, 4u8 < nr)
+        Self.{
+            enabled: true,
+            collapsed: nr == 0u8,
+            revived_by_hunter: revived,
+            neurons_remaining: nr,
+            greeted: false,
+            pad_g: 0u8,
+            seizure_ticks: 0u16,
+            last_read_pearl_id: 0u16,
+            read_cooldown: 0u16,
+            voice_cooldown: 0u16,
+            pad0: 0u16,
+            pos_x: px,
+            pos_y: py,
+            rail_min_x: lo,
+            rail_max_x: hi,
+            rail_vel_x: 0.0f32,
+            neurons: [n0, n1, n2, n3, n4],
+            dialogue: OracleDialogueQueue.empty(),
+        }
+    }
+
+    pub fn sync_from_save(inout self: Self, neurons_remaining: u8, revived_by_hunter: bool) {
+        if !self.enabled {
+            return
+        }
+        let nr = if neurons_remaining > 5u8 { 5u8 } else { neurons_remaining }
+        self.neurons_remaining = nr
+        self.revived_by_hunter = revived_by_hunter
+        self.collapsed = nr == 0u8
+        for i in 0usize..MOON_MAX_NEURONS {
+            let live = u8.trunc(i) < nr
+            self.neurons[i].alive = live
+            self.neurons[i].eaten = !live
+        }
+    }
+
+    // Triggered when Slugcat eats one of Moon's neurons in SL_AI -> distress/seizure, collapse at 0!
+    pub fn on_neuron_eaten(inout self: Self, room_idx: u32, inout out_cmds: Vec[rcmd.RoomCmd]) needs Alloc {
+        if (!self.enabled) or (self.neurons_remaining == 0u8) {
+            return
+        }
+        let idx = usize.from(self.neurons_remaining - 1u8)
+        if idx < MOON_MAX_NEURONS {
+            self.neurons[idx].alive = false
+            self.neurons[idx].eaten = true
+        }
+        self.neurons_remaining = self.neurons_remaining - 1u8
+        self.seizure_ticks = 90u16
+        OracleDialogueQueue.push(inout self.dialogue, OracleDialogueKind.NeuronDistress, 0u16, 80u16)
+        if self.neurons_remaining == 0u8 {
+            self.collapsed = true
+        }
+        Vec.push(inout out_cmds, rcmd.RoomCmd.OracleMoonEvent(rcmd.OracleMoonCmd.{
+            neurons_delta: -1i32,
+            revived_by_hunter: self.revived_by_hunter,
+            pad0: 0u8,
+            pearl_id: 0u16,
+        }))
+        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+            room_idx: room_idx,
+            sound_kind: rcmd.SOUND_HINT_ORACLE_VOICE,
+            pad0: 0u16,
+            pos_x: self.pos_x,
+            pos_y: self.pos_y,
+            volume: 0.95f32,
+        }))
+    }
+
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        player_present: bool,
+        player_pos: rwc.Vec2,
+        has_mark: bool,
+        neurons_eaten_this_tick: u8,
+        inout items: items_mod.ItemStore,
+        inout chunks: pchunks.BodyChunkTable,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        if !self.enabled {
+            return
+        }
+        if self.read_cooldown > 0u16 { self.read_cooldown = self.read_cooldown - 1u16 }
+        if self.voice_cooldown > 0u16 { self.voice_cooldown = self.voice_cooldown - 1u16 }
+        if self.seizure_ticks > 0u16 { self.seizure_ticks = self.seizure_ticks - 1u16 }
+        let _ = OracleDialogueQueue.step(inout self.dialogue)
+
+        // Apply any NeuronFly eaten in SL_AI this tick!
+        for _ in 0u8..neurons_eaten_this_tick {
+            Self.on_neuron_eaten(inout self, room_idx, inout out_cmds)
+        }
+
+        // Update 5 orbiting NeuronFly swarmers!
+        for i in 0usize..MOON_MAX_NEURONS {
+            if self.neurons[i].alive {
+                self.neurons[i].angle = self.neurons[i].angle + (0.045f32 + (f32.from(u32.trunc(i)) * 0.006f32))
+                if self.neurons[i].angle > 6.283185f32 {
+                    self.neurons[i].angle = self.neurons[i].angle - 6.283185f32
+                }
+                self.neurons[i].pos_x = self.pos_x + (math.cos_f32(self.neurons[i].angle) * self.neurons[i].orbit_radius)
+                self.neurons[i].pos_y = self.pos_y + 12.0f32 + (math.sin_f32(self.neurons[i].angle) * self.neurons[i].orbit_radius * 0.65f32)
+            }
+        }
+
+        // Mechanical rail movement toward Slugcat when healthy and not seizing!
+        let safe_p = player_present and math.is_finite_f32(player_pos.x) and math.is_finite_f32(player_pos.y)
+        if (!self.collapsed) and (self.seizure_ticks == 0u16) and safe_p {
+            let goal_x = math.clamp_f32(player_pos.x, self.rail_min_x, self.rail_max_x)
+            let dx = goal_x - self.pos_x
+            self.rail_vel_x = rwc.lerp(self.rail_vel_x, math.clamp_f32(dx * 0.06f32, -2.2f32, 2.2f32), 0.2f32)
+            self.pos_x = math.clamp_f32(self.pos_x + self.rail_vel_x, self.rail_min_x, self.rail_max_x)
+
+            if (!self.greeted) and rwc.dist_less(rwc.Vec2.new(self.pos_x, self.pos_y), player_pos, 180.0f32) {
+                self.greeted = true
+                OracleDialogueQueue.push(inout self.dialogue, OracleDialogueKind.Greeting, 0u16, 60u16)
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_ORACLE_VOICE,
+                    pad0: 0u16,
+                    pos_x: self.pos_x,
+                    pos_y: self.pos_y,
+                    volume: 0.75f32,
+                }))
+            }
+        } else {
+            self.rail_vel_x = self.rail_vel_x * 0.7f32
+        }
+
+        // Scan nearby items for Hunter's GreenNeuron revival OR colored/data Pearl reading!
+        let moon_pos = rwc.Vec2.new(self.pos_x, self.pos_y)
+        for ii in 0usize..Vec.len(items.alive) {
+            if !items.alive[ii] {
+                continue
+            }
+            let ci = usize.from(items.chunk_idx[ii])
+            if (ci >= Vec.len(chunks.alive)) or (!chunks.alive[ci]) {
+                continue
+            }
+            let ipos = rwc.Vec2.new(chunks.pos_x[ci], chunks.pos_y[ci])
+            if !rwc.dist_less(moon_pos, ipos, 95.0f32) {
+                continue
+            }
+            match items.kind[ii] {
+                .GreenNeuron => {
+                    if !self.revived_by_hunter {
+                        self.revived_by_hunter = true
+                        self.collapsed = false
+                        if self.neurons_remaining < 5u8 {
+                            let idx = usize.from(self.neurons_remaining)
+                            self.neurons[idx] = OracleNeuron.new(idx, self.pos_x, self.pos_y, true)
+                            self.neurons_remaining = self.neurons_remaining + 1u8
+                        }
+                        OracleDialogueQueue.push(inout self.dialogue, OracleDialogueKind.HunterRevival, 0u16, 90u16)
+                        items_mod.ItemStore.despawn(inout items, inout chunks, u32.trunc(ii))
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.OracleMoonEvent(rcmd.OracleMoonCmd.{
+                            neurons_delta: 1i32,
+                            revived_by_hunter: true,
+                            pad0: 0u8,
+                            pearl_id: 0u16,
+                        }))
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                            room_idx: room_idx,
+                            sound_kind: rcmd.SOUND_HINT_ORACLE_VOICE,
+                            pad0: 0u16,
+                            pos_x: self.pos_x,
+                            pos_y: self.pos_y,
+                            volume: 0.9f32,
+                        }))
+                    }
+                }
+                .Pearl => {
+                    if has_mark and (!self.collapsed) and (self.seizure_ticks == 0u16) and (self.read_cooldown == 0u16) {
+                        let pid: u16 = if items.pearl_id[ii] > 0u16 { items.pearl_id[ii] } else { 1u16 }
+                        if pid != self.last_read_pearl_id {
+                            self.last_read_pearl_id = pid
+                            self.read_cooldown = 80u16
+                            OracleDialogueQueue.push(inout self.dialogue, OracleDialogueKind.PearlRead, pid, 80u16)
+                            Vec.push(inout out_cmds, rcmd.RoomCmd.OracleMoonEvent(rcmd.OracleMoonCmd.{
+                                neurons_delta: 0i32,
+                                revived_by_hunter: self.revived_by_hunter,
+                                pad0: 0u8,
+                                pearl_id: pid,
+                            }))
+                            Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                                room_idx: room_idx,
+                                sound_kind: rcmd.SOUND_HINT_ORACLE_VOICE,
+                                pad0: 0u16,
+                                pos_x: self.pos_x,
+                                pos_y: self.pos_y,
+                                volume: 0.85f32,
+                            }))
+                        }
+                    }
+                }
+                _ => {},
+            }
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.enabled)
+        if !self.enabled {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.collapsed)
+        rwc.StateHasher.write_bool(inout h, self.revived_by_hunter)
+        rwc.StateHasher.write_u8(inout h, self.neurons_remaining)
+        rwc.StateHasher.write_bool(inout h, self.greeted)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.seizure_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.last_read_pearl_id))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.read_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.voice_cooldown))
+        rwc.StateHasher.write_f32(inout h, self.pos_x)
+        rwc.StateHasher.write_f32(inout h, self.pos_y)
+        rwc.StateHasher.write_f32(inout h, self.rail_min_x)
+        rwc.StateHasher.write_f32(inout h, self.rail_max_x)
+        rwc.StateHasher.write_f32(inout h, self.rail_vel_x)
+        for i in 0usize..MOON_MAX_NEURONS {
+            OracleNeuron.hash_into(in self.neurons[i], inout h)
+        }
+        OracleDialogueQueue.hash_into(in self.dialogue, inout h)
+    }
+}
+
+// ---- Five Pebbles (SSOracleState in SS_AI) ----
+
+@flat
+pub struct SSOracleState {
+    enabled: bool,
+    zero_gravity: bool,
+    granted_mark: bool,
+    player_was_inside: bool,
+    coral_neuron_count: u8,
+    trespass_count: u8,
+    encounter_stage: u8,
+    pad_ss: u8,
+    stage_timer: u16,
+    crush_timer: u16,
+    pos_x: f32,
+    pos_y: f32,
+    hover_phase: f32,
+    coral_brain_pulse: f32,
+    dialogue: OracleDialogueQueue,
+}
+
+impl SSOracleState {
+    @no_drop_alloc
+    pub fn none() -> Self {
+        Self.{
+            enabled: false,
+            zero_gravity: false,
+            granted_mark: false,
+            player_was_inside: false,
+            coral_neuron_count: 0u8,
+            trespass_count: 0u8,
+            encounter_stage: 0u8,
+            pad_ss: 0u8,
+            stage_timer: 0u16,
+            crush_timer: 0u16,
+            pos_x: 0.0f32,
+            pos_y: 0.0f32,
+            hover_phase: 0.0f32,
+            coral_brain_pulse: 0.0f32,
+            dialogue: OracleDialogueQueue.empty(),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn new(pos_x: f32, pos_y: f32, already_has_mark: bool) -> Self {
+        let px = if math.is_finite_f32(pos_x) { pos_x } else { 200.0f32 }
+        let py = if math.is_finite_f32(pos_y) { pos_y } else { 140.0f32 }
+        Self.{
+            enabled: true,
+            zero_gravity: true,
+            granted_mark: already_has_mark,
+            player_was_inside: false,
+            coral_neuron_count: 24u8,
+            trespass_count: 0u8,
+            encounter_stage: if already_has_mark { 2u8 } else { 0u8 },
+            pad_ss: 0u8,
+            stage_timer: 0u16,
+            crush_timer: 0u16,
+            pos_x: px,
+            pos_y: py,
+            hover_phase: 0.0f32,
+            coral_brain_pulse: 0.0f32,
+            dialogue: OracleDialogueQueue.empty(),
+        }
+    }
+
+    // Steps Five Pebbles zero-G chamber, CoralBrain neuron field, Mark of Communication + Karma X + Hunter +5 cycles,
+    // and trespass_count escalation (warning -> lethal psychic crush)!
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        slugcat_class: u8,
+        inout players: player_mod.PlayerStore,
+        inout chunks: pchunks.BodyChunkTable,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        if !self.enabled {
+            return
+        }
+        self.hover_phase = self.hover_phase + 0.05f32
+        if self.hover_phase > 6.283185f32 {
+            self.hover_phase = self.hover_phase - 6.283185f32
+        }
+        self.coral_brain_pulse = 0.5f32 + (0.5f32 * math.sin_f32(self.hover_phase * 2.0f32))
+        let _ = OracleDialogueQueue.step(inout self.dialogue)
+
+        var p_slot: usize = Vec.len(players.players)
+        for pi in 0usize..Vec.len(players.players) {
+            if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) {
+                p_slot = pi
+                break
+            }
+        }
+        if p_slot >= Vec.len(players.players) {
+            self.player_was_inside = false
+            self.crush_timer = 0u16
+            return
+        }
+
+        let p_bi = usize.from(players.players[p_slot].body_chunk)
+        let p_hi = usize.from(players.players[p_slot].head_chunk)
+        if (p_bi >= Vec.len(chunks.alive)) or (p_hi >= Vec.len(chunks.alive)) or (!chunks.alive[p_bi]) or (!chunks.alive[p_hi]) {
+            return
+        }
+        let p_pos = rwc.Vec2.new(chunks.pos_x[p_bi], chunks.pos_y[p_bi])
+        let in_chamber = rwc.dist_less(rwc.Vec2.new(self.pos_x, self.pos_y), p_pos, 260.0f32)
+        if !in_chamber {
+            self.player_was_inside = false
+            self.crush_timer = 0u16
+            return
+        }
+
+        let entered_now = !self.player_was_inside
+        self.player_was_inside = true
+
+        if !self.granted_mark {
+            // First encounter: grant Mark of Communication + Karma cap 9 (X) + Hunter +5 cycles!
+            self.stage_timer = self.stage_timer + 1u16
+            if self.encounter_stage == 0u8 {
+                self.encounter_stage = 1u8
+                OracleDialogueQueue.push(inout self.dialogue, OracleDialogueKind.GrantMark, 0u16, 40u16)
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_ORACLE_VOICE,
+                    pad0: 0u16,
+                    pos_x: self.pos_x,
+                    pos_y: self.pos_y,
+                    volume: 0.9f32,
+                }))
+            }
+            if self.stage_timer >= 20u16 {
+                self.granted_mark = true
+                self.encounter_stage = 2u8
+                let hunter_bonus = if slugcat_class == 2u8 { 5i32 } else { 0i32 }
+                Vec.push(inout out_cmds, rcmd.RoomCmd.GrantMarkOfCommunication(rcmd.GrantMarkCmd.{
+                    target_karma_cap: 9i32,
+                    hunter_bonus_cycles: hunter_bonus,
+                }))
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_ORACLE_VOICE,
+                    pad0: 0u16,
+                    pos_x: self.pos_x,
+                    pos_y: self.pos_y,
+                    volume: 1.0f32,
+                }))
+            }
+            return
+        }
+
+        // Subsequent visits escalate trespass_count: 1 = warning + push out, >= 2 = lethal psychic crush!
+        if entered_now {
+            if self.trespass_count < 255u8 {
+                self.trespass_count = self.trespass_count + 1u8
+            }
+            if self.trespass_count == 1u8 {
+                OracleDialogueQueue.push(inout self.dialogue, OracleDialogueKind.TrespassWarn, 0u16, 60u16)
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_ORACLE_VOICE,
+                    pad0: 0u16,
+                    pos_x: self.pos_x,
+                    pos_y: self.pos_y,
+                    volume: 1.0f32,
+                }))
+            } else if self.trespass_count >= 2u8 {
+                OracleDialogueQueue.push(inout self.dialogue, OracleDialogueKind.TrespassKill, 0u16, 50u16)
+                self.crush_timer = 15u16
+            }
+        }
+
+        if self.trespass_count == 1u8 {
+            // Psychic shove pushing Slugcat away toward exit (with fallback when directly above/below oracle)!
+            let away = rwc.Vec2.normalized(rwc.Vec2.sub(p_pos, rwc.Vec2.new(self.pos_x, self.pos_y)))
+            let ax = if math.abs_f32(away.x) < 0.1f32 { -1.0f32 } else { away.x }
+            let ay = if math.abs_f32(away.x) < 0.1f32 { away.y } else { away.y * 0.5f32 }
+            chunks.vel_x[p_bi] = chunks.vel_x[p_bi] + (ax * 1.4f32)
+            chunks.vel_x[p_hi] = chunks.vel_x[p_hi] + (ax * 1.4f32)
+            chunks.vel_y[p_bi] = chunks.vel_y[p_bi] + (ay * 1.0f32)
+            chunks.vel_y[p_hi] = chunks.vel_y[p_hi] + (ay * 1.0f32)
+        } else if self.trespass_count >= 2u8 {
+            if self.crush_timer > 1u16 {
+                self.crush_timer = self.crush_timer - 1u16
+                chunks.vel_x[p_bi] = chunks.vel_x[p_bi] * 0.3f32
+                chunks.vel_y[p_bi] = chunks.vel_y[p_bi] * 0.3f32
+            } else {
+                players.players[p_slot].dead = true
+                players.players[p_slot].body_mode = player_mod.BodyModeIndex.Dead
+                Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                    room_idx: room_idx,
+                    killer_id: PEBBLES_KILLER_ID,
+                    victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                    pad0: 0u8,
+                    pad1: 0u16,
+                }))
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_ORACLE_VOICE,
+                    pad0: 0u16,
+                    pos_x: p_pos.x,
+                    pos_y: p_pos.y,
+                    volume: 1.0f32,
+                }))
+            }
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.enabled)
+        if !self.enabled {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.zero_gravity)
+        rwc.StateHasher.write_bool(inout h, self.granted_mark)
+        rwc.StateHasher.write_bool(inout h, self.player_was_inside)
+        rwc.StateHasher.write_u8(inout h, self.coral_neuron_count)
+        rwc.StateHasher.write_u8(inout h, self.trespass_count)
+        rwc.StateHasher.write_u8(inout h, self.encounter_stage)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.stage_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.crush_timer))
+        rwc.StateHasher.write_f32(inout h, self.pos_x)
+        rwc.StateHasher.write_f32(inout h, self.pos_y)
+        rwc.StateHasher.write_f32(inout h, self.hover_phase)
+        rwc.StateHasher.write_f32(inout h, self.coral_brain_pulse)
+        OracleDialogueQueue.hash_into(in self.dialogue, inout h)
+    }
+}
+
+test "moon pearl reading neuron distress collapse hunter revival and pebbles mark plus trespass crush" {
+    var chunks = pchunks.BodyChunkTable.new()
+    var items = items_mod.ItemStore.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+
+    // 1. Looks to the Moon: reads colored pearl with Mark, seizes when neuron eaten, collapses at 0, revives with GreenNeuron!
+    var moon = SLOracleState.new(200.0f32, 80.0f32, 140.0f32, 260.0f32, 5u8, false)
+    let _ = items_mod.ItemStore.spawn_pearl(inout items, inout chunks, 210.0f32, 80.0f32, 7u16)
+    SLOracleState.step(inout moon, 0u32, true, rwc.Vec2.new(220.0f32, 80.0f32), true, 0u8, inout items, inout chunks, inout cmds)
+    assert(moon.last_read_pearl_id == 7u16)
+
+    // Eating all 5 neurons triggers distress/seizure and collapses Moon!
+    for _ in 0u32..5u32 {
+        SLOracleState.on_neuron_eaten(inout moon, 0u32, inout cmds)
+    }
+    assert((moon.neurons_remaining == 0u8) and moon.collapsed and (moon.seizure_ticks > 0u16))
+
+    // Hunter brings GreenNeuron -> revives Moon!
+    let gn = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.GreenNeuron, 205.0f32, 80.0f32)
+    SLOracleState.step(inout moon, 0u32, true, rwc.Vec2.new(210.0f32, 80.0f32), true, 0u8, inout items, inout chunks, inout cmds)
+    assert(moon.revived_by_hunter and (!moon.collapsed) and (moon.neurons_remaining == 1u8) and (!items.alive[usize.from(gn)]))
+
+    // 2. Five Pebbles: grants Mark + Karma 9 + Hunter +5 cycles, then trespass 1 warns, trespass 2 kills!
+    var players = player_mod.PlayerStore.new()
+    let pi = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Hunter, 200.0f32, 140.0f32, 0i32)
+    var fp = SSOracleState.new(200.0f32, 140.0f32, false)
+    Vec.clear(inout cmds)
+    for _ in 0u32..25u32 {
+        SSOracleState.step(inout fp, 1u32, 2u8, inout players, inout chunks, inout cmds)
+    }
+    assert(fp.granted_mark and fp.zero_gravity)
+    var saw_grant = false
+    for ci in 0usize..Vec.len(cmds) {
+        match cmds[ci] {
+            .GrantMarkOfCommunication(c) => {
+                assert((c.target_karma_cap == 9i32) and (c.hunter_bonus_cycles == 5i32))
+                saw_grant = true
+            }
+            _ => {},
+        }
+    }
+    assert(saw_grant)
+
+    // Leave chamber and re-enter twice: 1st trespass warns, 2nd trespass kills!
+    pchunks.BodyChunkTable.set_pos(inout chunks, players.players[pi].body_chunk, 600.0f32, 140.0f32)
+    SSOracleState.step(inout fp, 1u32, 2u8, inout players, inout chunks, inout cmds)
+    pchunks.BodyChunkTable.set_pos(inout chunks, players.players[pi].body_chunk, 200.0f32, 140.0f32)
+    SSOracleState.step(inout fp, 1u32, 2u8, inout players, inout chunks, inout cmds)
+    assert((fp.trespass_count == 1u8) and (!players.players[pi].dead))
+
+    pchunks.BodyChunkTable.set_pos(inout chunks, players.players[pi].body_chunk, 600.0f32, 140.0f32)
+    SSOracleState.step(inout fp, 1u32, 2u8, inout players, inout chunks, inout cmds)
+    pchunks.BodyChunkTable.set_pos(inout chunks, players.players[pi].body_chunk, 200.0f32, 140.0f32)
+    for _ in 0u32..20u32 {
+        SSOracleState.step(inout fp, 1u32, 2u8, inout players, inout chunks, inout cmds)
+    }
+    assert((fp.trespass_count == 2u8) and players.players[pi].dead)
+}

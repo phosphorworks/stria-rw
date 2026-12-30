@@ -14,11 +14,15 @@ import std/hash/crc32 as crc32
 import std/math as math
 import std/mem as mem
 import std/strconv as strconv
+import std/text/str as str_mod
 import std/time/instant as instant
+import story/echo as echo_mod
+import world/room_cmd as rcmd
 
 pub const SAVE_MAGIC: u32 = 0x5653_5752u32 // "RWSV" LE
 pub const SAVE_VERSION_V1: u32 = 1u32
-pub const SAVE_VERSION: u32 = 2u32
+pub const SAVE_VERSION_V2: u32 = 2u32
+pub const SAVE_VERSION: u32 = 3u32
 pub const SAVE_HEADER_SIZE: usize = 20usize
 
 pub const MAX_SAVE_BYTES: usize = 8388608usize
@@ -26,6 +30,10 @@ pub const MAX_STRING_LEN: usize = 1024usize
 pub const MAX_ITEMS_COUNT: usize = 4096usize
 pub const MAX_REGIONS_COUNT: usize = 256usize
 pub const MAX_REGION_ENTRIES: usize = 16384usize
+pub const MAX_VISITED_ECHOES: usize = 64usize
+pub const MAX_READ_PEARLS: usize = 256usize
+pub const MAX_TOLLS_PAID: usize = 256usize
+pub const HUNTER_DEFAULT_CYCLES: i32 = 20i32
 
 // Minimum encoded byte size per record type for preallocation bounds checking.
 const WIRE_STORED_ITEM: usize = 4usize
@@ -35,6 +43,9 @@ const WIRE_LINEAGE_PROGRESS: usize = 8usize
 const WIRE_VISITED_ROOM: usize = 4usize
 const WIRE_SHELTER_ENTRY: usize = 12usize
 const WIRE_COMM_REGIONAL: usize = 8usize
+const WIRE_ECHO_STR_MIN: usize = 4usize
+const WIRE_READ_PEARL: usize = 2usize
+const WIRE_TOLL_PAID: usize = 4usize
 
 // Passage indices (Rain World's 10 classic passages).
 pub const PASSAGE_SURVIVOR: usize = 0usize
@@ -200,6 +211,15 @@ pub struct SaveState {
     passages: [i32; 10],
     regions: Vec[RegionState],
     communities: sw.CreatureCommunities,
+    // SaveState v3 story & progression fields:
+    has_mark_of_communication: bool,
+    moon_neurons_remaining: u8,
+    revived_by_hunter: bool,
+    visited_echoes: Vec[String],
+    read_pearls: Vec[u16],
+    scavenger_tolls_paid: Vec[u32],
+    hunter_cycles_remaining: i32,
+    campaign_completed: rcmd.CampaignEnding,
 }
 
 fn check_vec_count(
@@ -238,6 +258,7 @@ fn validate_save_path(path: Str) fails SaveError {
 
 impl SaveState {
     pub fn new(slugcat_class: u8, den_room: Str) -> Self needs Alloc {
+        let hunter_cycles = if slugcat_class == 2u8 { HUNTER_DEFAULT_CYCLES } else { 0i32 }
         Self.{
             cycle_number: 0u32,
             karma: 0i32,
@@ -253,6 +274,14 @@ impl SaveState {
             passages: [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32],
             regions: Vec.[RegionState].new(),
             communities: sw.CreatureCommunities.new(),
+            has_mark_of_communication: false,
+            moon_neurons_remaining: 5u8,
+            revived_by_hunter: false,
+            visited_echoes: Vec.[String].new(),
+            read_pearls: Vec.[u16].new(),
+            scavenger_tolls_paid: Vec.[u32].new(),
+            hunter_cycles_remaining: hunter_cycles,
+            campaign_completed: rcmd.CampaignEnding.None,
         }
     }
 
@@ -267,16 +296,141 @@ impl SaveState {
         }
     }
 
+    pub fn raise_karma_cap(inout self: Self, bonus: i32) {
+        if bonus <= 0i32 {
+            return
+        }
+        let base_cap = if self.karma_cap < 4i32 { 4i32 } else if self.karma_cap > 9i32 { 9i32 } else { self.karma_cap }
+        let max_add = 9i32 - base_cap
+        let add = if bonus > max_add { max_add } else { bonus }
+        self.karma_cap = base_cap + add
+        self.karma = self.karma_cap
+    }
+
+    pub fn grant_mark_and_karma_x(inout self: Self, target_cap: i32, hunter_bonus_cycles: i32) {
+        if self.has_mark_of_communication {
+            return
+        }
+        self.has_mark_of_communication = true
+        let base_cap = if self.karma_cap < 4i32 { 4i32 } else if self.karma_cap > 9i32 { 9i32 } else { self.karma_cap }
+        let clamped_target = if target_cap < 4i32 { 4i32 } else if target_cap > 9i32 { 9i32 } else { target_cap }
+        let next_cap = if clamped_target < base_cap { base_cap } else { clamped_target }
+        self.karma_cap = next_cap
+        self.karma = next_cap
+        if (self.slugcat_class == 2u8) and (hunter_bonus_cycles > 0i32) {
+            let cur = if self.hunter_cycles_remaining < -100i32 { -100i32 } else if self.hunter_cycles_remaining > 1000i32 { 1000i32 } else { self.hunter_cycles_remaining }
+            let room = 1000i32 - cur
+            let add = if hunter_bonus_cycles > room { room } else { hunter_bonus_cycles }
+            self.hunter_cycles_remaining = cur + add
+        }
+    }
+
+    pub fn mark_echo_visited(inout self: Self, room_name: Str) needs Alloc {
+        if Slice.len(room_name) == 0usize {
+            return
+        }
+        for i in 0usize..Vec.len(self.visited_echoes) {
+            if str_mod.eq_ignore_ascii_case(String.as_str(self.visited_echoes[i]), room_name) {
+                return
+            }
+        }
+        if Vec.len(self.visited_echoes) < MAX_VISITED_ECHOES {
+            Vec.push(inout self.visited_echoes, String.from_str(room_name))
+        }
+    }
+
+    pub fn has_visited_echo(in self: Self, room_name: Str) -> bool {
+        for i in 0usize..Vec.len(self.visited_echoes) {
+            if str_mod.eq_ignore_ascii_case(String.as_str(self.visited_echoes[i]), room_name) {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn visited_echoes_mask(in self: Self) -> u32 {
+        var mask: u32 = 0u32
+        for i in 0usize..Vec.len(self.visited_echoes) {
+            match echo_mod.echo_id_from_room_name(String.as_str(self.visited_echoes[i])) {
+                .Some(eid) => {
+                    if eid < 32u8 {
+                        mask = mask | (1u32 << u32.from(eid))
+                    }
+                }
+                .None => {},
+            }
+        }
+        mask
+    }
+
+    pub fn mark_pearl_read(inout self: Self, pearl_id: u16) needs Alloc {
+        if pearl_id == 0u16 {
+            return
+        }
+        for i in 0usize..Vec.len(self.read_pearls) {
+            if self.read_pearls[i] == pearl_id {
+                return
+            }
+        }
+        if Vec.len(self.read_pearls) < MAX_READ_PEARLS {
+            Vec.push(inout self.read_pearls, pearl_id)
+        }
+    }
+
+    pub fn has_read_pearl(in self: Self, pearl_id: u16) -> bool {
+        for i in 0usize..Vec.len(self.read_pearls) {
+            if self.read_pearls[i] == pearl_id {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn mark_toll_paid(inout self: Self, room_idx: u32) needs Alloc {
+        for i in 0usize..Vec.len(self.scavenger_tolls_paid) {
+            if self.scavenger_tolls_paid[i] == room_idx {
+                return
+            }
+        }
+        if Vec.len(self.scavenger_tolls_paid) < MAX_TOLLS_PAID {
+            Vec.push(inout self.scavenger_tolls_paid, room_idx)
+        }
+    }
+
+    pub fn is_toll_paid(in self: Self, room_idx: u32) -> bool {
+        for i in 0usize..Vec.len(self.scavenger_tolls_paid) {
+            if self.scavenger_tolls_paid[i] == room_idx {
+                return true
+            }
+        }
+        false
+    }
+
     pub fn on_death(inout self: Self) {
         if self.karma_reinforced {
             self.karma_reinforced = false
         } else if self.karma > 0i32 {
             self.karma = self.karma - 1i32
         }
+        if (self.slugcat_class == 2u8) and (self.hunter_cycles_remaining <= 0i32) {
+            if rcmd.campaign_ending_to_u8(self.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.None) {
+                self.campaign_completed = rcmd.CampaignEnding.HunterPermadeath
+            }
+        }
     }
 
     pub fn on_hibernate(inout self: Self, den_room: Str, remaining_food: i32) needs Alloc {
         self.cycle_number = self.cycle_number + 1u32
+        if self.slugcat_class == 2u8 {
+            if self.hunter_cycles_remaining > -100i32 {
+                self.hunter_cycles_remaining = self.hunter_cycles_remaining - 1i32
+            } else {
+                self.hunter_cycles_remaining = -100i32
+            }
+            if self.hunter_cycles_remaining > 1000i32 {
+                self.hunter_cycles_remaining = 1000i32
+            }
+        }
         Self.add_karma(inout self, 1i32)
         self.food = if remaining_food < 0i32 { 0i32 } else { remaining_food }
         self.den_room_name = String.from_str(den_room)
@@ -310,7 +464,7 @@ impl SaveState {
     }
 
     pub fn validate_for_encode(in self: Self) fails SaveError {
-        if (self.karma < 0i32) or (self.karma > 9i32) or (self.karma_cap < 0i32) or (self.karma_cap > 9i32) or (self.karma > self.karma_cap) {
+        if (self.karma < 0i32) or (self.karma > 9i32) or (self.karma_cap < 4i32) or (self.karma_cap > 9i32) or (self.karma > self.karma_cap) {
             fail SaveError.InvalidData
         }
         if (self.slugcat_class > 2u8) or (self.food < 0i32) or (self.food > 64i32) {
@@ -352,6 +506,48 @@ impl SaveState {
             let rv = self.communities.regional_like[ri]
             if !math.is_finite_f32(rv) or (rv < -1.0f32) or (rv > 1.0f32) {
                 fail SaveError.InvalidData
+            }
+        }
+        if (self.moon_neurons_remaining > 5u8) or (self.hunter_cycles_remaining < -100i32) or (self.hunter_cycles_remaining > 1000i32) {
+            fail SaveError.InvalidData
+        }
+        if (Vec.len(self.visited_echoes) > MAX_VISITED_ECHOES) or (Vec.len(self.read_pearls) > MAX_READ_PEARLS) or (Vec.len(self.scavenger_tolls_paid) > MAX_TOLLS_PAID) {
+            fail SaveError.LimitExceeded
+        }
+        let en = Vec.len(self.visited_echoes)
+        for ei in 0usize..en {
+            let es = String.as_str(self.visited_echoes[ei])
+            if Slice.len(es) == 0usize {
+                fail SaveError.InvalidData
+            }
+            if Slice.len(es) > MAX_STRING_LEN {
+                fail SaveError.LimitExceeded
+            }
+            for ej in 0usize..ei {
+                if str_mod.eq_ignore_ascii_case(String.as_str(self.visited_echoes[ej]), es) {
+                    fail SaveError.InvalidData
+                }
+            }
+        }
+        let pn = Vec.len(self.read_pearls)
+        for pi in 0usize..pn {
+            let pid = self.read_pearls[pi]
+            if pid == 0u16 {
+                fail SaveError.InvalidData
+            }
+            for pj in 0usize..pi {
+                if self.read_pearls[pj] == pid {
+                    fail SaveError.InvalidData
+                }
+            }
+        }
+        let tn = Vec.len(self.scavenger_tolls_paid)
+        for ti in 0usize..tn {
+            let tid = self.scavenger_tolls_paid[ti]
+            for tj in 0usize..ti {
+                if self.scavenger_tolls_paid[tj] == tid {
+                    fail SaveError.InvalidData
+                }
             }
         }
     }
@@ -442,6 +638,26 @@ impl SaveState {
             }
         }
 
+        // Version 3 trailing Story & Progression section:
+        Vec.push(inout out, if self.has_mark_of_communication { 1u8 } else { 0u8 })
+        Vec.push(inout out, self.moon_neurons_remaining)
+        Vec.push(inout out, if self.revived_by_hunter { 1u8 } else { 0u8 })
+        Vec.push(inout out, rcmd.campaign_ending_to_u8(self.campaign_completed))
+        push_i32(inout out, self.hunter_cycles_remaining)
+
+        push_u32(inout out, u32.trunc(Vec.len(self.visited_echoes)))
+        for i in 0usize..Vec.len(self.visited_echoes) {
+            push_str(inout out, String.as_str(self.visited_echoes[i]))
+        }
+        push_u32(inout out, u32.trunc(Vec.len(self.read_pearls)))
+        for i in 0usize..Vec.len(self.read_pearls) {
+            push_u16(inout out, self.read_pearls[i])
+        }
+        push_u32(inout out, u32.trunc(Vec.len(self.scavenger_tolls_paid)))
+        for i in 0usize..Vec.len(self.scavenger_tolls_paid) {
+            push_u32(inout out, self.scavenger_tolls_paid[i])
+        }
+
         let total = Vec.len(out)
         let body_crc = crc32.ieee(Slice.sub(Vec.as_slice(out), SAVE_HEADER_SIZE, total))
         patch_u32(inout out, 0usize, SAVE_MAGIC)
@@ -475,7 +691,7 @@ impl SaveState {
             fail SaveError.InvalidMagic
         }
         let ver = read_u32(data, inout cur)?
-        if (ver != SAVE_VERSION_V1) and (ver != SAVE_VERSION) {
+        if (ver != SAVE_VERSION_V1) and (ver != SAVE_VERSION_V2) and (ver != SAVE_VERSION) {
             fail SaveError.UnsupportedVersion
         }
         let declared_len = read_u32(data, inout cur)?
@@ -492,7 +708,7 @@ impl SaveState {
         let cycle_number = read_u32(data, inout cur)?
         let karma = read_i32(data, inout cur)?
         let karma_cap = read_i32(data, inout cur)?
-        if (karma < 0i32) or (karma > 9i32) or (karma_cap < 0i32) or (karma_cap > 9i32) or (karma > karma_cap) {
+        if (karma < 0i32) or (karma > 9i32) or (karma_cap < 4i32) or (karma_cap > 9i32) or (karma > karma_cap) {
             fail SaveError.InvalidData
         }
         let reinf_b = read_u8(data, inout cur)?
@@ -592,7 +808,7 @@ impl SaveState {
         }
 
         var communities = sw.CreatureCommunities.new()
-        if ver == SAVE_VERSION {
+        if ver >= SAVE_VERSION_V2 {
             for ci in 0usize..sw.COMMUNITY_COUNT {
                 let gv = read_f32(data, inout cur)?
                 if !math.is_finite_f32(gv) or (gv < -1.0f32) or (gv > 1.0f32) {
@@ -622,6 +838,79 @@ impl SaveState {
             }
         }
 
+        var has_mark = false
+        var moon_neurons: u8 = 5u8
+        var revived_hunter = false
+        var ending = rcmd.CampaignEnding.None
+        var hunter_cycles: i32 = if slug_cls == 2u8 { HUNTER_DEFAULT_CYCLES } else { 0i32 }
+        var visited_echoes = Vec.[String].new()
+        var read_pearls = Vec.[u16].new()
+        var tolls_paid = Vec.[u32].new()
+
+        if ver >= SAVE_VERSION {
+            let mark_b = read_u8(data, inout cur)?
+            if mark_b > 1u8 { fail SaveError.InvalidData }
+            has_mark = mark_b != 0u8
+            moon_neurons = read_u8(data, inout cur)?
+            if moon_neurons > 5u8 { fail SaveError.InvalidData }
+            let rev_b = read_u8(data, inout cur)?
+            if rev_b > 1u8 { fail SaveError.InvalidData }
+            revived_hunter = rev_b != 0u8
+            let end_b = read_u8(data, inout cur)?
+            if end_b > 2u8 { fail SaveError.InvalidData }
+            ending = rcmd.campaign_ending_from_u8(end_b)
+            hunter_cycles = read_i32(data, inout cur)?
+            if (hunter_cycles < -100i32) or (hunter_cycles > 1000i32) {
+                fail SaveError.InvalidData
+            }
+
+            let e_cnt = usize.from(read_u32(data, inout cur)?)
+            check_vec_count(total, cur, e_cnt, WIRE_ECHO_STR_MIN, MAX_VISITED_ECHOES)?
+            visited_echoes = Vec.[String].with_capacity(e_cnt)
+            for _ in 0usize..e_cnt {
+                let s = read_str(data, inout cur)?
+                let ss = String.as_str(s)
+                if Slice.len(ss) == 0usize {
+                    fail SaveError.InvalidData
+                }
+                for ej in 0usize..Vec.len(visited_echoes) {
+                    if str_mod.eq_ignore_ascii_case(String.as_str(visited_echoes[ej]), ss) {
+                        fail SaveError.InvalidData
+                    }
+                }
+                Vec.push(inout visited_echoes, move s)
+            }
+
+            let p_cnt = usize.from(read_u32(data, inout cur)?)
+            check_vec_count(total, cur, p_cnt, WIRE_READ_PEARL, MAX_READ_PEARLS)?
+            read_pearls = Vec.[u16].with_capacity(p_cnt)
+            for _ in 0usize..p_cnt {
+                let pid = read_u16(data, inout cur)?
+                if pid == 0u16 {
+                    fail SaveError.InvalidData
+                }
+                for pj in 0usize..Vec.len(read_pearls) {
+                    if read_pearls[pj] == pid {
+                        fail SaveError.InvalidData
+                    }
+                }
+                Vec.push(inout read_pearls, pid)
+            }
+
+            let t_cnt = usize.from(read_u32(data, inout cur)?)
+            check_vec_count(total, cur, t_cnt, WIRE_TOLL_PAID, MAX_TOLLS_PAID)?
+            tolls_paid = Vec.[u32].with_capacity(t_cnt)
+            for _ in 0usize..t_cnt {
+                let tid = read_u32(data, inout cur)?
+                for tj in 0usize..Vec.len(tolls_paid) {
+                    if tolls_paid[tj] == tid {
+                        fail SaveError.InvalidData
+                    }
+                }
+                Vec.push(inout tolls_paid, tid)
+            }
+        }
+
         if cur != total {
             fail SaveError.InvalidData
         }
@@ -641,6 +930,14 @@ impl SaveState {
             passages: passages,
             regions: move regions,
             communities: communities,
+            has_mark_of_communication: has_mark,
+            moon_neurons_remaining: moon_neurons,
+            revived_by_hunter: revived_hunter,
+            visited_echoes: move visited_echoes,
+            read_pearls: move read_pearls,
+            scavenger_tolls_paid: move tolls_paid,
+            hunter_cycles_remaining: hunter_cycles,
+            campaign_completed: ending,
         }
     }
 
@@ -712,6 +1009,27 @@ impl SaveState {
             RegionState.hash_into(in self.regions[i], inout h)
         }
         sw.CreatureCommunities.hash_into(in self.communities, inout h)
+        rwc.StateHasher.write_bool(inout h, self.has_mark_of_communication)
+        rwc.StateHasher.write_u8(inout h, self.moon_neurons_remaining)
+        rwc.StateHasher.write_bool(inout h, self.revived_by_hunter)
+        rwc.StateHasher.write_u8(inout h, rcmd.campaign_ending_to_u8(self.campaign_completed))
+        rwc.StateHasher.write_i32(inout h, self.hunter_cycles_remaining)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.visited_echoes)))
+        for i in 0usize..Vec.len(self.visited_echoes) {
+            let es = String.as_str(self.visited_echoes[i])
+            rwc.StateHasher.write_u32(inout h, u32.trunc(Slice.len(es)))
+            for j in 0usize..Slice.len(es) {
+                rwc.StateHasher.write_u8(inout h, es[j])
+            }
+        }
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.read_pearls)))
+        for i in 0usize..Vec.len(self.read_pearls) {
+            rwc.StateHasher.write_u32(inout h, u32.from(self.read_pearls[i]))
+        }
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.scavenger_tolls_paid)))
+        for i in 0usize..Vec.len(self.scavenger_tolls_paid) {
+            rwc.StateHasher.write_u32(inout h, self.scavenger_tolls_paid[i])
+        }
     }
 }
 
@@ -897,9 +1215,10 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in decoded.communities, sw.COMM_SCAVENGERS, 0u32), 0.6f32, 1.0e-4f32))
     assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in decoded.communities, sw.COMM_SCAVENGERS, 1u32), 0.3f32, 1.0e-4f32))
 
-    // Backwards compatibility: v1 save without trailing CreatureCommunities section decodes cleanly!
+    // Backwards compatibility: v1 save without trailing v2/v3 sections decodes cleanly!
+    // Base empty v3 trailing bytes = v2 (36B) + v3 (20B) = 56B.
     var v1_buf = SaveState.encode(in SaveState.new(0u8, ""))
-    let v1_len = Vec.len(v1_buf) - 36usize
+    let v1_len = Vec.len(v1_buf) - 56usize
     Vec.resize(inout v1_buf, v1_len, 0u8)
     patch_u32(inout v1_buf, 4usize, SAVE_VERSION_V1)
     reseal_save_crc(inout v1_buf)
@@ -908,6 +1227,19 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
         return
     }
     assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in v1_dec.communities, sw.COMM_SCAVENGERS, 0u32), 0.0f32, 1.0e-5f32))
+    assert((!v1_dec.has_mark_of_communication) and (v1_dec.moon_neurons_remaining == 5u8))
+
+    // Backwards compatibility: v2 save without trailing v3 section decodes cleanly!
+    var v2_buf = SaveState.encode(in SaveState.new(2u8, "LF_S01"))
+    let v2_len = Vec.len(v2_buf) - 20usize
+    Vec.resize(inout v2_buf, v2_len, 0u8)
+    patch_u32(inout v2_buf, 4usize, SAVE_VERSION_V2)
+    reseal_save_crc(inout v2_buf)
+    let v2_dec = SaveState.decode(Vec.as_slice(v2_buf)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((v2_dec.slugcat_class == 2u8) and (v2_dec.hunter_cycles_remaining == HUNTER_DEFAULT_CYCLES) and (v2_dec.moon_neurons_remaining == 5u8))
 
     // Corrupt byte fails with ChecksumMismatch.
     var bad = SaveState.encode(in st)
@@ -1004,14 +1336,19 @@ test "save v2 communities validation duplicate slots out of range nan dos and hi
     let after_like = sw.CreatureCommunities.like_of_player(in st_dec.communities, sw.COMM_SCAVENGERS, 0u32)
     assert((after_like > 0.0f32) and (after_like < before_like))
 
-    // Helper: base empty v2 save has trailing communities section starting at (len - 36): 8*4B global_like + 4B reg_like_cnt!
+    // Helper: base empty v2 save (truncate trailing 20B v3 section and tag version=2) has communities section at (len - 36):
     let base_empty = SaveState.new(0u8, "")
-    let base_buf = SaveState.encode(in base_empty)
-    let comm_off = Vec.len(base_buf) - 36usize
-    let reg_cnt_off = Vec.len(base_buf) - 4usize
+    var v2_template = SaveState.encode(in base_empty)
+    let v2_tlen = Vec.len(v2_template) - 20usize
+    Vec.resize(inout v2_template, v2_tlen, 0u8)
+    patch_u32(inout v2_template, 4usize, SAVE_VERSION_V2)
+    reseal_save_crc(inout v2_template)
+    let comm_off = Vec.len(v2_template) - 36usize
+    let reg_cnt_off = Vec.len(v2_template) - 4usize
 
     // 2. Duplicate (ci, rj) regional entry fails SaveError.InvalidData!
-    var dup_buf = SaveState.encode(in base_empty)
+    var dup_buf = Vec.[u8].with_capacity(Vec.len(v2_template) + 16usize)
+    for bi in 0usize..Vec.len(v2_template) { Vec.push(inout dup_buf, v2_template[bi]) }
     patch_u32(inout dup_buf, reg_cnt_off, 2u32)
     for _ in 0u32..2u32 {
         Vec.push(inout dup_buf, u8.trunc(sw.COMM_SCAVENGERS))
@@ -1023,7 +1360,8 @@ test "save v2 communities validation duplicate slots out of range nan dos and hi
     assert(decode_fails_with(Vec.as_slice(dup_buf), in SaveError.InvalidData))
 
     // 3. Out-of-range ci and rj fail SaveError.InvalidData!
-    var bad_ci = SaveState.encode(in base_empty)
+    var bad_ci = Vec.[u8].with_capacity(Vec.len(v2_template) + 8usize)
+    for bi in 0usize..Vec.len(v2_template) { Vec.push(inout bad_ci, v2_template[bi]) }
     patch_u32(inout bad_ci, reg_cnt_off, 1u32)
     Vec.push(inout bad_ci, u8.trunc(sw.COMMUNITY_COUNT))
     Vec.push(inout bad_ci, 0u8)
@@ -1032,7 +1370,8 @@ test "save v2 communities validation duplicate slots out of range nan dos and hi
     reseal_save_crc(inout bad_ci)
     assert(decode_fails_with(Vec.as_slice(bad_ci), in SaveError.InvalidData))
 
-    var bad_rj = SaveState.encode(in base_empty)
+    var bad_rj = Vec.[u8].with_capacity(Vec.len(v2_template) + 8usize)
+    for bi in 0usize..Vec.len(v2_template) { Vec.push(inout bad_rj, v2_template[bi]) }
     patch_u32(inout bad_rj, reg_cnt_off, 1u32)
     Vec.push(inout bad_rj, u8.trunc(sw.COMM_LIZARDS))
     Vec.push(inout bad_rj, u8.trunc(sw.MAX_COMM_REGIONS))
@@ -1042,17 +1381,20 @@ test "save v2 communities validation duplicate slots out of range nan dos and hi
     assert(decode_fails_with(Vec.as_slice(bad_rj), in SaveError.InvalidData))
 
     // 4. Non-finite / out-of-[-1, 1] floats in global_like and regional_like fail SaveError.InvalidData!
-    var bad_gnan = SaveState.encode(in base_empty)
+    var bad_gnan = Vec.[u8].with_capacity(Vec.len(v2_template))
+    for bi in 0usize..Vec.len(v2_template) { Vec.push(inout bad_gnan, v2_template[bi]) }
     patch_u32(inout bad_gnan, comm_off, bitcast.[u32](math.nan_f32()))
     reseal_save_crc(inout bad_gnan)
     assert(decode_fails_with(Vec.as_slice(bad_gnan), in SaveError.InvalidData))
 
-    var bad_goor = SaveState.encode(in base_empty)
+    var bad_goor = Vec.[u8].with_capacity(Vec.len(v2_template))
+    for bi in 0usize..Vec.len(v2_template) { Vec.push(inout bad_goor, v2_template[bi]) }
     patch_u32(inout bad_goor, comm_off, bitcast.[u32](1.5f32))
     reseal_save_crc(inout bad_goor)
     assert(decode_fails_with(Vec.as_slice(bad_goor), in SaveError.InvalidData))
 
-    var bad_rnan = SaveState.encode(in base_empty)
+    var bad_rnan = Vec.[u8].with_capacity(Vec.len(v2_template) + 8usize)
+    for bi in 0usize..Vec.len(v2_template) { Vec.push(inout bad_rnan, v2_template[bi]) }
     patch_u32(inout bad_rnan, reg_cnt_off, 1u32)
     Vec.push(inout bad_rnan, u8.trunc(sw.COMM_SCAVENGERS))
     Vec.push(inout bad_rnan, 1u8)
@@ -1061,7 +1403,8 @@ test "save v2 communities validation duplicate slots out of range nan dos and hi
     reseal_save_crc(inout bad_rnan)
     assert(decode_fails_with(Vec.as_slice(bad_rnan), in SaveError.InvalidData))
 
-    var bad_roor = SaveState.encode(in base_empty)
+    var bad_roor = Vec.[u8].with_capacity(Vec.len(v2_template) + 8usize)
+    for bi in 0usize..Vec.len(v2_template) { Vec.push(inout bad_roor, v2_template[bi]) }
     patch_u32(inout bad_roor, reg_cnt_off, 1u32)
     Vec.push(inout bad_roor, u8.trunc(sw.COMM_SCAVENGERS))
     Vec.push(inout bad_roor, 1u8)
@@ -1071,13 +1414,198 @@ test "save v2 communities validation duplicate slots out of range nan dos and hi
     assert(decode_fails_with(Vec.as_slice(bad_roor), in SaveError.InvalidData))
 
     // 5. reg_like_cnt DoS (above cap -> LimitExceeded, within cap but truncated -> UnexpectedEof).
-    var dos_cap = SaveState.encode(in base_empty)
+    var dos_cap = Vec.[u8].with_capacity(Vec.len(v2_template))
+    for bi in 0usize..Vec.len(v2_template) { Vec.push(inout dos_cap, v2_template[bi]) }
     patch_u32(inout dos_cap, reg_cnt_off, 4096u32)
     reseal_save_crc(inout dos_cap)
     assert(decode_fails_with(Vec.as_slice(dos_cap), in SaveError.LimitExceeded))
 
-    var dos_eof = SaveState.encode(in base_empty)
+    var dos_eof = Vec.[u8].with_capacity(Vec.len(v2_template))
+    for bi in 0usize..Vec.len(v2_template) { Vec.push(inout dos_eof, v2_template[bi]) }
     patch_u32(inout dos_eof, reg_cnt_off, 128u32)
     reseal_save_crc(inout dos_eof)
     assert(decode_fails_with(Vec.as_slice(dos_eof), in SaveError.UnexpectedEof))
+}
+
+test "save v3 story fields roundtrip hunter permadeath and validation" {
+    var st = SaveState.new(2u8, "LF_S01")
+    assert(st.hunter_cycles_remaining == 20i32)
+    SaveState.grant_mark_and_karma_x(inout st, 9i32, 5i32)
+    assert(st.has_mark_of_communication and (st.karma_cap == 9i32) and (st.karma == 9i32) and (st.hunter_cycles_remaining == 25i32))
+    st.moon_neurons_remaining = 4u8
+    st.revived_by_hunter = true
+    SaveState.mark_echo_visited(inout st, "CC_C12")
+    SaveState.mark_echo_visited(inout st, "UW_A14")
+    SaveState.mark_pearl_read(inout st, 3u16)
+    SaveState.mark_pearl_read(inout st, 12u16)
+    SaveState.mark_toll_paid(inout st, 42u32)
+    st.campaign_completed = rcmd.CampaignEnding.Ascended
+
+    let enc = SaveState.encode_checked(in st) catch |_| {
+        assert(false)
+        return
+    }
+    let dec = SaveState.decode(Vec.as_slice(enc)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(dec.has_mark_of_communication)
+    assert(dec.karma_cap == 9i32)
+    assert(dec.moon_neurons_remaining == 4u8)
+    assert(dec.revived_by_hunter)
+    assert(dec.hunter_cycles_remaining == 25i32)
+    assert(SaveState.has_visited_echo(in dec, "CC_C12") and SaveState.has_visited_echo(in dec, "UW_A14"))
+    assert(SaveState.has_read_pearl(in dec, 3u16) and SaveState.has_read_pearl(in dec, 12u16))
+    assert(SaveState.is_toll_paid(in dec, 42u32))
+    assert(rcmd.campaign_ending_to_u8(dec.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.Ascended))
+
+    // Hunter permadeath when dying with hunter_cycles_remaining <= 0!
+    var h_dead = SaveState.new(2u8, "LF_S01")
+    h_dead.hunter_cycles_remaining = 0i32
+    SaveState.on_death(inout h_dead)
+    assert(rcmd.campaign_ending_to_u8(h_dead.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.HunterPermadeath))
+}
+
+fn encode_fails_with(in st: SaveState, in expected: SaveError) -> bool needs Alloc {
+    let _ = SaveState.encode_checked(in st) catch |e| {
+        return SaveError.eq(in e, in expected)
+    }
+    false
+}
+
+test "save v3 negative decode validation duplicates dos truncation and grant_mark idempotency" {
+    // 1. grant_mark_and_karma_x idempotency + on_hibernate lower clamp [-100, 1000] + case-insensitive echoes!
+    var hst = SaveState.new(2u8, "LF_S01")
+    SaveState.grant_mark_and_karma_x(inout hst, 9i32, 5i32)
+    assert(hst.hunter_cycles_remaining == 25i32)
+    // Calling a second time must be a no-op (no infinite +5 cycles)!
+    SaveState.grant_mark_and_karma_x(inout hst, 9i32, 5i32)
+    assert(hst.hunter_cycles_remaining == 25i32)
+    SaveState.mark_echo_visited(inout hst, "CC_C12")
+    SaveState.mark_echo_visited(inout hst, "cc_c12")
+    assert(Vec.len(hst.visited_echoes) == 1usize)
+    assert(SaveState.has_visited_echo(in hst, "cc_c12"))
+    hst.hunter_cycles_remaining = -100i32
+    SaveState.on_hibernate(inout hst, "LF_S01", 0i32)
+    assert(hst.hunter_cycles_remaining == -100i32)
+    let ok_clamped = SaveState.encode_checked(in hst) catch |_| {
+        assert(false)
+        return
+    }
+    let _ = SaveState.decode(Vec.as_slice(ok_clamped)) catch |_| {
+        assert(false)
+        return
+    }
+
+    // 2. validate_for_encode rejects karma_cap < 4, empty echo, duplicate echoes (case-insensitive), pearl_id == 0, duplicate pearls/tolls!
+    var bad_cap = SaveState.new(0u8, "SU_S01")
+    bad_cap.karma_cap = 3i32
+    bad_cap.karma = 2i32
+    assert(encode_fails_with(in bad_cap, in SaveError.InvalidData))
+
+    var bad_empty_echo = SaveState.new(0u8, "SU_S01")
+    Vec.push(inout bad_empty_echo.visited_echoes, String.from_str(""))
+    assert(encode_fails_with(in bad_empty_echo, in SaveError.InvalidData))
+
+    var bad_dup_echo = SaveState.new(0u8, "SU_S01")
+    Vec.push(inout bad_dup_echo.visited_echoes, String.from_str("CC_C12"))
+    Vec.push(inout bad_dup_echo.visited_echoes, String.from_str("cc_c12"))
+    assert(encode_fails_with(in bad_dup_echo, in SaveError.InvalidData))
+
+    var bad_zero_pearl = SaveState.new(0u8, "SU_S01")
+    Vec.push(inout bad_zero_pearl.read_pearls, 0u16)
+    assert(encode_fails_with(in bad_zero_pearl, in SaveError.InvalidData))
+
+    var bad_dup_pearl = SaveState.new(0u8, "SU_S01")
+    Vec.push(inout bad_dup_pearl.read_pearls, 5u16)
+    Vec.push(inout bad_dup_pearl.read_pearls, 5u16)
+    assert(encode_fails_with(in bad_dup_pearl, in SaveError.InvalidData))
+
+    var bad_dup_toll = SaveState.new(0u8, "SU_S01")
+    Vec.push(inout bad_dup_toll.scavenger_tolls_paid, 7u32)
+    Vec.push(inout bad_dup_toll.scavenger_tolls_paid, 7u32)
+    assert(encode_fails_with(in bad_dup_toll, in SaveError.InvalidData))
+
+    // 3. Raw wire decode rejects corrupt v3 fields, karma_cap < 4, DoS counts, truncation, duplicates, and trailing bytes!
+    let base = SaveState.new(0u8, "")
+    let v3_tmpl = SaveState.encode(in base)
+    // v3 tail layout at end of empty SaveState:
+    // [mark:1, moon_n:1, rev:1, end:1, h_cyc:4, e_cnt:4, p_cnt:4, t_cnt:4] = 20 bytes from end!
+    let v3_off = Vec.len(v3_tmpl) - 20usize
+
+    // 3a. karma_cap < 4 at header+4(cycle)+4(karma)=header+8 -> karma_cap at offset 28!
+    var wire_cap = Vec.[u8].with_capacity(Vec.len(v3_tmpl))
+    for bi in 0usize..Vec.len(v3_tmpl) { Vec.push(inout wire_cap, v3_tmpl[bi]) }
+    patch_u32(inout wire_cap, SAVE_HEADER_SIZE + 8usize, 3u32)
+    reseal_save_crc(inout wire_cap)
+    assert(decode_fails_with(Vec.as_slice(wire_cap), in SaveError.InvalidData))
+
+    // 3b. has_mark > 1, moon_neurons > 5, revived > 1, ending > 2, hunter_cycles < -100 and > 1000!
+    var w_mark = Vec.[u8].with_capacity(Vec.len(v3_tmpl))
+    for bi in 0usize..Vec.len(v3_tmpl) { Vec.push(inout w_mark, v3_tmpl[bi]) }
+    w_mark[v3_off] = 2u8
+    reseal_save_crc(inout w_mark)
+    assert(decode_fails_with(Vec.as_slice(w_mark), in SaveError.InvalidData))
+
+    var w_moon = Vec.[u8].with_capacity(Vec.len(v3_tmpl))
+    for bi in 0usize..Vec.len(v3_tmpl) { Vec.push(inout w_moon, v3_tmpl[bi]) }
+    w_moon[v3_off + 1usize] = 6u8
+    reseal_save_crc(inout w_moon)
+    assert(decode_fails_with(Vec.as_slice(w_moon), in SaveError.InvalidData))
+
+    var w_rev = Vec.[u8].with_capacity(Vec.len(v3_tmpl))
+    for bi in 0usize..Vec.len(v3_tmpl) { Vec.push(inout w_rev, v3_tmpl[bi]) }
+    w_rev[v3_off + 2usize] = 2u8
+    reseal_save_crc(inout w_rev)
+    assert(decode_fails_with(Vec.as_slice(w_rev), in SaveError.InvalidData))
+
+    var w_end = Vec.[u8].with_capacity(Vec.len(v3_tmpl))
+    for bi in 0usize..Vec.len(v3_tmpl) { Vec.push(inout w_end, v3_tmpl[bi]) }
+    w_end[v3_off + 3usize] = 3u8
+    reseal_save_crc(inout w_end)
+    assert(decode_fails_with(Vec.as_slice(w_end), in SaveError.InvalidData))
+
+    var w_hc_lo = Vec.[u8].with_capacity(Vec.len(v3_tmpl))
+    for bi in 0usize..Vec.len(v3_tmpl) { Vec.push(inout w_hc_lo, v3_tmpl[bi]) }
+    patch_u32(inout w_hc_lo, v3_off + 4usize, bitcast.[u32](-101i32))
+    reseal_save_crc(inout w_hc_lo)
+    assert(decode_fails_with(Vec.as_slice(w_hc_lo), in SaveError.InvalidData))
+
+    var w_hc_hi = Vec.[u8].with_capacity(Vec.len(v3_tmpl))
+    for bi in 0usize..Vec.len(v3_tmpl) { Vec.push(inout w_hc_hi, v3_tmpl[bi]) }
+    patch_u32(inout w_hc_hi, v3_off + 4usize, 1001u32)
+    reseal_save_crc(inout w_hc_hi)
+    assert(decode_fails_with(Vec.as_slice(w_hc_hi), in SaveError.InvalidData))
+
+    // 3c. DoS cap & truncation on visited_echoes / read_pearls / tolls!
+    var w_dos_cap = Vec.[u8].with_capacity(Vec.len(v3_tmpl))
+    for bi in 0usize..Vec.len(v3_tmpl) { Vec.push(inout w_dos_cap, v3_tmpl[bi]) }
+    patch_u32(inout w_dos_cap, v3_off + 8usize, 999u32)
+    reseal_save_crc(inout w_dos_cap)
+    assert(decode_fails_with(Vec.as_slice(w_dos_cap), in SaveError.LimitExceeded))
+
+    var w_dos_eof = Vec.[u8].with_capacity(Vec.len(v3_tmpl))
+    for bi in 0usize..Vec.len(v3_tmpl) { Vec.push(inout w_dos_eof, v3_tmpl[bi]) }
+    patch_u32(inout w_dos_eof, v3_off + 12usize, 100u32)
+    reseal_save_crc(inout w_dos_eof)
+    assert(decode_fails_with(Vec.as_slice(w_dos_eof), in SaveError.UnexpectedEof))
+
+    // 3d. Trailing bytes rejected!
+    var w_trail = Vec.[u8].with_capacity(Vec.len(v3_tmpl) + 1usize)
+    for bi in 0usize..Vec.len(v3_tmpl) { Vec.push(inout w_trail, v3_tmpl[bi]) }
+    Vec.push(inout w_trail, 0xAAu8)
+    reseal_save_crc(inout w_trail)
+    assert(decode_fails_with(Vec.as_slice(w_trail), in SaveError.InvalidData))
+
+    // 3e. Raw-encoded duplicate echo / empty echo / pearl_id==0 / duplicate pearl / duplicate toll rejected by decode!
+    let enc_e = SaveState.encode(in bad_empty_echo)
+    assert(decode_fails_with(Vec.as_slice(enc_e), in SaveError.InvalidData))
+    let enc_de = SaveState.encode(in bad_dup_echo)
+    assert(decode_fails_with(Vec.as_slice(enc_de), in SaveError.InvalidData))
+    let enc_zp = SaveState.encode(in bad_zero_pearl)
+    assert(decode_fails_with(Vec.as_slice(enc_zp), in SaveError.InvalidData))
+    let enc_dp = SaveState.encode(in bad_dup_pearl)
+    assert(decode_fails_with(Vec.as_slice(enc_dp), in SaveError.InvalidData))
+    let enc_dt = SaveState.encode(in bad_dup_toll)
+    assert(decode_fails_with(Vec.as_slice(enc_dt), in SaveError.InvalidData))
 }
