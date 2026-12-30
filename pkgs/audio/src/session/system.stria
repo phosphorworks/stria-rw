@@ -1,0 +1,616 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// RwAudioSystem: unified 40 Hz Rain World audio session bridging pkgs/sim, VirtualMicrophone, MusicPlayer, and offline/live mixing.
+
+module session/system
+
+import audio as saudio
+import audio/core/command as scmd
+import audio/core/format as sfmt
+import audio/dsp/limiter as slim
+import audio/offline/renderer as soffline
+import core/error as rerr
+import core/sound as sid
+import mic/emitter as emit
+import mic/modifiers as mods
+import mic/virtual as vmic
+import music/player as mplayer
+import music/procedural as proc_mod
+import music/threat as threat_mod
+import pack/audio as paudio
+import sim/session/game as game_mod
+import sim/world/cmd as rcmd
+import std/core as core
+
+pub const TICKS_PER_SECOND: u32 = 40u32
+pub const DEFAULT_CLIP_POOL_SAMPLES: usize = 4194304usize
+
+@flat
+pub struct RwAudioConfig {
+    sample_rate: u32,
+    channels: u16,
+    buffer_frames: u32,
+    max_voices: usize,
+    clip_pool_samples: usize,
+    command_queue_cap: usize,
+    rng_seed: u64,
+    smooth_ms: f32,
+}
+
+impl RwAudioConfig {
+    @no_drop_alloc
+    pub fn default() -> Self {
+        Self.{
+            sample_rate: sfmt.DEFAULT_SAMPLE_RATE,
+            channels: sfmt.DEFAULT_CHANNELS,
+            buffer_frames: sfmt.DEFAULT_BUFFER_FRAMES,
+            max_voices: 64usize,
+            clip_pool_samples: DEFAULT_CLIP_POOL_SAMPLES,
+            command_queue_cap: 2048usize,
+            rng_seed: 0x5257_4155_4449_4F31u64,
+            smooth_ms: 5.0f32,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn offline_compact(sample_rate: u32) -> Self {
+        Self.{
+            sample_rate: sample_rate,
+            channels: 2u16,
+            buffer_frames: 256u32,
+            max_voices: 64usize,
+            clip_pool_samples: 1048576usize,
+            command_queue_cap: 2048usize,
+            rng_seed: 0x5257_4155_4449_4F31u64,
+            smooth_ms: 5.0f32,
+        }
+    }
+}
+
+enum AudioRuntime {
+    Offline(saudio.MixerEngine),
+    Live(saudio.AudioOutput),
+    Stopped,
+}
+
+// Unified Rain World audio engine owning MixerControl, offline MixerEngine or live AudioOutput,
+// VirtualMicrophone, MenuMicrophone, SoundLoader, ThreatTracker, and MusicPlayer.
+pub struct RwAudioSystem {
+    cfg: RwAudioConfig,
+    control: saudio.MixerControl,
+    runtime: AudioRuntime,
+    loader: sid.SoundLoader,
+    mic: vmic.VirtualMicrophone,
+    menu_mic: vmic.MenuMicrophone,
+    threat: threat_mod.ThreatTracker,
+    music: mplayer.MusicPlayer,
+    tick_count: u64,
+    tick_frame_rem: u32,
+    last_listener_x: f32,
+    last_listener_y: f32,
+    has_last_listener: bool,
+}
+
+fn build_mixer_config(cfg: RwAudioConfig) -> saudio.MixerConfig fails rerr.RwAudioError {
+    let spec = saudio.AudioSpec.new(cfg.sample_rate, cfg.channels, cfg.buffer_frames) catch |e| {
+        fail rerr.RwAudioError.MixerError(move e)
+    }
+    saudio.MixerConfig.{
+        spec: spec,
+        max_voices: cfg.max_voices,
+        clip_pool_samples: cfg.clip_pool_samples,
+        command_queue_cap: cfg.command_queue_cap,
+        limiter_mode: slim.LimiterMode.SoftClip,
+        smooth_ms: cfg.smooth_ms,
+    }
+}
+
+// Computes a bit-exact FNV-1a64 hash over canonical IEEE-754 f32 sample bits (-0.0 normalized to +0.0, NaN canonicalized).
+@no_drop_alloc
+pub fn pcm_hash_fnv1a64(samples: view [f32]) -> u64 {
+    var h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let prime: u64 = 0x0000_0100_0000_01B3u64
+    let n = Slice.len(samples)
+    for i in 0usize..n {
+        var bits = bitcast.[u32](samples[i])
+        if bits == 0x8000_0000u32 {
+            bits = 0u32
+        } else if ((bits & 0x7F80_0000u32) == 0x7F80_0000u32) and ((bits & 0x007F_FFFFu32) != 0u32) {
+            bits = 0x7FC0_0000u32
+        }
+        h = (h ^ u64.from(bits & 0xFFu32)) *% prime
+        h = (h ^ u64.from((bits >> 8u32) & 0xFFu32)) *% prime
+        h = (h ^ u64.from((bits >> 16u32) & 0xFFu32)) *% prime
+        h = (h ^ u64.from((bits >> 24u32) & 0xFFu32)) *% prime
+    }
+    h
+}
+
+pub fn compute_metrics(samples: view [f32], channels: u16) -> saudio.BlockMetrics {
+    soffline.compute_metrics(samples, channels)
+}
+
+pub fn encode_wav_pcm16(
+    samples: view [f32],
+    sample_rate: u32,
+    channels: u16,
+) -> Vec[u8] needs Alloc fails rerr.RwAudioError {
+    soffline.encode_wav_pcm16(samples, sample_rate, channels) catch |e| {
+        fail rerr.RwAudioError.MixerError(move e)
+    }
+}
+
+pub fn write_wav_pcm16(
+    path: Str,
+    samples: view [f32],
+    sample_rate: u32,
+    channels: u16,
+) needs Alloc fails rerr.RwAudioError {
+    soffline.write_wav_pcm16(path, samples, sample_rate, channels) catch |e| {
+        fail rerr.RwAudioError.MixerError(move e)
+    }
+}
+
+impl RwAudioSystem {
+    // Deterministic headless constructor owning both MixerControl and MixerEngine with zero OS audio threads.
+    pub fn new_offline(cfg: RwAudioConfig) -> Self needs Alloc fails rerr.RwAudioError {
+        let mcfg = build_mixer_config(cfg)?
+        let (ctl, eng) = saudio.create_mixer(mcfg) catch |e| {
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+        var sys = Self.{
+            cfg: cfg,
+            control: move ctl,
+            runtime: AudioRuntime.Offline(move eng),
+            loader: sid.SoundLoader.new(),
+            mic: vmic.VirtualMicrophone.new(cfg.rng_seed),
+            menu_mic: vmic.MenuMicrophone.new(cfg.rng_seed),
+            threat: threat_mod.ThreatTracker.new(),
+            music: mplayer.MusicPlayer.new(),
+            tick_count: 0u64,
+            tick_frame_rem: 0u32,
+            last_listener_x: 0.0f32,
+            last_listener_y: 0.0f32,
+            has_last_listener: false,
+        }
+        Self.set_bus_volumes(inout sys, mods.BusVolumes.default())?
+        move sys
+    }
+
+    // Live hardware/null constructor attaching MixerEngine to stria_audio::AudioOutput (PipeWire/ALSA/Null).
+    pub fn new_live(
+        cfg: RwAudioConfig,
+        backend_kind: saudio.BackendKind,
+    ) -> Self needs Alloc, Threads fails rerr.RwAudioError {
+        let mcfg = build_mixer_config(cfg)?
+        let (ctl, eng) = saudio.create_mixer(mcfg) catch |e| {
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+        let out = saudio.AudioOutput.start(backend_kind, "stria-rw", move eng) catch |e| {
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+        var sys = Self.{
+            cfg: cfg,
+            control: move ctl,
+            runtime: AudioRuntime.Live(move out),
+            loader: sid.SoundLoader.new(),
+            mic: vmic.VirtualMicrophone.new(cfg.rng_seed),
+            menu_mic: vmic.MenuMicrophone.new(cfg.rng_seed),
+            threat: threat_mod.ThreatTracker.new(),
+            music: mplayer.MusicPlayer.new(),
+            tick_count: 0u64,
+            tick_frame_rem: 0u32,
+            last_listener_x: 0.0f32,
+            last_listener_y: 0.0f32,
+            has_last_listener: false,
+        }
+        Self.set_bus_volumes(inout sys, mods.BusVolumes.default()) catch |e| {
+            Self.shutdown(inout sys)
+            fail move e
+        }
+        move sys
+    }
+
+    // Stops any live AudioOutput backend cleanly and converts runtime to Offline or Stopped.
+    pub fn shutdown(inout self: Self) {
+        let prev = core.replace(inout self.runtime, AudioRuntime.Stopped)
+        match move prev {
+            .Live(out) => {
+                let eng = saudio.AudioOutput.stop(move out)
+                self.runtime = AudioRuntime.Offline(move eng)
+            }
+            .Offline(eng) => {
+                self.runtime = AudioRuntime.Offline(move eng)
+            }
+            .Stopped => {},
+        }
+    }
+
+    pub fn sample_rate(in self: Self) -> u32 {
+        self.cfg.sample_rate
+    }
+
+    pub fn channels(in self: Self) -> u16 {
+        self.cfg.channels
+    }
+
+    pub fn tick_count(in self: Self) -> u64 {
+        self.tick_count
+    }
+
+    pub fn telemetry(in self: Self) -> saudio.AudioTelemetry {
+        saudio.MixerControl.telemetry(in self.control)
+    }
+
+    pub fn register_vorbis_setup(
+        inout self: Self,
+        crc32: u32,
+        setup_packet: view [u8],
+        blocksize_0: usize,
+        blocksize_1: usize,
+    ) needs Alloc {
+        sid.SoundLoader.register_vorbis_setup(inout self.loader, crc32, setup_packet, blocksize_0, blocksize_1)
+    }
+
+    pub fn set_bus_volumes(inout self: Self, vols: mods.BusVolumes) fails rerr.RwAudioError {
+        var mic = core.replace(inout self.mic, vmic.VirtualMicrophone.empty())
+        vmic.VirtualMicrophone.set_bus_volumes(inout mic, inout self.control, vols) catch |e| {
+            self.mic = move mic
+            fail e
+        }
+        self.mic = move mic
+        vmic.MenuMicrophone.sync_ui_volume(inout self.menu_mic, vols.ui)
+        mplayer.MusicPlayer.set_music_volume(inout self.music, vols.music)
+    }
+
+    pub fn stop_emitter(inout self: Self, h: emit.EmitterHandle) needs Alloc fails rerr.RwAudioError {
+        var mic = core.replace(inout self.mic, vmic.VirtualMicrophone.empty())
+        var loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        vmic.VirtualMicrophone.stop_emitter(inout mic, inout self.control, inout loader, h) catch |e| {
+            self.mic = move mic
+            self.loader = move loader
+            fail e
+        }
+        self.mic = move mic
+        self.loader = move loader
+    }
+
+    fn drain_mixer_events_into(
+        inout control: saudio.MixerControl,
+        inout mic: vmic.VirtualMicrophone,
+        inout music: mplayer.MusicPlayer,
+        inout loader: sid.SoundLoader,
+    ) {
+        loop {
+            match saudio.MixerControl.poll_event(inout control) {
+                .Some(ev) => {
+                    if (ev.kind == scmd.EVT_VOICE_FINISHED) or (ev.kind == scmd.EVT_VOICE_STOLEN) {
+                        vmic.VirtualMicrophone.on_mixer_event(inout mic, inout loader, ev)
+                    } else if ev.kind == scmd.EVT_STEM_GROUP_FINISHED {
+                        mplayer.MusicPlayer.on_stem_group_finished(inout music, u8.trunc(ev.index), inout loader)
+                    }
+                }
+                .None => { break },
+            }
+        }
+    }
+
+    fn drain_mixer_events(inout self: Self) needs Alloc {
+        var mic = core.replace(inout self.mic, vmic.VirtualMicrophone.empty())
+        var loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        var music = core.replace(inout self.music, mplayer.MusicPlayer.empty())
+        Self.drain_mixer_events_into(inout self.control, inout mic, inout music, inout loader)
+        self.mic = move mic
+        self.loader = move loader
+        self.music = move music
+    }
+
+    pub fn load_procedural_region(
+        inout self: Self,
+        in pack: paudio.AudioPack,
+        region_code: Str,
+    ) -> bool needs Alloc fails rerr.RwAudioError {
+        Self.drain_mixer_events(inout self)
+        var music = core.replace(inout self.music, mplayer.MusicPlayer.empty())
+        var loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        let ok = mplayer.MusicPlayer.load_procedural_region(
+            inout music,
+            inout self.control,
+            inout loader,
+            in pack,
+            region_code,
+        ) catch |e| {
+            self.music = move music
+            self.loader = move loader
+            fail e
+        }
+        self.music = move music
+        self.loader = move loader
+        ok
+    }
+
+    pub fn play_sound(
+        inout self: Self,
+        in pack: paudio.AudioPack,
+        name: Str,
+        room_idx: u32,
+        pos_x: f32,
+        pos_y: f32,
+        vol: f32,
+        pitch: f32,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        var mic = core.replace(inout self.mic, vmic.VirtualMicrophone.empty())
+        var loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        let handle = vmic.VirtualMicrophone.play_sound(
+            inout mic,
+            inout self.control,
+            inout loader,
+            in pack,
+            name,
+            room_idx,
+            pos_x,
+            pos_y,
+            vol,
+            pitch,
+        ) catch |e| {
+            self.mic = move mic
+            self.loader = move loader
+            fail e
+        }
+        self.mic = move mic
+        self.loader = move loader
+        handle
+    }
+
+    pub fn play_ui_sound(
+        inout self: Self,
+        in pack: paudio.AudioPack,
+        id: sid.SoundId,
+        vol: f32,
+        pitch: f32,
+    ) -> u32 needs Alloc fails rerr.RwAudioError {
+        var menu = core.replace(inout self.menu_mic, vmic.MenuMicrophone.empty())
+        var loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        let started = vmic.MenuMicrophone.play_sound_id(
+            inout menu,
+            inout self.control,
+            inout loader,
+            in pack,
+            id,
+            vol,
+            pitch,
+        ) catch |e| {
+            self.menu_mic = move menu
+            self.loader = move loader
+            fail e
+        }
+        self.menu_mic = move menu
+        self.loader = move loader
+        started
+    }
+
+    pub fn request_song(
+        inout self: Self,
+        in pack: paudio.AudioPack,
+        song_name: Str,
+        config: mplayer.SongConfig,
+    ) -> bool needs Alloc fails rerr.RwAudioError {
+        Self.drain_mixer_events(inout self)
+        var music = core.replace(inout self.music, mplayer.MusicPlayer.empty())
+        var loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        let ok = mplayer.MusicPlayer.request_song(
+            inout music,
+            inout self.control,
+            inout loader,
+            in pack,
+            song_name,
+            config,
+        ) catch |e| {
+            self.music = move music
+            self.loader = move loader
+            fail e
+        }
+        self.music = move music
+        self.loader = move loader
+        ok
+    }
+
+    pub fn start_ghost_song(
+        inout self: Self,
+        in pack: paudio.AudioPack,
+        song_name: Str,
+        proximity: f32,
+    ) -> bool needs Alloc fails rerr.RwAudioError {
+        Self.drain_mixer_events(inout self)
+        var music = core.replace(inout self.music, mplayer.MusicPlayer.empty())
+        var loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        let ok = mplayer.MusicPlayer.start_ghost_song(
+            inout music,
+            inout self.control,
+            inout loader,
+            in pack,
+            song_name,
+            proximity,
+        ) catch |e| {
+            self.music = move music
+            self.loader = move loader
+            fail e
+        }
+        self.music = move music
+        self.loader = move loader
+        ok
+    }
+
+    // Advances VirtualMicrophone, ThreatTracker, MusicPlayer, and SoundLoader by one 40 Hz tick.
+    // Centrally drains MixerControl events and routes both voice and stem-group completions (Finding 1).
+    pub fn step_40hz(
+        inout self: Self,
+        in pack: paudio.AudioPack,
+        hints: view [rcmd.SoundHintCmd],
+        in proc_ctx: proc_mod.ProcMusicContext,
+    ) -> u32 needs Alloc fails rerr.RwAudioError {
+        var mic = core.replace(inout self.mic, vmic.VirtualMicrophone.empty())
+        var loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        var music = core.replace(inout self.music, mplayer.MusicPlayer.empty())
+
+        // Centrally drain real-time mixer events before stepping voices and music arbitration.
+        Self.drain_mixer_events_into(inout self.control, inout mic, inout music, inout loader)
+
+        let dispatched = vmic.VirtualMicrophone.consume_sim_hints(
+            inout mic,
+            inout self.control,
+            inout loader,
+            in pack,
+            hints,
+        )
+        let (threat_now, agitation_now) = threat_mod.ThreatTracker.step_40hz(inout self.threat)
+        var eff_ctx = proc_ctx
+        if eff_ctx.threat <= 0.0f32 {
+            eff_ctx.threat = agitation_now
+        }
+        if eff_ctx.danger <= 0.0f32 {
+            eff_ctx.danger = threat_now
+        }
+        mplayer.MusicPlayer.step_40hz(
+            inout music,
+            inout self.control,
+            inout loader,
+            in pack,
+            in eff_ctx,
+        ) catch |e| {
+            self.mic = move mic
+            self.loader = move loader
+            self.music = move music
+            fail e
+        }
+        vmic.VirtualMicrophone.step_40hz_no_drain(inout mic, inout self.control, inout loader, in pack) catch |e| {
+            self.mic = move mic
+            self.loader = move loader
+            self.music = move music
+            fail e
+        }
+        sid.SoundLoader.advance_tick(inout loader)
+        self.mic = move mic
+        self.loader = move loader
+        self.music = move music
+        self.tick_count = self.tick_count + 1u64
+        dispatched
+    }
+
+    // Bridges one stepped SimWorld tick directly into VirtualMicrophone + ThreatTracker + MusicPlayer.
+    pub fn step_from_sim(
+        inout self: Self,
+        in sim: game_mod.SimWorld,
+        in pack: paudio.AudioPack,
+        listener_x: f32,
+        listener_y: f32,
+        underwater_fac: f32,
+    ) -> u32 needs Alloc fails rerr.RwAudioError {
+        let pr = sim.meta.player_room_idx
+        let paused = game_mod.process_state_id(sim.meta.process_state) == game_mod.process_state_id(game_mod.ProcessState.Paused)
+        let in_shelter = game_mod.process_state_id(sim.meta.process_state) == game_mod.process_state_id(game_mod.ProcessState.SleepScreen)
+        let rain_i = sim.meta.global_rain.intensity
+
+        if pr != vmic.VirtualMicrophone.viewed_room(in self.mic) {
+            vmic.VirtualMicrophone.new_room(inout self.mic, pr, listener_x, listener_y)
+            self.last_listener_x = listener_x
+            self.last_listener_y = listener_y
+            self.has_last_listener = true
+        } else {
+            let lvx = if self.has_last_listener { listener_x - self.last_listener_x } else { 0.0f32 }
+            let lvy = if self.has_last_listener { listener_y - self.last_listener_y } else { 0.0f32 }
+            vmic.VirtualMicrophone.set_listener(inout self.mic, listener_x, listener_y, lvx, lvy)
+            self.last_listener_x = listener_x
+            self.last_listener_y = listener_y
+            self.has_last_listener = true
+        }
+
+        vmic.VirtualMicrophone.set_environment(inout self.mic, underwater_fac, rain_i, 0.0f32, 1.0f32, paused)
+        mplayer.MusicPlayer.set_state(inout self.music, paused, in_shelter, rain_i)
+
+        var pctx = proc_mod.ProcMusicContext.default()
+        pctx.karma = sim.meta.save.karma
+        pctx.high_karma = sim.meta.save.karma >= 4i32
+        pctx.rain_intensity = rain_i
+
+        let hints = game_mod.SimWorld.sound_hints(in sim)
+        Self.step_40hz(inout self, in pack, hints, in pctx)?
+    }
+
+    // Deterministically renders total_frames of interleaved f32 PCM (Offline mode only).
+    pub fn render_frames_f32(inout self: Self, total_frames: usize) -> Vec[f32] needs Alloc fails rerr.RwAudioError {
+        let rt = core.replace(inout self.runtime, AudioRuntime.Stopped)
+        match move rt {
+            .Offline(eng_val) => {
+                var eng = move eng_val
+                let spec = saudio.MixerEngine.spec(in eng)
+                let ch = usize.from(spec.channels)
+                let block_frames = usize.from(spec.buffer_frames)
+                var out = Vec.[f32].with_capacity(total_frames * ch)
+                var block = Vec.[f32].with_capacity(block_frames * ch)
+                for _ in 0usize..(block_frames * ch) {
+                    Vec.push(inout block, 0.0f32)
+                }
+                var done: usize = 0usize
+                loop {
+                    if done >= total_frames {
+                        break
+                    }
+                    let rem = total_frames - done
+                    let n = if rem < block_frames { rem } else { block_frames }
+                    let sc = n * ch
+                    var full_mut = Vec.as_mut_slice(inout block)
+                    let (left_mut, _) = Slice.split_at_mut(inout full_mut, sc)
+                    var sub_mut = move left_mut
+                    saudio.MixerEngine.render_block(inout eng, inout sub_mut)
+                    for i in 0usize..sc {
+                        Vec.push(inout out, block[i])
+                    }
+                    done = done + n
+                }
+                self.runtime = AudioRuntime.Offline(move eng)
+                move out
+            }
+            .Live(out_val) => {
+                self.runtime = AudioRuntime.Live(move out_val)
+                fail rerr.RwAudioError.InvalidConfig(String.from_str("render_frames_f32 is only valid in offline mode"))
+            }
+            .Stopped => {
+                fail rerr.RwAudioError.InvalidConfig(String.from_str("audio runtime is stopped"))
+            }
+        }
+    }
+
+    // Deterministically renders one 40 Hz tick with a Bresenham remainder accumulator (zero drift at 44100 Hz, Finding 9).
+    pub fn render_tick_f32(inout self: Self) -> Vec[f32] needs Alloc fails rerr.RwAudioError {
+        let total = self.cfg.sample_rate + self.tick_frame_rem
+        let frames = usize.from(total / TICKS_PER_SECOND)
+        self.tick_frame_rem = total % TICKS_PER_SECOND
+        Self.render_frames_f32(inout self, frames)?
+    }
+}
+
+test "pcm_hash_fnv1a64 normalizes negative zero and canonicalizes NaN" {
+    let a: [f32; 4] = [0.0f32, 0.5f32, -0.5f32, bitcast.[f32](0x7FC0_0001u32)]
+    let b: [f32; 4] = [-0.0f32, 0.5f32, -0.5f32, bitcast.[f32](0x7FC0_1234u32)]
+    assert(pcm_hash_fnv1a64(Slice.as_view(a)) == pcm_hash_fnv1a64(Slice.as_view(b)))
+    let c: [f32; 4] = [0.0f32, 0.51f32, -0.5f32, bitcast.[f32](0x7FC0_0001u32)]
+    assert(pcm_hash_fnv1a64(Slice.as_view(a)) != pcm_hash_fnv1a64(Slice.as_view(c)))
+}
+
+test "render_tick_f32 bresenham accumulator renders exact 44100 frames over 40 ticks" {
+    var sys = RwAudioSystem.new_offline(RwAudioConfig.offline_compact(44100u32)) catch |_| {
+        assert(false)
+        return
+    }
+    var total_frames: usize = 0usize
+    for _ in 0u32..40u32 {
+        let buf = RwAudioSystem.render_tick_f32(inout sys) catch |_| {
+            assert(false)
+            Vec.[f32].new()
+        }
+        total_frames = total_frames + (Vec.len(in buf) / 2usize)
+    }
+    assert(total_frames == 44100usize)
+}

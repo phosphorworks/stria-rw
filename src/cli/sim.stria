@@ -1,0 +1,322 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Headless simulation, determinism verifier, and performance benchmark CLI (stria-rw sim).
+
+module cli/sim
+
+import scenario as scen
+import sim as rwsim
+import std/io as std_io
+import std/strconv as strconv
+import std/time/duration as dur
+import std/time/instant as instant
+
+struct SimOptions {
+    pack_dir: String,
+    region_code: String,
+    whole_world: bool,
+    ticks: u32,
+    threads: u32,
+    verify_determinism: bool,
+    print_hash: bool,
+}
+
+fn print_line(s: Str) {
+    std_io.write_line(s)
+}
+
+fn print_kv_u64(label: Str, v: u64) needs Alloc {
+    var line = String.from_str(label)
+    strconv.append_u64_radix(inout line, v, 10u32, false)
+    std_io.write_line(String.as_str(line))
+}
+
+fn print_kv_hex64(label: Str, v: u64) needs Alloc {
+    var line = String.from_str(label)
+    String.push_str(inout line, "0x")
+    strconv.append_u64_radix(inout line, v, 16u32, false)
+    std_io.write_line(String.as_str(line))
+}
+
+fn print_ms_per_tick(label: Str, total_us: u64, ticks: u32) needs Alloc {
+    let denom = if ticks == 0u32 { 1u64 } else { u64.from(ticks) }
+    let us_per_tick = total_us / denom
+    let whole_ms = us_per_tick / 1000u64
+    let frac_ms = us_per_tick % 1000u64
+    var line = String.from_str(label)
+    strconv.append_u64_radix(inout line, whole_ms, 10u32, false)
+    String.push_str(inout line, ".")
+    if frac_ms < 100u64 { String.push_str(inout line, "0") }
+    if frac_ms < 10u64 { String.push_str(inout line, "0") }
+    strconv.append_u64_radix(inout line, frac_ms, 10u32, false)
+    String.push_str(inout line, " ms/tick (")
+    strconv.append_u64_radix(inout line, us_per_tick, 10u32, false)
+    String.push_str(inout line, " us/tick)")
+    std_io.write_line(String.as_str(line))
+}
+
+pub fn print_help() {
+    print_line("stria-rw sim: Pure-Stria Rain World headless simulation, determinism verifier, and benchmark CLI")
+    print_line("")
+    print_line("Usage:")
+    print_line("  stria-rw sim --pack-dir <dir> [--region <code> | --whole-world] --ticks <N> --threads <T> [--verify-determinism] [--state-hash]")
+    print_line("  stria-rw sim --help")
+    print_line("")
+    print_line("Options:")
+    print_line("  --pack-dir <dir>          Directory containing compiled binary packs (world.rwbin, etc.)")
+    print_line("  --region <code>           Load and simulate all rooms of one region live (e.g. su)")
+    print_line("  --whole-world             Load and simulate ALL rooms across ALL regions simultaneously")
+    print_line("  --ticks <N>               Number of 40 Hz simulation ticks to execute (default: 200)")
+    print_line("  --threads <T>             Worker thread count for parallel room stepping (default: 1)")
+    print_line("  --verify-determinism      Run 1-thread and T-thread runs (min 4) and assert bit-exact state_hash")
+    print_line("  --state-hash              Print the final 64-bit deterministic state hash")
+}
+
+fn parse_u32_decimal(s: Str) -> Option[u32] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return Option.[u32].None
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let ch = s[i]
+        if (ch < 48u8) or (ch > 57u8) {
+            return Option.[u32].None
+        }
+        acc = (acc * 10u64) + u64.from(ch - 48u8)
+        if acc > 0xFFFF_FFFFu64 {
+            return Option.[u32].None
+        }
+    }
+    Option.[u32].Some(u32.trunc(acc))
+}
+
+fn demo_input(t: u32) -> rwsim.PlayerInput {
+    var inp = rwsim.PlayerInput.neutral()
+    let phase = t % 80u32
+    if phase < 30u32 {
+        inp.x = 1i8
+        if phase == 10u32 { inp.jmp = true }
+    } else if phase < 45u32 {
+        inp.y = 1i8
+        if phase == 35u32 { inp.pckp = true }
+    } else if phase < 65u32 {
+        inp.x = -1i8
+        if phase == 50u32 { inp.thrw = true }
+    } else {
+        inp.y = -1i8
+    }
+    inp
+}
+
+fn run_once(
+    in sc: scen.Scenario,
+    in opts: SimOptions,
+    region_idx: u32,
+    threads: u32,
+) -> (u64, u64, usize, u32, u32) needs Alloc, Tasks {
+    var world = if opts.whole_world {
+        rwsim.SimWorld.load_whole_world(in sc, rwsim.SlugcatClass.Survivor, 1600i32)
+    } else {
+        rwsim.SimWorld.load_region(in sc, region_idx, rwsim.SlugcatClass.Survivor, 1600i32)
+    }
+    let loaded = rwsim.SimWorld.loaded_room_count(in world)
+    let init_creatures = rwsim.SimWorld.total_alive_creatures(in world)
+    // Spawn a deterministic trio of interactive items in the starting room.
+    if loaded > 0usize {
+        let pr = world.meta.player_room_idx
+        let _ = rwsim.SimWorld.spawn_item_in_room(inout world, pr, rwsim.ItemKind.Rock, 100.0f32, 100.0f32)
+        let _ = rwsim.SimWorld.spawn_item_in_room(inout world, pr, rwsim.ItemKind.Spear, 120.0f32, 100.0f32)
+        let _ = rwsim.SimWorld.spawn_item_in_room(inout world, pr, rwsim.ItemKind.DangleFruit, 140.0f32, 100.0f32)
+    }
+    let t0 = instant.Instant.now()
+    for t in 0u32..opts.ticks {
+        let inp = demo_input(t)
+        rwsim.SimWorld.step_parallel(inout world, in sc, in inp, threads)
+    }
+    let elapsed_us = dur.Duration.as_micros(instant.Instant.elapsed(t0))
+    let h = rwsim.SimWorld.state_hash(in world)
+    let final_creatures = rwsim.SimWorld.total_alive_creatures(in world)
+    (h, elapsed_us, loaded, init_creatures, final_creatures)
+}
+
+fn execute_sim(in opts: SimOptions) -> i32 needs Alloc, Tasks {
+    if String.len(opts.pack_dir) == 0usize {
+        print_line("Missing --pack-dir")
+        return 2i32
+    }
+    var sc = scen.Scenario.open_dir(String.as_str(opts.pack_dir)) catch |_| {
+        print_line("Failed to open Scenario pack directory")
+        return 1i32
+    }
+    let st = scen.Scenario.stats(in sc)
+    var region_idx: u32 = 0u32
+    if !opts.whole_world {
+        if String.len(opts.region_code) > 0usize {
+            match scen.Scenario.find_region(in sc, String.as_str(opts.region_code)) {
+                .Some(idx) => { region_idx = idx },
+                .None => {
+                    print_line("Region code not found in pack")
+                    scen.Scenario.close(inout sc)
+                    return 1i32
+                }
+            }
+        }
+    }
+
+    let par_threads = if opts.verify_determinism and (opts.threads <= 1u32) { 4u32 } else { opts.threads }
+    print_line("=== stria-rw sim Headless Simulation ===")
+    print_kv_u64("  pack regions:  ", u64.from(st.region_count))
+    print_kv_u64("  pack rooms:    ", u64.from(st.room_count))
+    print_kv_u64("  ticks:         ", u64.from(opts.ticks))
+    print_kv_u64("  threads:       ", u64.from(par_threads))
+
+    if opts.verify_determinism {
+        let (h1, us1, rooms1, ic1, fc1) = run_once(in sc, in opts, region_idx, 1u32)
+        let (hp, usp, _roomsp, _icp, _fcp) = run_once(in sc, in opts, region_idx, par_threads)
+        print_kv_u64("  loaded rooms:  ", u64.from(rooms1))
+        print_kv_u64("  creatures init: ", u64.from(ic1))
+        print_kv_u64("  creatures end: ", u64.from(fc1))
+        print_kv_hex64("  hash (1T):     ", h1)
+        print_kv_hex64("  hash (NT):     ", hp)
+        print_ms_per_tick("  perf (1T):     ", us1, opts.ticks)
+        print_ms_per_tick("  perf (NT):     ", usp, opts.ticks)
+        scen.Scenario.close(inout sc)
+        if h1 != hp {
+            print_line("DETERMINISM MISMATCH: 1-thread hash != N-thread hash!")
+            return 3i32
+        }
+        print_line("  determinism:   BIT-EXACT MATCH")
+        return 0i32
+    }
+
+    let (h, us, loaded, init_cr, final_cr) = run_once(in sc, in opts, region_idx, opts.threads)
+    print_kv_u64("  loaded rooms:  ", u64.from(loaded))
+    print_kv_u64("  creatures init: ", u64.from(init_cr))
+    print_kv_u64("  creatures end: ", u64.from(final_cr))
+    print_kv_u64("  elapsed (us):  ", us)
+    print_ms_per_tick("  throughput:    ", us, opts.ticks)
+    if opts.print_hash {
+        print_kv_hex64("  state_hash:    ", h)
+    }
+    scen.Scenario.close(inout sc)
+    0i32
+}
+
+pub fn dispatch_args(in args: Vec[String]) -> i32 needs Alloc, Tasks {
+    let argc = Vec.len(args)
+    if argc < 2usize {
+        print_help()
+        return 0i32
+    }
+    var opts = SimOptions.{
+        pack_dir: String.new(),
+        region_code: String.new(),
+        whole_world: false,
+        ticks: 200u32,
+        threads: 1u32,
+        verify_determinism: false,
+        print_hash: false,
+    }
+    var i: usize = 1usize
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = String.as_str(args[i])
+        if (arg == "--help") or (arg == "-h") or (arg == "help") {
+            print_help()
+            return 0i32
+        } else if arg == "--pack-dir" {
+            if (i + 1usize) >= argc {
+                print_line("Missing value for --pack-dir")
+                return 2i32
+            }
+            opts.pack_dir = String.from_str(String.as_str(args[i + 1usize]))
+            i = i + 2usize
+        } else if arg == "--region" {
+            if (i + 1usize) >= argc {
+                print_line("Missing value for --region")
+                return 2i32
+            }
+            let rval = String.as_str(args[i + 1usize])
+            if Slice.len(rval) == 0usize {
+                print_line("Empty value for --region")
+                return 2i32
+            }
+            opts.region_code = String.from_str(rval)
+            opts.whole_world = false
+            i = i + 2usize
+        } else if arg == "--whole-world" {
+            opts.whole_world = true
+            i = i + 1usize
+        } else if arg == "--ticks" {
+            if (i + 1usize) >= argc {
+                print_line("Missing value for --ticks")
+                return 2i32
+            }
+            match parse_u32_decimal(String.as_str(args[i + 1usize])) {
+                .Some(v) => { opts.ticks = v },
+                .None => {
+                    print_line("Invalid --ticks value")
+                    return 2i32
+                }
+            }
+            i = i + 2usize
+        } else if arg == "--threads" {
+            if (i + 1usize) >= argc {
+                print_line("Missing value for --threads")
+                return 2i32
+            }
+            match parse_u32_decimal(String.as_str(args[i + 1usize])) {
+                .Some(v) => { opts.threads = if v == 0u32 { 1u32 } else { v } },
+                .None => {
+                    print_line("Invalid --threads value")
+                    return 2i32
+                }
+            }
+            i = i + 2usize
+        } else if arg == "--verify-determinism" {
+            opts.verify_determinism = true
+            i = i + 1usize
+        } else if arg == "--state-hash" {
+            opts.print_hash = true
+            i = i + 1usize
+        } else {
+            print_line("Unknown argument:")
+            print_line(arg)
+            return 2i32
+        }
+    }
+    execute_sim(in opts)
+}
+
+test "rwsim cli argument parsing and help dispatch" {
+    match parse_u32_decimal("200") {
+        .Some(v) => assert(v == 200u32),
+        .None => assert(false),
+    }
+    match parse_u32_decimal("abc") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    var help_args = Vec.[String].new()
+    Vec.push(inout help_args, String.from_str("rwsim"))
+    Vec.push(inout help_args, String.from_str("--help"))
+    assert(dispatch_args(in help_args) == 0i32)
+
+    var missing_args = Vec.[String].new()
+    Vec.push(inout missing_args, String.from_str("rwsim"))
+    Vec.push(inout missing_args, String.from_str("--ticks"))
+    Vec.push(inout missing_args, String.from_str("10"))
+    assert(dispatch_args(in missing_args) == 2i32)
+
+    // Regression (Finding 22): empty --region value must fail with exit code 2.
+    var empty_region_args = Vec.[String].new()
+    Vec.push(inout empty_region_args, String.from_str("rwsim"))
+    Vec.push(inout empty_region_args, String.from_str("--region"))
+    Vec.push(inout empty_region_args, String.from_str(""))
+    assert(dispatch_args(in empty_region_args) == 2i32)
+}

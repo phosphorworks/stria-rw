@@ -1,0 +1,1813 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// VulkanStageRenderer built on stria-platform GpuDevice + stria-vulkan:
+// compiles all 19 Rain World SPIR-V pipelines, manages 2-layer Sampler2DArray palettes,
+// executes real vkCmdCopyImage framebuffer grabs, and renders to offscreen textures or Wayland swapchains.
+
+module gpu/renderer
+
+import core/error as rerr
+import core/types as ct
+import font/atlas/glyph as fgatlas
+import platform/app/platform as papp
+import platform/gpu/device as pgpu
+import platform/gpu/pass as ppass
+import platform/gpu/types as pgt
+import shaders/pipeline as rwsh
+import stage/stage as stg
+import std/core as core
+import std/encoding/bin as bin
+import stria2d/gpu/blend as s2gpu
+import vulkan/commands/recorder as vk_rec
+import vulkan/loader/dispatch as vk_disp
+import vulkan/pipeline/descriptor as vk_desc
+import vulkan/pipeline/pipeline as vk_pipe
+import vulkan/raw/enums as raw_en
+import vulkan/raw/structs as raw_st
+import vulkan/resources/image as vk_img
+
+pub const PALETTE_WIDTH: u32 = 32u32
+pub const PALETTE_HEIGHT: u32 = 16u32
+pub const PALETTE_LAYERS: u32 = 2u32
+pub const NOISE_DIM: u32 = 64u32
+
+const INITIAL_VERTEX_CAP: usize = 8192usize
+const INITIAL_INDEX_CAP: usize = 16384usize
+const MAX_ATLAS_TEXTURES: usize = 128usize
+
+// Builds a deterministic 64x64 seamless RGBA8 tileable noise texture for water, smoke, grime, and rain shaders.
+pub fn generate_tiling_noise_rgba8() -> Vec[u8] needs Alloc {
+    let w = usize.from(NOISE_DIM)
+    let h = usize.from(NOISE_DIM)
+    var base = Vec.[u8].with_capacity(w * h)
+    for y in 0usize..h {
+        for x in 0usize..w {
+            var s: u32 = (u32.trunc(x) *% 374761393u32) +% (u32.trunc(y) *% 668265263u32) +% 0x9E37_79B9u32
+            s = (s ^ (s >> 13u32)) *% 1274126177u32
+            s = s ^ (s >> 16u32)
+            Vec.push(inout base, u8.trunc(s & 0xFFu32))
+        }
+    }
+    var out = Vec.[u8].with_capacity(w * h * 4usize)
+    for y in 0usize..h {
+        let ym = (y + h - 1usize) % h
+        let yp = (y + 1usize) % h
+        for x in 0usize..w {
+            let xm = (x + w - 1usize) % w
+            let xp = (x + 1usize) % w
+            let c0 = u32.from(base[(y * w) + x])
+            let c1 = u32.from(base[(y * w) + xm])
+            let c2 = u32.from(base[(y * w) + xp])
+            let c3 = u32.from(base[(ym * w) + x])
+            let c4 = u32.from(base[(yp * w) + x])
+            let smooth = u8.trunc(((c0 * 4u32) + c1 + c2 + c3 + c4) / 8u32)
+            let coarse = base[((y / 2usize) * w) + (x / 2usize)]
+            Vec.push(inout out, smooth)
+            Vec.push(inout out, coarse)
+            Vec.push(inout out, u8.trunc((u32.from(smooth) + u32.from(coarse)) / 2u32))
+            Vec.push(inout out, 255u8)
+        }
+    }
+    move out
+}
+
+// Builds a rich synthetic Outskirts-style 32x16 RGBA8 Rain World palette for fallback / tests.
+pub fn generate_synthetic_palette_rgba8(variant: u32) -> Vec[u8] needs Alloc {
+    let w = usize.from(PALETTE_WIDTH)
+    let h = usize.from(PALETTE_HEIGHT)
+    var out = Vec.[u8].with_capacity(w * h * 4usize)
+    Vec.resize(inout out, w * h * 4usize, 255u8)
+
+    let warm = (variant & 1u32) != 0u32
+    // Row 0: special colors (0=sky, 1=fog, 2=black, 4..5=water surface, 6..7=water deep)
+    set_pal_px(inout out, 0usize, 0usize, if warm { 196u8 } else { 132u8 }, if warm { 148u8 } else { 164u8 }, if warm { 134u8 } else { 184u8 })
+    set_pal_px(inout out, 1usize, 0usize, if warm { 150u8 } else { 96u8 }, if warm { 112u8 } else { 126u8 }, if warm { 104u8 } else { 142u8 })
+    set_pal_px(inout out, 2usize, 0usize, 14u8, 18u8, 22u8)
+    set_pal_px(inout out, 4usize, 0usize, if warm { 168u8 } else { 126u8 }, if warm { 206u8 } else { 214u8 }, if warm { 192u8 } else { 212u8 })
+    set_pal_px(inout out, 5usize, 0usize, 148u8, 220u8, 218u8)
+    set_pal_px(inout out, 6usize, 0usize, if warm { 32u8 } else { 18u8 }, if warm { 68u8 } else { 62u8 }, if warm { 72u8 } else { 84u8 })
+    set_pal_px(inout out, 7usize, 0usize, 14u8, 42u8, 58u8)
+
+    // Rows 2..4 (sunlit layers 0..2), Rows 5..7 (shaded layers 0..2), Rows 10..12 (dark sunlit), Row 13 (dark shaded)
+    for row in 2usize..14usize {
+        if (row == 8usize) or (row == 9usize) {
+            continue
+        }
+        let is_dark = row >= 10usize
+        let base_row = if is_dark { row - 8usize } else { row }
+        let is_sun = base_row <= 4usize
+        let layer = if is_sun { base_row - 2usize } else { base_row - 5usize }
+        let dark_scale: f32 = if is_dark { 0.35f32 } else { 1.0f32 }
+        let sun_boost: f32 = if is_sun { 1.35f32 } else { 0.78f32 }
+        for d in 0usize..w {
+            let t = f32.from(d) / 31.0f32
+            let base_r: f32 = if warm { 70.0f32 + (t * 95.0f32) } else { 36.0f32 + (t * 78.0f32) }
+            let base_g: f32 = if warm { 56.0f32 + (t * 76.0f32) } else { 52.0f32 + (t * 88.0f32) }
+            let base_b: f32 = if warm { 58.0f32 + (t * 68.0f32) } else { 64.0f32 + (t * 94.0f32) }
+            let l_mul: f32 = if layer == 0usize { 1.12f32 } else if layer == 1usize { 0.96f32 } else { 0.78f32 }
+            let r = clamp_u8(base_r * sun_boost * dark_scale * l_mul)
+            let g = clamp_u8(base_g * sun_boost * dark_scale * l_mul)
+            let b = clamp_u8(base_b * sun_boost * dark_scale * l_mul)
+            set_pal_px(inout out, d, row, r, g, b)
+        }
+    }
+    // Rows 14..15: Effect Color A (moss green) and Effect Color B (rust coral)
+    for d in 0usize..w {
+        let t = f32.from(d) / 31.0f32
+        set_pal_px(inout out, d, 14usize, clamp_u8(46.0f32 + (t * 74.0f32)), clamp_u8(124.0f32 + (t * 86.0f32)), clamp_u8(62.0f32 + (t * 58.0f32)))
+        set_pal_px(inout out, d, 15usize, clamp_u8(168.0f32 + (t * 62.0f32)), clamp_u8(78.0f32 + (t * 54.0f32)), clamp_u8(62.0f32 + (t * 44.0f32)))
+    }
+    move out
+}
+
+fn clamp_u8(v: f32) -> u8 {
+    if v <= 0.0f32 { return 0u8 }
+    if v >= 255.0f32 { return 255u8 }
+    u8.trunc(f32.to_i32_sat(v))
+}
+
+fn set_pal_px(inout px: Vec[u8], x: usize, y: usize, r: u8, g: u8, b: u8) {
+    let off = ((y * usize.from(PALETTE_WIDTH)) + x) * 4usize
+    px[off] = r
+    px[off + 1usize] = g
+    px[off + 2usize] = b
+    px[off + 3usize] = 255u8
+}
+
+fn make_shared_bindings() -> [pgpu.BindGroupBinding; 6] {
+    let all_g = pgt.STAGE_VERTEX | pgt.STAGE_FRAGMENT
+    [
+        pgpu.BindGroupBinding.uniform(0u32, all_g),
+        pgpu.BindGroupBinding.sampled_texture(1u32, pgt.STAGE_FRAGMENT),
+        pgpu.BindGroupBinding.sampled_texture(2u32, pgt.STAGE_FRAGMENT),
+        pgpu.BindGroupBinding.sampled_texture(3u32, pgt.STAGE_FRAGMENT),
+        pgpu.BindGroupBinding.sampled_texture(4u32, pgt.STAGE_FRAGMENT),
+        pgpu.BindGroupBinding.sampled_texture(5u32, pgt.STAGE_FRAGMENT),
+    ]
+}
+
+fn pack_stage_vertices(verts: view [ct.StageVertex], inout out: Vec[u8]) needs Alloc {
+    let n = Slice.len(verts)
+    let need = n * usize.from(ct.VERTEX_STRIDE_BYTES)
+    Vec.clear(inout out)
+    Vec.resize(inout out, need, 0u8)
+    var m = Vec.as_mut_slice(inout out)
+    for i in 0usize..n {
+        let v = verts[i]
+        let o = i * 48usize
+        bin.write_f32_le(inout m, o, v.pos_x)
+        bin.write_f32_le(inout m, o + 4usize, v.pos_y)
+        bin.write_f32_le(inout m, o + 8usize, v.u)
+        bin.write_f32_le(inout m, o + 12usize, v.v)
+        bin.write_f32_le(inout m, o + 16usize, v.r)
+        bin.write_f32_le(inout m, o + 20usize, v.g)
+        bin.write_f32_le(inout m, o + 24usize, v.b)
+        bin.write_f32_le(inout m, o + 28usize, v.a)
+        bin.write_f32_le(inout m, o + 32usize, v.param0)
+        bin.write_f32_le(inout m, o + 36usize, v.param1)
+        bin.write_f32_le(inout m, o + 40usize, v.param2)
+        bin.write_f32_le(inout m, o + 44usize, v.param3)
+    }
+}
+
+fn pack_u32_indices(indices: view [u32], inout out: Vec[u8]) needs Alloc {
+    let n = Slice.len(indices)
+    let need = n * 4usize
+    Vec.clear(inout out)
+    Vec.resize(inout out, need, 0u8)
+    var m = Vec.as_mut_slice(inout out)
+    for i in 0usize..n {
+        bin.write_u32_le(inout m, i * 4usize, indices[i])
+    }
+}
+
+fn make_stage_pipeline_config(fmt: pgt.TextureFormat, blend: pgt.BlendMode) -> pgpu.GraphicsPipelineConfig needs Alloc {
+    var cfg = pgpu.GraphicsPipelineConfig.default(fmt)
+    cfg.blend_mode = blend
+    cfg.cull_mode = pgt.CullMode.None
+    Vec.push(inout cfg.vertex_bindings, pgt.VertexBinding.per_vertex(0u32, ct.VERTEX_STRIDE_BYTES))
+    Vec.push(inout cfg.vertex_attributes, pgt.VertexAttribute.{ location: 0u32, binding: 0u32, format: pgt.VertexFormat.Float2, offset: 0u32 })
+    Vec.push(inout cfg.vertex_attributes, pgt.VertexAttribute.{ location: 1u32, binding: 0u32, format: pgt.VertexFormat.Float2, offset: 8u32 })
+    Vec.push(inout cfg.vertex_attributes, pgt.VertexAttribute.{ location: 2u32, binding: 0u32, format: pgt.VertexFormat.Float4, offset: 16u32 })
+    Vec.push(inout cfg.vertex_attributes, pgt.VertexAttribute.{ location: 3u32, binding: 0u32, format: pgt.VertexFormat.Float4, offset: 32u32 })
+    move cfg
+}
+
+fn create_stage_pipeline(
+    in dev: pgpu.GpuDevice,
+    in layout: pgpu.GpuPipelineLayout,
+    in vert: pgpu.GpuShader,
+    in frag: pgpu.GpuShader,
+    fmt: pgt.TextureFormat,
+    blend: ct.BlendKind,
+) -> pgpu.GpuGraphicsPipeline needs Alloc fails rerr.RenderError {
+    match blend {
+        .Multiply => {
+            let color_fmts: [i32; 1] = [pgt.TextureFormat.to_vk(fmt)]
+            let blends: [raw_st.VkPipelineColorBlendAttachmentState; 1] = [s2gpu.blend_state_2d(ct.BlendKind.to_s2d_blend(blend))]
+            let raw_vb: [raw_st.VkVertexInputBindingDescription; 1] = [raw_st.VkVertexInputBindingDescription.{
+                binding: 0u32,
+                stride: ct.VERTEX_STRIDE_BYTES,
+                inputRate: raw_en.VK_VERTEX_INPUT_RATE_VERTEX,
+            }]
+            let raw_va: [raw_st.VkVertexInputAttributeDescription; 4] = [
+                raw_st.VkVertexInputAttributeDescription.{ location: 0u32, binding: 0u32, format: raw_en.VK_FORMAT_R32G32_SFLOAT, offset: 0u32 },
+                raw_st.VkVertexInputAttributeDescription.{ location: 1u32, binding: 0u32, format: raw_en.VK_FORMAT_R32G32_SFLOAT, offset: 8u32 },
+                raw_st.VkVertexInputAttributeDescription.{ location: 2u32, binding: 0u32, format: raw_en.VK_FORMAT_R32G32B32A32_SFLOAT, offset: 16u32 },
+                raw_st.VkVertexInputAttributeDescription.{ location: 3u32, binding: 0u32, format: raw_en.VK_FORMAT_R32G32B32A32_SFLOAT, offset: 32u32 },
+            ]
+            let handle = vk_disp.DeviceDispatch.create_graphics_pipeline(
+                in dev.vk_device.dispatch,
+                dev.vk_device.handle,
+                layout.inner.handle,
+                vert.inner.handle,
+                "main",
+                frag.inner.handle,
+                "main",
+                Slice.as_view(color_fmts),
+                raw_en.VK_FORMAT_UNDEFINED,
+                Slice.as_view(raw_vb),
+                Slice.as_view(raw_va),
+                raw_en.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                raw_en.VK_POLYGON_MODE_FILL,
+                raw_en.VK_CULL_MODE_NONE,
+                raw_en.VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                false,
+                false,
+                raw_en.VK_COMPARE_OP_ALWAYS,
+                Slice.as_view(blends),
+            ) catch |e| {
+                fail rerr.RenderError.from_vulkan(move e)
+            }
+            pgpu.GpuGraphicsPipeline.{ inner: vk_pipe.GraphicsPipeline.{ handle: handle } }
+        }
+        _ => {
+            let gp_cfg = make_stage_pipeline_config(fmt, ct.BlendKind.to_gpu_blend(blend))
+            pgpu.GpuDevice.create_graphics_pipeline(in dev, in layout, in vert, in frag, in gp_cfg) catch |e| {
+                fail rerr.RenderError.from_platform(move e)
+            }
+        }
+    }
+}
+
+// Full Vulkan 1.3 dynamic-rendering stage renderer with real Sampler2DArray palettes and vkCmdCopyImage grabs.
+pub struct VulkanStageRenderer {
+    width: u32,
+    height: u32,
+    swapchain_format: pgt.TextureFormat,
+    bgl: pgpu.GpuBindGroupLayout,
+    pipeline_layout: pgpu.GpuPipelineLayout,
+    pipelines: Vec[pgpu.GpuGraphicsPipeline],
+    present_pipeline: pgpu.GpuGraphicsPipeline,
+    linear_clamp: pgpu.GpuTextureSampler,
+    nearest_clamp: pgpu.GpuTextureSampler,
+    linear_repeat: pgpu.GpuTextureSampler,
+    scene_tex: pgpu.GpuTexture,
+    grab_tex: pgpu.GpuTexture,
+    level_tex: pgpu.GpuTexture,
+    pal_image: vk_img.Image,
+    pal_view: vk_img.ImageView,
+    pal_layout: i32,
+    noise_tex: pgpu.GpuTexture,
+    white_tex: pgpu.GpuTexture,
+    font_tex: pgpu.GpuTexture,
+    atlas_textures: Vec[pgpu.GpuTexture],
+    bind_groups: Vec[pgpu.GpuBindGroup],
+    present_bg: pgpu.GpuBindGroup,
+    uniform_buf: pgpu.GpuBuffer,
+    present_uniform_buf: pgpu.GpuBuffer,
+    vertex_buf: pgpu.GpuBuffer,
+    index_buf: pgpu.GpuBuffer,
+    present_vb: pgpu.GpuBuffer,
+    present_ib: pgpu.GpuBuffer,
+    readback_buf: pgpu.TransferBuffer,
+    vert_scratch: Vec[u8],
+    idx_scratch: Vec[u8],
+    grab_copy_count: u64,
+    frame_count: u64,
+}
+
+fn write_bind_group_descriptors(
+    in bg: pgpu.GpuBindGroup,
+    in dev: pgpu.GpuDevice,
+    in ubo: pgpu.GpuBuffer,
+    in main_tex: pgpu.GpuTexture,
+    in main_samp: pgpu.GpuTextureSampler,
+    in level_tex: pgpu.GpuTexture,
+    in level_samp: pgpu.GpuTextureSampler,
+    in pal_view: vk_img.ImageView,
+    in pal_samp: pgpu.GpuTextureSampler,
+    in noise_tex: pgpu.GpuTexture,
+    in noise_samp: pgpu.GpuTextureSampler,
+    in grab_tex: pgpu.GpuTexture,
+    in grab_samp: pgpu.GpuTextureSampler,
+) fails rerr.RenderError {
+    pgpu.GpuBindGroup.write_uniform_buffer(in bg, in dev, 0u32, in ubo, 0u64, u64.from(rwsh.ROOM_UNIFORMS_BYTES)) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    pgpu.GpuBindGroup.write_sampled_texture(in bg, in dev, 1u32, in main_tex, in main_samp) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    pgpu.GpuBindGroup.write_sampled_texture(in bg, in dev, 2u32, in level_tex, in level_samp) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    vk_desc.DescriptorSet.write_combined_image_sampler(
+        bg.set,
+        in dev.vk_device,
+        3u32,
+        in pal_view,
+        in pal_samp.inner,
+        raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    ) catch |e| {
+        fail rerr.RenderError.from_vulkan(move e)
+    }
+    pgpu.GpuBindGroup.write_sampled_texture(in bg, in dev, 4u32, in noise_tex, in noise_samp) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    pgpu.GpuBindGroup.write_sampled_texture(in bg, in dev, 5u32, in grab_tex, in grab_samp) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+}
+
+fn upload_texture_rgba8(
+    in dev: pgpu.GpuDevice,
+    inout tex: pgpu.GpuTexture,
+    pixels: view [u8],
+) needs Alloc fails rerr.RenderError {
+    let n = Slice.len(pixels)
+    if n == 0usize {
+        fail rerr.RenderError.InvalidViewport
+    }
+    var xfer = pgpu.GpuDevice.create_transfer_buffer(in dev, u64.from(n)) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    defer pgpu.TransferBuffer.destroy(inout xfer, in dev)
+    pgpu.TransferBuffer.write_bytes(inout xfer, in dev, 0u64, pixels) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    let cmd0 = ppass.GpuCommandBuffer.begin(in dev) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    let cp = ppass.GpuCommandBuffer.begin_copy_pass(move cmd0)
+    ppass.CopyPass.upload_to_texture(in cp, in xfer, inout tex) catch |e| {
+        let cmd_err = ppass.CopyPass.end(move cp)
+        ppass.GpuCommandBuffer.discard(move cmd_err)
+        fail rerr.RenderError.from_platform(move e)
+    }
+    let cmd1 = ppass.CopyPass.end(move cp)
+    ppass.GpuCommandBuffer.submit_and_wait(move cmd1, in dev) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+}
+
+fn upload_palette_layers(
+    in dev: pgpu.GpuDevice,
+    in pal_img: vk_img.Image,
+    inout pal_layout: i32,
+    pal_a: view [u8],
+    pal_b: view [u8],
+) needs Alloc fails rerr.RenderError {
+    let expected = usize.from(PALETTE_WIDTH) * usize.from(PALETTE_HEIGHT) * 4usize
+    if (Slice.len(pal_a) < expected) or (Slice.len(pal_b) < expected) {
+        fail rerr.RenderError.InvalidViewport
+    }
+    var xfer_a = pgpu.GpuDevice.create_transfer_buffer(in dev, u64.from(expected)) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    defer pgpu.TransferBuffer.destroy(inout xfer_a, in dev)
+    var xfer_b = pgpu.GpuDevice.create_transfer_buffer(in dev, u64.from(expected)) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    defer pgpu.TransferBuffer.destroy(inout xfer_b, in dev)
+
+    pgpu.TransferBuffer.write_bytes(inout xfer_a, in dev, 0u64, Slice.sub(pal_a, 0usize, expected)) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    pgpu.TransferBuffer.write_bytes(inout xfer_b, in dev, 0u64, Slice.sub(pal_b, 0usize, expected)) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+
+    let rec = vk_rec.begin_recording(in dev.vk_device, in dev.immediate_cmd, true) catch |e| {
+        fail rerr.RenderError.from_vulkan(move e)
+    }
+    let to_dst = vk_rec.ImageBarrierDesc.{
+        image: pal_img.handle,
+        old_layout: pal_layout,
+        new_layout: raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        src_stage: raw_en.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        src_access: raw_en.VK_ACCESS_2_MEMORY_READ_BIT | raw_en.VK_ACCESS_2_MEMORY_WRITE_BIT,
+        dst_stage: raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        dst_access: raw_en.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        aspect_mask: raw_en.VK_IMAGE_ASPECT_COLOR_BIT,
+        base_mip_level: 0u32,
+        level_count: 1u32,
+        base_array_layer: 0u32,
+        layer_count: PALETTE_LAYERS,
+    }
+    vk_rec.RecordingCmd.image_barrier(in rec, to_dst) catch |e| {
+        vk_rec.discard_recording(move rec)
+        fail rerr.RenderError.from_vulkan(move e)
+    }
+    vk_rec.RecordingCmd.copy_buffer_to_image(in rec, in xfer_a.inner, in pal_img, raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, PALETTE_WIDTH, PALETTE_HEIGHT, 0u32) catch |e| {
+        vk_rec.discard_recording(move rec)
+        fail rerr.RenderError.from_vulkan(move e)
+    }
+    vk_rec.RecordingCmd.copy_buffer_to_image(in rec, in xfer_b.inner, in pal_img, raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, PALETTE_WIDTH, PALETTE_HEIGHT, 1u32) catch |e| {
+        vk_rec.discard_recording(move rec)
+        fail rerr.RenderError.from_vulkan(move e)
+    }
+    let to_read = vk_rec.ImageBarrierDesc.{
+        image: pal_img.handle,
+        old_layout: raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        new_layout: raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        src_stage: raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        src_access: raw_en.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        dst_stage: raw_en.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        dst_access: raw_en.VK_ACCESS_2_SHADER_READ_BIT,
+        aspect_mask: raw_en.VK_IMAGE_ASPECT_COLOR_BIT,
+        base_mip_level: 0u32,
+        level_count: 1u32,
+        base_array_layer: 0u32,
+        layer_count: PALETTE_LAYERS,
+    }
+    vk_rec.RecordingCmd.image_barrier(in rec, to_read) catch |e| {
+        vk_rec.discard_recording(move rec)
+        fail rerr.RenderError.from_vulkan(move e)
+    }
+    vk_rec.end_recording(move rec) catch |e| {
+        fail rerr.RenderError.from_vulkan(move e)
+    }
+    pgpu.GpuDevice.submit_with_fence(in dev, dev.immediate_cmd.handle, in dev.immediate_fence, true) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    pal_layout = raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+}
+
+fn initialize_texture_layout(
+    in dev: pgpu.GpuDevice,
+    inout tex: pgpu.GpuTexture,
+    target_layout: i32,
+) fails rerr.RenderError {
+    let cmd = ppass.GpuCommandBuffer.begin(in dev) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    ppass.GpuCommandBuffer.transition_texture(in cmd, inout tex, target_layout) catch |e| {
+        ppass.GpuCommandBuffer.discard(move cmd)
+        fail rerr.RenderError.from_platform(move e)
+    }
+    ppass.GpuCommandBuffer.submit_and_wait(move cmd, in dev) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+}
+
+impl VulkanStageRenderer {
+    pub fn create(
+        in dev: pgpu.GpuDevice,
+        width: u32,
+        height: u32,
+        swapchain_format: pgt.TextureFormat,
+    ) -> Self needs Alloc fails rerr.RenderError {
+        if (width < ct.MIN_VIEWPORT_DIM) or (height < ct.MIN_VIEWPORT_DIM) or (width > ct.MAX_VIEWPORT_DIM) or (height > ct.MAX_VIEWPORT_DIM) {
+            fail rerr.RenderError.InvalidViewport
+        }
+
+        let bindings = make_shared_bindings()
+        var bgl = pgpu.GpuDevice.create_bind_group_layout(in dev, Slice.as_view(bindings)) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        let set_handles: [u64; 1] = [pgpu.GpuBindGroupLayout.raw_handle(in bgl)]
+        var pl = pgpu.GpuDevice.create_pipeline_layout(in dev, Slice.as_view(set_handles), 0u32, 0u32) catch |e| {
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+
+        // Compile vertex shader once and all 19 Rain World fragment pipelines.
+        var vert_sh = pgpu.GpuDevice.create_shader(in dev, rwsh.vertex_spirv()) catch |e| {
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        defer pgpu.GpuShader.destroy(inout vert_sh, in dev)
+
+        var pipelines = Vec.[pgpu.GpuGraphicsPipeline].with_capacity(ct.SHADER_COUNT)
+        for i in 0usize..ct.SHADER_COUNT {
+            let sid = ct.ShaderId.from_index(i)
+            var frag_sh = pgpu.GpuDevice.create_shader(in dev, rwsh.fragment_spirv(sid)) catch |e| {
+                destroy_pipelines(inout pipelines, in dev)
+                pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+                pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+                fail rerr.RenderError.from_platform(move e)
+            }
+            let gp = create_stage_pipeline(in dev, in pl, in vert_sh, in frag_sh, pgt.TextureFormat.Rgba8Unorm, ct.ShaderId.blend_kind(sid)) catch |e| {
+                pgpu.GpuShader.destroy(inout frag_sh, in dev)
+                destroy_pipelines(inout pipelines, in dev)
+                pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+                pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+                fail e
+            }
+            pgpu.GpuShader.destroy(inout frag_sh, in dev)
+            Vec.push(inout pipelines, move gp)
+        }
+
+        // Present pipeline targeting Platform swapchain format (Rgba8Unorm or Bgra8Unorm).
+        var pres_frag = pgpu.GpuDevice.create_shader(in dev, rwsh.fragment_spirv(ct.ShaderId.Basic)) catch |e| {
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        let pres_cfg = make_stage_pipeline_config(swapchain_format, pgt.BlendMode.Opaque)
+        var present_pipeline = pgpu.GpuDevice.create_graphics_pipeline(in dev, in pl, in vert_sh, in pres_frag, in pres_cfg) catch |e| {
+            pgpu.GpuShader.destroy(inout pres_frag, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        pgpu.GpuShader.destroy(inout pres_frag, in dev)
+
+        // Create samplers.
+        var linear_clamp = pgpu.GpuDevice.create_sampler(in dev, pgt.SamplerConfig.linear_clamp()) catch |e| {
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var nearest_clamp = pgpu.GpuDevice.create_sampler(in dev, pgt.SamplerConfig.nearest_clamp()) catch |e| {
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var linear_repeat = pgpu.GpuDevice.create_sampler(in dev, pgt.SamplerConfig.linear_repeat()) catch |e| {
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+
+        // Create scene_tex, grab_tex, default textures, palette array, buffers, and bind groups,
+        // assembling `ren` before GPU uploads so any upload/descriptor error cleanly destroys every handle!
+        var scene_tex = pgpu.GpuDevice.create_texture(in dev, width, height, pgt.TextureFormat.Rgba8Unorm, pgt.TextureUsage.color_target()) catch |e| {
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var grab_tex = pgpu.GpuDevice.create_texture(in dev, width, height, pgt.TextureFormat.Rgba8Unorm, pgt.TextureUsage.color_target()) catch |e| {
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var white_tex = pgpu.GpuDevice.create_texture(in dev, 1u32, 1u32, pgt.TextureFormat.Rgba8Unorm, pgt.TextureUsage.sampled_upload()) catch |e| {
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var level_tex = pgpu.GpuDevice.create_texture(in dev, 4u32, 4u32, pgt.TextureFormat.Rgba8Unorm, pgt.TextureUsage.sampled_upload()) catch |e| {
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var font_tex = pgpu.GpuDevice.create_texture(in dev, 4u32, 4u32, pgt.TextureFormat.R8Unorm, pgt.TextureUsage.sampled_upload()) catch |e| {
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var noise_tex = pgpu.GpuDevice.create_texture(in dev, NOISE_DIM, NOISE_DIM, pgt.TextureFormat.Rgba8Unorm, pgt.TextureUsage.sampled_upload()) catch |e| {
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+
+        // Real Vulkan 2-layer 32x16x2 Sampler2DArray palette image & view!
+        let pal_desc = vk_img.ImageDesc.color_2d_array(
+            PALETTE_WIDTH,
+            PALETTE_HEIGHT,
+            PALETTE_LAYERS,
+            raw_en.VK_FORMAT_R8G8B8A8_UNORM,
+            raw_en.VK_IMAGE_USAGE_SAMPLED_BIT | raw_en.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        )
+        var pal_image = vk_img.Image.create(in dev.vk_device, pal_desc) catch |e| {
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        var pal_view = vk_img.ImageView.create_for_image(
+            in dev.vk_device,
+            in pal_image,
+            vk_img.ImageViewDesc.color_2d_array(raw_en.VK_FORMAT_R8G8B8A8_UNORM, PALETTE_LAYERS),
+        ) catch |e| {
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+
+        var uniform_buf = pgpu.GpuDevice.create_buffer(in dev, u64.from(rwsh.ROOM_UNIFORMS_BYTES), pgt.BufferUsage.uniform(), true) catch |e| {
+            vk_img.ImageView.destroy(inout pal_view, in dev.vk_device)
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var present_uniform_buf = pgpu.GpuDevice.create_buffer(in dev, u64.from(rwsh.ROOM_UNIFORMS_BYTES), pgt.BufferUsage.uniform(), true) catch |e| {
+            pgpu.GpuBuffer.destroy(inout uniform_buf, in dev)
+            vk_img.ImageView.destroy(inout pal_view, in dev.vk_device)
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var vertex_buf = pgpu.GpuDevice.create_buffer(in dev, u64.from(INITIAL_VERTEX_CAP * usize.from(ct.VERTEX_STRIDE_BYTES)), pgt.BufferUsage.vertex(), true) catch |e| {
+            pgpu.GpuBuffer.destroy(inout present_uniform_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout uniform_buf, in dev)
+            vk_img.ImageView.destroy(inout pal_view, in dev.vk_device)
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var index_buf = pgpu.GpuDevice.create_buffer(in dev, u64.from(INITIAL_INDEX_CAP * 4usize), pgt.BufferUsage.index(), true) catch |e| {
+            pgpu.GpuBuffer.destroy(inout vertex_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_uniform_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout uniform_buf, in dev)
+            vk_img.ImageView.destroy(inout pal_view, in dev.vk_device)
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var present_vb = pgpu.GpuDevice.create_buffer(in dev, 192u64, pgt.BufferUsage.vertex(), true) catch |e| {
+            pgpu.GpuBuffer.destroy(inout index_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout vertex_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_uniform_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout uniform_buf, in dev)
+            vk_img.ImageView.destroy(inout pal_view, in dev.vk_device)
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var present_ib = pgpu.GpuDevice.create_buffer(in dev, 24u64, pgt.BufferUsage.index(), true) catch |e| {
+            pgpu.GpuBuffer.destroy(inout present_vb, in dev)
+            pgpu.GpuBuffer.destroy(inout index_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout vertex_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_uniform_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout uniform_buf, in dev)
+            vk_img.ImageView.destroy(inout pal_view, in dev.vk_device)
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        let readback_bytes = u64.from(width) * u64.from(height) * 4u64
+        var readback_buf = pgpu.GpuDevice.create_transfer_buffer(in dev, readback_bytes) catch |e| {
+            pgpu.GpuBuffer.destroy(inout present_ib, in dev)
+            pgpu.GpuBuffer.destroy(inout present_vb, in dev)
+            pgpu.GpuBuffer.destroy(inout index_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout vertex_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_uniform_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout uniform_buf, in dev)
+            vk_img.ImageView.destroy(inout pal_view, in dev.vk_device)
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+
+        // Create descriptor sets for reserved slots 0 (white), 1 (level), 2 (font) + present_bg (scene_tex).
+        var bind_groups = Vec.[pgpu.GpuBindGroup].with_capacity(8usize)
+        var bg_white = pgpu.GpuDevice.create_bind_group(in dev, in bgl, Slice.as_view(bindings)) catch |e| {
+            pgpu.TransferBuffer.destroy(inout readback_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_ib, in dev)
+            pgpu.GpuBuffer.destroy(inout present_vb, in dev)
+            pgpu.GpuBuffer.destroy(inout index_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout vertex_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_uniform_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout uniform_buf, in dev)
+            vk_img.ImageView.destroy(inout pal_view, in dev.vk_device)
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var bg_level = pgpu.GpuDevice.create_bind_group(in dev, in bgl, Slice.as_view(bindings)) catch |e| {
+            pgpu.GpuBindGroup.destroy(inout bg_white, in dev)
+            pgpu.TransferBuffer.destroy(inout readback_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_ib, in dev)
+            pgpu.GpuBuffer.destroy(inout present_vb, in dev)
+            pgpu.GpuBuffer.destroy(inout index_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout vertex_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_uniform_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout uniform_buf, in dev)
+            vk_img.ImageView.destroy(inout pal_view, in dev.vk_device)
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var bg_font = pgpu.GpuDevice.create_bind_group(in dev, in bgl, Slice.as_view(bindings)) catch |e| {
+            pgpu.GpuBindGroup.destroy(inout bg_level, in dev)
+            pgpu.GpuBindGroup.destroy(inout bg_white, in dev)
+            pgpu.TransferBuffer.destroy(inout readback_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_ib, in dev)
+            pgpu.GpuBuffer.destroy(inout present_vb, in dev)
+            pgpu.GpuBuffer.destroy(inout index_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout vertex_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_uniform_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout uniform_buf, in dev)
+            vk_img.ImageView.destroy(inout pal_view, in dev.vk_device)
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        let present_bg = pgpu.GpuDevice.create_bind_group(in dev, in bgl, Slice.as_view(bindings)) catch |e| {
+            pgpu.GpuBindGroup.destroy(inout bg_font, in dev)
+            pgpu.GpuBindGroup.destroy(inout bg_level, in dev)
+            pgpu.GpuBindGroup.destroy(inout bg_white, in dev)
+            pgpu.TransferBuffer.destroy(inout readback_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_ib, in dev)
+            pgpu.GpuBuffer.destroy(inout present_vb, in dev)
+            pgpu.GpuBuffer.destroy(inout index_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout vertex_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout present_uniform_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout uniform_buf, in dev)
+            vk_img.ImageView.destroy(inout pal_view, in dev.vk_device)
+            vk_img.Image.destroy(inout pal_image, in dev.vk_device)
+            pgpu.GpuTexture.destroy(inout noise_tex, in dev)
+            pgpu.GpuTexture.destroy(inout font_tex, in dev)
+            pgpu.GpuTexture.destroy(inout level_tex, in dev)
+            pgpu.GpuTexture.destroy(inout white_tex, in dev)
+            pgpu.GpuTexture.destroy(inout grab_tex, in dev)
+            pgpu.GpuTexture.destroy(inout scene_tex, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_repeat, in dev)
+            pgpu.GpuTextureSampler.destroy(inout nearest_clamp, in dev)
+            pgpu.GpuTextureSampler.destroy(inout linear_clamp, in dev)
+            pgpu.GpuGraphicsPipeline.destroy(inout present_pipeline, in dev)
+            destroy_pipelines(inout pipelines, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+
+        Vec.push(inout bind_groups, move bg_white)
+        Vec.push(inout bind_groups, move bg_level)
+        Vec.push(inout bind_groups, move bg_font)
+
+        var ren = Self.{
+            width: width,
+            height: height,
+            swapchain_format: swapchain_format,
+            bgl: move bgl,
+            pipeline_layout: move pl,
+            pipelines: move pipelines,
+            present_pipeline: move present_pipeline,
+            linear_clamp: move linear_clamp,
+            nearest_clamp: move nearest_clamp,
+            linear_repeat: move linear_repeat,
+            scene_tex: move scene_tex,
+            grab_tex: move grab_tex,
+            level_tex: move level_tex,
+            pal_image: move pal_image,
+            pal_view: move pal_view,
+            pal_layout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+            noise_tex: move noise_tex,
+            white_tex: move white_tex,
+            font_tex: move font_tex,
+            atlas_textures: Vec.[pgpu.GpuTexture].new(),
+            bind_groups: move bind_groups,
+            present_bg: move present_bg,
+            uniform_buf: move uniform_buf,
+            present_uniform_buf: move present_uniform_buf,
+            vertex_buf: move vertex_buf,
+            index_buf: move index_buf,
+            present_vb: move present_vb,
+            present_ib: move present_ib,
+            readback_buf: move readback_buf,
+            vert_scratch: Vec.[u8].with_capacity(INITIAL_VERTEX_CAP * usize.from(ct.VERTEX_STRIDE_BYTES)),
+            idx_scratch: Vec.[u8].with_capacity(INITIAL_INDEX_CAP * 4usize),
+            grab_copy_count: 0u64,
+            frame_count: 0u64,
+        }
+
+        // Now perform all initial GPU layout transitions, uploads, and descriptor writes; destroy ren cleanly on any error.
+        Self.initialize_default_resources(inout ren, in dev) catch |e| {
+            Self.destroy(inout ren, in dev)
+            fail e
+        }
+        move ren
+    }
+
+    fn initialize_default_resources(inout self: Self, in dev: pgpu.GpuDevice) needs Alloc fails rerr.RenderError {
+        initialize_texture_layout(in dev, inout self.scene_tex, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?
+        initialize_texture_layout(in dev, inout self.grab_tex, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?
+
+        let white_px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+        upload_texture_rgba8(in dev, inout self.white_tex, Slice.as_view(white_px))?
+
+        var default_lvl = Vec.[u8].new()
+        Vec.resize(inout default_lvl, 64usize, 0u8)
+        for p in 0usize..16usize {
+            default_lvl[(p * 4usize) + 3usize] = 255u8
+        }
+        upload_texture_rgba8(in dev, inout self.level_tex, Vec.as_slice(default_lvl))?
+
+        var default_font = Vec.[u8].new()
+        Vec.resize(inout default_font, 16usize, 255u8)
+        upload_texture_rgba8(in dev, inout self.font_tex, Vec.as_slice(default_font))?
+
+        let noise_px = generate_tiling_noise_rgba8()
+        upload_texture_rgba8(in dev, inout self.noise_tex, Vec.as_slice(noise_px))?
+
+        var pl = self.pal_layout
+        let pal_a = generate_synthetic_palette_rgba8(0u32)
+        let pal_b = generate_synthetic_palette_rgba8(1u32)
+        upload_palette_layers(in dev, in self.pal_image, inout pl, Vec.as_slice(pal_a), Vec.as_slice(pal_b))?
+        self.pal_layout = pl
+
+        let w = self.width
+        let h = self.height
+        Self.upload_present_quad_self(inout self, in dev, w, h)?
+        Self.refresh_all_bind_groups(in self, in dev)?
+    }
+
+    fn upload_present_quad_self(
+        inout self: Self,
+        in dev: pgpu.GpuDevice,
+        width: u32,
+        height: u32,
+    ) needs Alloc fails rerr.RenderError {
+        let fw = f32.from(width)
+        let fh = f32.from(height)
+        let zero_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let pverts: [ct.StageVertex; 4] = [
+            ct.StageVertex.new(0.0f32, 0.0f32, 0.0f32, 0.0f32, ct.Color4.white(), zero_p),
+            ct.StageVertex.new(fw, 0.0f32, 1.0f32, 0.0f32, ct.Color4.white(), zero_p),
+            ct.StageVertex.new(fw, fh, 1.0f32, 1.0f32, ct.Color4.white(), zero_p),
+            ct.StageVertex.new(0.0f32, fh, 0.0f32, 1.0f32, ct.Color4.white(), zero_p),
+        ]
+        let pidxs: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        var pvb_b = Vec.[u8].new()
+        var pib_b = Vec.[u8].new()
+        pack_stage_vertices(Slice.as_view(pverts), inout pvb_b)
+        pack_u32_indices(Slice.as_view(pidxs), inout pib_b)
+        pgpu.GpuBuffer.upload_bytes(inout self.present_vb, in dev, 0u64, Vec.as_slice(pvb_b)) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        pgpu.GpuBuffer.upload_bytes(inout self.present_ib, in dev, 0u64, Vec.as_slice(pib_b)) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var pu = rwsh.RoomUniformData.default_canonical()
+        pu.screen_w = fw
+        pu.screen_h = fh
+        var pubuf = rwsh.UniformBuf144.empty()
+        var pum = Slice.as_mut(inout pubuf.bytes)
+        rwsh.RoomUniformData.encode_std140(in pu, inout pum)
+        pgpu.GpuBuffer.upload_bytes(inout self.present_uniform_buf, in dev, 0u64, Slice.as_view(pubuf.bytes)) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+    }
+
+    pub fn width(in self: Self) -> u32 {
+        self.width
+    }
+
+    pub fn height(in self: Self) -> u32 {
+        self.height
+    }
+
+    pub fn pipeline_count(in self: Self) -> usize {
+        Vec.len(self.pipelines)
+    }
+
+    pub fn grab_copy_count(in self: Self) -> u64 {
+        self.grab_copy_count
+    }
+
+    fn refresh_all_bind_groups(in self: Self, in dev: pgpu.GpuDevice) fails rerr.RenderError {
+        write_bind_group_descriptors(in self.bind_groups[0usize], in dev, in self.uniform_buf, in self.white_tex, in self.linear_clamp, in self.level_tex, in self.nearest_clamp, in self.pal_view, in self.linear_clamp, in self.noise_tex, in self.linear_repeat, in self.grab_tex, in self.linear_clamp)?
+        write_bind_group_descriptors(in self.bind_groups[1usize], in dev, in self.uniform_buf, in self.level_tex, in self.nearest_clamp, in self.level_tex, in self.nearest_clamp, in self.pal_view, in self.linear_clamp, in self.noise_tex, in self.linear_repeat, in self.grab_tex, in self.linear_clamp)?
+        write_bind_group_descriptors(in self.bind_groups[2usize], in dev, in self.uniform_buf, in self.font_tex, in self.linear_clamp, in self.level_tex, in self.nearest_clamp, in self.pal_view, in self.linear_clamp, in self.noise_tex, in self.linear_repeat, in self.grab_tex, in self.linear_clamp)?
+        for ai in 0usize..Vec.len(self.atlas_textures) {
+            let bg_idx = usize.from(ct.TEX_DYNAMIC_BASE) + ai
+            if bg_idx < Vec.len(self.bind_groups) {
+                write_bind_group_descriptors(in self.bind_groups[bg_idx], in dev, in self.uniform_buf, in self.atlas_textures[ai], in self.linear_clamp, in self.level_tex, in self.nearest_clamp, in self.pal_view, in self.linear_clamp, in self.noise_tex, in self.linear_repeat, in self.grab_tex, in self.linear_clamp)?
+            }
+        }
+        write_bind_group_descriptors(in self.present_bg, in dev, in self.present_uniform_buf, in self.scene_tex, in self.linear_clamp, in self.level_tex, in self.nearest_clamp, in self.pal_view, in self.linear_clamp, in self.noise_tex, in self.linear_repeat, in self.grab_tex, in self.linear_clamp)?
+    }
+
+    // Uploads a new room _LevelTex RGBA8 image (synchronizing device idle to avoid multi-frame GPU races).
+    pub fn upload_level_texture(
+        inout self: Self,
+        in dev: pgpu.GpuDevice,
+        w: u32,
+        h: u32,
+        rgba8_pixels: view [u8],
+    ) needs Alloc fails rerr.RenderError {
+        if (w == 0u32) or (h == 0u32) {
+            fail rerr.RenderError.InvalidViewport
+        }
+        let need = usize.from(w) * usize.from(h) * 4usize
+        if Slice.len(rgba8_pixels) < need {
+            fail rerr.RenderError.InvalidViewport
+        }
+        pgpu.GpuDevice.wait_idle(in dev) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        if (w != pgpu.GpuTexture.width(in self.level_tex)) or (h != pgpu.GpuTexture.height(in self.level_tex)) {
+            var fresh = pgpu.GpuDevice.create_texture(in dev, w, h, pgt.TextureFormat.Rgba8Unorm, pgt.TextureUsage.sampled_upload()) catch |e| {
+                fail rerr.RenderError.from_platform(move e)
+            }
+            upload_texture_rgba8(in dev, inout fresh, Slice.sub(rgba8_pixels, 0usize, need)) catch |e| {
+                pgpu.GpuTexture.destroy(inout fresh, in dev)
+                fail e
+            }
+            var old = core.replace(inout self.level_tex, move fresh)
+            Self.refresh_all_bind_groups(in self, in dev) catch |e| {
+                var bad = core.replace(inout self.level_tex, move old)
+                pgpu.GpuTexture.destroy(inout bad, in dev)
+                fail e
+            }
+            pgpu.GpuTexture.destroy(inout old, in dev)
+        } else {
+            upload_texture_rgba8(in dev, inout self.level_tex, Slice.sub(rgba8_pixels, 0usize, need))?
+        }
+    }
+
+    // Uploads both layers (paletteA = layer 0, paletteB = layer 1) into the 2-layer Sampler2DArray.
+    pub fn upload_palette_pair(
+        inout self: Self,
+        in dev: pgpu.GpuDevice,
+        pal_a_rgba8: view [u8],
+        pal_b_rgba8: view [u8],
+    ) needs Alloc fails rerr.RenderError {
+        let expected = usize.from(PALETTE_WIDTH) * usize.from(PALETTE_HEIGHT) * 4usize
+        if (Slice.len(pal_a_rgba8) < expected) or (Slice.len(pal_b_rgba8) < expected) {
+            fail rerr.RenderError.InvalidViewport
+        }
+        pgpu.GpuDevice.wait_idle(in dev) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var pl = self.pal_layout
+        upload_palette_layers(in dev, in self.pal_image, inout pl, pal_a_rgba8, pal_b_rgba8)?
+        self.pal_layout = pl
+    }
+
+    // Syncs a stria-font FontAtlas (AnalyticR8) into the GPU font texture when dirty.
+    // Clears the dirty flag only after GPU upload and bind-group refresh succeed.
+    pub fn sync_font_atlas(
+        inout self: Self,
+        in dev: pgpu.GpuDevice,
+        inout atlas: fgatlas.FontAtlas,
+    ) needs Alloc fails rerr.RenderError {
+        if !fgatlas.FontAtlas.dirty_rect(in atlas).dirty {
+            return
+        }
+        let w = fgatlas.FontAtlas.width(in atlas)
+        let h = fgatlas.FontAtlas.height(in atlas)
+        let need = usize.from(w) * usize.from(h)
+        let px = Vec.as_slice(atlas.pixels)
+        if (w == 0u32) or (h == 0u32) or (Slice.len(px) < need) {
+            fail rerr.RenderError.InvalidViewport
+        }
+        pgpu.GpuDevice.wait_idle(in dev) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        if (w != pgpu.GpuTexture.width(in self.font_tex)) or (h != pgpu.GpuTexture.height(in self.font_tex)) {
+            var fresh = pgpu.GpuDevice.create_texture(in dev, w, h, pgt.TextureFormat.R8Unorm, pgt.TextureUsage.sampled_upload()) catch |e| {
+                fail rerr.RenderError.from_platform(move e)
+            }
+            upload_texture_rgba8(in dev, inout fresh, Slice.sub(px, 0usize, need)) catch |e| {
+                pgpu.GpuTexture.destroy(inout fresh, in dev)
+                fail e
+            }
+            var old = core.replace(inout self.font_tex, move fresh)
+            Self.refresh_all_bind_groups(in self, in dev) catch |e| {
+                var bad = core.replace(inout self.font_tex, move old)
+                pgpu.GpuTexture.destroy(inout bad, in dev)
+                fail e
+            }
+            pgpu.GpuTexture.destroy(inout old, in dev)
+        } else {
+            upload_texture_rgba8(in dev, inout self.font_tex, Slice.sub(px, 0usize, need))?
+        }
+        let _ = fgatlas.FontAtlas.take_dirty_rect(inout atlas)
+    }
+
+    // Uploads a Futile atlas RGBA8 page texture and returns its Stage texture_id (>= TEX_DYNAMIC_BASE).
+    pub fn upload_atlas_page(
+        inout self: Self,
+        in dev: pgpu.GpuDevice,
+        w: u32,
+        h: u32,
+        rgba8_pixels: view [u8],
+    ) -> u32 needs Alloc fails rerr.RenderError {
+        if (w == 0u32) or (h == 0u32) {
+            fail rerr.RenderError.InvalidViewport
+        }
+        let need = usize.from(w) * usize.from(h) * 4usize
+        if Slice.len(rgba8_pixels) < need {
+            fail rerr.RenderError.InvalidViewport
+        }
+        if Vec.len(self.atlas_textures) >= MAX_ATLAS_TEXTURES {
+            fail rerr.RenderError.LimitExceeded
+        }
+        var tex = pgpu.GpuDevice.create_texture(in dev, w, h, pgt.TextureFormat.Rgba8Unorm, pgt.TextureUsage.sampled_upload()) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        upload_texture_rgba8(in dev, inout tex, Slice.sub(rgba8_pixels, 0usize, need)) catch |e| {
+            pgpu.GpuTexture.destroy(inout tex, in dev)
+            fail e
+        }
+        let bindings = make_shared_bindings()
+        var bg = pgpu.GpuDevice.create_bind_group(in dev, in self.bgl, Slice.as_view(bindings)) catch |e| {
+            pgpu.GpuTexture.destroy(inout tex, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        write_bind_group_descriptors(in bg, in dev, in self.uniform_buf, in tex, in self.linear_clamp, in self.level_tex, in self.nearest_clamp, in self.pal_view, in self.linear_clamp, in self.noise_tex, in self.linear_repeat, in self.grab_tex, in self.linear_clamp) catch |e| {
+            pgpu.GpuBindGroup.destroy(inout bg, in dev)
+            pgpu.GpuTexture.destroy(inout tex, in dev)
+            fail e
+        }
+        let tex_id = ct.TEX_DYNAMIC_BASE + u32.trunc(Vec.len(self.atlas_textures))
+        Vec.push(inout self.atlas_textures, move tex)
+        Vec.push(inout self.bind_groups, move bg)
+        tex_id
+    }
+
+    // Resizes offscreen scene_tex, grab_tex, and readback buffer cleanly without dangling descriptors.
+    pub fn resize(inout self: Self, in dev: pgpu.GpuDevice, new_w: u32, new_h: u32) needs Alloc fails rerr.RenderError {
+        if (new_w < ct.MIN_VIEWPORT_DIM) or (new_h < ct.MIN_VIEWPORT_DIM) or (new_w > ct.MAX_VIEWPORT_DIM) or (new_h > ct.MAX_VIEWPORT_DIM) {
+            fail rerr.RenderError.InvalidViewport
+        }
+        if (new_w == self.width) and (new_h == self.height) {
+            return
+        }
+        pgpu.GpuDevice.wait_idle(in dev) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var new_scene = pgpu.GpuDevice.create_texture(in dev, new_w, new_h, pgt.TextureFormat.Rgba8Unorm, pgt.TextureUsage.color_target()) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var new_grab = pgpu.GpuDevice.create_texture(in dev, new_w, new_h, pgt.TextureFormat.Rgba8Unorm, pgt.TextureUsage.color_target()) catch |e| {
+            pgpu.GpuTexture.destroy(inout new_scene, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        initialize_texture_layout(in dev, inout new_scene, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |e| {
+            pgpu.GpuTexture.destroy(inout new_grab, in dev)
+            pgpu.GpuTexture.destroy(inout new_scene, in dev)
+            fail e
+        }
+        initialize_texture_layout(in dev, inout new_grab, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |e| {
+            pgpu.GpuTexture.destroy(inout new_grab, in dev)
+            pgpu.GpuTexture.destroy(inout new_scene, in dev)
+            fail e
+        }
+
+        var new_rb = pgpu.GpuDevice.create_transfer_buffer(in dev, u64.from(new_w) * u64.from(new_h) * 4u64) catch |e| {
+            pgpu.GpuTexture.destroy(inout new_grab, in dev)
+            pgpu.GpuTexture.destroy(inout new_scene, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+
+        var old_scene = core.replace(inout self.scene_tex, move new_scene)
+        var old_grab = core.replace(inout self.grab_tex, move new_grab)
+        var old_rb = core.replace(inout self.readback_buf, move new_rb)
+
+        Self.refresh_all_bind_groups(in self, in dev) catch |e| {
+            var bad_scene = core.replace(inout self.scene_tex, move old_scene)
+            var bad_grab = core.replace(inout self.grab_tex, move old_grab)
+            var bad_rb = core.replace(inout self.readback_buf, move old_rb)
+            pgpu.GpuTexture.destroy(inout bad_scene, in dev)
+            pgpu.GpuTexture.destroy(inout bad_grab, in dev)
+            pgpu.TransferBuffer.destroy(inout bad_rb, in dev)
+            fail e
+        }
+        Self.upload_present_quad_self(inout self, in dev, new_w, new_h) catch |e| {
+            var bad_scene = core.replace(inout self.scene_tex, move old_scene)
+            var bad_grab = core.replace(inout self.grab_tex, move old_grab)
+            var bad_rb = core.replace(inout self.readback_buf, move old_rb)
+            let _ = Self.refresh_all_bind_groups(in self, in dev) catch |_| {}
+            pgpu.GpuTexture.destroy(inout bad_scene, in dev)
+            pgpu.GpuTexture.destroy(inout bad_grab, in dev)
+            pgpu.TransferBuffer.destroy(inout bad_rb, in dev)
+            fail e
+        }
+
+        pgpu.GpuTexture.destroy(inout old_scene, in dev)
+        pgpu.GpuTexture.destroy(inout old_grab, in dev)
+        pgpu.TransferBuffer.destroy(inout old_rb, in dev)
+        self.width = new_w
+        self.height = new_h
+    }
+
+    fn ensure_geometry_buffers(
+        inout self: Self,
+        in dev: pgpu.GpuDevice,
+        in stage: stg.Stage,
+        in uniforms: rwsh.RoomUniformData,
+    ) needs Alloc fails rerr.RenderError {
+        var ubuf = rwsh.UniformBuf144.empty()
+        var um = Slice.as_mut(inout ubuf.bytes)
+        rwsh.RoomUniformData.encode_std140(in uniforms, inout um)
+        pgpu.GpuBuffer.upload_bytes(inout self.uniform_buf, in dev, 0u64, Slice.as_view(ubuf.bytes)) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+
+        var v_scratch = core.replace(inout self.vert_scratch, Vec.[u8].new())
+        var i_scratch = core.replace(inout self.idx_scratch, Vec.[u8].new())
+        pack_stage_vertices(Vec.as_slice(stage.vertices), inout v_scratch)
+        pack_u32_indices(Vec.as_slice(stage.indices), inout i_scratch)
+
+        let vbytes = u64.from(Vec.len(v_scratch))
+        if vbytes > pgpu.GpuBuffer.size(in self.vertex_buf) {
+            let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+            let next_sz = vbytes * 2u64
+            let fresh_vb = pgpu.GpuDevice.create_buffer(in dev, next_sz, pgt.BufferUsage.vertex(), true) catch |e| {
+                self.vert_scratch = move v_scratch
+                self.idx_scratch = move i_scratch
+                fail rerr.RenderError.from_platform(move e)
+            }
+            var old_vb = core.replace(inout self.vertex_buf, move fresh_vb)
+            pgpu.GpuBuffer.destroy(inout old_vb, in dev)
+        }
+        if vbytes > 0u64 {
+            pgpu.GpuBuffer.upload_bytes(inout self.vertex_buf, in dev, 0u64, Vec.as_slice(v_scratch)) catch |e| {
+                self.vert_scratch = move v_scratch
+                self.idx_scratch = move i_scratch
+                fail rerr.RenderError.from_platform(move e)
+            }
+        }
+
+        let ibytes = u64.from(Vec.len(i_scratch))
+        if ibytes > pgpu.GpuBuffer.size(in self.index_buf) {
+            let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+            let next_sz = ibytes * 2u64
+            let fresh_ib = pgpu.GpuDevice.create_buffer(in dev, next_sz, pgt.BufferUsage.index(), true) catch |e| {
+                self.vert_scratch = move v_scratch
+                self.idx_scratch = move i_scratch
+                fail rerr.RenderError.from_platform(move e)
+            }
+            var old_ib = core.replace(inout self.index_buf, move fresh_ib)
+            pgpu.GpuBuffer.destroy(inout old_ib, in dev)
+        }
+        if ibytes > 0u64 {
+            pgpu.GpuBuffer.upload_bytes(inout self.index_buf, in dev, 0u64, Vec.as_slice(i_scratch)) catch |e| {
+                self.vert_scratch = move v_scratch
+                self.idx_scratch = move i_scratch
+                fail rerr.RenderError.from_platform(move e)
+            }
+        }
+        self.vert_scratch = move v_scratch
+        self.idx_scratch = move i_scratch
+    }
+
+    // Records all 12 layers into scene_tex with real vkCmdCopyImage scene_tex -> grab_tex barriers!
+    fn record_stage_into_scene(
+        inout self: Self,
+        in rec: vk_rec.RecordingCmd,
+        in stage: stg.Stage,
+        clear_col: ct.Color4,
+    ) needs Alloc fails rerr.RenderError {
+        let orig_scene_layout = self.scene_tex.current_layout
+        let orig_grab_layout = self.grab_tex.current_layout
+        let orig_grabs = self.grab_copy_count
+
+        let (init_src_stage, init_src_access) = if orig_scene_layout == raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, raw_en.VK_ACCESS_2_SHADER_READ_BIT)
+        } else if orig_scene_layout == raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT, raw_en.VK_ACCESS_2_TRANSFER_READ_BIT)
+        } else if orig_scene_layout == raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+        } else if orig_scene_layout == raw_en.VK_IMAGE_LAYOUT_UNDEFINED {
+            (raw_en.VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0u64)
+        } else {
+            (raw_en.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, raw_en.VK_ACCESS_2_MEMORY_READ_BIT | raw_en.VK_ACCESS_2_MEMORY_WRITE_BIT)
+        }
+        let to_color = vk_rec.ImageBarrierDesc.color_transition(
+            self.scene_tex.image.handle,
+            orig_scene_layout,
+            raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            init_src_stage,
+            init_src_access,
+            raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        )
+        vk_rec.RecordingCmd.image_barrier(in rec, to_color) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+
+        let clear_att: [vk_rec.ColorAttachmentDesc; 1] = [
+            vk_rec.ColorAttachmentDesc.clear(in self.scene_tex.view_h, clear_col.r, clear_col.g, clear_col.b, clear_col.a),
+        ]
+        vk_rec.RecordingCmd.begin_rendering(in rec, self.width, self.height, Slice.as_view(clear_att)) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+
+        var cur_grab_layout = orig_grab_layout
+        var local_grabs = orig_grabs
+        let batch_n = Vec.len(stage.batches)
+        if (batch_n > 0usize) and (Vec.len(stage.indices) > 0usize) {
+            vk_rec.RecordingCmd.set_viewport(in rec, 0.0f32, 0.0f32, f32.from(self.width), f32.from(self.height)) catch |e| {
+                fail rerr.RenderError.from_vulkan(move e)
+            }
+            vk_rec.RecordingCmd.set_scissor(in rec, 0, 0, self.width, self.height) catch |e| {
+                fail rerr.RenderError.from_vulkan(move e)
+            }
+            vk_rec.RecordingCmd.bind_vertex_buffer(in rec, 0u32, in self.vertex_buf.inner, 0u64) catch |e| {
+                fail rerr.RenderError.from_vulkan(move e)
+            }
+            vk_rec.RecordingCmd.bind_index_buffer(in rec, in self.index_buf.inner, 0u64, raw_en.VK_INDEX_TYPE_UINT32)
+
+            // True immediately after the initial clear so a grab shader on batch 0 captures the cleared scene_tex.
+            // Coalesce consecutive grab batches within the same ContainerLayer (e.g. DeepWater + WaterSurface in
+            // ContainerLayer.Water) so they share one pre-layer grab snapshot instead of redundant full-screen copies.
+            var scene_dirty_for_grab = true
+            var grab_layer_idx: usize = 0xFFFFusize
+            var bound_pipe_idx: usize = 0xFFFFusize
+            var bound_bg_idx: usize = 0xFFFFusize
+            for bi in 0usize..batch_n {
+                let batch = stage.batches[bi]
+                if batch.index_count == 0u32 {
+                    continue
+                }
+                let layer_idx = ct.ContainerLayer.index(batch.layer)
+                let same_grab_layer = grab_layer_idx == layer_idx
+                // Insert real vkCmdCopyImage (scene_tex -> grab_tex) when a batch requires a fresh screen grab!
+                if batch.needs_grab and scene_dirty_for_grab and (!same_grab_layer) {
+                    vk_rec.RecordingCmd.end_rendering(in rec) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    let scene_to_src = vk_rec.ImageBarrierDesc.color_transition(
+                        self.scene_tex.image.handle,
+                        raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        raw_en.VK_ACCESS_2_TRANSFER_READ_BIT,
+                    )
+                    vk_rec.RecordingCmd.image_barrier(in rec, scene_to_src) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    let grab_to_dst = vk_rec.ImageBarrierDesc.color_transition(
+                        self.grab_tex.image.handle,
+                        cur_grab_layout,
+                        raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        raw_en.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        raw_en.VK_ACCESS_2_SHADER_READ_BIT,
+                        raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        raw_en.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    )
+                    vk_rec.RecordingCmd.image_barrier(in rec, grab_to_dst) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    vk_rec.RecordingCmd.copy_image(
+                        in rec,
+                        in self.scene_tex.image,
+                        raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        in self.grab_tex.image,
+                        raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        self.width,
+                        self.height,
+                    ) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    local_grabs = local_grabs + 1u64
+                    let grab_to_read = vk_rec.ImageBarrierDesc.color_transition(
+                        self.grab_tex.image.handle,
+                        raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        raw_en.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        raw_en.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        raw_en.VK_ACCESS_2_SHADER_READ_BIT,
+                    )
+                    vk_rec.RecordingCmd.image_barrier(in rec, grab_to_read) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    cur_grab_layout = raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+
+                    let scene_back = vk_rec.ImageBarrierDesc.color_transition(
+                        self.scene_tex.image.handle,
+                        raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        raw_en.VK_ACCESS_2_TRANSFER_READ_BIT,
+                        raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    )
+                    vk_rec.RecordingCmd.image_barrier(in rec, scene_back) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    let load_att: [vk_rec.ColorAttachmentDesc; 1] = [
+                        vk_rec.ColorAttachmentDesc.load(in self.scene_tex.view_h),
+                    ]
+                    vk_rec.RecordingCmd.begin_rendering(in rec, self.width, self.height, Slice.as_view(load_att)) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    vk_rec.RecordingCmd.set_viewport(in rec, 0.0f32, 0.0f32, f32.from(self.width), f32.from(self.height)) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    vk_rec.RecordingCmd.set_scissor(in rec, 0, 0, self.width, self.height) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    vk_rec.RecordingCmd.bind_vertex_buffer(in rec, 0u32, in self.vertex_buf.inner, 0u64) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    vk_rec.RecordingCmd.bind_index_buffer(in rec, in self.index_buf.inner, 0u64, raw_en.VK_INDEX_TYPE_UINT32)
+                    bound_pipe_idx = 0xFFFFusize
+                    bound_bg_idx = 0xFFFFusize
+                    scene_dirty_for_grab = false
+                    grab_layer_idx = layer_idx
+                }
+
+                let p_idx = ct.ShaderId.index(batch.shader)
+                let bg_idx = if usize.from(batch.texture_id) < Vec.len(self.bind_groups) {
+                    usize.from(batch.texture_id)
+                } else {
+                    0usize
+                }
+                if p_idx != bound_pipe_idx {
+                    vk_rec.RecordingCmd.bind_graphics_pipeline(in rec, in self.pipelines[p_idx].inner)
+                    bound_pipe_idx = p_idx
+                }
+                if bg_idx != bound_bg_idx {
+                    vk_rec.RecordingCmd.bind_descriptor_set(
+                        in rec,
+                        raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        in self.pipeline_layout.inner,
+                        0u32,
+                        self.bind_groups[bg_idx].set,
+                    ) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    bound_bg_idx = bg_idx
+                }
+                vk_rec.RecordingCmd.draw_indexed(in rec, batch.index_count, 1u32, batch.first_index, 0, 0u32)
+                scene_dirty_for_grab = true
+                if !batch.needs_grab {
+                    grab_layer_idx = 0xFFFFusize
+                }
+            }
+        }
+
+        vk_rec.RecordingCmd.end_rendering(in rec) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        let scene_to_read = vk_rec.ImageBarrierDesc.color_transition(
+            self.scene_tex.image.handle,
+            raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            raw_en.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            raw_en.VK_ACCESS_2_SHADER_READ_BIT,
+        )
+        vk_rec.RecordingCmd.image_barrier(in rec, scene_to_read) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        self.grab_copy_count = local_grabs
+        self.grab_tex.current_layout = cur_grab_layout
+        self.scene_tex.current_layout = raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    }
+
+    // Renders full 12-layer Stage offscreen into scene_tex (ideal for headless PNG export & GPU tests).
+    pub fn render_to_texture(
+        inout self: Self,
+        in dev: pgpu.GpuDevice,
+        in stage: stg.Stage,
+        in uniforms: rwsh.RoomUniformData,
+    ) needs Alloc fails rerr.RenderError {
+        Self.ensure_geometry_buffers(inout self, in dev, in stage, in uniforms)?
+        let prev_scene_layout = self.scene_tex.current_layout
+        let prev_grab_layout = self.grab_tex.current_layout
+        let prev_grabs = self.grab_copy_count
+        let rec = vk_rec.begin_recording(in dev.vk_device, in dev.immediate_cmd, true) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        Self.record_stage_into_scene(inout self, in rec, in stage, uniforms.sky_color) catch |e| {
+            vk_rec.discard_recording(move rec)
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            fail e
+        }
+        vk_rec.end_recording(move rec) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        pgpu.GpuDevice.submit_with_fence(in dev, dev.immediate_cmd.handle, in dev.immediate_fence, true) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            fail rerr.RenderError.from_platform(move e)
+        }
+        self.frame_count = self.frame_count + 1u64
+    }
+
+    // Reads back offscreen scene_tex as tightly packed RGBA8 pixels.
+    pub fn readback_rgba8(inout self: Self, in dev: pgpu.GpuDevice) -> Vec[u8] needs Alloc fails rerr.RenderError {
+        let rec = vk_rec.begin_recording(in dev.vk_device, in dev.immediate_cmd, true) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        let (rb_src_stage, rb_src_access) = if self.scene_tex.current_layout == raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, raw_en.VK_ACCESS_2_SHADER_READ_BIT)
+        } else if self.scene_tex.current_layout == raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+        } else if self.scene_tex.current_layout == raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT, raw_en.VK_ACCESS_2_TRANSFER_READ_BIT)
+        } else {
+            (raw_en.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, raw_en.VK_ACCESS_2_MEMORY_READ_BIT | raw_en.VK_ACCESS_2_MEMORY_WRITE_BIT)
+        }
+        let to_src = vk_rec.ImageBarrierDesc.color_transition(
+            self.scene_tex.image.handle,
+            self.scene_tex.current_layout,
+            raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            rb_src_stage,
+            rb_src_access,
+            raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            raw_en.VK_ACCESS_2_TRANSFER_READ_BIT,
+        )
+        vk_rec.RecordingCmd.image_barrier(in rec, to_src) catch |e| {
+            vk_rec.discard_recording(move rec)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        vk_rec.RecordingCmd.copy_image_to_buffer(
+            in rec,
+            in self.scene_tex.image,
+            raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            in self.readback_buf.inner,
+            self.width,
+            self.height,
+            0u32,
+        ) catch |e| {
+            vk_rec.discard_recording(move rec)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        vk_rec.end_recording(move rec) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        pgpu.GpuDevice.submit_with_fence(in dev, dev.immediate_cmd.handle, in dev.immediate_fence, true) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        self.scene_tex.current_layout = raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+        let byte_len = usize.from(self.width) * usize.from(self.height) * 4usize
+        pgpu.TransferBuffer.read_bytes(inout self.readback_buf, in dev, 0u64, byte_len) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+    }
+
+    // Renders full 12-layer Stage into scene_tex (with real _GrabTexture copies) and presents onto Platform's swapchain FrameContext.
+    // Synchronizes device idle before writing shared host-visible buffers and cancels the swapchain frame on any error.
+    pub fn render_to_swapchain(
+        inout self: Self,
+        inout plat: papp.Platform,
+        move frame: papp.FrameContext,
+        in stage: stg.Stage,
+        in uniforms: rwsh.RoomUniformData,
+    ) -> papp.FrameContext needs Alloc fails rerr.RenderError {
+        pgpu.GpuDevice.wait_idle(in plat.gpu) catch |e| {
+            papp.Platform.cancel_frame(inout plat, move frame)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        let fw = papp.FrameContext.width(in frame)
+        let fh = papp.FrameContext.height(in frame)
+        if ((fw != self.width) or (fh != self.height)) and (fw >= ct.MIN_VIEWPORT_DIM) and (fh >= ct.MIN_VIEWPORT_DIM) and (fw <= ct.MAX_VIEWPORT_DIM) and (fh <= ct.MAX_VIEWPORT_DIM) {
+            Self.resize(inout self, in plat.gpu, fw, fh) catch |e| {
+                papp.Platform.cancel_frame(inout plat, move frame)
+                fail e
+            }
+        }
+        Self.ensure_geometry_buffers(inout self, in plat.gpu, in stage, in uniforms) catch |e| {
+            papp.Platform.cancel_frame(inout plat, move frame)
+            fail e
+        }
+
+        let prev_scene_layout = self.scene_tex.current_layout
+        let prev_grab_layout = self.grab_tex.current_layout
+        let prev_grabs = self.grab_copy_count
+
+        let (target, cmd0) = papp.FrameContext.into_parts(move frame)
+        // Step 1: Record the entire 12-layer Stage + real vkCmdCopyImage grabs into scene_tex on this command buffer!
+        Self.record_stage_into_scene(inout self, in cmd0.rec, in stage, uniforms.sky_color) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            papp.Platform.cancel_frame(inout plat, papp.FrameContext.from_parts(target, move cmd0))
+            fail e
+        }
+
+        // Step 2: Blit scene_tex cleanly onto Platform's Wayland DMA-BUF / wl_shm / headless swapchain image!
+        let saved_target = target
+        let (target2, rp) = papp.FrameContext.begin_render_pass(
+            papp.FrameContext.from_parts(target, move cmd0),
+            pgt.ClearColor.black(),
+        ) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            papp.Platform.cancel_aborted_target(inout plat, saved_target)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        ppass.RenderPass.bind_graphics_pipeline(in rp, in self.present_pipeline)
+        ppass.RenderPass.set_full_viewport_and_scissor(in rp) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            ppass.RenderPass.discard(move rp)
+            papp.Platform.cancel_aborted_target(inout plat, target2)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        ppass.RenderPass.bind_vertex_buffer(in rp, 0u32, in self.present_vb, 0u64) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            ppass.RenderPass.discard(move rp)
+            papp.Platform.cancel_aborted_target(inout plat, target2)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        ppass.RenderPass.bind_index_buffer(in rp, in self.present_ib, 0u64, pgt.IndexType.Uint32) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            ppass.RenderPass.discard(move rp)
+            papp.Platform.cancel_aborted_target(inout plat, target2)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        ppass.RenderPass.bind_descriptor_set(in rp, in self.pipeline_layout, 0u32, in self.present_bg) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            ppass.RenderPass.discard(move rp)
+            papp.Platform.cancel_aborted_target(inout plat, target2)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        ppass.RenderPass.draw_indexed(in rp, 6u32, 1u32, 0u32, 0, 0u32)
+        let cmd_done = ppass.RenderPass.end(move rp) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            papp.Platform.cancel_aborted_target(inout plat, target2)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        self.frame_count = self.frame_count + 1u64
+        papp.FrameContext.from_parts(target2, move cmd_done)
+    }
+
+    pub fn destroy(inout self: Self, in dev: pgpu.GpuDevice) {
+        let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+        pgpu.TransferBuffer.destroy(inout self.readback_buf, in dev)
+        pgpu.GpuBuffer.destroy(inout self.present_ib, in dev)
+        pgpu.GpuBuffer.destroy(inout self.present_vb, in dev)
+        pgpu.GpuBuffer.destroy(inout self.index_buf, in dev)
+        pgpu.GpuBuffer.destroy(inout self.vertex_buf, in dev)
+        pgpu.GpuBuffer.destroy(inout self.present_uniform_buf, in dev)
+        pgpu.GpuBuffer.destroy(inout self.uniform_buf, in dev)
+        pgpu.GpuBindGroup.destroy(inout self.present_bg, in dev)
+        loop {
+            match Vec.pop(inout self.bind_groups) {
+                .None => { break }
+                .Some(bg_in) => {
+                    var bg = move bg_in
+                    pgpu.GpuBindGroup.destroy(inout bg, in dev)
+                }
+            }
+        }
+        loop {
+            match Vec.pop(inout self.atlas_textures) {
+                .None => { break }
+                .Some(t_in) => {
+                    var t = move t_in
+                    pgpu.GpuTexture.destroy(inout t, in dev)
+                }
+            }
+        }
+        pgpu.GpuTexture.destroy(inout self.font_tex, in dev)
+        pgpu.GpuTexture.destroy(inout self.white_tex, in dev)
+        pgpu.GpuTexture.destroy(inout self.noise_tex, in dev)
+        vk_img.ImageView.destroy(inout self.pal_view, in dev.vk_device)
+        vk_img.Image.destroy(inout self.pal_image, in dev.vk_device)
+        pgpu.GpuTexture.destroy(inout self.level_tex, in dev)
+        pgpu.GpuTexture.destroy(inout self.grab_tex, in dev)
+        pgpu.GpuTexture.destroy(inout self.scene_tex, in dev)
+        pgpu.GpuTextureSampler.destroy(inout self.linear_repeat, in dev)
+        pgpu.GpuTextureSampler.destroy(inout self.nearest_clamp, in dev)
+        pgpu.GpuTextureSampler.destroy(inout self.linear_clamp, in dev)
+        pgpu.GpuGraphicsPipeline.destroy(inout self.present_pipeline, in dev)
+        destroy_pipelines(inout self.pipelines, in dev)
+        pgpu.GpuPipelineLayout.destroy(inout self.pipeline_layout, in dev)
+        pgpu.GpuBindGroupLayout.destroy(inout self.bgl, in dev)
+    }
+}
+
+fn destroy_pipelines(inout pipes: Vec[pgpu.GpuGraphicsPipeline], in dev: pgpu.GpuDevice) {
+    loop {
+        match Vec.pop(inout pipes) {
+            .None => { break }
+            .Some(gp_in) => {
+                var gp = move gp_in
+                pgpu.GpuGraphicsPipeline.destroy(inout gp, in dev)
+            }
+        }
+    }
+}
+
+test "renderer synthetic palette and tiling noise generation" {
+    let noise = generate_tiling_noise_rgba8()
+    assert(Vec.len(noise) == (usize.from(NOISE_DIM) * usize.from(NOISE_DIM) * 4usize))
+    let pal0 = generate_synthetic_palette_rgba8(0u32)
+    let pal1 = generate_synthetic_palette_rgba8(1u32)
+    assert(Vec.len(pal0) == (usize.from(PALETTE_WIDTH) * usize.from(PALETTE_HEIGHT) * 4usize))
+    assert(Vec.len(pal1) == Vec.len(pal0))
+    // Sky pixel (0,0) differs between cool palette 0 and warm palette 1.
+    assert(pal0[0usize] != pal1[0usize])
+}

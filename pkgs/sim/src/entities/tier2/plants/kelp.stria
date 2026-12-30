@@ -1,0 +1,488 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// TentaclePlant (Monster Kelp) motion-sensitive ambush tentacle AI.
+
+module entities/tier2/plants/kelp
+
+import entities/tier2/plants/pole as pole_mod
+import math/custom as rwc
+import pack/atlases as pa_ap
+import pack/audio as pau_ap
+import pack/images as pi_ap
+import pack/screens as ps_ap
+import pack/world as pworld
+import physics/body/parts as bp
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/cmd as rcmd
+
+// ---- TentaclePlant (Monster Kelp) ----
+
+@flat
+pub struct TentaclePlantState {
+    alive: bool,
+    grab_target_type: u8,
+    lashing: bool,
+    pad0: u8,
+    anchor_x: f32,
+    anchor_y: f32,
+    stealth_threshold: f32,
+    alert_level: f32,
+    sway_phase: f32,
+    grab_target_id: u32,
+    grab_chunk: u32,
+    lash_cooldown: u16,
+    consume_timer: u16,
+    stun_release_timer: u16,
+    pad1: u16,
+    tentacle: bp.Tentacle,
+}
+
+impl TentaclePlantState {
+    pub fn new(anchor_x: f32, anchor_y: f32, seed: u32) -> Self {
+        let ax = if math.is_finite_f32(anchor_x) { anchor_x } else { 0.0f32 }
+        let ay = if math.is_finite_f32(anchor_y) { anchor_y } else { 0.0f32 }
+        let ph = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        Self.{
+            alive: true,
+            grab_target_type: pole_mod.AMBUSH_GRAB_NONE,
+            lashing: false,
+            pad0: 0u8,
+            anchor_x: ax,
+            anchor_y: ay,
+            stealth_threshold: 1.6f32,
+            alert_level: 0.0f32,
+            sway_phase: ph,
+            grab_target_id: 0u32,
+            grab_chunk: pchunks.INVALID_CHUNK,
+            lash_cooldown: 0u16,
+            consume_timer: 0u16,
+            stun_release_timer: 0u16,
+            pad1: 0u16,
+            tentacle: bp.Tentacle.new(ax, ay, 16u8, 180.0f32),
+        }
+    }
+
+    pub fn release_grab(inout self: Self) {
+        self.grab_target_type = pole_mod.AMBUSH_GRAB_NONE
+        self.grab_target_id = 0u32
+        self.grab_chunk = pchunks.INVALID_CHUNK
+        self.lashing = false
+        self.consume_timer = 0u16
+        self.tentacle.retract_fac = 0.0f32
+        bp.Tentacle.clear_grab(inout self.tentacle)
+    }
+
+    // Memoized LOS check from kelp anchor to candidate target using Tentacle.ray_clear_memoized.
+    pub fn has_los(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        tick: u32,
+        target_pos: rwc.Vec2,
+    ) -> bool {
+        if !math.is_finite_f32(target_pos.x) or !math.is_finite_f32(target_pos.y) {
+            return false
+        }
+        let root = rwc.Vec2.new(self.anchor_x, self.anchor_y)
+        bp.Tentacle.ray_clear_memoized(inout self.tentacle, in scenario, in rm, tick, root, target_pos)
+    }
+
+    // Spear/rock hit stuns kelp, sets tentacle limp, and releases grabbed prey immediately!
+    pub fn on_hit(inout self: Self) {
+        Self.release_grab(inout self)
+        self.tentacle.limp = true
+        self.stun_release_timer = 75u16
+        self.lash_cooldown = 75u16
+        self.alert_level = 0.0f32
+    }
+
+    // Steps limp retracting tentacle while CreatureSlot is stunned so kelp visibly goes limp!
+    pub fn step_stunned(
+        inout self: Self,
+        tick: u32,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+    ) {
+        let ax = self.anchor_x
+        let ay = self.anchor_y
+        if self.stun_release_timer > 0u16 {
+            self.stun_release_timer = self.stun_release_timer - 1u16
+        }
+        self.tentacle.limp = true
+        self.tentacle.retract_fac = math.min_f32(0.75f32, self.tentacle.retract_fac + 0.06f32)
+        bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.45f32)
+        Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+    }
+
+    // Collapses dead kelp tentacle cleanly onto its den root.
+    pub fn step_dead(
+        inout self: Self,
+        tick: u32,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+    ) {
+        let ax = self.anchor_x
+        let ay = self.anchor_y
+        self.tentacle.limp = true
+        self.tentacle.retract_fac = 0.85f32
+        bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.5f32)
+        Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+    }
+
+    // Steps Monster Kelp multi-segment Tentacle (with PullAtTentacle raycast memoization),
+    // speed-based stealth detection (slow sneaking slips past!), lash, grab, and drag into den!
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        tick: u32,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        has_cand: bool,
+        cand_type: u8,
+        cand_id: u32,
+        cand_chunk: u32,
+        cand_speed: f32,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> pole_mod.AmbushConsumeEvent needs Alloc {
+        if self.lash_cooldown > 0u16 {
+            self.lash_cooldown = self.lash_cooldown - 1u16
+        }
+        let ax = self.anchor_x
+        let ay = self.anchor_y
+        if self.stun_release_timer > 0u16 {
+            self.stun_release_timer = self.stun_release_timer - 1u16
+            self.tentacle.limp = true
+            self.tentacle.retract_fac = 0.65f32
+            bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.45f32)
+            Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+            return pole_mod.AmbushConsumeEvent.none()
+        }
+        self.tentacle.limp = false
+
+        self.sway_phase = self.sway_phase + 0.09f32
+        if self.sway_phase > 6.283185f32 {
+            self.sway_phase = self.sway_phase - 6.283185f32
+        }
+
+        let root = rwc.Vec2.new(ax, ay)
+
+        // 1. Currently dragging grabbed prey into den using PullAtTentacle raycast memoization!
+        if self.grab_target_type != pole_mod.AMBUSH_GRAB_NONE {
+            let gu = usize.from(self.grab_chunk)
+            if (self.grab_chunk == pchunks.INVALID_CHUNK) or (gu >= Vec.len(chunks.alive)) or (!chunks.alive[gu]) or chunks.kinematic[gu] {
+                Self.release_grab(inout self)
+                bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.25f32)
+                Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+                return pole_mod.AmbushConsumeEvent.none()
+            }
+            let ppos = rwc.Vec2.new(chunks.pos_x[gu], chunks.pos_y[gu])
+            if !math.is_finite_f32(ppos.x) or !math.is_finite_f32(ppos.y) {
+                Self.release_grab(inout self)
+                bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.25f32)
+                Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+                return pole_mod.AmbushConsumeEvent.none()
+            }
+            bp.Tentacle.set_grab_target(inout self.tentacle, ppos.x, ppos.y)
+            self.tentacle.retract_fac = math.min_f32(0.85f32, self.tentacle.retract_fac + 0.025f32)
+            bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.2f32)
+
+            // Use PullAtTentacle raycast memoization to compute wrap-safe pull vector!
+            let pull_v = bp.Tentacle.apply_pull_force(inout self.tentacle, in scenario, in rm, tick, ax, ay, 4.4f32)
+            let dx = ax - ppos.x
+            let dy = ay - ppos.y
+            let d = math.sqrt_f32((dx * dx) + (dy * dy))
+            if math.is_finite_f32(d) and (d > 1.0e-4f32) {
+                // Pull target back along tentacle toward den root.
+                let dir_x = (dx / d) * 4.4f32
+                let dir_y = (dy / d) * 4.4f32
+                chunks.vel_x[gu] = rwc.lerp(chunks.vel_x[gu], (dir_x * 0.75f32) - (pull_v.x * 0.25f32), 0.55f32)
+                chunks.vel_y[gu] = rwc.lerp(chunks.vel_y[gu], (dir_y * 0.75f32) - (pull_v.y * 0.25f32), 0.55f32)
+            }
+            Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+
+            self.consume_timer = self.consume_timer + 1u16
+            if (self.consume_timer >= 12u16) and ((math.is_finite_f32(d) and (d <= 24.0f32)) or (self.consume_timer >= 58u16)) {
+                let ev = pole_mod.AmbushConsumeEvent.{
+                    consumed: true,
+                    target_type: self.grab_target_type,
+                    pad0: 0u16,
+                    target_id: self.grab_target_id,
+                }
+                Self.release_grab(inout self)
+                self.lash_cooldown = 45u16
+                return ev
+            }
+            return pole_mod.AmbushConsumeEvent.none()
+        }
+
+        // 2. Motion-based detection: slow sneaking (cand_speed <= stealth_threshold) slips past undetected!
+        let safe_spd = if math.is_finite_f32(cand_speed) { cand_speed } else { 0.0f32 }
+        var detected = false
+        var tgt_pos = rwc.Vec2.new(
+            self.anchor_x + (math.sin_f32(self.sway_phase) * 32.0f32),
+            self.anchor_y + 110.0f32 + (math.cos_f32(self.sway_phase * 0.7f32) * 16.0f32),
+        )
+        if has_cand and (cand_chunk != pchunks.INVALID_CHUNK) and (self.lash_cooldown == 0u16) {
+            let cu = usize.from(cand_chunk)
+            if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] and (!chunks.kinematic[cu]) {
+                let cpos = rwc.Vec2.new(chunks.pos_x[cu], chunks.pos_y[cu])
+                let d_root = rwc.dist(root, cpos)
+                if (d_root <= 195.0f32) and (safe_spd > self.stealth_threshold) {
+                    if bp.Tentacle.ray_clear_memoized(inout self.tentacle, in scenario, in rm, tick, root, cpos) {
+                        detected = true
+                        tgt_pos = cpos
+                        self.alert_level = math.min_f32(1.0f32, self.alert_level + 0.35f32)
+                    }
+                }
+            }
+        }
+
+        if detected {
+            if !self.lashing {
+                self.lashing = true
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_KELP_GRAB,
+                    pad0: 0u16,
+                    pos_x: self.anchor_x,
+                    pos_y: self.anchor_y,
+                    volume: 0.85f32,
+                }))
+            }
+            self.tentacle.retract_fac = 0.0f32
+            bp.Tentacle.set_grab_target(inout self.tentacle, tgt_pos.x, tgt_pos.y)
+            // Fast extra lash extension toward fast-moving prey.
+            bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.1f32)
+            bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.1f32)
+
+            let tip = rwc.Vec2.new(self.tentacle.tip_x, self.tentacle.tip_y)
+            if rwc.dist_less(tip, tgt_pos, 32.0f32) {
+                self.grab_target_type = cand_type
+                self.grab_target_id = cand_id
+                self.grab_chunk = cand_chunk
+                self.tentacle.grab_chunk = cand_chunk
+                self.consume_timer = 0u16
+            }
+        } else {
+            self.lashing = false
+            self.alert_level = math.max_f32(0.0f32, self.alert_level - 0.04f32)
+            self.tentacle.retract_fac = 0.2f32
+            bp.Tentacle.set_grab_target(inout self.tentacle, tgt_pos.x, tgt_pos.y)
+            bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.2f32)
+        }
+
+        Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+        pole_mod.AmbushConsumeEvent.none()
+    }
+
+    fn sync_chunks(in self: Self, chunk_indices: [u32; 8], chunk_count: u8, inout chunks: pchunks.BodyChunkTable) {
+        let nc = if usize.from(chunk_count) > 8usize { 8usize } else { usize.from(chunk_count) }
+        for ci in 0usize..nc {
+            let cidx = chunk_indices[ci]
+            let cu = usize.from(cidx)
+            if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                let px = if ci == 0usize { self.tentacle.tip_x } else { self.anchor_x }
+                let py = if ci == 0usize { self.tentacle.tip_y } else { self.anchor_y }
+                pchunks.BodyChunkTable.set_pos(inout chunks, cidx, px, py)
+                chunks.vel_x[cu] = 0.0f32
+                chunks.vel_y[cu] = 0.0f32
+                chunks.kinematic[cu] = true
+                chunks.collide_with_terrain[cu] = false
+                chunks.collide_with_objects[cu] = true
+            }
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_u8(inout h, self.grab_target_type)
+        rwc.StateHasher.write_bool(inout h, self.lashing)
+        rwc.StateHasher.write_f32(inout h, self.anchor_x)
+        rwc.StateHasher.write_f32(inout h, self.anchor_y)
+        rwc.StateHasher.write_f32(inout h, self.stealth_threshold)
+        rwc.StateHasher.write_f32(inout h, self.alert_level)
+        rwc.StateHasher.write_f32(inout h, self.sway_phase)
+        rwc.StateHasher.write_u32(inout h, self.grab_target_id)
+        rwc.StateHasher.write_u32(inout h, self.grab_chunk)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.lash_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.consume_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.stun_release_timer))
+        bp.Tentacle.hash_into(in self.tentacle, inout h)
+    }
+}
+
+pub struct TentaclePlantPool {
+    states: Vec[TentaclePlantState],
+}
+
+impl TentaclePlantPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[TentaclePlantState].new() }
+    }
+
+    pub fn alloc(inout self: Self, x: f32, y: f32, seed: u32) -> u32 needs Alloc {
+        let st = TentaclePlantState.new(x, y, seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            TentaclePlantState.hash_into(in self.states[i], inout h)
+        }
+    }
+}
+
+// ---- Unit Tests ----
+
+fn empty_atlas_ap() -> Vec[u8] needs Alloc {
+    let b = pa_ap.AtlasPackBuilder.new()
+    pa_ap.AtlasPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_audio_ap() -> Vec[u8] needs Alloc {
+    let b = pau_ap.AudioPackBuilder.new()
+    pau_ap.AudioPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_images_ap() -> Vec[u8] needs Alloc {
+    let b = pi_ap.ImagePackBuilder.new()
+    pi_ap.ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_screens_ap() -> Vec[u8] needs Alloc {
+    let b = ps_ap.ScreenPackBuilder.new()
+    ps_ap.ScreenPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn make_ap_scenario() -> scen.Scenario needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 18u32
+    let h: u32 = 12u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var cell = pworld.TileCell.air()
+            if (sy == 0i32) or (py == 0u32) or (x == 0u32) or (x == (w - 1u32)) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "AP_TEST", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_ap(), empty_audio_ap(), empty_images_ap(), empty_screens_ap(),
+    ) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+test "pole mimic disguise grab reel spear release and monster kelp stealth slip vs fast movement grab" {
+    var sc = make_ap_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    var chunks = pchunks.BodyChunkTable.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+
+    // 1. PoleMimic disguised -> grabs climber -> spear hit releases & reveals -> re-grab reels & consumes!
+    let pm0 = pchunks.BodyChunkTable.add_chunk(inout chunks, 100.0f32, 30.0f32, 7.0f32, 1.5f32, pchunks.OWNER_CREATURE, 0u32, 0u8)
+    let pm1 = pchunks.BodyChunkTable.add_chunk(inout chunks, 100.0f32, 30.0f32, 7.0f32, 1.5f32, pchunks.OWNER_CREATURE, 0u32, 1u8)
+    let pm_idx: [u32; 8] = [pm0, pm1, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK]
+    let prey = pchunks.BodyChunkTable.add_chunk(inout chunks, 104.0f32, 95.0f32, 8.0f32, 0.7f32, pchunks.OWNER_PLAYER, 0u32, 1u8)
+    var pm = pole_mod.PoleMimicState.new(100.0f32, 30.0f32, 7u32)
+    assert(!pm.revealed)
+    let ev0 = pole_mod.PoleMimicState.step(inout pm, 0u32, pm_idx, 2u8, true, pole_mod.AMBUSH_GRAB_PLAYER, 0u32, prey, inout chunks, in sc, in rm, inout cmds)
+    assert(!ev0.consumed)
+    assert(pm.revealed and (pm.grab_target_type == pole_mod.AMBUSH_GRAB_PLAYER))
+    // Spear/rock hit reveals & releases grabbed prey!
+    pole_mod.PoleMimicState.on_hit(inout pm)
+    assert(pm.revealed and (pm.grab_target_type == pole_mod.AMBUSH_GRAB_NONE))
+    // Wait out retract + cooldown, then touch stalk again and reel all the way to consume!
+    pm.retract_timer = 0u16
+    pm.grab_cooldown = 0u16
+    pm.mimic_progress = 1.0f32
+    var consumed = false
+    for _ in 0u32..55u32 {
+        let ev = pole_mod.PoleMimicState.step(inout pm, 0u32, pm_idx, 2u8, true, pole_mod.AMBUSH_GRAB_PLAYER, 0u32, prey, inout chunks, in sc, in rm, inout cmds)
+        chunks.pos_x[usize.from(prey)] = chunks.pos_x[usize.from(prey)] + chunks.vel_x[usize.from(prey)]
+        chunks.pos_y[usize.from(prey)] = chunks.pos_y[usize.from(prey)] + chunks.vel_y[usize.from(prey)]
+        if ev.consumed {
+            consumed = true
+            break
+        }
+    }
+    assert(consumed)
+
+    // 2. Monster Kelp: slow sneaking (speed=0.7 <= stealth_threshold 1.6) slips past undetected!
+    let k0 = pchunks.BodyChunkTable.add_chunk(inout chunks, 240.0f32, 30.0f32, 9.0f32, 2.5f32, pchunks.OWNER_CREATURE, 1u32, 0u8)
+    let k1 = pchunks.BodyChunkTable.add_chunk(inout chunks, 240.0f32, 30.0f32, 9.0f32, 2.5f32, pchunks.OWNER_CREATURE, 1u32, 1u8)
+    let k_idx: [u32; 8] = [k0, k1, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK]
+    let sneak_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 260.0f32, 90.0f32, 8.0f32, 0.7f32, pchunks.OWNER_PLAYER, 1u32, 1u8)
+    var kelp = TentaclePlantState.new(240.0f32, 30.0f32, 11u32)
+    for t in 0u32..25u32 {
+        let ev = TentaclePlantState.step(inout kelp, 0u32, t, k_idx, 2u8, true, pole_mod.AMBUSH_GRAB_PLAYER, 1u32, sneak_c, 0.7f32, inout chunks, in sc, in rm, inout cmds)
+        assert((!ev.consumed) and (!kelp.lashing) and (kelp.grab_target_type == pole_mod.AMBUSH_GRAB_NONE))
+    }
+    // Fast movement (speed=5.0 > stealth_threshold) triggers lash & grab, and spear hit releases!
+    var grabbed_fast = false
+    for t in 25u32..75u32 {
+        let _ = TentaclePlantState.step(inout kelp, 0u32, t, k_idx, 2u8, true, pole_mod.AMBUSH_GRAB_PLAYER, 1u32, sneak_c, 5.0f32, inout chunks, in sc, in rm, inout cmds)
+        if kelp.grab_target_type == pole_mod.AMBUSH_GRAB_PLAYER {
+            grabbed_fast = true
+            break
+        }
+    }
+    assert(grabbed_fast)
+    assert((kelp.tentacle.memo_hits + kelp.tentacle.memo_misses) > 0u32)
+    TentaclePlantState.on_hit(inout kelp)
+    assert((kelp.grab_target_type == pole_mod.AMBUSH_GRAB_NONE) and kelp.tentacle.limp)
+    scen.Scenario.close(inout sc)
+}

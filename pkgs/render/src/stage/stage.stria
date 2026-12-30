@@ -1,0 +1,1990 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Flat zero-GC Futile-replacement 12-layer Stage with SoA draw lists, AtlasIndex,
+// stria-font TTF + built-in crisp bitmap fallback text layout, and minimal-batch Vulkan compilation.
+
+module stage/stage
+
+import core/types as ct
+import font/atlas/glyph as fgatlas
+import font/core/error as ferr
+import font/layout/layout as flayout
+import font/outline/font as ffont
+import pack/atlases as patlas
+import pack/error as pack_err
+import pack/mmap/blob as mblob
+import stage/atlas as satlas
+import stage/fonts as sfonts
+import stage/types as stypes
+import std/core as core
+import std/math as math
+import std/mem as mem
+import std/text/utf8 as utf8
+import stria2d/atlas/types as s2atl
+import stria2d/core/math as m2
+import stria2d/core/types as s2t
+import stria2d/text/bmfont as s2bmf
+import stria2d/text/layout as s2txt
+
+pub const DRAW_KIND_SPRITE: u8 = stypes.DRAW_KIND_SPRITE
+pub const DRAW_KIND_MESH: u8 = stypes.DRAW_KIND_MESH
+pub const DRAW_KIND_LABEL: u8 = stypes.DRAW_KIND_LABEL
+
+pub type LabelAlign = stypes.LabelAlign
+pub type SpriteDraw = stypes.SpriteDraw
+pub type TriMeshSpan = stypes.TriMeshSpan
+pub type LabelDraw = stypes.LabelDraw
+type DrawRef = stypes.DrawRef
+pub type DrawBatch = stypes.DrawBatch
+pub type SpriteList = stypes.SpriteList
+pub type TriMeshList = stypes.TriMeshList
+pub type LabelList = stypes.LabelList
+pub type AtlasSpriteEntry = satlas.AtlasSpriteEntry
+pub type AtlasIndex = satlas.AtlasIndex
+pub type StageBmFont = sfonts.StageBmFont
+pub type StageFont = sfonts.StageFont
+
+// ---- Flat Zero-GC 12-Layer Stage ----
+
+struct LayerBucket {
+    refs: Vec[DrawRef],
+}
+
+pub struct Stage {
+    buckets: Vec[LayerBucket],
+    sprites: SpriteList,
+    meshes: TriMeshList,
+    labels: LabelList,
+    vertices: Vec[ct.StageVertex],
+    indices: Vec[u32],
+    batches: Vec[DrawBatch],
+    scratch_verts: Vec[ct.StageVertex],
+    scratch_indices: Vec[u32],
+    scratch_wrapped: Vec[s2txt.WrappedLine],
+    atlas: AtlasIndex,
+    body_bmfont: Option[StageBmFont],
+    display_bmfont: Option[StageBmFont],
+    has_body_bmfont: bool,
+    has_display_bmfont: bool,
+    logical_width: f32,
+    logical_height: f32,
+    font_dirty: bool,
+}
+
+impl Stage {
+    pub fn new() -> Self needs Alloc {
+        var buckets = Vec.[LayerBucket].with_capacity(ct.LAYER_COUNT)
+        for _ in 0usize..ct.LAYER_COUNT {
+            Vec.push(inout buckets, LayerBucket.{ refs: Vec.[DrawRef].with_capacity(64usize) })
+        }
+        Self.{
+            buckets: move buckets,
+            sprites: SpriteList.with_capacity(256usize),
+            meshes: TriMeshList.with_capacity(1024usize, 2048usize, 64usize),
+            labels: LabelList.with_capacity(64usize, 2048usize),
+            vertices: Vec.[ct.StageVertex].with_capacity(4096usize),
+            indices: Vec.[u32].with_capacity(8192usize),
+            batches: Vec.[DrawBatch].with_capacity(64usize),
+            scratch_verts: Vec.[ct.StageVertex].with_capacity(160usize),
+            scratch_indices: Vec.[u32].with_capacity(480usize),
+            scratch_wrapped: Vec.[s2txt.WrappedLine].with_capacity(32usize),
+            atlas: AtlasIndex.empty(),
+            body_bmfont: Option.[StageBmFont].None,
+            display_bmfont: Option.[StageBmFont].None,
+            has_body_bmfont: false,
+            has_display_bmfont: false,
+            logical_width: ct.CANONICAL_WIDTH,
+            logical_height: ct.CANONICAL_HEIGHT,
+            font_dirty: false,
+        }
+    }
+
+    pub fn set_atlas(inout self: Self, move atlas: AtlasIndex) {
+        self.atlas = move atlas
+    }
+
+    pub fn set_body_bmfont(inout self: Self, move font: StageBmFont) {
+        self.body_bmfont = Option.[StageBmFont].Some(move font)
+        self.has_body_bmfont = true
+    }
+
+    pub fn set_display_bmfont(inout self: Self, move font: StageBmFont) {
+        self.display_bmfont = Option.[StageBmFont].Some(move font)
+        self.has_display_bmfont = true
+    }
+
+    pub fn has_bmfont(in self: Self) -> bool {
+        self.has_body_bmfont or self.has_display_bmfont
+    }
+
+    pub fn has_atlas_sprite(in self: Self, name: Str) -> bool {
+        match AtlasIndex.lookup_region(in self.atlas, name) {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+
+    pub fn set_logical_size(inout self: Self, w: f32, h: f32) {
+        if (w > 0.0f32) and (h > 0.0f32) {
+            self.logical_width = w
+            self.logical_height = h
+        }
+    }
+
+    // Resets all per-frame draw lists while preserving backing capacities (zero heap allocations in steady state).
+    pub fn begin_frame(inout self: Self) {
+        for i in 0usize..ct.LAYER_COUNT {
+            Vec.clear(inout self.buckets[i].refs)
+        }
+        SpriteList.clear(inout self.sprites)
+        TriMeshList.clear(inout self.meshes)
+        LabelList.clear(inout self.labels)
+        Vec.clear(inout self.vertices)
+        Vec.clear(inout self.indices)
+        Vec.clear(inout self.batches)
+        self.font_dirty = false
+    }
+
+    pub fn sprite_count(in self: Self) -> usize {
+        SpriteList.len(in self.sprites)
+    }
+
+    pub fn mesh_count(in self: Self) -> usize {
+        Vec.len(self.meshes.spans)
+    }
+
+    pub fn label_count(in self: Self) -> usize {
+        LabelList.len(in self.labels)
+    }
+
+    pub fn vertex_count(in self: Self) -> usize {
+        Vec.len(self.vertices)
+    }
+
+    pub fn index_count(in self: Self) -> usize {
+        Vec.len(self.indices)
+    }
+
+    pub fn batch_count(in self: Self) -> usize {
+        Vec.len(self.batches)
+    }
+
+    pub fn add_sprite(inout self: Self, in s: SpriteDraw) needs Alloc {
+        if !s.visible {
+            return
+        }
+        if (!m2.is_finite_f32(s.x)) or (!m2.is_finite_f32(s.y)) or
+            (!m2.is_finite_f32(s.width)) or (!m2.is_finite_f32(s.height)) or
+            (!m2.is_finite_f32(s.anchor_x)) or (!m2.is_finite_f32(s.anchor_y)) or
+            (!m2.is_finite_f32(s.rotation_rad)) or (!m2.is_finite_f32(s.scale_x)) or
+            (!m2.is_finite_f32(s.scale_y)) or (!m2.is_finite_f32(s.uv_x)) or
+            (!m2.is_finite_f32(s.uv_y)) or (!m2.is_finite_f32(s.uv_w)) or
+            (!m2.is_finite_f32(s.uv_h)) or (!m2.is_finite_f32(s.color.r)) or
+            (!m2.is_finite_f32(s.color.g)) or (!m2.is_finite_f32(s.color.b)) or
+            (!m2.is_finite_f32(s.color.a)) or (!m2.is_finite_f32(s.params[0usize])) or
+            (!m2.is_finite_f32(s.params[1usize])) or (!m2.is_finite_f32(s.params[2usize])) or
+            (!m2.is_finite_f32(s.params[3usize])) {
+            return
+        }
+        let idx = SpriteList.push(inout self.sprites, in s)
+        let li = ct.ContainerLayer.index(s.layer)
+        Vec.push(inout self.buckets[li].refs, DrawRef.{
+            kind: DRAW_KIND_SPRITE,
+            pad0: 0u8,
+            pad1: 0u16,
+            index: idx,
+        })
+    }
+
+    pub fn add_atlas_sprite(
+        inout self: Self,
+        in atlas: AtlasIndex,
+        name: Str,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        x: f32,
+        y: f32,
+        scale_x: f32,
+        scale_y: f32,
+        rotation_rad: f32,
+        color: ct.Color4,
+    ) -> bool needs Alloc {
+        match AtlasIndex.lookup(in atlas, name) {
+            .Some(entry) => {
+                var eff_ax = entry.pivot_x
+                var eff_ay = entry.pivot_y
+                if entry.trimmed and (entry.width > 0.0f32) and (entry.height > 0.0f32) and (entry.source_size_w > 0.0f32) and (entry.source_size_h > 0.0f32) {
+                    eff_ax = ((entry.pivot_x * entry.source_size_w) - entry.source_x) / entry.width
+                    eff_ay = ((entry.pivot_y * entry.source_size_h) - entry.source_y) / entry.height
+                }
+                let s = SpriteDraw.{
+                    layer: layer,
+                    shader: shader,
+                    texture_id: entry.texture_id,
+                    x: x,
+                    y: y,
+                    width: entry.width,
+                    height: entry.height,
+                    anchor_x: eff_ax,
+                    anchor_y: eff_ay,
+                    rotation_rad: rotation_rad,
+                    scale_x: scale_x,
+                    scale_y: scale_y,
+                    uv_x: entry.uv_x,
+                    uv_y: entry.uv_y,
+                    uv_w: entry.uv_w,
+                    uv_h: entry.uv_h,
+                    uv_rotated: entry.rotated,
+                    color: color,
+                    params: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                    visible: true,
+                }
+                Self.add_sprite(inout self, in s)
+                true
+            }
+            .None => false,
+        }
+    }
+
+    // Draws a Futile sprite from Stage's bound AtlasIndex at (x, y) with optional explicit width/height
+    // (pass w <= 0 or h <= 0 to use native sprite pixel dimensions; non-finite arguments return false).
+    pub fn add_bound_atlas_sprite(
+        inout self: Self,
+        name: Str,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        anchor_x: f32,
+        anchor_y: f32,
+        color: ct.Color4,
+    ) -> bool needs Alloc {
+        if (!m2.is_finite_f32(x)) or (!m2.is_finite_f32(y)) or
+            (!m2.is_finite_f32(w)) or (!m2.is_finite_f32(h)) or
+            (!m2.is_finite_f32(anchor_x)) or (!m2.is_finite_f32(anchor_y)) {
+            return false
+        }
+        match AtlasIndex.lookup_region(in self.atlas, name) {
+            .Some(reg) => {
+                let draw_w = if w > 0.0f32 { w } else { reg.frame_w }
+                let draw_h = if h > 0.0f32 { h } else { reg.frame_h }
+                if (!m2.is_finite_f32(draw_w)) or (!m2.is_finite_f32(draw_h)) or (draw_w <= 0.0f32) or (draw_h <= 0.0f32) {
+                    return false
+                }
+                let s = SpriteDraw.{
+                    layer: layer,
+                    shader: shader,
+                    texture_id: reg.texture.index,
+                    x: x,
+                    y: y,
+                    width: draw_w,
+                    height: draw_h,
+                    anchor_x: anchor_x,
+                    anchor_y: anchor_y,
+                    rotation_rad: 0.0f32,
+                    scale_x: 1.0f32,
+                    scale_y: 1.0f32,
+                    uv_x: reg.uv_x,
+                    uv_y: reg.uv_y,
+                    uv_w: reg.uv_w,
+                    uv_h: reg.uv_h,
+                    uv_rotated: reg.rotated,
+                    color: color,
+                    params: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                    visible: true,
+                }
+                Self.add_sprite(inout self, in s)
+                true
+            }
+            .None => false,
+        }
+    }
+
+    // Draws a stria-2d NineSlice region stretched cleanly into rect without distorting corners,
+    // clamping insets, scaling proportionally on tiny rects, and honoring 90-degree CW rotation.
+    pub fn add_nine_slice(
+        inout self: Self,
+        in reg: s2atl.SpriteRegion,
+        ns: s2t.NineSlice,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        rect: ct.RectF,
+        color: ct.Color4,
+    ) needs Alloc {
+        if (!m2.is_finite_f32(rect.x)) or (!m2.is_finite_f32(rect.y)) or
+            (!m2.is_finite_f32(rect.w)) or (!m2.is_finite_f32(rect.h)) or
+            (!m2.is_finite_f32(reg.frame_w)) or (!m2.is_finite_f32(reg.frame_h)) or
+            (!m2.is_finite_f32(reg.uv_x)) or (!m2.is_finite_f32(reg.uv_y)) or
+            (!m2.is_finite_f32(reg.uv_w)) or (!m2.is_finite_f32(reg.uv_h)) or
+            (rect.w <= 0.0f32) or (rect.h <= 0.0f32) or
+            (reg.frame_w <= 0.0f32) or (reg.frame_h <= 0.0f32) {
+            return
+        }
+        let src_l = m2.clamp_f32(ns.left, 0.0f32, reg.frame_w)
+        let src_r = m2.clamp_f32(ns.right, 0.0f32, reg.frame_w - src_l)
+        let src_t = m2.clamp_f32(ns.top, 0.0f32, reg.frame_h)
+        let src_b = m2.clamp_f32(ns.bottom, 0.0f32, reg.frame_h - src_t)
+
+        let sum_lr = src_l + src_r
+        let sum_tb = src_t + src_b
+        let k_x = if (sum_lr > rect.w) and (sum_lr > 0.0f32) { rect.w / sum_lr } else { 1.0f32 }
+        let k_y = if (sum_tb > rect.h) and (sum_tb > 0.0f32) { rect.h / sum_tb } else { 1.0f32 }
+        let dl = src_l * k_x
+        let dr = src_r * k_x
+        let dt = src_t * k_y
+        let db = src_b * k_y
+
+        let xs: [f32; 4] = [rect.x, rect.x + dl, (rect.x + rect.w) - dr, rect.x + rect.w]
+        let ys: [f32; 4] = [rect.y, rect.y + dt, (rect.y + rect.h) - db, rect.y + rect.h]
+        let fxs: [f32; 4] = [0.0f32, src_l / reg.frame_w, (reg.frame_w - src_r) / reg.frame_w, 1.0f32]
+        let fys: [f32; 4] = [0.0f32, src_t / reg.frame_h, (reg.frame_h - src_b) / reg.frame_h, 1.0f32]
+
+        for row in 0usize..3usize {
+            let ph = ys[row + 1usize] - ys[row]
+            if ph <= 1.0e-5f32 { continue }
+            let fy0 = fys[row]
+            let fy1 = fys[row + 1usize]
+            for col in 0usize..3usize {
+                let pw = xs[col + 1usize] - xs[col]
+                if pw <= 1.0e-5f32 { continue }
+                let fx0 = fxs[col]
+                let fx1 = fxs[col + 1usize]
+                let (su, sv, suw, svh) = if reg.rotated {
+                    let au0 = reg.uv_x + ((1.0f32 - fy1) * reg.uv_w)
+                    let au1 = reg.uv_x + ((1.0f32 - fy0) * reg.uv_w)
+                    let av0 = reg.uv_y + (fx0 * reg.uv_h)
+                    let av1 = reg.uv_y + (fx1 * reg.uv_h)
+                    (au0, av0, au1 - au0, av1 - av0)
+                } else {
+                    let au0 = reg.uv_x + (fx0 * reg.uv_w)
+                    let au1 = reg.uv_x + (fx1 * reg.uv_w)
+                    let av0 = reg.uv_y + (fy0 * reg.uv_h)
+                    let av1 = reg.uv_y + (fy1 * reg.uv_h)
+                    (au0, av0, au1 - au0, av1 - av0)
+                }
+                let s = SpriteDraw.{
+                    layer: layer,
+                    shader: shader,
+                    texture_id: reg.texture.index,
+                    x: xs[col],
+                    y: ys[row],
+                    width: pw,
+                    height: ph,
+                    anchor_x: 0.0f32,
+                    anchor_y: 0.0f32,
+                    rotation_rad: 0.0f32,
+                    scale_x: 1.0f32,
+                    scale_y: 1.0f32,
+                    uv_x: su,
+                    uv_y: sv,
+                    uv_w: suw,
+                    uv_h: svh,
+                    uv_rotated: reg.rotated,
+                    color: color,
+                    params: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                    visible: true,
+                }
+                Self.add_sprite(inout self, in s)
+            }
+        }
+    }
+
+    // Draws a Rain World style rounded-corner button/panel (using Futile UIroundedCorner when bound,
+    // or crisp beveled rounded corners in fallback mode) with non-overlapping translucent interior fill.
+    pub fn add_rounded_box(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        rect: ct.RectF,
+        border_w: f32,
+        fill: ct.Color4,
+        border: ct.Color4,
+    ) needs Alloc {
+        if (!m2.is_finite_f32(rect.x)) or (!m2.is_finite_f32(rect.y)) or
+            (!m2.is_finite_f32(rect.w)) or (!m2.is_finite_f32(rect.h)) or
+            (rect.w <= 0.0f32) or (rect.h <= 0.0f32) {
+            return
+        }
+        let max_bw = m2.min_f32(rect.w * 0.5f32, rect.h * 0.5f32)
+        let bw = m2.clamp_f32(m2.sanitize_f32(border_w, 1.5f32), 1.0f32, m2.max_f32(1.0f32, max_bw))
+        let eff_bw = m2.min_f32(bw, max_bw)
+        let r = m2.min_f32(6.0f32, m2.min_f32(rect.w * 0.25f32, rect.h * 0.25f32))
+
+        // Split interior fill into 3 non-overlapping horizontal strips (avoids double-overdraw on translucent fills).
+        if m2.is_finite_f32(fill.a) and (fill.a > 0.0f32) {
+            let cap_w = rect.w - (2.0f32 * r)
+            let mid_inset_y = m2.max_f32(eff_bw, r)
+            let cap_h = mid_inset_y - eff_bw
+            if (cap_w > 0.0f32) and (cap_h > 0.0f32) {
+                Self.add_rect(inout self, layer, ct.ShaderId.Basic, rect.x + r, rect.y + eff_bw, cap_w, cap_h, fill)
+                Self.add_rect(inout self, layer, ct.ShaderId.Basic, rect.x + r, (rect.y + rect.h) - mid_inset_y, cap_w, cap_h, fill)
+            }
+            let mid_w = rect.w - (2.0f32 * eff_bw)
+            let mid_h = rect.h - (2.0f32 * mid_inset_y)
+            if (mid_w > 0.0f32) and (mid_h > 0.0f32) {
+                Self.add_rect(inout self, layer, ct.ShaderId.Basic, rect.x + eff_bw, rect.y + mid_inset_y, mid_w, mid_h, fill)
+            }
+        }
+
+        // Straight border segments between the four rounded corners.
+        // When border width meets or exceeds corner radius, extend straight bars to cover corners inside rect.
+        let cover_corners = eff_bw >= r
+        let h_pad = if cover_corners { 0.0f32 } else { r }
+        let v_pad = if cover_corners { eff_bw } else { r }
+        let h_span = rect.w - (2.0f32 * h_pad)
+        let v_span = rect.h - (2.0f32 * v_pad)
+        if h_span > 0.0f32 {
+            Self.add_rect(inout self, layer, ct.ShaderId.Basic, rect.x + h_pad, rect.y, h_span, eff_bw, border)
+            Self.add_rect(inout self, layer, ct.ShaderId.Basic, rect.x + h_pad, (rect.y + rect.h) - eff_bw, h_span, eff_bw, border)
+        }
+        if v_span > 0.0f32 {
+            Self.add_rect(inout self, layer, ct.ShaderId.Basic, rect.x, rect.y + v_pad, eff_bw, v_span, border)
+            Self.add_rect(inout self, layer, ct.ShaderId.Basic, (rect.x + rect.w) - eff_bw, rect.y + v_pad, eff_bw, v_span, border)
+        }
+
+        // Use real Rain World UIroundedCorner sprite when bound, else crisp diagonal corner bevels.
+        if !cover_corners {
+            match AtlasIndex.lookup_region(in self.atlas, "UIroundedCorner") {
+                .Some(creg) => {
+                    // Place 4 rotated/mirrored corner sprites cleanly at the four corners.
+                    let cw = r
+                    let ch = r
+                    let corners: [(f32, f32, f32, f32); 4] = [
+                        (rect.x, rect.y, 1.0f32, 1.0f32),
+                        (rect.x + rect.w, rect.y, -1.0f32, 1.0f32),
+                        (rect.x + rect.w, rect.y + rect.h, -1.0f32, -1.0f32),
+                        (rect.x, rect.y + rect.h, 1.0f32, -1.0f32),
+                    ]
+                    for ci in 0usize..4usize {
+                        let (cx, cy, sx, sy) = corners[ci]
+                        let cs = SpriteDraw.{
+                            layer: layer,
+                            shader: ct.ShaderId.Basic,
+                            texture_id: creg.texture.index,
+                            x: cx,
+                            y: cy,
+                            width: cw,
+                            height: ch,
+                            anchor_x: 0.0f32,
+                            anchor_y: 0.0f32,
+                            rotation_rad: 0.0f32,
+                            scale_x: sx,
+                            scale_y: sy,
+                            uv_x: creg.uv_x,
+                            uv_y: creg.uv_y,
+                            uv_w: creg.uv_w,
+                            uv_h: creg.uv_h,
+                            uv_rotated: creg.rotated,
+                            color: border,
+                            params: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                            visible: true,
+                        }
+                        Self.add_sprite(inout self, in cs)
+                    }
+                }
+                .None => {
+                    // Crisp beveled 45-degree corners inset by eff_bw*0.5 so bevel vertices stay strictly inside rect.
+                    let inset = eff_bw * 0.5f32
+                    if r > inset {
+                        Self.add_line(inout self, layer, ct.ShaderId.Basic, rect.x + inset, rect.y + r, rect.x + r, rect.y + inset, eff_bw, border)
+                        Self.add_line(inout self, layer, ct.ShaderId.Basic, (rect.x + rect.w) - r, rect.y + inset, (rect.x + rect.w) - inset, rect.y + r, eff_bw, border)
+                        Self.add_line(inout self, layer, ct.ShaderId.Basic, (rect.x + rect.w) - inset, (rect.y + rect.h) - r, (rect.x + rect.w) - r, (rect.y + rect.h) - inset, eff_bw, border)
+                        Self.add_line(inout self, layer, ct.ShaderId.Basic, rect.x + r, (rect.y + rect.h) - inset, rect.x + inset, (rect.y + rect.h) - r, eff_bw, border)
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn add_rect(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: ct.Color4,
+    ) needs Alloc {
+        let s = SpriteDraw.quad(layer, shader, ct.TEX_WHITE, x, y, w, h, color)
+        Self.add_sprite(inout self, in s)
+    }
+
+    pub fn add_rect_params(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        texture_id: u32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: ct.Color4,
+        params: [f32; 4],
+    ) needs Alloc {
+        var s = SpriteDraw.quad(layer, shader, texture_id, x, y, w, h, color)
+        s.params = params
+        Self.add_sprite(inout self, in s)
+    }
+
+    pub fn add_rect_outline(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        thickness: f32,
+        color: ct.Color4,
+    ) needs Alloc {
+        let t = math.max_f32(1.0f32, thickness)
+        Self.add_rect(inout self, layer, ct.ShaderId.Basic, x, y, w, t, color)
+        Self.add_rect(inout self, layer, ct.ShaderId.Basic, x, (y + h) - t, w, t, color)
+        Self.add_rect(inout self, layer, ct.ShaderId.Basic, x, y + t, t, math.max_f32(0.0f32, h - (2.0f32 * t)), color)
+        Self.add_rect(inout self, layer, ct.ShaderId.Basic, (x + w) - t, y + t, t, math.max_f32(0.0f32, h - (2.0f32 * t)), color)
+    }
+
+    pub fn add_tri_mesh(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        texture_id: u32,
+        verts: view [ct.StageVertex],
+        indices: view [u32],
+    ) needs Alloc {
+        let vlen = Slice.len(verts)
+        let ilen = Slice.len(indices)
+        if (vlen == 0usize) or (ilen == 0usize) or (vlen > 0xFFFF_FFFFusize) {
+            return
+        }
+        let vlimit = u32.trunc(vlen)
+        for ii in 0usize..ilen {
+            if indices[ii] >= vlimit {
+                return
+            }
+        }
+        let idx = TriMeshList.push(inout self.meshes, layer, shader, texture_id, verts, indices)
+        let li = ct.ContainerLayer.index(layer)
+        Vec.push(inout self.buckets[li].refs, DrawRef.{
+            kind: DRAW_KIND_MESH,
+            pad0: 0u8,
+            pad1: 0u16,
+            index: idx,
+        })
+    }
+
+    fn commit_scratch_mesh(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        texture_id: u32,
+    ) needs Alloc {
+        let vlen = Vec.len(self.scratch_verts)
+        let ilen = Vec.len(self.scratch_indices)
+        if (vlen == 0usize) or (ilen == 0usize) or (vlen > 0xFFFF_FFFFusize) {
+            return
+        }
+        let span_idx = u32.trunc(Vec.len(self.meshes.spans))
+        let v_start = u32.trunc(Vec.len(self.meshes.verts))
+        let i_start = u32.trunc(Vec.len(self.meshes.indices))
+        for vi in 0usize..vlen {
+            Vec.push(inout self.meshes.verts, self.scratch_verts[vi])
+        }
+        for ii in 0usize..ilen {
+            Vec.push(inout self.meshes.indices, self.scratch_indices[ii])
+        }
+        Vec.push(inout self.meshes.spans, TriMeshSpan.{
+            layer: layer,
+            shader: shader,
+            texture_id: texture_id,
+            vert_start: v_start,
+            vert_count: u32.trunc(vlen),
+            index_start: i_start,
+            index_count: u32.trunc(ilen),
+            visible: true,
+        })
+        let li = ct.ContainerLayer.index(layer)
+        Vec.push(inout self.buckets[li].refs, DrawRef.{
+            kind: DRAW_KIND_MESH,
+            pad0: 0u8,
+            pad1: 0u16,
+            index: span_idx,
+        })
+    }
+
+    // Emits a filled circle polygon via TriMeshDraw using reusable scratch buffers (zero steady-state allocations).
+    pub fn add_circle(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        segments: u32,
+        color: ct.Color4,
+    ) needs Alloc {
+        if (!m2.is_finite_f32(cx)) or (!m2.is_finite_f32(cy)) or (!m2.is_finite_f32(radius)) or !(radius > 0.0f32) {
+            return
+        }
+        let segs = if segments < 6u32 { 6u32 } else if segments > 64u32 { 64u32 } else { segments }
+        let zero_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        Vec.clear(inout self.scratch_verts)
+        Vec.clear(inout self.scratch_indices)
+        Vec.push(inout self.scratch_verts, ct.StageVertex.new(cx, cy, 0.5f32, 0.5f32, color, zero_p))
+        let step = 6.283185307179586f32 / f32.from(segs)
+        for i in 0u32..segs {
+            let a = f32.from(i) * step
+            let ca = f32.trunc(math.cos(f64.from(a)))
+            let sa = f32.trunc(math.sin(f64.from(a)))
+            Vec.push(inout self.scratch_verts, ct.StageVertex.new(
+                cx + (ca * radius),
+                cy + (sa * radius),
+                0.5f32 + (ca * 0.5f32),
+                0.5f32 + (sa * 0.5f32),
+                color,
+                zero_p,
+            ))
+            let next_v = if (i + 1u32) < segs { i + 2u32 } else { 1u32 }
+            Vec.push(inout self.scratch_indices, 0u32)
+            Vec.push(inout self.scratch_indices, i + 1u32)
+            Vec.push(inout self.scratch_indices, next_v)
+        }
+        Self.commit_scratch_mesh(inout self, layer, shader, ct.TEX_WHITE)
+    }
+
+    // Emits a circular ring / annulus via TriMeshDraw using reusable scratch buffers (zero steady-state allocations).
+    pub fn add_ring(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        cx: f32,
+        cy: f32,
+        inner_r: f32,
+        outer_r: f32,
+        segments: u32,
+        color: ct.Color4,
+    ) needs Alloc {
+        if (!m2.is_finite_f32(cx)) or (!m2.is_finite_f32(cy)) or
+            (!m2.is_finite_f32(inner_r)) or (!m2.is_finite_f32(outer_r)) or
+            (inner_r < 0.0f32) or !(outer_r > 0.0f32) or (outer_r <= inner_r) {
+            return
+        }
+        let segs = if segments < 8u32 { 8u32 } else if segments > 64u32 { 64u32 } else { segments }
+        let zero_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        Vec.clear(inout self.scratch_verts)
+        Vec.clear(inout self.scratch_indices)
+        let step = 6.283185307179586f32 / f32.from(segs)
+        for i in 0u32..segs {
+            let a = f32.from(i) * step
+            let ca = f32.trunc(math.cos(f64.from(a)))
+            let sa = f32.trunc(math.sin(f64.from(a)))
+            Vec.push(inout self.scratch_verts, ct.StageVertex.new(cx + (ca * inner_r), cy + (sa * inner_r), 0.0f32, 0.0f32, color, zero_p))
+            Vec.push(inout self.scratch_verts, ct.StageVertex.new(cx + (ca * outer_r), cy + (sa * outer_r), 1.0f32, 1.0f32, color, zero_p))
+            let i0 = i * 2u32
+            let i1 = i0 + 1u32
+            let n0 = ((i + 1u32) % segs) * 2u32
+            let n1 = n0 + 1u32
+            Vec.push(inout self.scratch_indices, i0)
+            Vec.push(inout self.scratch_indices, i1)
+            Vec.push(inout self.scratch_indices, n1)
+            Vec.push(inout self.scratch_indices, i0)
+            Vec.push(inout self.scratch_indices, n1)
+            Vec.push(inout self.scratch_indices, n0)
+        }
+        Self.commit_scratch_mesh(inout self, layer, shader, ct.TEX_WHITE)
+    }
+
+    // Emits a thick line segment quad via TriMeshDraw.
+    pub fn add_line(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: ct.Color4,
+    ) needs Alloc {
+        if (!m2.is_finite_f32(x0)) or (!m2.is_finite_f32(y0)) or (!m2.is_finite_f32(x1)) or (!m2.is_finite_f32(y1)) or (!m2.is_finite_f32(thickness)) {
+            return
+        }
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let len = math.sqrt_f32((dx * dx) + (dy * dy))
+        if (!m2.is_finite_f32(len)) or (len <= 1.0e-4f32) {
+            return
+        }
+        let half_t = math.max_f32(0.5f32, thickness * 0.5f32)
+        let nx = (-dy / len) * half_t
+        let ny = (dx / len) * half_t
+        let zero_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let verts: [ct.StageVertex; 4] = [
+            ct.StageVertex.new(x0 + nx, y0 + ny, 0.0f32, 0.0f32, color, zero_p),
+            ct.StageVertex.new(x1 + nx, y1 + ny, 1.0f32, 0.0f32, color, zero_p),
+            ct.StageVertex.new(x1 - nx, y1 - ny, 1.0f32, 1.0f32, color, zero_p),
+            ct.StageVertex.new(x0 - nx, y0 - ny, 0.0f32, 1.0f32, color, zero_p),
+        ]
+        let idxs: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        Self.add_tri_mesh(inout self, layer, shader, ct.TEX_WHITE, Slice.as_view(verts), Slice.as_view(idxs))
+    }
+
+    // Emits a single filled triangle via TriMeshDraw (zero steady-state allocations).
+    pub fn add_triangle(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        color: ct.Color4,
+    ) needs Alloc {
+        if (!m2.is_finite_f32(x0)) or (!m2.is_finite_f32(y0)) or
+            (!m2.is_finite_f32(x1)) or (!m2.is_finite_f32(y1)) or
+            (!m2.is_finite_f32(x2)) or (!m2.is_finite_f32(y2)) {
+            return
+        }
+        let zero_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let verts: [ct.StageVertex; 3] = [
+            ct.StageVertex.new(x0, y0, 0.0f32, 0.0f32, color, zero_p),
+            ct.StageVertex.new(x1, y1, 1.0f32, 0.0f32, color, zero_p),
+            ct.StageVertex.new(x2, y2, 0.5f32, 1.0f32, color, zero_p),
+        ]
+        let idxs: [u32; 3] = [0u32, 1u32, 2u32]
+        Self.add_tri_mesh(inout self, layer, shader, ct.TEX_WHITE, Slice.as_view(verts), Slice.as_view(idxs))
+    }
+
+    // Emits an arbitrary 4-vertex quad via TriMeshDraw (zero steady-state allocations).
+    pub fn add_quad_4(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        x3: f32,
+        y3: f32,
+        color: ct.Color4,
+    ) needs Alloc {
+        if (!m2.is_finite_f32(x0)) or (!m2.is_finite_f32(y0)) or
+            (!m2.is_finite_f32(x1)) or (!m2.is_finite_f32(y1)) or
+            (!m2.is_finite_f32(x2)) or (!m2.is_finite_f32(y2)) or
+            (!m2.is_finite_f32(x3)) or (!m2.is_finite_f32(y3)) {
+            return
+        }
+        let zero_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let verts: [ct.StageVertex; 4] = [
+            ct.StageVertex.new(x0, y0, 0.0f32, 0.0f32, color, zero_p),
+            ct.StageVertex.new(x1, y1, 1.0f32, 0.0f32, color, zero_p),
+            ct.StageVertex.new(x2, y2, 1.0f32, 1.0f32, color, zero_p),
+            ct.StageVertex.new(x3, y3, 0.0f32, 1.0f32, color, zero_p),
+        ]
+        let idxs: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        Self.add_tri_mesh(inout self, layer, shader, ct.TEX_WHITE, Slice.as_view(verts), Slice.as_view(idxs))
+    }
+
+    // Emits a rotated filled ellipse using reusable scratch buffers (zero steady-state allocations).
+    pub fn add_ellipse(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        rot_rad: f32,
+        segments: u32,
+        color: ct.Color4,
+    ) needs Alloc {
+        if (!m2.is_finite_f32(cx)) or (!m2.is_finite_f32(cy)) or
+            (!m2.is_finite_f32(rx)) or (!m2.is_finite_f32(ry)) or
+            (!m2.is_finite_f32(rot_rad)) or !(rx > 0.0f32) or !(ry > 0.0f32) {
+            return
+        }
+        let segs = if segments < 6u32 { 6u32 } else if segments > 48u32 { 48u32 } else { segments }
+        let zero_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let cr = f32.trunc(math.cos(f64.from(rot_rad)))
+        let sr = f32.trunc(math.sin(f64.from(rot_rad)))
+        Vec.clear(inout self.scratch_verts)
+        Vec.clear(inout self.scratch_indices)
+        Vec.push(inout self.scratch_verts, ct.StageVertex.new(cx, cy, 0.5f32, 0.5f32, color, zero_p))
+        let step = 6.283185307179586f32 / f32.from(segs)
+        for i in 0u32..segs {
+            let a = f32.from(i) * step
+            let ca = f32.trunc(math.cos(f64.from(a)))
+            let sa = f32.trunc(math.sin(f64.from(a)))
+            let lx = ca * rx
+            let ly = sa * ry
+            let wx = cx + ((lx * cr) - (ly * sr))
+            let wy = cy + ((lx * sr) + (ly * cr))
+            Vec.push(inout self.scratch_verts, ct.StageVertex.new(
+                wx,
+                wy,
+                0.5f32 + (ca * 0.5f32),
+                0.5f32 + (sa * 0.5f32),
+                color,
+                zero_p,
+            ))
+            let next_v = if (i + 1u32) < segs { i + 2u32 } else { 1u32 }
+            Vec.push(inout self.scratch_indices, 0u32)
+            Vec.push(inout self.scratch_indices, i + 1u32)
+            Vec.push(inout self.scratch_indices, next_v)
+        }
+        Self.commit_scratch_mesh(inout self, layer, shader, ct.TEX_WHITE)
+    }
+
+    // Emits a tapered smooth ribbon along pts[0..n] with radii rads[0..n] and color gradient (zero steady-state allocations).
+    pub fn add_tapered_strip(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        pts: view [ct.Vec2F],
+        rads: view [f32],
+        col_start: ct.Color4,
+        col_end: ct.Color4,
+    ) needs Alloc {
+        let n = Slice.len(pts)
+        if (n < 2usize) or (Slice.len(rads) < n) {
+            return
+        }
+        for k in 0usize..n {
+            if (!m2.is_finite_f32(pts[k].x)) or (!m2.is_finite_f32(pts[k].y)) or (!m2.is_finite_f32(rads[k])) {
+                return
+            }
+        }
+        let zero_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        Vec.clear(inout self.scratch_verts)
+        Vec.clear(inout self.scratch_indices)
+        let inv_nm1 = 1.0f32 / f32.from(u32.trunc(n - 1usize))
+        var prev_nx: f32 = 0.0f32
+        var prev_ny: f32 = 1.0f32
+        for k in 0usize..n {
+            let t = f32.from(u32.trunc(k)) * inv_nm1
+            let dir = if k == 0usize {
+                ct.Vec2F.normalized(ct.Vec2F.sub(pts[1usize], pts[0usize]))
+            } else if (k + 1usize) == n {
+                ct.Vec2F.normalized(ct.Vec2F.sub(pts[k], pts[k - 1usize]))
+            } else {
+                let d0 = ct.Vec2F.normalized(ct.Vec2F.sub(pts[k], pts[k - 1usize]))
+                let d1 = ct.Vec2F.normalized(ct.Vec2F.sub(pts[k + 1usize], pts[k]))
+                ct.Vec2F.normalized(ct.Vec2F.add(d0, d1))
+            }
+            let valid_d = (math.abs_f32(dir.x) > 1.0e-5f32) or (math.abs_f32(dir.y) > 1.0e-5f32)
+            let nx = if valid_d { -dir.y } else { prev_nx }
+            let ny = if valid_d { dir.x } else { prev_ny }
+            prev_nx = nx
+            prev_ny = ny
+            let r = math.max_f32(0.4f32, rads[k])
+            let col = ct.Color4.lerp(col_start, col_end, t)
+            Vec.push(inout self.scratch_verts, ct.StageVertex.new(pts[k].x + (nx * r), pts[k].y + (ny * r), t, 0.0f32, col, zero_p))
+            Vec.push(inout self.scratch_verts, ct.StageVertex.new(pts[k].x - (nx * r), pts[k].y - (ny * r), t, 1.0f32, col, zero_p))
+            if (k + 1usize) < n {
+                let b0 = u32.trunc(k * 2usize)
+                Vec.push(inout self.scratch_indices, b0)
+                Vec.push(inout self.scratch_indices, b0 + 1u32)
+                Vec.push(inout self.scratch_indices, b0 + 3u32)
+                Vec.push(inout self.scratch_indices, b0)
+                Vec.push(inout self.scratch_indices, b0 + 3u32)
+                Vec.push(inout self.scratch_indices, b0 + 2u32)
+            }
+        }
+        Self.commit_scratch_mesh(inout self, layer, shader, ct.TEX_WHITE)
+    }
+
+    // Reusable scratch mesh builder for callers emitting custom zero-allocation meshes (e.g. RoomCamera water).
+    pub fn begin_scratch_mesh(inout self: Self) {
+        Vec.clear(inout self.scratch_verts)
+        Vec.clear(inout self.scratch_indices)
+    }
+
+    pub fn push_scratch_vertex(inout self: Self, v: ct.StageVertex) -> u32 needs Alloc {
+        let idx = u32.trunc(Vec.len(self.scratch_verts))
+        Vec.push(inout self.scratch_verts, v)
+        idx
+    }
+
+    pub fn push_scratch_tri(inout self: Self, i0: u32, i1: u32, i2: u32) needs Alloc {
+        Vec.push(inout self.scratch_indices, i0)
+        Vec.push(inout self.scratch_indices, i1)
+        Vec.push(inout self.scratch_indices, i2)
+    }
+
+    pub fn end_scratch_mesh(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        texture_id: u32,
+    ) needs Alloc {
+        Self.commit_scratch_mesh(inout self, layer, shader, texture_id)
+    }
+
+    pub fn add_label(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        x: f32,
+        y: f32,
+        px_size: f32,
+        max_width: f32,
+        align: LabelAlign,
+        color: ct.Color4,
+        text: Str,
+    ) needs Alloc {
+        if Slice.len(text) == 0usize {
+            return
+        }
+        let idx = LabelList.push(inout self.labels, shader, x, y, px_size, max_width, align, color, text)
+        let li = ct.ContainerLayer.index(layer)
+        Vec.push(inout self.buckets[li].refs, DrawRef.{
+            kind: DRAW_KIND_LABEL,
+            pad0: 0u8,
+            pad1: 0u16,
+            index: idx,
+        })
+    }
+
+    fn append_batch_range(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        shader: ct.ShaderId,
+        texture_id: u32,
+        first_index: u32,
+        index_count: u32,
+    ) needs Alloc {
+        if index_count == 0u32 {
+            return
+        }
+        let needs_grab = ct.ShaderId.needs_screen_grab(shader)
+        let bcount = Vec.len(self.batches)
+        if bcount > 0usize {
+            let last = self.batches[bcount - 1usize]
+            let same_state = (ct.ContainerLayer.index(last.layer) == ct.ContainerLayer.index(layer)) and
+                (ct.ShaderId.index(last.shader) == ct.ShaderId.index(shader)) and
+                (last.texture_id == texture_id) and
+                ((last.first_index + last.index_count) == first_index)
+            if same_state {
+                self.batches[bcount - 1usize].index_count = last.index_count + index_count
+                return
+            }
+        }
+        Vec.push(inout self.batches, DrawBatch.{
+            layer: layer,
+            shader: shader,
+            texture_id: texture_id,
+            first_index: first_index,
+            index_count: index_count,
+            needs_grab: needs_grab,
+        })
+    }
+
+    fn emit_quad_verts_uv(
+        inout self: Self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        tl_u: f32,
+        tl_v: f32,
+        tr_u: f32,
+        tr_v: f32,
+        br_u: f32,
+        br_v: f32,
+        bl_u: f32,
+        bl_v: f32,
+        color: ct.Color4,
+        params: [f32; 4],
+    ) needs Alloc {
+        let base = u32.trunc(Vec.len(self.vertices))
+        Vec.push(inout self.vertices, ct.StageVertex.new(x0, y0, tl_u, tl_v, color, params))
+        Vec.push(inout self.vertices, ct.StageVertex.new(x1, y0, tr_u, tr_v, color, params))
+        Vec.push(inout self.vertices, ct.StageVertex.new(x1, y1, br_u, br_v, color, params))
+        Vec.push(inout self.vertices, ct.StageVertex.new(x0, y1, bl_u, bl_v, color, params))
+        Vec.push(inout self.indices, base)
+        Vec.push(inout self.indices, base + 1u32)
+        Vec.push(inout self.indices, base + 2u32)
+        Vec.push(inout self.indices, base)
+        Vec.push(inout self.indices, base + 2u32)
+        Vec.push(inout self.indices, base + 3u32)
+    }
+
+    fn emit_quad_verts(
+        inout self: Self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        color: ct.Color4,
+        params: [f32; 4],
+    ) needs Alloc {
+        Self.emit_quad_verts_uv(inout self, x0, y0, x1, y1, u0, v0, u1, v0, u1, v1, u0, v1, color, params)
+    }
+
+    fn compile_sprite(inout self: Self, layer: ct.ContainerLayer, si: usize) needs Alloc {
+        if !self.sprites.visible[si] {
+            return
+        }
+        let shader = self.sprites.shader[si]
+        let tex_id = self.sprites.texture_id[si]
+        let x = self.sprites.x[si]
+        let y = self.sprites.y[si]
+        let w = self.sprites.width[si] * self.sprites.scale_x[si]
+        let h = self.sprites.height[si] * self.sprites.scale_y[si]
+        let ax = self.sprites.anchor_x[si]
+        let ay = self.sprites.anchor_y[si]
+        let rot = self.sprites.rotation_rad[si]
+        let u0 = self.sprites.uv_x[si]
+        let v0 = self.sprites.uv_y[si]
+        let u1 = u0 + self.sprites.uv_w[si]
+        let v1 = v0 + self.sprites.uv_h[si]
+        if (!m2.is_finite_f32(x)) or (!m2.is_finite_f32(y)) or (!m2.is_finite_f32(w)) or
+            (!m2.is_finite_f32(h)) or (!m2.is_finite_f32(ax)) or (!m2.is_finite_f32(ay)) or
+            (!m2.is_finite_f32(rot)) or (!m2.is_finite_f32(u0)) or (!m2.is_finite_f32(v0)) or
+            (!m2.is_finite_f32(u1)) or (!m2.is_finite_f32(v1)) {
+            return
+        }
+        let uv_rot = self.sprites.uv_rotated[si]
+        let tl_u = if uv_rot { u1 } else { u0 }
+        let tl_v = if uv_rot { v0 } else { v0 }
+        let tr_u = if uv_rot { u1 } else { u1 }
+        let tr_v = if uv_rot { v1 } else { v0 }
+        let br_u = if uv_rot { u0 } else { u1 }
+        let br_v = if uv_rot { v1 } else { v1 }
+        let bl_u = if uv_rot { u0 } else { u0 }
+        let bl_v = if uv_rot { v0 } else { v1 }
+        let col = self.sprites.color[si]
+        let params: [f32; 4] = [
+            self.sprites.param0[si],
+            self.sprites.param1[si],
+            self.sprites.param2[si],
+            self.sprites.param3[si],
+        ]
+
+        let lx0 = -w * ax
+        let ly0 = -h * ay
+        let lx1 = lx0 + w
+        let ly1 = ly0 + h
+
+        let first_idx = u32.trunc(Vec.len(self.indices))
+        let base = u32.trunc(Vec.len(self.vertices))
+        if math.abs_f32(rot) <= 1.0e-5f32 {
+            Vec.push(inout self.vertices, ct.StageVertex.new(x + lx0, y + ly0, tl_u, tl_v, col, params))
+            Vec.push(inout self.vertices, ct.StageVertex.new(x + lx1, y + ly0, tr_u, tr_v, col, params))
+            Vec.push(inout self.vertices, ct.StageVertex.new(x + lx1, y + ly1, br_u, br_v, col, params))
+            Vec.push(inout self.vertices, ct.StageVertex.new(x + lx0, y + ly1, bl_u, bl_v, col, params))
+        } else {
+            let c = f32.trunc(math.cos(f64.from(rot)))
+            let s = f32.trunc(math.sin(f64.from(rot)))
+            Vec.push(inout self.vertices, ct.StageVertex.new(x + (lx0 * c) - (ly0 * s), y + (lx0 * s) + (ly0 * c), tl_u, tl_v, col, params))
+            Vec.push(inout self.vertices, ct.StageVertex.new(x + (lx1 * c) - (ly0 * s), y + (lx1 * s) + (ly0 * c), tr_u, tr_v, col, params))
+            Vec.push(inout self.vertices, ct.StageVertex.new(x + (lx1 * c) - (ly1 * s), y + (lx1 * s) + (ly1 * c), br_u, br_v, col, params))
+            Vec.push(inout self.vertices, ct.StageVertex.new(x + (lx0 * c) - (ly1 * s), y + (lx0 * s) + (ly1 * c), bl_u, bl_v, col, params))
+        }
+        Vec.push(inout self.indices, base)
+        Vec.push(inout self.indices, base + 1u32)
+        Vec.push(inout self.indices, base + 2u32)
+        Vec.push(inout self.indices, base)
+        Vec.push(inout self.indices, base + 2u32)
+        Vec.push(inout self.indices, base + 3u32)
+        Self.append_batch_range(inout self, layer, shader, tex_id, first_idx, 6u32)
+    }
+
+    fn compile_mesh(inout self: Self, layer: ct.ContainerLayer, mi: usize) needs Alloc {
+        let sp = self.meshes.spans[mi]
+        if (!sp.visible) or (sp.vert_count == 0u32) or (sp.index_count == 0u32) {
+            return
+        }
+        if (Vec.len(self.vertices) + usize.from(sp.vert_count)) > 0xFFFF_FFFFusize {
+            return
+        }
+        let i_start = usize.from(sp.index_start)
+        let i_end = i_start + usize.from(sp.index_count)
+        for ii in i_start..i_end {
+            if self.meshes.indices[ii] >= sp.vert_count {
+                return
+            }
+        }
+        let first_idx = u32.trunc(Vec.len(self.indices))
+        let base_v = u32.trunc(Vec.len(self.vertices))
+        let v_start = usize.from(sp.vert_start)
+        let v_end = v_start + usize.from(sp.vert_count)
+        for vi in v_start..v_end {
+            Vec.push(inout self.vertices, self.meshes.verts[vi])
+        }
+        for ii in i_start..i_end {
+            Vec.push(inout self.indices, base_v + self.meshes.indices[ii])
+        }
+        Self.append_batch_range(inout self, layer, sp.shader, sp.texture_id, first_idx, sp.index_count)
+    }
+
+    fn compile_label_bmfont(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        li: usize,
+        in sbmf: StageBmFont,
+    ) needs Alloc {
+        if !self.labels.visible[li] {
+            return
+        }
+        let off = self.labels.text_off[li]
+        let tlen = self.labels.text_len[li]
+        if tlen == 0usize {
+            return
+        }
+        let px_size = m2.max_f32(8.0f32, self.labels.px_size[li])
+        let max_w = self.labels.max_width[li]
+        let align = self.labels.align[li]
+        let col = self.labels.color[li]
+        let shader = self.labels.shader[li]
+        let origin_x = self.labels.x[li]
+        let origin_y = self.labels.y[li]
+
+        var style = s2txt.TextStyle.default(px_size, ct.Color4.to_s2d(col))
+        style.max_width = max_w
+        style.align = sfonts.to_s2d_align(align)
+
+        var wrapped = core.replace(inout self.scratch_wrapped, Vec.[s2txt.WrappedLine].new())
+        let text = Slice.sub(Vec.as_slice(self.labels.text_arena), off, off + tlen)
+        let (_, _, line_h, scale) = s2txt.wrap_bmfont_lines(in sbmf.bmf, text, in style, inout wrapped)
+
+        let inv_pw = 1.0f32 / sbmf.page_w
+        let inv_ph = 1.0f32 / sbmf.page_h
+        let zero_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.004f32]
+        let first_idx = u32.trunc(Vec.len(self.indices))
+        let line_n = Vec.len(wrapped)
+        for line_i in 0usize..line_n {
+            let wl = wrapped[line_i]
+            let start_x = match align {
+                .Left => origin_x,
+                .Center => origin_x - (wl.width * 0.5f32),
+                .Right => origin_x - wl.width,
+            }
+            let base_y = origin_y + (f32.from(line_i) * line_h)
+            var pen_x = start_x
+            var prev_cp: u32 = 0u32
+            var has_prev = false
+            var pos = wl.byte_start
+            loop {
+                if pos >= wl.byte_end {
+                    break
+                }
+                let dec = utf8.decode_next(Slice.sub(Vec.as_slice(self.labels.text_arena), off, off + tlen), pos)
+                let step = if dec.ok and (dec.len > 0usize) { dec.len } else { 1usize }
+                let cp = if dec.ok { dec.codepoint } else { 63u32 }
+                pos = pos + step
+
+                if has_prev {
+                    pen_x = pen_x + (f32.from(s2bmf.BmFont.kerning(in sbmf.bmf, prev_cp, cp)) * scale)
+                }
+                match s2bmf.BmFont.lookup_glyph(in sbmf.bmf, cp) {
+                    .Some(g) => {
+                        if (g.width > 0u16) and (g.height > 0u16) and (cp > 32u32) {
+                            let gx0 = math.floor_f32((pen_x + (f32.from(g.xoffset) * scale)) + 0.5f32)
+                            let gy0 = math.floor_f32((base_y + (f32.from(g.yoffset) * scale)) + 0.5f32)
+                            let gw = f32.from(g.width) * scale
+                            let gh = f32.from(g.height) * scale
+                            let lx = f32.from(g.x)
+                            let ly = f32.from(g.y)
+                            let lgw = f32.from(g.width)
+                            let lgh = f32.from(g.height)
+                            if sbmf.sub_rotated {
+                                // TexturePacker 90-deg CW rotation inside fontAtlas:
+                                // local +X maps to atlas +V, local +Y maps to atlas -U from sub_x + sub_h.
+                                let au0 = (sbmf.sub_x + (sbmf.sub_h - (ly + lgh))) * inv_pw
+                                let au1 = (sbmf.sub_x + (sbmf.sub_h - ly)) * inv_pw
+                                let av0 = (sbmf.sub_y + lx) * inv_ph
+                                let av1 = (sbmf.sub_y + lx + lgw) * inv_ph
+                                Self.emit_quad_verts_uv(inout self, gx0, gy0, gx0 + gw, gy0 + gh, au1, av0, au1, av1, au0, av1, au0, av0, col, zero_p)
+                            } else {
+                                let u0 = (sbmf.sub_x + lx) * inv_pw
+                                let v0 = (sbmf.sub_y + ly) * inv_ph
+                                let u1 = (sbmf.sub_x + lx + lgw) * inv_pw
+                                let v1 = (sbmf.sub_y + ly + lgh) * inv_ph
+                                Self.emit_quad_verts(inout self, gx0, gy0, gx0 + gw, gy0 + gh, u0, v0, u1, v1, col, zero_p)
+                            }
+                        }
+                        pen_x = pen_x + (f32.from(g.xadvance) * scale)
+                    }
+                    .None => {
+                        pen_x = pen_x + (f32.from(sbmf.bmf.line_height) * 0.5f32 * scale)
+                    }
+                }
+                prev_cp = cp
+                has_prev = true
+            }
+        }
+        self.scratch_wrapped = move wrapped
+        let added = u32.trunc(Vec.len(self.indices)) - first_idx
+        Self.append_batch_range(inout self, layer, shader, sbmf.texture_id, first_idx, added)
+    }
+
+    fn compile_label_bitmap(inout self: Self, layer: ct.ContainerLayer, li: usize) needs Alloc {
+        if !self.labels.visible[li] {
+            return
+        }
+        let off = self.labels.text_off[li]
+        let tlen = self.labels.text_len[li]
+        if tlen == 0usize {
+            return
+        }
+        let px_size = m2.max_f32(7.0f32, self.labels.px_size[li])
+        let cell = px_size / 7.0f32
+        let adv = cell * 6.0f32
+        let max_w = self.labels.max_width[li]
+        let align = self.labels.align[li]
+        let col = self.labels.color[li]
+        let shader = self.labels.shader[li]
+        let origin_x = self.labels.x[li]
+        let origin_y = self.labels.y[li]
+
+        var style = s2txt.TextStyle.default(px_size, ct.Color4.to_s2d(col))
+        style.max_width = max_w
+        style.align = sfonts.to_s2d_align(align)
+
+        var wrapped = core.replace(inout self.scratch_wrapped, Vec.[s2txt.WrappedLine].new())
+        let text = Slice.sub(Vec.as_slice(self.labels.text_arena), off, off + tlen)
+        let (_, _, line_h) = s2txt.wrap_fallback_lines(text, in style, inout wrapped)
+
+        let zero_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let first_idx = u32.trunc(Vec.len(self.indices))
+        let line_n = Vec.len(wrapped)
+        for line_i in 0usize..line_n {
+            let wl = wrapped[line_i]
+            let start_x = match align {
+                .Left => origin_x,
+                .Center => origin_x - (wl.width * 0.5f32),
+                .Right => origin_x - wl.width,
+            }
+            let base_y = origin_y + (f32.from(line_i) * line_h)
+            var pos = wl.byte_start
+            var ci: usize = 0usize
+            loop {
+                if pos >= wl.byte_end {
+                    break
+                }
+                let dec = utf8.decode_next(Slice.sub(Vec.as_slice(self.labels.text_arena), off, off + tlen), pos)
+                let step = if dec.ok and (dec.len > 0usize) { dec.len } else { 1usize }
+                let cp = if dec.ok { dec.codepoint } else { 63u32 }
+                pos = pos + step
+                let ch_idx = ci
+                ci = ci + 1usize
+                if cp <= 32u32 {
+                    continue
+                }
+                let rows = s2txt.fallback_glyph_rows(cp)
+                let gx = start_x + (f32.from(ch_idx) * adv)
+                for row in 0usize..7usize {
+                    let bits = rows[row]
+                    if bits == 0u8 {
+                        continue
+                    }
+                    let py0 = base_y + (f32.from(row) * cell)
+                    for col_b in 0usize..5usize {
+                        let mask = 1u8 << u8.trunc(4usize - col_b)
+                        if (bits & mask) != 0u8 {
+                            let px0 = gx + (f32.from(col_b) * cell)
+                            Self.emit_quad_verts(
+                                inout self,
+                                px0,
+                                py0,
+                                px0 + cell,
+                                py0 + cell,
+                                0.0f32,
+                                0.0f32,
+                                1.0f32,
+                                1.0f32,
+                                col,
+                                zero_p,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        self.scratch_wrapped = move wrapped
+        let added = u32.trunc(Vec.len(self.indices)) - first_idx
+        Self.append_batch_range(inout self, layer, shader, ct.TEX_WHITE, first_idx, added)
+    }
+
+    fn compile_label_auto(inout self: Self, layer: ct.ContainerLayer, li: usize) needs Alloc {
+        let px = self.labels.px_size[li]
+        let prefer_display = px >= 22.0f32
+        var handled = false
+        if prefer_display and self.has_display_bmfont {
+            let taken = core.replace(inout self.display_bmfont, Option.[StageBmFont].None)
+            match move taken {
+                .Some(bmf_in) => {
+                    var bmf = move bmf_in
+                    Self.compile_label_bmfont(inout self, layer, li, in bmf)
+                    let _ = core.replace(inout self.display_bmfont, Option.[StageBmFont].Some(move bmf))
+                    handled = true
+                }
+                .None => {},
+            }
+        }
+        if !handled and self.has_body_bmfont {
+            let taken_b = core.replace(inout self.body_bmfont, Option.[StageBmFont].None)
+            match move taken_b {
+                .Some(bmf_in) => {
+                    var bmf = move bmf_in
+                    Self.compile_label_bmfont(inout self, layer, li, in bmf)
+                    let _ = core.replace(inout self.body_bmfont, Option.[StageBmFont].Some(move bmf))
+                    handled = true
+                }
+                .None => {},
+            }
+        }
+        if !handled and self.has_display_bmfont {
+            let taken_d = core.replace(inout self.display_bmfont, Option.[StageBmFont].None)
+            match move taken_d {
+                .Some(bmf_in) => {
+                    var bmf = move bmf_in
+                    Self.compile_label_bmfont(inout self, layer, li, in bmf)
+                    let _ = core.replace(inout self.display_bmfont, Option.[StageBmFont].Some(move bmf))
+                    handled = true
+                }
+                .None => {},
+            }
+        }
+        if !handled {
+            Self.compile_label_bitmap(inout self, layer, li)
+        }
+    }
+
+    fn compile_label_ttf(
+        inout self: Self,
+        layer: ct.ContainerLayer,
+        li: usize,
+        in ttf: ffont.Font,
+        inout atlas: fgatlas.FontAtlas,
+    ) needs Alloc {
+        if !self.labels.visible[li] {
+            return
+        }
+        let off = self.labels.text_off[li]
+        let tlen = self.labels.text_len[li]
+        if tlen == 0usize {
+            return
+        }
+        let text = Slice.sub(Vec.as_slice(self.labels.text_arena), off, off + tlen)
+        let fa = match self.labels.align[li] {
+            .Left => flayout.TextAlign.Left,
+            .Center => flayout.TextAlign.Center,
+            .Right => flayout.TextAlign.Right,
+        }
+        let opts = flayout.LayoutOptions.wrapped(self.labels.px_size[li], self.labels.max_width[li], fa)
+        let lay = flayout.layout_text(in ttf, text, in opts)
+        let col = self.labels.color[li]
+        let shader = self.labels.shader[li]
+        let origin_x = self.labels.x[li]
+        let origin_y = self.labels.y[li]
+        let x_shift = match self.labels.align[li] {
+            .Left => 0.0f32,
+            .Center => if self.labels.max_width[li] > 0.0f32 { -self.labels.max_width[li] * 0.5f32 } else { -lay.width * 0.5f32 },
+            .Right => if self.labels.max_width[li] > 0.0f32 { -self.labels.max_width[li] } else { -lay.width },
+        }
+        // params.z = 1.0 enables single-channel R8 font mask mode in frag_basic!
+        let font_p: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 0.004f32]
+        let first_idx = u32.trunc(Vec.len(self.indices))
+        for gi in 0usize..Vec.len(lay.glyphs) {
+            let pg = lay.glyphs[gi]
+            let entry = fgatlas.FontAtlas.get_or_rasterize(
+                inout atlas,
+                in ttf,
+                pg.glyph_id,
+                self.labels.px_size[li],
+                0u8,
+            ) catch |_| {
+                continue
+            }
+            if (entry.width == 0u32) or (entry.height == 0u32) {
+                continue
+            }
+            let x0 = origin_x + x_shift + pg.x + f32.from(entry.metrics.bearing_x)
+            let y0 = origin_y + pg.y - f32.from(entry.metrics.bearing_y)
+            let x1 = x0 + f32.from(entry.width)
+            let y1 = y0 + f32.from(entry.height)
+            Self.emit_quad_verts(inout self, x0, y0, x1, y1, entry.u0, entry.v0, entry.u1, entry.v1, col, font_p)
+        }
+        if fgatlas.FontAtlas.dirty_rect(in atlas).dirty {
+            self.font_dirty = true
+        }
+        let added = u32.trunc(Vec.len(self.indices)) - first_idx
+        Self.append_batch_range(inout self, layer, shader, ct.TEX_FONT_ATLAS, first_idx, added)
+    }
+
+    // Compiles all 12 layers strictly in order 0..11 into flat vertices, indices, and minimal DrawBatches.
+    pub fn compile_batches(inout self: Self) needs Alloc {
+        Vec.clear(inout self.vertices)
+        Vec.clear(inout self.indices)
+        Vec.clear(inout self.batches)
+        for li in 0usize..ct.LAYER_COUNT {
+            let layer = ct.ContainerLayer.from_index(li)
+            let n = Vec.len(self.buckets[li].refs)
+            for ri in 0usize..n {
+                let dr = self.buckets[li].refs[ri]
+                let idx = usize.from(dr.index)
+                if dr.kind == DRAW_KIND_SPRITE {
+                    Self.compile_sprite(inout self, layer, idx)
+                } else if dr.kind == DRAW_KIND_MESH {
+                    Self.compile_mesh(inout self, layer, idx)
+                } else if dr.kind == DRAW_KIND_LABEL {
+                    Self.compile_label_auto(inout self, layer, idx)
+                }
+            }
+        }
+    }
+
+    // Compiles all 12 layers using an active stria-font Font + FontAtlas for smooth TTF labels.
+    // If FontAtlas grows mid-frame, recompiles once so every emitted glyph uses post-grow UVs.
+    pub fn compile_batches_with_font(
+        inout self: Self,
+        in ttf: ffont.Font,
+        inout atlas: fgatlas.FontAtlas,
+    ) needs Alloc {
+        for pass in 0usize..2usize {
+            let prev_w = fgatlas.FontAtlas.width(in atlas)
+            let prev_h = fgatlas.FontAtlas.height(in atlas)
+            Vec.clear(inout self.vertices)
+            Vec.clear(inout self.indices)
+            Vec.clear(inout self.batches)
+            for li in 0usize..ct.LAYER_COUNT {
+                let layer = ct.ContainerLayer.from_index(li)
+                let n = Vec.len(self.buckets[li].refs)
+                for ri in 0usize..n {
+                    let dr = self.buckets[li].refs[ri]
+                    let idx = usize.from(dr.index)
+                    if dr.kind == DRAW_KIND_SPRITE {
+                        Self.compile_sprite(inout self, layer, idx)
+                    } else if dr.kind == DRAW_KIND_MESH {
+                        Self.compile_mesh(inout self, layer, idx)
+                    } else if dr.kind == DRAW_KIND_LABEL {
+                        Self.compile_label_ttf(inout self, layer, idx, in ttf, inout atlas)
+                    }
+                }
+            }
+            if (fgatlas.FontAtlas.width(in atlas) == prev_w) and (fgatlas.FontAtlas.height(in atlas) == prev_h) {
+                break
+            }
+            if pass == 1usize {
+                break
+            }
+        }
+    }
+}
+
+fn push_be_u16(inout out: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout out, u8.trunc((v >> 8u16) & 0xFFu16))
+    Vec.push(inout out, u8.trunc(v & 0xFFu16))
+}
+
+fn push_be_u32(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+}
+
+// Builds a minimal valid TrueType font in memory with 4 simple square glyphs ('.notdef', 'A', 'B', 'C') for FontAtlas grow tests.
+fn build_minimal_test_ttf() -> Vec[u8] needs Alloc {
+    // cmap format 4 mapping ASCII 'A'..'C' (65..67) -> glyph IDs 1..3
+    var cmap = Vec.[u8].new()
+    push_be_u16(inout cmap, 0u16) // version
+    push_be_u16(inout cmap, 1u16) // numTables
+    push_be_u16(inout cmap, 3u16) // platformID Windows
+    push_be_u16(inout cmap, 1u16) // encodingID Unicode BMP
+    push_be_u32(inout cmap, 12u32) // subtable offset
+    // format 4 subtable (32 bytes)
+    push_be_u16(inout cmap, 4u16) // format
+    push_be_u16(inout cmap, 32u16) // length
+    push_be_u16(inout cmap, 0u16) // language
+    push_be_u16(inout cmap, 4u16) // segCountX2 (2 segments)
+    push_be_u16(inout cmap, 4u16) // searchRange
+    push_be_u16(inout cmap, 1u16) // entrySelector
+    push_be_u16(inout cmap, 0u16) // rangeShift
+    push_be_u16(inout cmap, 67u16) // endCode[0] = 'C'
+    push_be_u16(inout cmap, 0xFFFFu16) // endCode[1]
+    push_be_u16(inout cmap, 0u16) // reservedPad
+    push_be_u16(inout cmap, 65u16) // startCode[0] = 'A'
+    push_be_u16(inout cmap, 0xFFFFu16) // startCode[1]
+    push_be_u16(inout cmap, u16.trunc(65536i32 - 64i32)) // idDelta[0] = -64 (65->1, 66->2, 67->3)
+    push_be_u16(inout cmap, 1u16) // idDelta[1]
+    push_be_u16(inout cmap, 0u16) // idRangeOffset[0]
+    push_be_u16(inout cmap, 0u16) // idRangeOffset[1]
+
+    // glyf: 4 simple 4-point square glyphs (each 24 bytes padded to 4-byte boundary)
+    var glyf = Vec.[u8].new()
+    var loca = Vec.[u8].new()
+    for gi in 0usize..4usize {
+        push_be_u32(inout loca, u32.trunc(Vec.len(glyf)))
+        let x_max = u16.trunc(600usize + (gi * 40usize))
+        push_be_u16(inout glyf, 1u16) // numberOfContours
+        push_be_u16(inout glyf, 0u16) // xMin
+        push_be_u16(inout glyf, 0u16) // yMin
+        push_be_u16(inout glyf, x_max) // xMax
+        push_be_u16(inout glyf, 700u16) // yMax
+        push_be_u16(inout glyf, 3u16) // endPtsOfContours[0]
+        push_be_u16(inout glyf, 0u16) // instructionLength
+        // 4 on-curve flags (0x01)
+        Vec.push(inout glyf, 1u8)
+        Vec.push(inout glyf, 1u8)
+        Vec.push(inout glyf, 1u8)
+        Vec.push(inout glyf, 1u8)
+        // x deltas (i16): 0, x_max, 0, -x_max
+        push_be_u16(inout glyf, 0u16)
+        push_be_u16(inout glyf, x_max)
+        push_be_u16(inout glyf, 0u16)
+        push_be_u16(inout glyf, u16.trunc(0i32 - i32.from(x_max)))
+        // y deltas (i16): 0, 0, 700, 0
+        push_be_u16(inout glyf, 0u16)
+        push_be_u16(inout glyf, 0u16)
+        push_be_u16(inout glyf, 700u16)
+        push_be_u16(inout glyf, 0u16)
+        // Pad to 4-byte multiple (34 -> 36 bytes)
+        Vec.push(inout glyf, 0u8)
+        Vec.push(inout glyf, 0u8)
+    }
+    push_be_u32(inout loca, u32.trunc(Vec.len(glyf)))
+
+    // head (54 bytes, padded to 56)
+    var head = Vec.[u8].new()
+    Vec.resize(inout head, 56usize, 0u8)
+    head[1usize] = 1u8 // majorVersion = 1
+    head[12usize] = 0x5Fu8
+    head[13usize] = 0x0Fu8
+    head[14usize] = 0x3Cu8
+    head[15usize] = 0xF5u8 // magicNumber
+    head[18usize] = 0x03u8
+    head[19usize] = 0xE8u8 // unitsPerEm = 1000
+    head[51usize] = 1u8 // indexToLocFormat = 1 (long u32 offsets)
+
+    // hhea (36 bytes)
+    var hhea = Vec.[u8].new()
+    Vec.resize(inout hhea, 36usize, 0u8)
+    hhea[1usize] = 1u8
+    hhea[4usize] = 0x03u8
+    hhea[5usize] = 0x20u8 // ascender = 800
+    hhea[6usize] = 0xFFu8
+    hhea[7usize] = 0x38u8 // descender = -200
+    hhea[35usize] = 4u8 // numberOfHMetrics = 4
+
+    // hmtx (4 * 4 = 16 bytes)
+    var hmtx = Vec.[u8].new()
+    for _ in 0usize..4usize {
+        push_be_u16(inout hmtx, 750u16) // advanceWidth
+        push_be_u16(inout hmtx, 20u16) // lsb
+    }
+
+    // maxp (6 bytes padded to 8)
+    var maxp = Vec.[u8].new()
+    push_be_u32(inout maxp, 0x0001_0000u32)
+    push_be_u16(inout maxp, 4u16) // numGlyphs
+    Vec.push(inout maxp, 0u8)
+    Vec.push(inout maxp, 0u8)
+
+    // Pad cmap to 4 bytes (44 is already multiple of 4)
+    let tags: [u32; 7] = [
+        0x636D_6170u32, // cmap
+        0x676C_7966u32, // glyf
+        0x6865_6164u32, // head
+        0x6868_6561u32, // hhea
+        0x686D_7478u32, // hmtx
+        0x6C6F_6361u32, // loca
+        0x6D61_7870u32, // maxp
+    ]
+    let lens: [usize; 7] = [
+        Vec.len(cmap),
+        Vec.len(glyf),
+        Vec.len(head),
+        Vec.len(hhea),
+        Vec.len(hmtx),
+        Vec.len(loca),
+        Vec.len(maxp),
+    ]
+    var out = Vec.[u8].new()
+    push_be_u32(inout out, 0x0001_0000u32)
+    push_be_u16(inout out, 7u16)
+    push_be_u16(inout out, 64u16)
+    push_be_u16(inout out, 2u16)
+    push_be_u16(inout out, 48u16)
+    var off: usize = 12usize + (7usize * 16usize)
+    for ti in 0usize..7usize {
+        push_be_u32(inout out, tags[ti])
+        push_be_u32(inout out, 0u32)
+        push_be_u32(inout out, u32.trunc(off))
+        push_be_u32(inout out, u32.trunc(lens[ti]))
+        off = off + lens[ti]
+    }
+    Vec.extend_from_slice(inout out, Vec.as_slice(cmap))
+    Vec.extend_from_slice(inout out, Vec.as_slice(glyf))
+    Vec.extend_from_slice(inout out, Vec.as_slice(head))
+    Vec.extend_from_slice(inout out, Vec.as_slice(hhea))
+    Vec.extend_from_slice(inout out, Vec.as_slice(hmtx))
+    Vec.extend_from_slice(inout out, Vec.as_slice(loca))
+    Vec.extend_from_slice(inout out, Vec.as_slice(maxp))
+    move out
+}
+
+test "stage 12-layer batching ordering atlas lookup and zero-gc steady state" {
+    var st = Stage.new()
+    Stage.begin_frame(inout st)
+
+    // Submit out of layer order: Hud first, then Background, then Foreground, then Water!
+    Stage.add_label(inout st, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 40.0f32, 30.0f32, 14.0f32, 0.0f32, LabelAlign.Left, ct.Color4.white(), "CYCLE 01")
+    Stage.add_rect(inout st, ct.ContainerLayer.Shadows, ct.ShaderId.LevelColor, 0.0f32, 0.0f32, 1366.0f32, 768.0f32, ct.Color4.white())
+    Stage.add_rect(inout st, ct.ContainerLayer.Foreground, ct.ShaderId.Basic, 100.0f32, 100.0f32, 32.0f32, 32.0f32, ct.Color4.white())
+    Stage.add_rect(inout st, ct.ContainerLayer.Foreground, ct.ShaderId.Basic, 140.0f32, 100.0f32, 32.0f32, 32.0f32, ct.Color4.white())
+    Stage.add_circle(inout st, ct.ContainerLayer.Foreground, ct.ShaderId.Basic, 200.0f32, 200.0f32, 16.0f32, 12u32, ct.Color4.white())
+    Stage.add_rect(inout st, ct.ContainerLayer.Water, ct.ShaderId.DeepWater, 0.0f32, 500.0f32, 1366.0f32, 268.0f32, ct.Color4.white())
+
+    Stage.compile_batches(inout st)
+    // Expect 4 merged batches strictly ordered: Shadows(0) -> Foreground(5) -> Water(8) -> Hud(11)!
+    assert(Stage.batch_count(in st) == 4usize)
+    assert(ct.ContainerLayer.index(st.batches[0usize].layer) == 0usize)
+    assert(!st.batches[0usize].needs_grab)
+    assert(ct.ContainerLayer.index(st.batches[1usize].layer) == 5usize)
+    assert(!st.batches[1usize].needs_grab)
+    assert(ct.ContainerLayer.index(st.batches[2usize].layer) == 8usize)
+    assert(st.batches[2usize].needs_grab)
+    assert(ct.ContainerLayer.index(st.batches[3usize].layer) == 11usize)
+    assert(Stage.vertex_count(in st) > 20usize)
+    assert(Stage.index_count(in st) > 30usize)
+
+    // Verify AtlasIndex case-insensitive lookup, rotated UV rotation, and trimmed offset math!
+    var ab = patlas.AtlasPackBuilder.new()
+    var px = Vec.[u8].new()
+    Vec.resize(inout px, 64usize * 64usize * 4usize, 255u8)
+    let pidx = patlas.AtlasPackBuilder.add_page(inout ab, "test_atlas", 64u32, 64u32, patlas.ATLAS_FMT_RGBA8, move px) catch |_| {
+        assert(false)
+        0u32
+    }
+    let _ = patlas.AtlasPackBuilder.add_element(
+        inout ab,
+        "Futile_RotatedTrimmed",
+        pidx,
+        8u32,
+        16u32,
+        16u32,
+        8u32,
+        4u32,
+        2u32,
+        16u32,
+        8u32,
+        32u32,
+        16u32,
+        0.5f32,
+        0.5f32,
+        true,
+        true,
+    ) catch |_| assert(false)
+    let raw = patlas.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new()
+    let plim = pack_err.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in plim) catch |_| {
+        assert(false)
+        return
+    }
+    var apack = patlas.AtlasPack.open_blob(move blob, in plim) catch |_| {
+        assert(false)
+        return
+    }
+    let aidx = AtlasIndex.from_atlas_pack(in apack, ct.TEX_DYNAMIC_BASE)
+    assert(AtlasIndex.count(in aidx) == 1usize)
+    // Case-insensitive lookup!
+    match AtlasIndex.lookup(in aidx, "futile_rotatedtrimmed") {
+        .Some(e) => {
+            assert(e.texture_id == ct.TEX_DYNAMIC_BASE)
+            assert(e.rotated and e.trimmed)
+            assert(e.width == 16.0f32)
+            assert(e.height == 8.0f32)
+        }
+        .None => assert(false),
+    }
+    Stage.begin_frame(inout st)
+    assert(Stage.add_atlas_sprite(inout st, in aidx, "FUTILE_ROTATEDTRIMMED", ct.ContainerLayer.Items, ct.ShaderId.Basic, 100.0f32, 50.0f32, 1.0f32, 1.0f32, 0.0f32, ct.Color4.white()))
+    Stage.compile_batches(inout st)
+    assert(Stage.vertex_count(in st) == 4usize)
+    // Untrimmed pivot at (16, 8); trim rect at (4, 2) size (16, 8) -> local x in [-12, +4], y in [-6, +2] -> world x in [88, 104], y in [44, 52]!
+    assert(math.abs_f32(st.vertices[0usize].pos_x - 88.0f32) < 0.01f32)
+    assert(math.abs_f32(st.vertices[0usize].pos_y - 44.0f32) < 0.01f32)
+    assert(math.abs_f32(st.vertices[2usize].pos_x - 104.0f32) < 0.01f32)
+    assert(math.abs_f32(st.vertices[2usize].pos_y - 52.0f32) < 0.01f32)
+    // Rotated 16x8 packed as 8x16 at (8,16) in 64x64 -> u0=0.125, u1=0.25, v0=0.25, v1=0.50
+    // 90 deg CW UV mapping: TL=(u1,v0), TR=(u1,v1), BR=(u0,v1), BL=(u0,v0)
+    assert(math.abs_f32(st.vertices[0usize].u - 0.25f32) < 0.001f32)
+    assert(math.abs_f32(st.vertices[0usize].v - 0.25f32) < 0.001f32)
+    assert(math.abs_f32(st.vertices[1usize].u - 0.25f32) < 0.001f32)
+    assert(math.abs_f32(st.vertices[1usize].v - 0.50f32) < 0.001f32)
+    assert(math.abs_f32(st.vertices[2usize].u - 0.125f32) < 0.001f32)
+    assert(math.abs_f32(st.vertices[2usize].v - 0.50f32) < 0.001f32)
+    assert(math.abs_f32(st.vertices[3usize].u - 0.125f32) < 0.001f32)
+    assert(math.abs_f32(st.vertices[3usize].v - 0.25f32) < 0.001f32)
+    patlas.AtlasPack.close(inout apack)
+
+    // Verify add_tri_mesh rejects out-of-bounds indices cleanly!
+    Stage.begin_frame(inout st)
+    let zp: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let bad_v: [ct.StageVertex; 3] = [
+        ct.StageVertex.new(0.0f32, 0.0f32, 0.0f32, 0.0f32, ct.Color4.white(), zp),
+        ct.StageVertex.new(10.0f32, 0.0f32, 1.0f32, 0.0f32, ct.Color4.white(), zp),
+        ct.StageVertex.new(0.0f32, 10.0f32, 0.0f32, 1.0f32, ct.Color4.white(), zp),
+    ]
+    let bad_i: [u32; 3] = [0u32, 1u32, 99u32]
+    Stage.add_tri_mesh(inout st, ct.ContainerLayer.Items, ct.ShaderId.Basic, ct.TEX_WHITE, Slice.as_view(bad_v), Slice.as_view(bad_i))
+    Stage.compile_batches(inout st)
+    assert(Stage.mesh_count(in st) == 0usize)
+    assert(Stage.index_count(in st) == 0usize)
+
+    // Verify multi-byte UTF-8 bitmap label centering, wrapping, and visible=false!
+    Stage.begin_frame(inout st)
+    Stage.add_label(inout st, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 200.0f32, 40.0f32, 14.0f32, 0.0f32, LabelAlign.Center, ct.Color4.white(), "A\xE2\x80\x94B")
+    Stage.compile_batches(inout st)
+    assert(Stage.vertex_count(in st) > 0usize)
+    // "A—B" has 3 codepoints (not 5 raw bytes): at px=14, cell=2, adv=12 -> line_w = 36 -> start_x = 200 - 18 = 182.
+    var min_x: f32 = 1.0e9f32
+    var max_x: f32 = -1.0e9f32
+    for vi in 0usize..Vec.len(st.vertices) {
+        if st.vertices[vi].pos_x < min_x { min_x = st.vertices[vi].pos_x }
+        if st.vertices[vi].pos_x > max_x { max_x = st.vertices[vi].pos_x }
+    }
+    assert((min_x >= 180.0f32) and (max_x <= 220.0f32))
+
+    // Hidden label produces 0 vertices!
+    Stage.begin_frame(inout st)
+    Stage.add_label(inout st, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 50.0f32, 50.0f32, 14.0f32, 0.0f32, LabelAlign.Left, ct.Color4.white(), "HIDDEN")
+    st.labels.visible[0usize] = false
+    Stage.compile_batches(inout st)
+    assert(Stage.vertex_count(in st) == 0usize)
+}
+
+fn run_stage_steady_frames(frame_count: u32) -> usize needs Alloc {
+    var st = Stage.new()
+    var aidx = AtlasIndex.empty()
+    let tex_h = s2t.TextureHandle.{ index: ct.TEX_DYNAMIC_BASE, generation: 1u32 }
+    let sreg = s2atl.SpriteRegion.full_texture(tex_h, 32.0f32, 32.0f32)
+    AtlasIndex.insert_region(inout aidx, "steady_icon", sreg)
+    Stage.set_atlas(inout st, move aidx)
+    let fnt_src = "info face=\"Steady\" size=14\ncommon lineHeight=14 base=11 scaleW=128 scaleH=128 pages=1\npage id=0 file=\"s.png\"\nchar id=32 x=0 y=0 width=0 height=0 xoffset=0 yoffset=0 xadvance=4 page=0 chnl=15\nchar id=83 x=0 y=0 width=8 height=10 xoffset=0 yoffset=1 xadvance=8 page=0 chnl=15\nchar id=84 x=8 y=0 width=8 height=10 xoffset=0 yoffset=1 xadvance=8 page=0 chnl=15\n"
+    let bmf = StageBmFont.from_text(fnt_src, ct.TEX_DYNAMIC_BASE, 0.0f32, 0.0f32, 128.0f32, 128.0f32) catch |_| {
+        assert(false)
+        return 0usize
+    }
+    Stage.set_body_bmfont(inout st, move bmf)
+
+    var last_verts: usize = 0usize
+    for _ in 0u32..frame_count {
+        Stage.begin_frame(inout st)
+        Stage.add_rect(inout st, ct.ContainerLayer.Background, ct.ShaderId.Basic, 0.0f32, 0.0f32, 100.0f32, 100.0f32, ct.Color4.white())
+        Stage.add_circle(inout st, ct.ContainerLayer.Foreground, ct.ShaderId.Basic, 50.0f32, 50.0f32, 12.0f32, 16u32, ct.Color4.white())
+        Stage.add_ring(inout st, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 80.0f32, 80.0f32, 10.0f32, 14.0f32, 16u32, ct.Color4.white())
+        Stage.add_line(inout st, ct.ContainerLayer.Items, ct.ShaderId.Basic, 10.0f32, 10.0f32, 90.0f32, 40.0f32, 3.0f32, ct.Color4.white())
+        let _ = Stage.add_bound_atlas_sprite(inout st, "steady_icon", ct.ContainerLayer.Hud, ct.ShaderId.Basic, 120.0f32, 40.0f32, 24.0f32, 24.0f32, 0.5f32, 0.5f32, ct.Color4.white())
+        Stage.add_nine_slice(inout st, in sreg, s2t.NineSlice.uniform(6.0f32), ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.RectF.new(150.0f32, 20.0f32, 64.0f32, 40.0f32), ct.Color4.white())
+        Stage.add_rounded_box(inout st, ct.ContainerLayer.Hud, ct.RectF.new(220.0f32, 20.0f32, 80.0f32, 36.0f32), 2.0f32, ct.Color4.rgba(0.0f32, 0.0f32, 0.0f32, 0.8f32), ct.Color4.white())
+        Stage.add_label(inout st, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 20.0f32, 20.0f32, 14.0f32, 80.0f32, LabelAlign.Left, ct.Color4.white(), "ST ST")
+        Stage.compile_batches(inout st)
+        last_verts = Stage.vertex_count(in st)
+    }
+    last_verts
+}
+
+test "stage steady-state frame has zero heap allocations via TestingAllocator" {
+    var ta_short = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    var v_short: usize = 0usize
+    with Alloc = ta_short {
+        v_short = run_stage_steady_frames(2u32)
+    }
+    var ta_long = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    var v_long: usize = 0usize
+    with Alloc = ta_long {
+        v_long = run_stage_steady_frames(10u32)
+    }
+    assert((v_short > 50usize) and (v_short == v_long))
+    let s_short = mem.TestingAllocator.stats(in ta_short)
+    let s_long = mem.TestingAllocator.stats(in ta_long)
+    // Zero extra heap allocations across frames 3..10 and zero memory leaks!
+    assert(s_long.alloc_count == s_short.alloc_count)
+    assert((s_long.live_allocs == 0usize) and (s_long.live_bytes == 0usize))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_short) catch |_| assert(false))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_long) catch |_| assert(false))
+}
+
+test "stage compile_batches_with_font recompiles uvs when FontAtlas grows mid-frame" {
+    let ttf_bytes = build_minimal_test_ttf()
+    let font = ffont.Font.from_bytes(Vec.as_slice(ttf_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    let lim = ferr.FontLimits.default_limits()
+    // Start with tiny 32x32 atlas so 3 glyphs at 28px force a mid-frame grow!
+    var atlas = fgatlas.FontAtlas.new(32u32, 32u32, fgatlas.AtlasFormat.AnalyticR8, 1u32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    var st = Stage.new()
+    Stage.begin_frame(inout st)
+    Stage.add_label(inout st, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 10.0f32, 40.0f32, 28.0f32, 0.0f32, LabelAlign.Left, ct.Color4.white(), "A")
+    Stage.add_label(inout st, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 50.0f32, 40.0f32, 28.0f32, 0.0f32, LabelAlign.Left, ct.Color4.white(), "BC")
+    Stage.compile_batches_with_font(inout st, in font, inout atlas)
+
+    // Atlas must have grown beyond 32x32!
+    assert((fgatlas.FontAtlas.width(in atlas) > 32u32) or (fgatlas.FontAtlas.height(in atlas) > 32u32))
+    assert(Stage.vertex_count(in st) >= 12usize)
+    // First label's 'A' glyph quad must match post-grow atlas entry UVs (NOT stale pre-grow 32x32 UVs)!
+    let ga = ffont.Font.glyph_id(in font, 65u32)
+    let entry_a = fgatlas.FontAtlas.get_or_rasterize(inout atlas, in font, ga, 28.0f32, 0u8) catch |_| {
+        assert(false)
+        return
+    }
+    assert(math.abs_f32(st.vertices[0usize].u - entry_a.u0) < 0.0005f32)
+    assert(math.abs_f32(st.vertices[0usize].v - entry_a.v0) < 0.0005f32)
+    assert(math.abs_f32(st.vertices[2usize].u - entry_a.u1) < 0.0005f32)
+    assert(math.abs_f32(st.vertices[2usize].v - entry_a.v1) < 0.0005f32)
+}
+
+test "stage stria-2d bmfont nineslice and rounded box rendering" {
+    let fnt_src = "info face=\"Segoe UI\" size=15 bold=1\ncommon lineHeight=15 base=12 scaleW=256 scaleH=256 pages=1\npage id=0 file=\"font.png\"\nchars count=3\nchar id=32 x=0 y=0 width=0 height=0 xoffset=0 yoffset=0 xadvance=4 page=0 chnl=15\nchar id=65 x=10 y=20 width=8 height=10 xoffset=0 yoffset=2 xadvance=9 page=0 chnl=15\nchar id=66 x=20 y=20 width=8 height=10 xoffset=0 yoffset=2 xadvance=9 page=0 chnl=15\nkerning first=65 second=66 amount=-1\n"
+    let bmf = StageBmFont.from_text(fnt_src, ct.TEX_DYNAMIC_BASE, 2.0f32, 229.0f32, 512.0f32, 512.0f32) catch |_| {
+        assert(false)
+        return
+    }
+    let (mw, mh) = StageBmFont.measure_text(in bmf, "AB", 15.0f32, 0.0f32)
+    // 9 + (-1) + 9 = 17px width, 15px height
+    assert((m2.abs_f32(mw - 17.0f32) < 0.01f32) and (m2.abs_f32(mh - 15.0f32) < 0.01f32))
+
+    var st = Stage.new()
+    Stage.set_body_bmfont(inout st, move bmf)
+    assert(Stage.has_bmfont(in st))
+    Stage.begin_frame(inout st)
+    Stage.add_label(inout st, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 100.0f32, 50.0f32, 15.0f32, 0.0f32, LabelAlign.Center, ct.Color4.white(), "AB")
+    Stage.add_rounded_box(inout st, ct.ContainerLayer.Hud, ct.RectF.new(40.0f32, 40.0f32, 120.0f32, 40.0f32), 2.0f32, ct.Color4.black(), ct.Color4.white())
+    let ns_reg = s2atl.SpriteRegion.full_texture(s2t.TextureHandle.{ index: ct.TEX_DYNAMIC_BASE, generation: 1u32 }, 32.0f32, 32.0f32)
+    Stage.add_nine_slice(inout st, in ns_reg, s2t.NineSlice.uniform(8.0f32), ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.RectF.new(200.0f32, 40.0f32, 96.0f32, 48.0f32), ct.Color4.white())
+    Stage.compile_batches(inout st)
+
+    // First 2 quads are 'A' and 'B' from BMFont bound to TEX_DYNAMIC_BASE with sub-atlas UV offset (2, 229) in 512x512.
+    assert(Stage.batch_count(in st) >= 2usize)
+    assert(st.batches[0usize].texture_id == ct.TEX_DYNAMIC_BASE)
+    assert(m2.abs_f32(st.vertices[0usize].u - (12.0f32 / 512.0f32)) < 0.001f32)
+    assert(m2.abs_f32(st.vertices[0usize].v - (249.0f32 / 512.0f32)) < 0.001f32)
+    assert(Stage.vertex_count(in st) > 40usize)
+
+    // Regression 1: Rotated StageBmFont sub-region maps 90 deg CW UVs cleanly on all 4 glyph corners.
+    let rot_bmf = StageBmFont.from_text_region(fnt_src, ct.TEX_DYNAMIC_BASE, 100.0f32, 50.0f32, 256.0f32, 128.0f32, true, 512.0f32, 512.0f32) catch |_| {
+        assert(false)
+        return
+    }
+    Stage.set_body_bmfont(inout st, move rot_bmf)
+    Stage.begin_frame(inout st)
+    Stage.add_label(inout st, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 10.0f32, 10.0f32, 15.0f32, 0.0f32, LabelAlign.Left, ct.Color4.white(), "A")
+    Stage.compile_batches(inout st)
+    assert(Stage.vertex_count(in st) == 4usize)
+    // Glyph 'A' at local (10,20) size (8,10), sub=(100,50) sub_h=128 in 512x512:
+    // au0=(100 + 128 - 30)/512=198/512, au1=(100 + 128 - 20)/512=208/512, av0=(50+10)/512=60/512, av1=(50+18)/512=68/512
+    assert(m2.abs_f32(st.vertices[0usize].u - (208.0f32 / 512.0f32)) < 0.001f32)
+    assert(m2.abs_f32(st.vertices[0usize].v - (60.0f32 / 512.0f32)) < 0.001f32)
+    assert(m2.abs_f32(st.vertices[1usize].u - (208.0f32 / 512.0f32)) < 0.001f32)
+    assert(m2.abs_f32(st.vertices[1usize].v - (68.0f32 / 512.0f32)) < 0.001f32)
+    assert(m2.abs_f32(st.vertices[2usize].u - (198.0f32 / 512.0f32)) < 0.001f32)
+    assert(m2.abs_f32(st.vertices[2usize].v - (68.0f32 / 512.0f32)) < 0.001f32)
+    assert(m2.abs_f32(st.vertices[3usize].u - (198.0f32 / 512.0f32)) < 0.001f32)
+    assert(m2.abs_f32(st.vertices[3usize].v - (60.0f32 / 512.0f32)) < 0.001f32)
+
+    // Regression 2: add_bound_atlas_sprite rejects NaN/+Inf cleanly and emits 0 vertices.
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    var aidx2 = AtlasIndex.empty()
+    AtlasIndex.insert_region(inout aidx2, "valid_icon", ns_reg)
+    Stage.set_atlas(inout st, move aidx2)
+    Stage.begin_frame(inout st)
+    assert(!Stage.add_bound_atlas_sprite(inout st, "valid_icon", ct.ContainerLayer.Hud, ct.ShaderId.Basic, nan, 10.0f32, 16.0f32, 16.0f32, 0.5f32, 0.5f32, ct.Color4.white()))
+    assert(!Stage.add_bound_atlas_sprite(inout st, "valid_icon", ct.ContainerLayer.Hud, ct.ShaderId.Basic, 10.0f32, inf, 16.0f32, 16.0f32, 0.5f32, 0.5f32, ct.Color4.white()))
+    assert(!Stage.add_bound_atlas_sprite(inout st, "valid_icon", ct.ContainerLayer.Hud, ct.ShaderId.Basic, 10.0f32, 10.0f32, nan, 16.0f32, 0.5f32, 0.5f32, ct.Color4.white()))
+    assert(!Stage.add_bound_atlas_sprite(inout st, "valid_icon", ct.ContainerLayer.Hud, ct.ShaderId.Basic, 10.0f32, 10.0f32, 16.0f32, 16.0f32, nan, 0.5f32, ct.Color4.white()))
+    Stage.compile_batches(inout st)
+    assert(Stage.vertex_count(in st) == 0usize)
+
+    // Regression 3: add_nine_slice handles NaN/Inf rects, negative insets, overspecified insets, tiny rects, and rotated regions.
+    Stage.begin_frame(inout st)
+    Stage.add_nine_slice(inout st, in ns_reg, s2t.NineSlice.uniform(8.0f32), ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.RectF.new(nan, 0.0f32, 64.0f32, 64.0f32), ct.Color4.white())
+    Stage.add_nine_slice(inout st, in ns_reg, s2t.NineSlice.uniform(8.0f32), ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.RectF.new(0.0f32, 0.0f32, inf, 64.0f32), ct.Color4.white())
+    Stage.compile_batches(inout st)
+    assert(Stage.vertex_count(in st) == 0usize)
+
+    // Negative insets clamp to 0 (single center quad); overspecified insets (24+24 > 32) clamp without inverting UVs!
+    Stage.begin_frame(inout st)
+    Stage.add_nine_slice(inout st, in ns_reg, s2t.NineSlice.new(-5.0f32, -5.0f32, -5.0f32, -5.0f32), ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.RectF.new(0.0f32, 0.0f32, 40.0f32, 40.0f32), ct.Color4.white())
+    Stage.compile_batches(inout st)
+    assert(Stage.vertex_count(in st) == 4usize)
+    assert((st.vertices[0usize].u == 0.0f32) and (st.vertices[2usize].u == 1.0f32))
+
+    Stage.begin_frame(inout st)
+    Stage.add_nine_slice(inout st, in ns_reg, s2t.NineSlice.new(24.0f32, 24.0f32, 24.0f32, 24.0f32), ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.RectF.new(0.0f32, 0.0f32, 10.0f32, 10.0f32), ct.Color4.white())
+    Stage.compile_batches(inout st)
+    assert(Stage.vertex_count(in st) > 0usize)
+    for vi in 0usize..Vec.len(st.vertices) {
+        let vx = st.vertices[vi].pos_x
+        let vy = st.vertices[vi].pos_y
+        assert((vx >= -0.01f32) and (vx <= 10.01f32) and (vy >= -0.01f32) and (vy <= 10.01f32))
+        assert((st.vertices[vi].u >= -0.001f32) and (st.vertices[vi].u <= 1.001f32))
+    }
+
+    var rot_reg = s2atl.SpriteRegion.full_texture(s2t.TextureHandle.{ index: ct.TEX_DYNAMIC_BASE, generation: 1u32 }, 32.0f32, 32.0f32)
+    rot_reg.uv_x = 0.25f32
+    rot_reg.uv_y = 0.50f32
+    rot_reg.uv_w = 0.25f32
+    rot_reg.uv_h = 0.25f32
+    rot_reg.rotated = true
+    Stage.begin_frame(inout st)
+    Stage.add_nine_slice(inout st, in rot_reg, s2t.NineSlice.uniform(8.0f32), ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.RectF.new(0.0f32, 0.0f32, 64.0f32, 64.0f32), ct.Color4.white())
+    Stage.compile_batches(inout st)
+    // Top-left corner slice (row 0, col 0): fx in [0, 0.25], fy in [0, 0.25], rotated 90 CW -> TL=(u1,v0)=(0.50, 0.50)!
+    assert(Stage.vertex_count(in st) == 36usize)
+    assert(m2.abs_f32(st.vertices[0usize].u - 0.50f32) < 0.001f32)
+    assert(m2.abs_f32(st.vertices[0usize].v - 0.50f32) < 0.001f32)
+
+    // Regression 4: add_rounded_box NaN/Inf/w<=0 -> 0 verts, huge border_w stays inside rect, transparent fill emits no interior quads, translucent fill strips do not overlap.
+    Stage.begin_frame(inout st)
+    Stage.add_rounded_box(inout st, ct.ContainerLayer.Hud, ct.RectF.new(nan, 0.0f32, 80.0f32, 40.0f32), 2.0f32, ct.Color4.black(), ct.Color4.white())
+    Stage.add_rounded_box(inout st, ct.ContainerLayer.Hud, ct.RectF.new(0.0f32, 0.0f32, 0.0f32, 40.0f32), 2.0f32, ct.Color4.black(), ct.Color4.white())
+    Stage.add_rounded_box(inout st, ct.ContainerLayer.Hud, ct.RectF.new(0.0f32, 0.0f32, inf, 40.0f32), 2.0f32, ct.Color4.black(), ct.Color4.white())
+    Stage.compile_batches(inout st)
+    assert(Stage.vertex_count(in st) == 0usize)
+
+    // Large border_w stays strictly bounded inside rect.
+    Stage.begin_frame(inout st)
+    Stage.add_rounded_box(inout st, ct.ContainerLayer.Hud, ct.RectF.new(10.0f32, 20.0f32, 40.0f32, 20.0f32), 500.0f32, ct.Color4.black(), ct.Color4.white())
+    Stage.compile_batches(inout st)
+    assert(Stage.vertex_count(in st) > 0usize)
+    for vi in 0usize..Vec.len(st.vertices) {
+        assert((st.vertices[vi].pos_x >= 9.9f32) and (st.vertices[vi].pos_x <= 50.1f32))
+        assert((st.vertices[vi].pos_y >= 19.9f32) and (st.vertices[vi].pos_y <= 40.1f32))
+    }
+
+    // Transparent fill emits fewer sprites (3 interior strips omitted) and translucent fill emits 3 disjoint Y strips!
+    Stage.begin_frame(inout st)
+    Stage.add_rounded_box(inout st, ct.ContainerLayer.Hud, ct.RectF.new(0.0f32, 0.0f32, 100.0f32, 40.0f32), 2.0f32, ct.Color4.transparent(), ct.Color4.white())
+    let no_fill_sprites = Stage.sprite_count(in st)
+    Stage.begin_frame(inout st)
+    Stage.add_rounded_box(inout st, ct.ContainerLayer.Hud, ct.RectF.new(0.0f32, 0.0f32, 100.0f32, 40.0f32), 2.0f32, ct.Color4.rgba(0.1f32, 0.2f32, 0.3f32, 0.5f32), ct.Color4.white())
+    let with_fill_sprites = Stage.sprite_count(in st)
+    assert(with_fill_sprites == (no_fill_sprites + 3usize))
+    // First 3 sprites are top strip [2..6], bottom strip [34..38], middle strip [6..34] — strictly non-overlapping in Y!
+    let top_y0 = st.sprites.y[0usize]
+    let top_y1 = top_y0 + st.sprites.height[0usize]
+    let bot_y0 = st.sprites.y[1usize]
+    let bot_y1 = bot_y0 + st.sprites.height[1usize]
+    let mid_y0 = st.sprites.y[2usize]
+    let mid_y1 = mid_y0 + st.sprites.height[2usize]
+    assert((top_y1 <= (mid_y0 + 0.001f32)) and (mid_y1 <= (bot_y0 + 0.001f32)) and (bot_y1 <= 38.01f32))
+}

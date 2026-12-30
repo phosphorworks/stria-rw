@@ -1,0 +1,1175 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Pure-Stria Rain World Vulkan viewer, headless PNG renderer, determinism verifier, and GPU benchmark CLI (stria-rw play).
+
+module cli/play
+
+import codecs as codecs
+import pack/world as pworld
+import platform/app/platform as papp
+import platform/core/error as perr
+import platform/core/time as ptime
+import platform/gpu/device as pgpu
+import platform/input/state as pstate
+import platform/input/types as pinput
+import platform/platform/window as pwin
+import render as rwren
+import rwaudio as rwa
+import scenario as scen
+import sim as rwsim
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/io as std_io
+import std/strconv as strconv
+import std/text/str as str_mod
+import std/time/duration as dur
+import std/time/instant as instant
+
+@flat
+enum ScreenMode {
+    Game,
+    Menu,
+    Slugcat,
+    Sleep,
+    Death,
+    Pause,
+    Options,
+}
+
+struct ViewCliOptions {
+    pack_dir: String,
+    region: String,
+    room: String,
+    screen: ScreenMode,
+    headless: bool,
+    live: bool,
+    force_shm: bool,
+    width: u32,
+    height: u32,
+    frames: u32,
+    frames_set: bool,
+    out_png: String,
+    verify_determinism: bool,
+    bench: bool,
+    showcase: bool,
+    show_help: bool,
+}
+
+impl ViewCliOptions {
+    fn default_opts() -> Self needs Alloc {
+        Self.{
+            pack_dir: String.new(),
+            region: String.from_str("SU"),
+            room: String.new(),
+            screen: ScreenMode.Game,
+            headless: false,
+            live: false,
+            force_shm: false,
+            width: 1366u32,
+            height: 768u32,
+            frames: 1u32,
+            frames_set: false,
+            out_png: String.new(),
+            verify_determinism: false,
+            bench: false,
+            showcase: false,
+            show_help: false,
+        }
+    }
+}
+
+enum CliParseError {
+    UnknownFlag(String),
+    MissingValue(String),
+    InvalidValue(String),
+}
+
+fn validate_non_empty_arg(val: Str) -> bool {
+    let n = Slice.len(val)
+    if n == 0usize {
+        return false
+    }
+    for i in 0usize..n {
+        if val[i] == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn validate_output_path(path: Str) -> bool {
+    if !validate_non_empty_arg(path) {
+        return false
+    }
+    let last = path[Slice.len(path) - 1usize]
+    if (last == 47u8) or (last == 92u8) {
+        return false
+    }
+    true
+}
+
+fn parse_u32_range(s: Str, lo: u32, hi: u32) -> Option[u32] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return .None
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let ch = s[i]
+        if (ch < 48u8) or (ch > 57u8) {
+            return .None
+        }
+        acc = (acc * 10u64) + u64.from(ch - 48u8)
+        if acc > u64.from(hi) {
+            return .None
+        }
+    }
+    let v = u32.trunc(acc)
+    if (v < lo) or (v > hi) {
+        return .None
+    }
+    .Some(v)
+}
+
+fn parse_screen_mode(s: Str) -> Option[ScreenMode] {
+    if str_mod.eq_ignore_ascii_case(s, "game") { return .Some(ScreenMode.Game) }
+    if str_mod.eq_ignore_ascii_case(s, "menu") { return .Some(ScreenMode.Menu) }
+    if str_mod.eq_ignore_ascii_case(s, "slugcat") { return .Some(ScreenMode.Slugcat) }
+    if str_mod.eq_ignore_ascii_case(s, "sleep") { return .Some(ScreenMode.Sleep) }
+    if str_mod.eq_ignore_ascii_case(s, "death") { return .Some(ScreenMode.Death) }
+    if str_mod.eq_ignore_ascii_case(s, "pause") { return .Some(ScreenMode.Pause) }
+    if str_mod.eq_ignore_ascii_case(s, "options") { return .Some(ScreenMode.Options) }
+    .None
+}
+
+fn parse_args_slice(argv: view [String]) -> ViewCliOptions needs Alloc fails CliParseError {
+    var opts = ViewCliOptions.default_opts()
+    var explicit_headless = false
+    let argc = Slice.len(argv)
+    var i: usize = 1usize
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = String.as_str(argv[i])
+        if (arg == "--help") or (arg == "-h") or (arg == "help") {
+            opts.show_help = true
+        } else if arg == "--headless" {
+            opts.headless = true
+            explicit_headless = true
+        } else if arg == "--live" {
+            opts.live = true
+        } else if arg == "--shm" {
+            opts.force_shm = true
+        } else if arg == "--verify-determinism" {
+            opts.verify_determinism = true
+            opts.headless = true
+        } else if arg == "--bench" {
+            opts.bench = true
+            opts.headless = true
+        } else if arg == "--showcase" {
+            opts.showcase = true
+        } else if arg == "--pack-dir" {
+            if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--pack-dir")) }
+            let val = String.as_str(argv[i + 1usize])
+            if !validate_non_empty_arg(val) { fail CliParseError.InvalidValue(String.from_str("--pack-dir")) }
+            opts.pack_dir = String.from_str(val)
+            i = i + 1usize
+        } else if arg == "--region" {
+            if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--region")) }
+            let val = String.as_str(argv[i + 1usize])
+            if !validate_non_empty_arg(val) { fail CliParseError.InvalidValue(String.from_str("--region")) }
+            opts.region = String.from_str(val)
+            i = i + 1usize
+        } else if arg == "--room" {
+            if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--room")) }
+            let val = String.as_str(argv[i + 1usize])
+            if !validate_non_empty_arg(val) { fail CliParseError.InvalidValue(String.from_str("--room")) }
+            opts.room = String.from_str(val)
+            i = i + 1usize
+        } else if arg == "--screen" {
+            if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--screen")) }
+            let val = String.as_str(argv[i + 1usize])
+            match parse_screen_mode(val) {
+                .Some(sm) => { opts.screen = sm }
+                .None => { fail CliParseError.InvalidValue(String.from_str(val)) }
+            }
+            i = i + 1usize
+        } else if arg == "--width" {
+            if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--width")) }
+            let val = String.as_str(argv[i + 1usize])
+            match parse_u32_range(val, 64u32, 4096u32) {
+                .Some(v) => { opts.width = v }
+                .None => { fail CliParseError.InvalidValue(String.from_str(val)) }
+            }
+            i = i + 1usize
+        } else if arg == "--height" {
+            if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--height")) }
+            let val = String.as_str(argv[i + 1usize])
+            match parse_u32_range(val, 64u32, 4096u32) {
+                .Some(v) => { opts.height = v }
+                .None => { fail CliParseError.InvalidValue(String.from_str(val)) }
+            }
+            i = i + 1usize
+        } else if arg == "--frames" {
+            if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--frames")) }
+            let val = String.as_str(argv[i + 1usize])
+            match parse_u32_range(val, 1u32, 1000000u32) {
+                .Some(v) => {
+                    opts.frames = v
+                    opts.frames_set = true
+                }
+                .None => { fail CliParseError.InvalidValue(String.from_str(val)) }
+            }
+            i = i + 1usize
+        } else if arg == "--out-png" {
+            if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--out-png")) }
+            let val = String.as_str(argv[i + 1usize])
+            if !validate_output_path(val) { fail CliParseError.InvalidValue(String.from_str("--out-png")) }
+            opts.out_png = String.from_str(val)
+            i = i + 1usize
+        } else {
+            fail CliParseError.UnknownFlag(String.from_str(arg))
+        }
+        i = i + 1usize
+    }
+    if opts.live and (explicit_headless or opts.bench or opts.verify_determinism) {
+        fail CliParseError.InvalidValue(String.from_str("mutually exclusive mode flags"))
+    }
+    if opts.bench and opts.verify_determinism {
+        fail CliParseError.InvalidValue(String.from_str("--bench and --verify-determinism are mutually exclusive"))
+    }
+    if (!opts.live) and (!opts.headless) {
+        opts.headless = true
+    }
+    move opts
+}
+
+pub fn print_help() {
+    std_io.write_line("stria-rw play: Pure-Stria Rain World Vulkan viewer, headless renderer, and GPU benchmark CLI")
+    std_io.write_line("")
+    std_io.write_line("Usage:")
+    std_io.write_line("  stria-rw [play] [--pack-dir <dir>] [--region <XX>] [--room <name>] [--screen <mode>]")
+    std_io.write_line("                  [--headless | --live] [--shm] [--showcase] [--width <px>] [--height <px>]")
+    std_io.write_line("                  [--frames <N>] [--out-png <path>] [--verify-determinism] [--bench] [--help]")
+    std_io.write_line("")
+    std_io.write_line("Options:")
+    std_io.write_line("  --pack-dir <dir>       Directory with compiled binary pack files (optional; synthetic demo if omitted)")
+    std_io.write_line("  --region <XX>          Start region code when --pack-dir is given (default: SU)")
+    std_io.write_line("  --room <name>          Start room name inside region (e.g. SU_C04)")
+    std_io.write_line("  --screen <mode>        Initial screen: game, menu, slugcat, sleep, death, pause, options (default: game)")
+    std_io.write_line("  --headless             Render offscreen via Vulkan without a Wayland display")
+    std_io.write_line("  --live                 Open a live Wayland window with 40 Hz sim, audio, and keyboard/mouse/gamepad")
+    std_io.write_line("  --shm                  Force wl_shm presentation path in --live mode")
+    std_io.write_line("  --showcase             Stage demo framing and showcase creatures/actors in SL_AI, SS_AI, SU_C04, and Echo rooms")
+    std_io.write_line("  --width <px>           Viewport width in [64..4096] (default: 1366)")
+    std_io.write_line("  --height <px>          Viewport height in [64..4096] (default: 768)")
+    std_io.write_line("  --frames <N>           Render N frames and exit cleanly (default: 1 in headless, unlimited in live)")
+    std_io.write_line("  --out-png <path>       Write final RGBA8 framebuffer atomically as PNG")
+    std_io.write_line("  --verify-determinism   Render twice headlessly and assert bit-exact RGBA8 FNV-1a64 frame hash")
+    std_io.write_line("  --bench                Benchmark 12-layer Stage batching + Vulkan SPIR-V frame throughput")
+    std_io.write_line("  -h, --help             Show this help message and exit")
+}
+
+fn write_png_atomic(path: Str, width: u32, height: u32, rgba8: view [u8]) needs Alloc fails rwren.RenderError {
+    if !validate_output_path(path) {
+        fail rwren.RenderError.IoError
+    }
+    let png = codecs.encode_png_rgba8(width, height, rgba8) catch |e| {
+        fail rwren.RenderError.from_codec(move e)
+    }
+    match fs_path.parent(path) {
+        .Some(parent) => {
+            if Slice.len(parent) > 0usize {
+                fs_ops.mkdir_all(parent) catch |_| { fail rwren.RenderError.IoError }
+            }
+        }
+        .None => {},
+    }
+    var tmp = String.from_str(path)
+    String.push_str(inout tmp, ".tmp")
+    fs_ops.write_file(String.as_str(tmp), Vec.as_slice(png)) catch |_| {
+        let _ = fs_ops.remove_file(String.as_str(tmp)) catch |_| {}
+        fail rwren.RenderError.IoError
+    }
+    fs_ops.rename(String.as_str(tmp), path) catch |_| {
+        let _ = fs_ops.remove_file(String.as_str(tmp)) catch |_| {}
+        fail rwren.RenderError.IoError
+    }
+}
+
+fn fmt_hex64(v: u64) -> String needs Alloc {
+    var out = String.from_str("0x")
+    strconv.append_u64_radix(inout out, v, 16u32, false)
+    move out
+}
+
+fn fmt_f64_2(v: f64) -> String needs Alloc {
+    var out = String.new()
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = f64.to_i64_sat((a * 100.0) + 0.5)
+    let whole = u64.trunc(scaled / 100i64)
+    let frac = u64.trunc(scaled % 100i64)
+    if neg { String.push_str(inout out, "-") }
+    strconv.append_u64_radix(inout out, whole, 10u32, false)
+    String.push_str(inout out, ".")
+    if frac < 10u64 { String.push_str(inout out, "0") }
+    strconv.append_u64_radix(inout out, frac, 10u32, false)
+    move out
+}
+
+fn load_scenario_for_opts(in opts: ViewCliOptions) -> (scen.Scenario, bool) needs Alloc fails rwren.RenderError {
+    if String.len(opts.pack_dir) > 0usize {
+        let sc = scen.Scenario.open_dir(String.as_str(opts.pack_dir)) catch |e| {
+            fail rwren.RenderError.from_pack(move e)
+        }
+        return (move sc, true)
+    }
+    let syn = rwren.build_synthetic_demo_scenario()?
+    (move syn, false)
+}
+
+fn find_safe_floor_spawn(in sc: scen.Scenario, in rm: pworld.RoomEntry, pref_x: f32, pref_y: f32) -> (f32, f32) {
+    let rw = i32.trunc(rm.width)
+    let rh = i32.trunc(rm.height)
+    if (rw <= 2i32) or (rh <= 2i32) {
+        return (pref_x, pref_y)
+    }
+    let has_water = ((rm.flags & pworld.ROOM_FLAG_HAS_WATER) != 0u32) and (rm.water_level >= 0i32)
+    let ptx = f32.to_i32_sat(pref_x / 20.0f32)
+    let pty = f32.to_i32_sat(pref_y / 20.0f32)
+    var best_dry_x = pref_x
+    var best_dry_y = pref_y
+    var best_dry_d2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+    var found_dry = false
+    var best_wet_x = pref_x
+    var best_wet_y = pref_y
+    var best_wet_d2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+    var found_wet = false
+    for tx in 1i32..(rw - 1i32) {
+        for sim_ty in 1i32..(rh - 2i32) {
+            let py = u32.trunc((rh - 1i32) - sim_ty)
+            let py_below = u32.trunc((rh - 1i32) - (sim_ty - 1i32))
+            let py_above = u32.trunc((rh - 1i32) - (sim_ty + 1i32))
+            let c = scen.Scenario.tile_at_entry(in sc, in rm, u32.trunc(tx), py) catch |_| pworld.TileCell.air()
+            let below = scen.Scenario.tile_at_entry(in sc, in rm, u32.trunc(tx), py_below) catch |_| pworld.TileCell.air()
+            let above = scen.Scenario.tile_at_entry(in sc, in rm, u32.trunc(tx), py_above) catch |_| pworld.TileCell.air()
+            let is_air = (c.terrain == pworld.TERRAIN_AIR) and (above.terrain == pworld.TERRAIN_AIR)
+            let has_floor = (below.terrain == pworld.TERRAIN_SOLID) or (below.terrain == pworld.TERRAIN_FLOOR) or (below.terrain == pworld.TERRAIN_SLOPE)
+            if is_air and has_floor {
+                let dx = i64.from(tx - ptx)
+                let dy = i64.from(sim_ty - pty)
+                let d2 = (dx * dx) + (dy * dy)
+                let is_dry = (!has_water) or (sim_ty > rm.water_level)
+                if is_dry {
+                    if (!found_dry) or (d2 < best_dry_d2) {
+                        best_dry_d2 = d2
+                        best_dry_x = (f32.from(tx) + 0.5f32) * 20.0f32
+                        best_dry_y = (f32.from(sim_ty) + 0.8f32) * 20.0f32
+                        found_dry = true
+                    }
+                } else if (!found_wet) or (d2 < best_wet_d2) {
+                    best_wet_d2 = d2
+                    best_wet_x = (f32.from(tx) + 0.5f32) * 20.0f32
+                    best_wet_y = (f32.from(sim_ty) + 0.8f32) * 20.0f32
+                    found_wet = true
+                }
+            }
+        }
+    }
+    if found_dry {
+        return (best_dry_x, best_dry_y)
+    }
+    if found_wet {
+        return (best_wet_x, best_wet_y)
+    }
+    (pref_x, pref_y)
+}
+
+// Mirrors Rain World's AbstractRoom.RealizeRoom: keeps only the active room (plus direct exit neighbors in live mode)
+// ticking full 40 Hz physics so off-screen rooms in large regions like Shoreline do not stall frame time.
+fn sync_active_rooms(inout world: rwsim.SimWorld, in sc: scen.Scenario, include_neighbors: bool) {
+    for i in 0usize..Vec.len(world.rooms) {
+        world.rooms[i].active = false
+    }
+    let pr = world.meta.player_room_idx
+    match rwsim.SimWorld.room_slot(in world, pr) {
+        .Some(pslot) => {
+            world.rooms[pslot].active = true
+            if include_neighbors {
+                let rm = world.rooms[pslot].rm
+                for ei in 0u32..rm.exit_count {
+                    let ex = scen.Scenario.exit(in sc, rm.exit_first + ei) catch |_| { continue }
+                    match rwsim.SimWorld.room_slot(in world, ex.target_room_idx) {
+                        .Some(nslot) => { world.rooms[nslot].active = true }
+                        .None => {},
+                    }
+                }
+            }
+        }
+        .None => {},
+    }
+}
+
+fn setup_world_for_opts(in sc: scen.Scenario, in opts: ViewCliOptions, is_real_pack: bool) -> rwsim.SimWorld needs Alloc {
+    var reg_idx: u32 = 0u32
+    if String.len(opts.region) > 0usize {
+        match scen.Scenario.find_region(in sc, String.as_str(opts.region)) {
+            .Some(r) => { reg_idx = r }
+            .None => {},
+        }
+    }
+    var world = rwsim.SimWorld.load_region(in sc, reg_idx, rwsim.SlugcatClass.Survivor, 1200i32)
+
+    // Move player into requested room (or a room with a compiled M77 screen in real packs!).
+    var target_room = world.meta.player_room_idx
+    if String.len(opts.room) > 0usize {
+        match scen.Scenario.find_room(in sc, String.as_str(opts.room)) {
+            .Some(ridx) => { target_room = ridx }
+            .None => {},
+        }
+    } else if is_real_pack {
+        // Prefer SU_C04 if present, else first room in region with an M77 screen.
+        match scen.Scenario.find_room(in sc, "SU_C04") {
+            .Some(c04) => { target_room = c04 }
+            .None => {
+                for si in 0usize..Vec.len(world.rooms) {
+                    let ridx = world.rooms[si].room_idx
+                    let rname = scen.Scenario.room_name(in sc, ridx) catch |_| { continue }
+                    match scen.Scenario.find_screen(in sc, String.as_str(rname), 0u32) {
+                        .Some(_) => {
+                            target_room = ridx
+                            break
+                        }
+                        .None => {},
+                    }
+                }
+            }
+        }
+    }
+
+    let target_name = scen.Scenario.room_name(in sc, target_room) catch |_| String.new()
+    let tname = String.as_str(target_name)
+    let is_sl_ai = str_mod.eq_ignore_ascii_case(tname, "SL_AI")
+    let is_ss_ai = str_mod.eq_ignore_ascii_case(tname, "SS_AI")
+    let is_su_c04 = str_mod.eq_ignore_ascii_case(tname, "SU_C04")
+
+    if target_room != world.meta.player_room_idx {
+        let pid = world.meta.player_id
+        match rwsim.SimWorld.room_slot(in world, target_room) {
+            .Some(nslot) => {
+                match rwsim.SimWorld.room_slot(in world, world.meta.player_room_idx) {
+                    .Some(oslot) => {
+                        rwsim.RoomSim.remove_player(inout world.rooms[oslot], pid)
+                    }
+                    .None => {},
+                }
+                rwsim.RoomSim.prewarm_buffers(inout world.rooms[nslot])
+                let rm = world.rooms[nslot].rm
+                let (sx, sy) = if opts.showcase and is_sl_ai {
+                    (1525.0f32, 185.0f32)
+                } else if opts.showcase and is_ss_ai {
+                    (375.0f32, 345.0f32)
+                } else if opts.showcase and is_su_c04 {
+                    (1480.0f32, 125.0f32)
+                } else {
+                    find_safe_floor_spawn(in sc, in rm, f32.from(rm.width) * 10.0f32, f32.from(rm.height) * 10.0f32)
+                }
+                let _ = rwsim.RoomSim.spawn_player(inout world.rooms[nslot], pid, rwsim.SlugcatClass.Survivor, sx, sy, 3i32)
+                world.meta.player_room_idx = target_room
+            }
+            .None => {},
+        }
+    }
+
+    // Configure showcase framing & actors ONLY when explicit --showcase is requested.
+    if opts.showcase {
+        match rwsim.SimWorld.room_slot(in world, target_room) {
+            .Some(tslot) => {
+                if is_sl_ai {
+                    world.rooms[tslot].sl_oracle.enabled = true
+                    world.rooms[tslot].sl_oracle.pos_x = 1600.0f32
+                    world.rooms[tslot].sl_oracle.pos_y = 195.0f32
+                    world.rooms[tslot].sl_oracle.rail_min_x = 1480.0f32
+                    world.rooms[tslot].sl_oracle.rail_max_x = 1710.0f32
+                    for ni in 0usize..5usize {
+                        world.rooms[tslot].sl_oracle.neurons[ni] = rwsim.OracleNeuron.new(ni, 1600.0f32, 195.0f32, true)
+                        world.rooms[tslot].sl_oracle.neurons[ni].orbit_radius = 58.0f32 + (f32.from(u32.trunc(ni)) * 4.5f32)
+                    }
+                    let _ = rwsim.SimWorld.spawn_item_in_room(inout world, target_room, rwsim.ItemKind.Pearl, 1558.0f32, 178.0f32)
+                } else if is_ss_ai {
+                    world.rooms[tslot].ss_oracle.enabled = true
+                    world.rooms[tslot].ss_oracle.zero_gravity = true
+                    world.rooms[tslot].ss_oracle.pos_x = 525.0f32
+                    world.rooms[tslot].ss_oracle.pos_y = 385.0f32
+                    world.rooms[tslot].ss_oracle.coral_neuron_count = 24u8
+                    world.meta.save.has_mark_of_communication = true
+                } else if world.rooms[tslot].echo.enabled {
+                    world.rooms[tslot].echo.stage = rwsim.EchoStage.FadingIn
+                    world.rooms[tslot].echo.fade_progress = 0.85f32
+                } else if is_su_c04 and (rwsim.CreatureStore.alive_count(in world.rooms[tslot].creatures) == 0u32) {
+                    let _ = rwsim.SimWorld.spawn_creature_in_room(inout world, target_room, rwsim.CreatureKind.GreenLizard, 1260.0f32, 185.0f32, 0u32)
+                    let _ = rwsim.SimWorld.spawn_creature_in_room(inout world, target_room, rwsim.CreatureKind.PinkLizard, 1740.0f32, 185.0f32, 0u32)
+                    let _ = rwsim.SimWorld.spawn_creature_in_room(inout world, target_room, rwsim.CreatureKind.CicadaA, 1580.0f32, 360.0f32, 0u32)
+                    let _ = rwsim.SimWorld.spawn_creature_in_room(inout world, target_room, rwsim.CreatureKind.Fly, 1380.0f32, 420.0f32, 0u32)
+                    let _ = rwsim.SimWorld.spawn_creature_in_room(inout world, target_room, rwsim.CreatureKind.Fly, 1440.0f32, 450.0f32, 0u32)
+                    let _ = rwsim.SimWorld.spawn_creature_in_room(inout world, target_room, rwsim.CreatureKind.Fly, 1500.0f32, 410.0f32, 0u32)
+                    let _ = rwsim.SimWorld.spawn_creature_in_room(inout world, target_room, rwsim.CreatureKind.Overseer, 1350.0f32, 290.0f32, 0u32)
+                    if Vec.len(world.rooms[tslot].creatures.tier3.overseers.states) > 0usize {
+                        world.rooms[tslot].creatures.tier3.overseers.states[0usize].retracted = false
+                        world.rooms[tslot].creatures.tier3.overseers.states[0usize].hologram = rwsim.HologramKind.Shelter
+                        world.rooms[tslot].creatures.tier3.overseers.states[0usize].holo_dir_x = 1.0f32
+                        world.rooms[tslot].creatures.tier3.overseers.states[0usize].holo_dir_y = 0.2f32
+                    }
+                    let _ = rwsim.SimWorld.spawn_item_in_room(inout world, target_room, rwsim.ItemKind.Lantern, 1430.0f32, 130.0f32)
+                    let _ = rwsim.SimWorld.spawn_item_in_room(inout world, target_room, rwsim.ItemKind.Spear, 1540.0f32, 130.0f32)
+                    let _ = rwsim.SimWorld.spawn_item_in_room(inout world, target_room, rwsim.ItemKind.DangleFruit, 1620.0f32, 240.0f32)
+                }
+            }
+            .None => {},
+        }
+    }
+
+    sync_active_rooms(inout world, in sc, opts.live)
+
+    if !is_real_pack {
+        // Populate synthetic demo scene with Lantern, Spear, Rock, DangleFruit, and KarmaFlower.
+        let _ = rwsim.SimWorld.spawn_item_in_room(inout world, 0u32, rwsim.ItemKind.Lantern, 320.0f32, 230.0f32)
+        let _ = rwsim.SimWorld.spawn_item_in_room(inout world, 0u32, rwsim.ItemKind.Spear, 410.0f32, 220.0f32)
+        let _ = rwsim.SimWorld.spawn_item_in_room(inout world, 0u32, rwsim.ItemKind.DangleFruit, 560.0f32, 290.0f32)
+        let _ = rwsim.SimWorld.spawn_item_in_room(inout world, 0u32, rwsim.ItemKind.KarmaFlower, 220.0f32, 220.0f32)
+        let _ = rwsim.SimWorld.spawn_item_in_room(inout world, 0u32, rwsim.ItemKind.Rock, 460.0f32, 210.0f32)
+        world.meta.save.karma = 4i32
+        world.meta.save.karma_reinforced = true
+        world.meta.save.cycle_number = 7u32
+        world.meta.cycle_number = 7u32
+        world.meta.save.passages[0usize] = 4i32
+        world.meta.save.passages[3usize] = 8i32
+        world.meta.save.passages[6usize] = 3i32
+    }
+    move world
+}
+
+fn screen_mode_to_menu(sm: ScreenMode) -> rwren.MenuScreen {
+    match sm {
+        .Game => rwren.MenuScreen.Hidden,
+        .Menu => rwren.MenuScreen.MainMenu,
+        .Slugcat => rwren.MenuScreen.SlugcatSelect,
+        .Sleep => rwren.MenuScreen.SleepScreen,
+        .Death => rwren.MenuScreen.DeathScreen,
+        .Pause => rwren.MenuScreen.PauseMenu,
+        .Options => rwren.MenuScreen.OptionsMenu,
+    }
+}
+
+fn compose_frame(
+    in sc: scen.Scenario,
+    in world: rwsim.SimWorld,
+    inout cam: rwren.RoomCamera,
+    in hud: rwren.HudState,
+    in menus: rwren.MenuManager,
+    inout stage: rwren.Stage,
+    screen: ScreenMode,
+) needs Alloc {
+    rwren.Stage.begin_frame(inout stage)
+    match screen {
+        .Game => {
+            rwren.RoomCamera.draw_world(inout cam, in world, in sc, inout stage)
+            rwren.HudState.draw(in hud, in world, in sc, inout stage)
+        }
+        .Pause => {
+            rwren.RoomCamera.draw_world(inout cam, in world, in sc, inout stage)
+            rwren.HudState.draw(in hud, in world, in sc, inout stage)
+            rwren.MenuManager.draw(in menus, inout stage)
+        }
+        _ => {
+            rwren.MenuManager.draw(in menus, inout stage)
+        }
+    }
+    rwren.Stage.compile_batches(inout stage)
+}
+
+fn run_headless_once(in opts: ViewCliOptions) -> (Vec[u8], u64, f64, u64, String) needs Alloc fails rwren.RenderError {
+    let (sc_in, is_real) = load_scenario_for_opts(in opts)?
+    var sc = move sc_in
+    defer scen.Scenario.close(inout sc)
+
+    let pcfg = papp.PlatformConfig.headless("stria-rw play", i32.trunc(opts.width), i32.trunc(opts.height))
+    var plat = papp.Platform.create_headless(in pcfg) catch |e| {
+        fail rwren.RenderError.from_platform(move e)
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    let gpu_name = String.from_str(pgpu.GpuDevice.device_name(in plat.gpu))
+    var renderer = rwren.VulkanStageRenderer.create(in plat.gpu, opts.width, opts.height, papp.Platform.swapchain_format(in plat))?
+    defer rwren.VulkanStageRenderer.destroy(inout renderer, in plat.gpu)
+
+    var world = setup_world_for_opts(in sc, in opts, is_real)
+    var cam = rwren.RoomCamera.new()
+    var hud = rwren.HudState.new(rwsim.SlugcatClass.Survivor)
+    var menus = rwren.MenuManager.new(screen_mode_to_menu(opts.screen))
+    var prev_save = rwsim.SaveState.new(0u8, "SU_S01")
+    prev_save.cycle_number = 7u32
+    prev_save.karma = 4i32
+    prev_save.karma_reinforced = true
+    prev_save.food = 4i32
+    prev_save.passages[0usize] = 4i32
+    prev_save.passages[3usize] = 8i32
+    prev_save.passages[6usize] = 3i32
+    rwren.MenuManager.set_campaign_preview(inout menus, 0usize, rwren.CampaignPreview.from_save(in prev_save))
+    rwren.MenuManager.set_sleep_death_summary(inout menus, rwren.SleepDeathSummary.from_save(in prev_save, false, match opts.screen { .Death => true, _ => false }, "OUTSKIRTS"))
+
+    var stage = rwren.Stage.new()
+    let frames = if opts.frames == 0u32 { 1u32 } else { opts.frames }
+
+    let t0 = instant.Instant.now()
+    for fi in 0u32..frames {
+        let prev_r = world.meta.player_room_idx
+        rwsim.SimWorld.step_sequential(inout world, in sc, in rwsim.PlayerInput.neutral())
+        if world.meta.player_room_idx != prev_r {
+            sync_active_rooms(inout world, in sc, false)
+        }
+        rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
+        rwren.RoomCamera.sync_gpu_assets(inout cam, in sc, inout renderer, in plat.gpu)?
+        rwren.MenuManager.sync_gpu_assets(inout menus, in sc, inout renderer, in plat.gpu, inout stage)
+        rwren.HudState.update(inout hud, in world, false, 1u32)
+        let _ = rwren.MenuManager.update(inout menus, in rwren.MenuInput.neutral(), 0.025f32)
+        compose_frame(in sc, in world, inout cam, in hud, in menus, inout stage, opts.screen)
+        let u = rwren.RoomCamera.build_uniforms(in cam, in world)
+        rwren.VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u)?
+        let _ = fi
+    }
+    let elapsed_ns = dur.Duration.as_nanos(instant.Instant.duration_since(instant.Instant.now(), t0))
+    let avg_ms = (f64.from(elapsed_ns) / 1_000_000.0) / f64.from(frames)
+    let rgba = rwren.VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu)?
+    let hash = rwren.framebuffer_hash_fnv1a64(Vec.as_slice(rgba))
+    let grabs = rwren.VulkanStageRenderer.grab_copy_count(in renderer)
+    (move rgba, hash, avg_ms, grabs, move gpu_name)
+}
+
+fn run_benchmark(in opts: ViewCliOptions) -> i32 needs Alloc {
+    let bench_frames = if opts.frames_set { opts.frames } else { 120u32 }
+    var bopts = ViewCliOptions.{
+        pack_dir: String.from_str(String.as_str(opts.pack_dir)),
+        region: String.from_str(String.as_str(opts.region)),
+        room: String.from_str(String.as_str(opts.room)),
+        screen: opts.screen,
+        headless: true,
+        live: false,
+        force_shm: false,
+        width: opts.width,
+        height: opts.height,
+        frames: bench_frames,
+        frames_set: true,
+        out_png: String.new(),
+        verify_determinism: false,
+        bench: true,
+        showcase: opts.showcase,
+        show_help: false,
+    }
+    let (_, hash, avg_ms, grabs, gpu_name) = run_headless_once(in bopts) catch |e| {
+        let msg = rwren.RenderError.describe(move e)
+        io.eprintln(String.as_str(String.fmt("stria-rw play: bench failed: {}", String.as_str(msg))))
+        return 1
+    }
+    let fps = if avg_ms > 0.0001 { 1000.0 / avg_ms } else { 0.0 }
+    let fps_s = fmt_f64_2(fps)
+    let ms_s = fmt_f64_2(avg_ms)
+    let hash_s = fmt_hex64(hash)
+    io.println(String.as_str(String.fmt(
+        "stria-rw play bench: gpu={} res={}x{} frames={} fps={} avg_ms={} grabs={} hash={}",
+        String.as_str(gpu_name),
+        opts.width,
+        opts.height,
+        bench_frames,
+        String.as_str(fps_s),
+        String.as_str(ms_s),
+        grabs,
+        String.as_str(hash_s),
+    )))
+    0
+}
+
+fn poll_player_input(in inp: pstate.InputState) -> rwsim.PlayerInput {
+    var pi = rwsim.PlayerInput.neutral()
+    let left = pstate.InputState.is_key_down(in inp, pinput.KEY_LEFT) or pstate.InputState.is_key_down(in inp, pinput.KEY_A) or pstate.InputState.is_gamepad_down(in inp, 0usize, pinput.GamepadButton.DpadLeft)
+    let right = pstate.InputState.is_key_down(in inp, pinput.KEY_RIGHT) or pstate.InputState.is_key_down(in inp, pinput.KEY_D) or pstate.InputState.is_gamepad_down(in inp, 0usize, pinput.GamepadButton.DpadRight)
+    let up = pstate.InputState.is_key_down(in inp, pinput.KEY_UP) or pstate.InputState.is_key_down(in inp, pinput.KEY_W) or pstate.InputState.is_gamepad_down(in inp, 0usize, pinput.GamepadButton.DpadUp)
+    let down = pstate.InputState.is_key_down(in inp, pinput.KEY_DOWN) or pstate.InputState.is_key_down(in inp, pinput.KEY_S) or pstate.InputState.is_gamepad_down(in inp, 0usize, pinput.GamepadButton.DpadDown)
+    let (sx, sy) = pstate.InputState.gamepad_stick(in inp, 0usize, true, 0.25f32)
+    if left or (sx < -0.35f32) { pi.x = -1i8 } else if right or (sx > 0.35f32) { pi.x = 1i8 }
+    if up or (sy < -0.35f32) { pi.y = 1i8 } else if down or (sy > 0.35f32) { pi.y = -1i8 }
+    pi.jmp = pstate.InputState.is_key_down(in inp, pinput.KEY_Z) or pstate.InputState.is_key_down(in inp, pinput.KEY_SPACE) or pstate.InputState.is_gamepad_down(in inp, 0usize, pinput.GamepadButton.South)
+    pi.pckp = pstate.InputState.is_key_down(in inp, pinput.KEY_X) or pstate.InputState.is_key_down(in inp, pinput.KEY_LEFT_SHIFT) or pstate.InputState.is_gamepad_down(in inp, 0usize, pinput.GamepadButton.West)
+    pi.thrw = pstate.InputState.is_key_down(in inp, pinput.KEY_C) or pstate.InputState.is_key_down(in inp, pinput.KEY_LEFT_CTRL) or pstate.InputState.is_gamepad_down(in inp, 0usize, pinput.GamepadButton.East)
+    pi.mp = pstate.InputState.is_key_down(in inp, pinput.KEY_M) or pstate.InputState.is_key_down(in inp, pinput.KEY_TAB) or pstate.InputState.is_gamepad_down(in inp, 0usize, pinput.GamepadButton.LeftBumper)
+    pi
+}
+
+fn poll_menu_input(in inp: pstate.InputState, win_w: u32, win_h: u32) -> rwren.MenuInput {
+    let sx = if win_w > 0u32 { rwren.CANONICAL_WIDTH / f32.from(win_w) } else { 1.0f32 }
+    let sy = if win_h > 0u32 { rwren.CANONICAL_HEIGHT / f32.from(win_h) } else { 1.0f32 }
+    rwren.MenuInput.{
+        up: pstate.InputState.is_key_pressed(in inp, pinput.KEY_UP) or pstate.InputState.is_key_pressed(in inp, pinput.KEY_W) or pstate.InputState.is_gamepad_pressed(in inp, 0usize, pinput.GamepadButton.DpadUp),
+        down: pstate.InputState.is_key_pressed(in inp, pinput.KEY_DOWN) or pstate.InputState.is_key_pressed(in inp, pinput.KEY_S) or pstate.InputState.is_gamepad_pressed(in inp, 0usize, pinput.GamepadButton.DpadDown),
+        left: pstate.InputState.is_key_pressed(in inp, pinput.KEY_LEFT) or pstate.InputState.is_key_pressed(in inp, pinput.KEY_A) or pstate.InputState.is_gamepad_pressed(in inp, 0usize, pinput.GamepadButton.DpadLeft),
+        right: pstate.InputState.is_key_pressed(in inp, pinput.KEY_RIGHT) or pstate.InputState.is_key_pressed(in inp, pinput.KEY_D) or pstate.InputState.is_gamepad_pressed(in inp, 0usize, pinput.GamepadButton.DpadRight),
+        confirm: pstate.InputState.is_key_pressed(in inp, pinput.KEY_ENTER) or pstate.InputState.is_key_pressed(in inp, pinput.KEY_Z) or pstate.InputState.is_key_pressed(in inp, pinput.KEY_SPACE) or pstate.InputState.is_gamepad_pressed(in inp, 0usize, pinput.GamepadButton.South),
+        back: pstate.InputState.is_key_pressed(in inp, pinput.KEY_ESCAPE) or pstate.InputState.is_gamepad_pressed(in inp, 0usize, pinput.GamepadButton.East),
+        mouse_x: pstate.InputState.mouse_x(in inp) * sx,
+        mouse_y: pstate.InputState.mouse_y(in inp) * sy,
+        mouse_moved: (pstate.InputState.mouse_dx(in inp) != 0.0f32) or (pstate.InputState.mouse_dy(in inp) != 0.0f32),
+        mouse_clicked: pstate.InputState.is_mouse_pressed(in inp, pinput.MouseButton.Left),
+    }
+}
+
+fn menu_screen_to_mode(s: rwren.MenuScreen) -> ScreenMode {
+    match s {
+        .Hidden => ScreenMode.Game,
+        .MainMenu => ScreenMode.Menu,
+        .SlugcatSelect => ScreenMode.Slugcat,
+        .SleepScreen | .StarveScreen => ScreenMode.Sleep,
+        .DeathScreen => ScreenMode.Death,
+        .PauseMenu => ScreenMode.Pause,
+        .OptionsMenu => ScreenMode.Options,
+    }
+}
+
+// Single-source-of-truth menu/ESC step for live mode:
+// opening PauseMenu from Game consumes ESC on this frame so MenuManager.update never closes it on the same tick.
+fn step_live_menu_input(
+    inout menus: rwren.MenuManager,
+    inout pm: rwsim.ProcessManager,
+    in m_inp: rwren.MenuInput,
+    esc_pressed: bool,
+    dt_sec: f32,
+) -> rwren.MenuAction {
+    let in_game = rwren.MenuScreen.id(menus.screen) == rwren.MenuScreen.id(rwren.MenuScreen.Hidden)
+    if in_game {
+        if esc_pressed {
+            rwren.MenuManager.open_pause(inout menus, inout pm)
+        }
+        return rwren.MenuAction.None
+    }
+    let act = rwren.MenuManager.update(inout menus, in m_inp, dt_sec)
+    rwren.MenuManager.apply_action_to_process_manager(act, inout pm)
+    act
+}
+
+fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
+    let (sc_in, is_real) = load_scenario_for_opts(in opts) catch |e| {
+        let msg = rwren.RenderError.describe(move e)
+        io.eprintln(String.as_str(String.fmt("stria-rw play: failed to load scenario: {}", String.as_str(msg))))
+        return 1
+    }
+    var sc = move sc_in
+    defer scen.Scenario.close(inout sc)
+
+    var pcfg = papp.PlatformConfig.default("stria-rw", i32.trunc(opts.width), i32.trunc(opts.height))
+    pcfg.window.force_shm = opts.force_shm
+    var plat = papp.Platform.create(in pcfg) catch |e| {
+        io.eprintln(String.as_str(String.fmt("stria-rw play: platform init failed: {}", perr.PlatformError.message(in e))))
+        return 1
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var renderer = rwren.VulkanStageRenderer.create(in plat.gpu, opts.width, opts.height, papp.Platform.swapchain_format(in plat)) catch |e| {
+        let msg = rwren.RenderError.describe(move e)
+        io.eprintln(String.as_str(String.fmt("stria-rw play: renderer init failed: {}", String.as_str(msg))))
+        return 1
+    }
+    defer rwren.VulkanStageRenderer.destroy(inout renderer, in plat.gpu)
+    defer {
+        let _ = pgpu.GpuDevice.wait_idle(in plat.gpu) catch |_| {}
+    }
+
+    var world = setup_world_for_opts(in sc, in opts, is_real)
+    var pm = rwsim.ProcessManager.new()
+    rwsim.ProcessManager.start_game(inout pm, in sc, 0u32, rwsim.SlugcatClass.Survivor, 1200i32)
+    var cam = rwren.RoomCamera.new()
+    var hud = rwren.HudState.new(rwsim.SlugcatClass.Survivor)
+    var menus = rwren.MenuManager.new(screen_mode_to_menu(opts.screen))
+
+    // Load persisted XDG engine options on startup (falling back cleanly to defaults if missing).
+    let init_opt_path = rwren.default_options_path()
+    let loaded_opts = rwren.EngineOptions.load_from_file(String.as_str(init_opt_path)) catch |_| rwren.EngineOptions.default_options()
+    menus.options = loaded_opts
+
+    if rwren.MenuScreen.id(menus.screen) == rwren.MenuScreen.id(rwren.MenuScreen.PauseMenu) {
+        rwsim.ProcessManager.set_paused(inout pm, true)
+    }
+
+    var stage = rwren.Stage.new()
+    var fixed = ptime.FixedStep.new(0.025, 4u32) // 40 Hz Rain World fixed timestep!
+    var audio_sys = rwa.RwAudioSystem.new_offline(rwa.RwAudioConfig.offline_compact(48000u32)) catch |_| {
+        io.eprintln("stria-rw play: audio engine init failed")
+        return 1
+    }
+    defer rwa.RwAudioSystem.shutdown(inout audio_sys)
+    let _ = rwa.RwAudioSystem.set_bus_volumes(inout audio_sys, menus.options.volumes) catch |_| {}
+
+    var rendered: u32 = 0u32
+    let max_f = if opts.frames_set { opts.frames } else { 0u32 }
+    loop {
+        if papp.Platform.should_quit(in plat) {
+            break
+        }
+        if (max_f > 0u32) and (rendered >= max_f) {
+            break
+        }
+        papp.Platform.poll_events(inout plat) catch |_| { break }
+        loop {
+            match papp.Platform.next_event(inout plat) {
+                .None => { break }
+                .Some(ev) => match ev {
+                    .Quit | .WindowCloseRequested => { papp.Platform.request_quit(inout plat) }
+                    _ => {}
+                },
+            }
+        }
+        if papp.Platform.should_quit(in plat) {
+            break
+        }
+
+        let dt = ptime.FrameTimer.dt_sec(in plat.timer)
+        let safe_dt = if dt > 0.0 { dt } else { 0.016 }
+        let p_inp = poll_player_input(in plat.input)
+        let ww = u32.trunc(pwin.Window.width(in plat.window))
+        let wh = u32.trunc(pwin.Window.height(in plat.window))
+        let m_inp = poll_menu_input(in plat.input, ww, wh)
+        let esc_pressed = pstate.InputState.is_key_pressed(in plat.input, pinput.KEY_ESCAPE)
+
+        let was_in_game = rwren.MenuScreen.id(menus.screen) == rwren.MenuScreen.id(rwren.MenuScreen.Hidden)
+        let act = step_live_menu_input(inout menus, inout pm, in m_inp, esc_pressed, f32.trunc(safe_dt))
+        match act {
+            .StartStory(cls, _) => {
+                world = rwsim.SimWorld.load_region(in sc, 0u32, cls, 1200i32)
+                sync_active_rooms(inout world, in sc, true)
+                rwsim.ProcessManager.start_game(inout pm, in sc, 0u32, cls, 1200i32)
+                rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
+            }
+            .ContinueAfterSleep => {
+                rwsim.SimWorld.complete_hibernation(inout world)
+                rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
+            }
+            .ContinueAfterDeath => {
+                world = setup_world_for_opts(in sc, in opts, is_real)
+                rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
+            }
+            .ResumeGame => {
+                rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
+            }
+            .QuitApp => {
+                papp.Platform.request_quit(inout plat)
+            }
+            .OptionsSaved => {
+                let opt_path = rwren.default_options_path()
+                let _ = rwren.EngineOptions.save_to_file(in menus.options, String.as_str(opt_path)) catch |_| {}
+                let _ = rwa.RwAudioSystem.set_bus_volumes(inout audio_sys, menus.options.volumes) catch |_| {}
+                let _ = papp.Platform.set_fullscreen(inout plat, menus.options.fullscreen) catch |_| {}
+            }
+            _ => {},
+        }
+        match rwren.MenuManager.take_pending_sound(inout menus) {
+            .Some(sid) => {
+                let _ = rwa.RwAudioSystem.play_ui_sound(inout audio_sys, in sc.audio, sid, 0.8f32, 1.0f32) catch |_| 0u32
+            }
+            .None => {},
+        }
+
+        let active_screen = menu_screen_to_mode(menus.screen)
+        if was_in_game and (rwren.MenuScreen.id(menus.screen) == rwren.MenuScreen.id(rwren.MenuScreen.Hidden)) {
+            ptime.FixedStep.accumulate(inout fixed, safe_dt)
+            loop {
+                if !ptime.FixedStep.consume_step(inout fixed) { break }
+                let prev_r = world.meta.player_room_idx
+                rwsim.SimWorld.step_sequential(inout world, in sc, in p_inp)
+                if world.meta.player_room_idx != prev_r {
+                    sync_active_rooms(inout world, in sc, true)
+                }
+                rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
+                rwren.HudState.update(inout hud, in world, p_inp.mp, 1u32)
+                let _ = rwa.RwAudioSystem.step_from_sim(inout audio_sys, in world, in sc.audio, cam.cam_x + 683.0f32, cam.cam_y + 384.0f32, 0.0f32) catch |_| 0u32
+            }
+        } else {
+            // Drain any stale sound hints while paused or in menus so resume does not replay old cues.
+            rwsim.SimWorld.clear_sound_hints(inout world)
+        }
+
+        rwren.RoomCamera.sync_gpu_assets(inout cam, in sc, inout renderer, in plat.gpu) catch |_| {}
+        rwren.MenuManager.sync_gpu_assets(inout menus, in sc, inout renderer, in plat.gpu, inout stage)
+        compose_frame(in sc, in world, inout cam, in hud, in menus, inout stage, active_screen)
+        let u = rwren.RoomCamera.build_uniforms(in cam, in world)
+
+        let acq = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
+        match move acq {
+            .Skip => {}
+            .Ready(frame) => {
+                let done_f = rwren.VulkanStageRenderer.render_to_swapchain(inout renderer, inout plat, move frame, in stage, in u) catch |e| {
+                    let msg = rwren.RenderError.describe(move e)
+                    io.eprintln(String.as_str(String.fmt("stria-rw play: render failed: {}", String.as_str(msg))))
+                    return 1
+                }
+                papp.Platform.submit_frame(inout plat, move done_f) catch |e| {
+                    io.eprintln(String.as_str(String.fmt("stria-rw play: submit failed: {}", perr.PlatformError.message(in e))))
+                    return 1
+                }
+                rendered = rendered + 1u32
+            }
+        }
+    }
+    0
+}
+
+pub fn dispatch_args(in argv: Vec[String]) -> i32 needs Alloc, Threads {
+    let opts = parse_args_slice(Vec.as_slice(argv)) catch |e| {
+        match move e {
+            .UnknownFlag(f) => io.eprintln(String.as_str(String.fmt("stria-rw play: unknown flag: {}", String.as_str(f)))),
+            .MissingValue(f) => io.eprintln(String.as_str(String.fmt("stria-rw play: missing value for {}", String.as_str(f)))),
+            .InvalidValue(v) => io.eprintln(String.as_str(String.fmt("stria-rw play: invalid value: {}", String.as_str(v)))),
+        }
+        print_help()
+        return 2
+    }
+    if opts.show_help {
+        print_help()
+        return 0
+    }
+    if opts.bench {
+        return run_benchmark(in opts)
+    }
+    if opts.verify_determinism {
+        let (_, h1, avg1, grabs, gpu_name) = run_headless_once(in opts) catch |e| {
+            let msg = rwren.RenderError.describe(move e)
+            io.eprintln(String.as_str(String.fmt("stria-rw play: determinism pass 1 failed: {}", String.as_str(msg))))
+            return 1
+        }
+        let (_, h2, _, _, _) = run_headless_once(in opts) catch |e| {
+            let msg = rwren.RenderError.describe(move e)
+            io.eprintln(String.as_str(String.fmt("stria-rw play: determinism pass 2 failed: {}", String.as_str(msg))))
+            return 1
+        }
+        if h1 != h2 {
+            io.eprintln(String.as_str(String.fmt("stria-rw play: DETERMINISM MISMATCH: {} != {}", String.as_str(fmt_hex64(h1)), String.as_str(fmt_hex64(h2)))))
+            return 1
+        }
+        let h_s = fmt_hex64(h1)
+        let ms_s = fmt_f64_2(avg1)
+        io.println(String.as_str(String.fmt(
+            "stria-rw play determinism OK: gpu={} res={}x{} frames={} grabs={} avg_ms={} hash={}",
+            String.as_str(gpu_name),
+            opts.width,
+            opts.height,
+            opts.frames,
+            grabs,
+            String.as_str(ms_s),
+            String.as_str(h_s),
+        )))
+        return 0
+    }
+    if opts.live {
+        return run_live_viewer(in opts)
+    }
+
+    // Default headless render + optional PNG export.
+    let (rgba, hash, avg_ms, grabs, gpu_name) = run_headless_once(in opts) catch |e| {
+        let msg = rwren.RenderError.describe(move e)
+        io.eprintln(String.as_str(String.fmt("stria-rw play: headless render failed: {}", String.as_str(msg))))
+        return 1
+    }
+    if String.len(opts.out_png) > 0usize {
+        write_png_atomic(String.as_str(opts.out_png), opts.width, opts.height, Vec.as_slice(rgba)) catch |e| {
+            let msg = rwren.RenderError.describe(move e)
+            io.eprintln(String.as_str(String.fmt("stria-rw play: PNG write failed: {}", String.as_str(msg))))
+            return 1
+        }
+    }
+    let fps = if avg_ms > 0.0001 { 1000.0 / avg_ms } else { 0.0 }
+    let fps_s = fmt_f64_2(fps)
+    let ms_s = fmt_f64_2(avg_ms)
+    let h_s = fmt_hex64(hash)
+    io.println(String.as_str(String.fmt(
+        "stria-rw play: gpu={} res={}x{} frames={} fps={} avg_ms={} grabs={} hash={}",
+        String.as_str(gpu_name),
+        opts.width,
+        opts.height,
+        opts.frames,
+        String.as_str(fps_s),
+        String.as_str(ms_s),
+        grabs,
+        String.as_str(h_s),
+    )))
+    0
+}
+
+test "rwview cli parsing validation esc menu state machine and headless render smoke test" {
+    var argv = Vec.[String].new()
+    Vec.push(inout argv, String.from_str("rwview"))
+    Vec.push(inout argv, String.from_str("--headless"))
+    Vec.push(inout argv, String.from_str("--screen"))
+    Vec.push(inout argv, String.from_str("menu"))
+    Vec.push(inout argv, String.from_str("--width"))
+    Vec.push(inout argv, String.from_str("320"))
+    Vec.push(inout argv, String.from_str("--height"))
+    Vec.push(inout argv, String.from_str("180"))
+    Vec.push(inout argv, String.from_str("--frames"))
+    Vec.push(inout argv, String.from_str("2"))
+    let opts = parse_args_slice(Vec.as_slice(argv)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(opts.headless and (!opts.showcase) and opts.frames_set and (opts.width == 320u32) and (opts.height == 180u32) and (opts.frames == 2u32))
+
+    // Verify --showcase CLI flag parsing!
+    var sc_argv = Vec.[String].new()
+    Vec.push(inout sc_argv, String.from_str("rwview"))
+    Vec.push(inout sc_argv, String.from_str("--headless"))
+    Vec.push(inout sc_argv, String.from_str("--showcase"))
+    let sc_opts = parse_args_slice(Vec.as_slice(sc_argv)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(sc_opts.headless and sc_opts.showcase)
+
+    // Verify explicit --frames 1 sets frames_set = true!
+    var f1 = Vec.[String].new()
+    Vec.push(inout f1, String.from_str("rwview"))
+    Vec.push(inout f1, String.from_str("--live"))
+    Vec.push(inout f1, String.from_str("--frames"))
+    Vec.push(inout f1, String.from_str("1"))
+    let f1_opts = parse_args_slice(Vec.as_slice(f1)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(f1_opts.live and f1_opts.frames_set and (f1_opts.frames == 1u32))
+
+    // Reject out-of-range viewport, empty values, trailing slash --out-png, and mutually exclusive mode flags!
+    let bad_cases: [[Str; 3]; 7] = [
+        ["rwview", "--width", "16"],
+        ["rwview", "--pack-dir", ""],
+        ["rwview", "--out-png", "/tmp/dir/"],
+        ["rwview", "--live", "--headless"],
+        ["rwview", "--live", "--bench"],
+        ["rwview", "--live", "--verify-determinism"],
+        ["rwview", "--bench", "--verify-determinism"],
+    ]
+    for ci in 0usize..7usize {
+        var bad = Vec.[String].new()
+        Vec.push(inout bad, String.from_str(bad_cases[ci][0usize]))
+        Vec.push(inout bad, String.from_str(bad_cases[ci][1usize]))
+        Vec.push(inout bad, String.from_str(bad_cases[ci][2usize]))
+        var rejected = false
+        let _ = parse_args_slice(Vec.as_slice(bad)) catch |_| {
+            rejected = true
+            ViewCliOptions.default_opts()
+        }
+        assert(rejected)
+    }
+
+    // Verify Finding #14: ESC in Game opens PauseMenu and stays paused (not closed same frame!),
+    // PauseMenu -> OptionsMenu -> ESC emits OptionsSaved and returns to PauseMenu,
+    // and PauseMenu + ESC emits ResumeGame and unpauses ProcessManager!
+    var sc = rwren.build_synthetic_demo_scenario() catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc)
+    var pm = rwsim.ProcessManager.new()
+    rwsim.ProcessManager.start_game(inout pm, in sc, 0u32, rwsim.SlugcatClass.Survivor, 1200i32)
+    var mm = rwren.MenuManager.new(rwren.MenuScreen.Hidden)
+    var esc_inp = rwren.MenuInput.neutral()
+    esc_inp.back = true
+    let a1 = step_live_menu_input(inout mm, inout pm, in esc_inp, true, 0.025f32)
+    match a1 {
+        .None => {},
+        _ => assert(false),
+    }
+    assert(rwren.MenuScreen.id(mm.screen) == rwren.MenuScreen.id(rwren.MenuScreen.PauseMenu))
+    match pm.state {
+        .Paused => {},
+        _ => assert(false),
+    }
+
+    // Move down to OPTIONS and confirm -> enters OptionsMenu.
+    var down_confirm = rwren.MenuInput.neutral()
+    down_confirm.down = true
+    down_confirm.confirm = true
+    let _ = step_live_menu_input(inout mm, inout pm, in down_confirm, false, 0.025f32)
+    assert(rwren.MenuScreen.id(mm.screen) == rwren.MenuScreen.id(rwren.MenuScreen.OptionsMenu))
+
+    // ESC in OptionsMenu -> returns OptionsSaved AND goes back to PauseMenu!
+    let a2 = step_live_menu_input(inout mm, inout pm, in esc_inp, true, 0.025f32)
+    match a2 {
+        .OptionsSaved => {},
+        _ => assert(false),
+    }
+    assert(rwren.MenuScreen.id(mm.screen) == rwren.MenuScreen.id(rwren.MenuScreen.PauseMenu))
+
+    // ESC in PauseMenu -> returns ResumeGame AND unpauses ProcessManager!
+    let a3 = step_live_menu_input(inout mm, inout pm, in esc_inp, true, 0.025f32)
+    match a3 {
+        .ResumeGame => {},
+        _ => assert(false),
+    }
+    assert(rwren.MenuScreen.id(mm.screen) == rwren.MenuScreen.id(rwren.MenuScreen.Hidden))
+    match pm.state {
+        .Game => {},
+        _ => assert(false),
+    }
+
+    // Headless render smoke test (gracefully skips if Vulkan unavailable).
+    let (rgba, hash, _, _, _) = run_headless_once(in opts) catch |e| {
+        if rwren.RenderError.is_gpu_unavailable(move e) {
+            return
+        }
+        assert(false)
+        return
+    }
+    assert(Vec.len(rgba) == (320usize * 180usize * 4usize))
+    assert(hash != 0u64)
+}
+
+test "rwview sync_active_rooms and dry-preferred find_safe_floor_spawn" {
+    var sc = rwren.build_synthetic_demo_scenario() catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc)
+
+    var world = rwsim.SimWorld.load_region(in sc, 0u32, rwsim.SlugcatClass.Survivor, 1200i32)
+    assert(Vec.len(world.rooms) == 2usize)
+
+    // 1. Active-only activates player room 0 and deactivates neighbor room 1.
+    world.meta.player_room_idx = 0u32
+    sync_active_rooms(inout world, in sc, false)
+    assert(world.rooms[0usize].active and (!world.rooms[1usize].active))
+
+    // 2. Active + neighbors activates both player room 0 and exit-connected room 1.
+    sync_active_rooms(inout world, in sc, true)
+    assert(world.rooms[0usize].active and world.rooms[1usize].active)
+
+    // 3. Room change switches active-only cleanly to room 1.
+    world.meta.player_room_idx = 1u32
+    sync_active_rooms(inout world, in sc, false)
+    assert((!world.rooms[0usize].active) and world.rooms[1usize].active)
+
+    // 4. INVALID_ROOM deactivates all rooms safely without crashing.
+    world.meta.player_room_idx = 0xFFFF_FFFFu32
+    sync_active_rooms(inout world, in sc, true)
+    assert((!world.rooms[0usize].active) and (!world.rooms[1usize].active))
+
+    // 5. find_safe_floor_spawn prefers dry floor above rm.water_level (6) even when pref_x/y is inside the flooded basin (x=50, sim_ty=4)!
+    let rm0 = world.rooms[0usize].rm
+    assert(((rm0.flags & pworld.ROOM_FLAG_HAS_WATER) != 0u32) and (rm0.water_level == 6i32))
+    let (dry_x, dry_y) = find_safe_floor_spawn(in sc, in rm0, 50.0f32 * 20.0f32, 4.0f32 * 20.0f32)
+    let dry_sim_ty = f32.to_i32_sat(dry_y / 20.0f32)
+    assert((dry_x > 0.0f32) and (dry_sim_ty > rm0.water_level))
+
+    // 6. Falls back cleanly to a submerged floor when water covers the entire room.
+    var flooded_rm = rm0
+    flooded_rm.water_level = i32.trunc(rm0.height)
+    let (wet_x, wet_y) = find_safe_floor_spawn(in sc, in flooded_rm, 50.0f32 * 20.0f32, 4.0f32 * 20.0f32)
+    assert((wet_x > 0.0f32) and (wet_y > 0.0f32))
+}

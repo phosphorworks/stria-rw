@@ -1,0 +1,946 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// RoomCamera managing active room/camera selection, palette A/B + effectColors loading,
+// M77 screen decoding (with synthetic TileCell depth fallback), and 12-layer Stage world rendering.
+
+module camera/room
+
+import codecs/core/media as cmedia
+import core/error as rerr
+import core/types as ct
+import creatures/helpers as cr_h
+import creatures/slugcat as cr_slug
+import creatures/story as cr_story
+import creatures/tier1 as cr_t1
+import creatures/tier2 as cr_t2
+import creatures/tier3 as cr_t3
+import gpu/renderer as gpu_ren
+import pack/atlases as patlas
+import pack/audio as paudio
+import pack/images as pimg
+import pack/screens as pscr
+import pack/world as pworld
+import platform/gpu/device as pgpu
+import scenario as scen
+import shaders/pipeline as rwsh
+import sim/entities/items as rw_items
+import sim/entities/player as rw_player
+import sim/math/custom as rwc
+import sim/session/game as rw_game
+import sim/world/doors as rw_doors
+import sim/world/environment as rw_env
+import stage/stage as stg
+import std/math as math
+import std/strconv as strconv
+
+pub const DEFAULT_LEVEL_W: u32 = 1400u32
+pub const DEFAULT_LEVEL_H: u32 = 800u32
+
+// Synthesizes a genuine Rain World depth/sunlight/effect-encoded _LevelTex from a room's TileCell grid
+// when no pre-rendered M77 screen exists in screens.m77pack.
+pub fn synthesize_level_tex_from_room(
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    cam_x: f32,
+    cam_y: f32,
+    out_w: u32,
+    out_h: u32,
+) -> Vec[u8] needs Alloc {
+    let w = usize.from(out_w)
+    let h = usize.from(out_h)
+    var px = Vec.[u8].with_capacity(w * h * 4usize)
+    Vec.resize(inout px, w * h * 4usize, 0u8)
+
+    let tile_px = 20.0f32
+    let rw = i32.trunc(rm.width)
+    let rh = i32.trunc(rm.height)
+    let scale_x = ct.CANONICAL_WIDTH / f32.from(out_w)
+    let scale_y = ct.CANONICAL_HEIGHT / f32.from(out_h)
+
+    for y in 0usize..h {
+        let world_y_down = cam_y + (f32.from(y) * scale_y)
+        let pack_ty = f32.to_i32_sat(math.floor_f32(world_y_down / tile_px))
+        let frac_y = world_y_down - (f32.from(pack_ty) * tile_px)
+        for x in 0usize..w {
+            let world_x = cam_x + (f32.from(x) * scale_x)
+            let tx = f32.to_i32_sat(math.floor_f32(world_x / tile_px))
+            let frac_x = world_x - (f32.from(tx) * tile_px)
+            let off = ((y * w) + x) * 4usize
+
+            var r_val: u8 = 0u8
+            var g_val: u8 = 0u8
+            var b_val: u8 = 0u8
+
+            if (tx >= 0i32) and (tx < rw) and (pack_ty >= 0i32) and (pack_ty < rh) {
+                let cell = scen.Scenario.tile_at_entry(in scenario, in rm, u32.trunc(tx), u32.trunc(pack_ty)) catch |_| pworld.TileCell.air()
+                let above_air = if pack_ty > 0i32 {
+                    let ac = scen.Scenario.tile_at_entry(in scenario, in rm, u32.trunc(tx), u32.trunc(pack_ty - 1i32)) catch |_| pworld.TileCell.air()
+                    ac.terrain == pworld.TERRAIN_AIR
+                } else {
+                    false
+                }
+
+                if cell.terrain == pworld.TERRAIN_SOLID {
+                    // Sunlit top bevel (R=92..96) vs shaded interior masonry (R=3..18).
+                    let bevel = (frac_y < 4.0f32) and above_air
+                    let seam = ((usize.trunc(tx) + usize.trunc(pack_ty)) & 1usize) == 0usize
+                    let depth_off: u8 = if bevel { 2u8 } else if seam { 4u8 } else { 7u8 }
+                    r_val = if bevel { 91u8 + depth_off } else { 1u8 + depth_off }
+                    if bevel and ((tx & 1i32) == 0i32) {
+                        // Moss Effect Color A on sunlit upper ledges!
+                        g_val = 1u8
+                        b_val = 170u8
+                    }
+                } else if cell.terrain == pworld.TERRAIN_FLOOR {
+                    if frac_y < 7.0f32 {
+                        r_val = 95u8
+                        g_val = 1u8
+                        b_val = 110u8
+                    } else if (cell.flags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8 {
+                        r_val = 48u8
+                    }
+                } else if cell.terrain == pworld.TERRAIN_SLOPE {
+                    let diag = if cell.slope_dir == pworld.SLOPE_DOWN_RIGHT {
+                        (tile_px - frac_x) <= frac_y
+                    } else if cell.slope_dir == pworld.SLOPE_DOWN_LEFT {
+                        frac_x <= frac_y
+                    } else if cell.slope_dir == pworld.SLOPE_UP_LEFT {
+                        (frac_x + frac_y) <= tile_px
+                    } else if cell.slope_dir == pworld.SLOPE_UP_RIGHT {
+                        frac_y <= frac_x
+                    } else {
+                        false
+                    }
+                    if diag {
+                        r_val = 94u8
+                    } else if (cell.flags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8 {
+                        r_val = 50u8
+                    }
+                } else if cell.terrain == pworld.TERRAIN_SHORTCUT_ENTRANCE {
+                    r_val = 10u8
+                    g_val = 2u8
+                    b_val = 190u8
+                } else {
+                    // Open air: render poles/beams or background wall depth layers!
+                    let on_vbeam = ((cell.flags & pworld.TILE_FLAG_VERTICAL_BEAM) != 0u8) and (frac_x >= 8.0f32) and (frac_x <= 12.0f32)
+                    let on_hbeam = ((cell.flags & pworld.TILE_FLAG_HORIZONTAL_BEAM) != 0u8) and (frac_y >= 8.0f32) and (frac_y <= 12.0f32)
+                    if on_vbeam or on_hbeam {
+                        r_val = 34u8
+                    } else if (cell.flags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8 {
+                        let brick = (((tx * 3i32) + pack_ty) & 3i32)
+                        r_val = 52u8 + u8.trunc(brick * 2i32)
+                    } else if pack_ty > (rh / 3i32) {
+                        // Distant industrial silhouette spires in layer 2 (depth 20..26)
+                        let col_h = ((tx * 7i32) ^ (tx * 13i32)) & 7i32
+                        if pack_ty > ((rh / 2i32) + col_h - 3i32) {
+                            r_val = 80u8 + u8.trunc(col_h)
+                        }
+                    }
+                }
+            }
+            px[off] = r_val
+            px[off + 1usize] = g_val
+            px[off + 2usize] = b_val
+            px[off + 3usize] = 255u8
+        }
+    }
+    move px
+}
+
+fn composite_effect_colors_into_palette(
+    inout pal_rgba8: Vec[u8],
+    in eff_img: cmedia.ImageRgba8,
+    eff_a: i32,
+    eff_b: i32,
+) {
+    let pw = usize.from(gpu_ren.PALETTE_WIDTH)
+    let ew = usize.from(eff_img.width)
+    let eh = usize.from(eff_img.height)
+    if (ew == 0usize) or (eh == 0usize) or (Vec.len(pal_rgba8) < (pw * 16usize * 4usize)) {
+        return
+    }
+    if (eff_a >= 0i32) and (usize.trunc(eff_a) < (ew / 2usize)) {
+        let sx = usize.trunc(eff_a) * 2usize
+        let sy_hi = 0usize
+        let sy_lo = if eh > 1usize { 1usize } else { 0usize }
+        let o_hi = ((sy_hi * ew) + sx) * 4usize
+        let o_lo = ((sy_lo * ew) + sx) * 4usize
+        for d in 0usize..pw {
+            let t = f32.from(d) / 31.0f32
+            let dst = ((14usize * pw) + d) * 4usize
+            pal_rgba8[dst] = lerp_u8(eff_img.pixels[o_hi], eff_img.pixels[o_lo], t)
+            pal_rgba8[dst + 1usize] = lerp_u8(eff_img.pixels[o_hi + 1usize], eff_img.pixels[o_lo + 1usize], t)
+            pal_rgba8[dst + 2usize] = lerp_u8(eff_img.pixels[o_hi + 2usize], eff_img.pixels[o_lo + 2usize], t)
+            pal_rgba8[dst + 3usize] = 255u8
+        }
+    }
+    if (eff_b >= 0i32) and (usize.trunc(eff_b) < (ew / 2usize)) {
+        let sx = usize.trunc(eff_b) * 2usize
+        let sy_hi = if eh > 2usize { 2usize } else { 0usize }
+        let sy_lo = if eh > 3usize { 3usize } else { sy_hi }
+        let o_hi = ((sy_hi * ew) + sx) * 4usize
+        let o_lo = ((sy_lo * ew) + sx) * 4usize
+        for d in 0usize..pw {
+            let t = f32.from(d) / 31.0f32
+            let dst = ((15usize * pw) + d) * 4usize
+            pal_rgba8[dst] = lerp_u8(eff_img.pixels[o_hi], eff_img.pixels[o_lo], t)
+            pal_rgba8[dst + 1usize] = lerp_u8(eff_img.pixels[o_hi + 1usize], eff_img.pixels[o_lo + 1usize], t)
+            pal_rgba8[dst + 2usize] = lerp_u8(eff_img.pixels[o_hi + 2usize], eff_img.pixels[o_lo + 2usize], t)
+            pal_rgba8[dst + 3usize] = 255u8
+        }
+    }
+}
+
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    let v = f32.from(a) + ((f32.from(b) - f32.from(a)) * math.clamp_f32(t, 0.0f32, 1.0f32))
+    if v <= 0.0f32 { return 0u8 }
+    if v >= 255.0f32 { return 255u8 }
+    u8.trunc(f32.to_i32_sat(v))
+}
+
+fn load_palette_rgba8_from_scenario(
+    in scenario: scen.Scenario,
+    palette_id: i32,
+    eff_a: i32,
+    eff_b: i32,
+) -> Vec[u8] needs Alloc {
+    let pid = if palette_id < 0i32 { 0i32 } else { palette_id }
+    var key = String.from_str("palettes/palette")
+    strconv.append_u64_radix(inout key, u64.trunc(pid), 10u32, false)
+    var pal = Vec.[u8].new()
+    var loaded = false
+    let img1 = scen.Scenario.decode_image_rgba8(in scenario, String.as_str(key)) catch |_| cmedia.ImageRgba8.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+    let cmedia.ImageRgba8 { width: w1, height: h1, pixels: px1 } = move img1
+    if (w1 == gpu_ren.PALETTE_WIDTH) and (h1 == gpu_ren.PALETTE_HEIGHT) {
+        pal = move px1
+        loaded = true
+    }
+    if !loaded {
+        let img0 = scen.Scenario.decode_image_rgba8(in scenario, "palettes/palette0") catch |_| cmedia.ImageRgba8.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+        let cmedia.ImageRgba8 { width: w0, height: h0, pixels: px0 } = move img0
+        if (w0 == gpu_ren.PALETTE_WIDTH) and (h0 == gpu_ren.PALETTE_HEIGHT) {
+            pal = move px0
+            loaded = true
+        }
+    }
+    if !loaded {
+        pal = gpu_ren.generate_synthetic_palette_rgba8(u32.trunc(pid))
+    }
+    let eimg = scen.Scenario.decode_image_rgba8(in scenario, "palettes/effectcolors") catch |_| cmedia.ImageRgba8.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+    if (eimg.width > 0u32) and (eimg.height > 0u32) {
+        composite_effect_colors_into_palette(inout pal, in eimg, eff_a, eff_b)
+    }
+    move pal
+}
+
+fn pal_color_at(pal: view [u8], x: usize, y: usize) -> ct.Color4 {
+    let off = ((y * usize.from(gpu_ren.PALETTE_WIDTH)) + x) * 4usize
+    if (off + 3usize) >= Slice.len(pal) {
+        return ct.Color4.white()
+    }
+    ct.Color4.from_u8(pal[off], pal[off + 1usize], pal[off + 2usize], 255u8)
+}
+
+// Rain World RoomCamera tracking room, camera index, palettes, lighting, and Stage world rendering.
+pub struct RoomCamera {
+    room_idx: u32,
+    cam_idx: u32,
+    loaded_room_idx: u32,
+    loaded_cam_idx: u32,
+    loaded_cam_x: f32,
+    loaded_cam_y: f32,
+    cam_x: f32,
+    cam_y: f32,
+    target_cam_x: f32,
+    target_cam_y: f32,
+    level_tex_w: u32,
+    level_tex_h: u32,
+    has_real_screen: bool,
+    palette_a_id: i32,
+    palette_b_id: i32,
+    fade_coord: f32,
+    light_level: f32,
+    darkness: f32,
+    fog_amount: f32,
+    grime: f32,
+    clouds_speed: f32,
+    sky_color: ct.Color4,
+    water_surface_color: ct.Color4,
+    water_deep_color: ct.Color4,
+    time_sec: f32,
+    rain_time: f32,
+    enable_bloom: bool,
+}
+
+impl RoomCamera {
+    pub fn new() -> Self {
+        Self.{
+            room_idx: 0xFFFF_FFFFu32,
+            cam_idx: 0u32,
+            loaded_room_idx: 0xFFFF_FFFFu32,
+            loaded_cam_idx: 0xFFFF_FFFFu32,
+            loaded_cam_x: 0.0f32,
+            loaded_cam_y: 0.0f32,
+            cam_x: 0.0f32,
+            cam_y: 0.0f32,
+            target_cam_x: 0.0f32,
+            target_cam_y: 0.0f32,
+            level_tex_w: DEFAULT_LEVEL_W,
+            level_tex_h: DEFAULT_LEVEL_H,
+            has_real_screen: false,
+            palette_a_id: 0i32,
+            palette_b_id: 1i32,
+            fade_coord: 0.0f32,
+            light_level: 1.0f32,
+            darkness: 0.0f32,
+            fog_amount: 0.28f32,
+            grime: 0.2f32,
+            clouds_speed: 0.15f32,
+            sky_color: ct.Color4.rgba(0.52f32, 0.64f32, 0.72f32, 1.0f32),
+            water_surface_color: ct.Color4.rgba(0.55f32, 0.85f32, 0.84f32, 0.88f32),
+            water_deep_color: ct.Color4.rgba(0.08f32, 0.24f32, 0.32f32, 0.92f32),
+            time_sec: 0.0f32,
+            rain_time: 0.0f32,
+            enable_bloom: true,
+        }
+    }
+
+    pub fn set_palette_fade(inout self: Self, fade: f32) {
+        self.fade_coord = math.clamp_f32(fade, 0.0f32, 1.0f32)
+    }
+
+    pub fn set_darkness(inout self: Self, d: f32) {
+        self.darkness = math.clamp_f32(d, 0.0f32, 1.0f32)
+    }
+
+    pub fn active_room_idx(in self: Self) -> u32 {
+        self.room_idx
+    }
+
+    pub fn active_cam_idx(in self: Self) -> u32 {
+        self.cam_idx
+    }
+
+    pub fn has_real_screen(in self: Self) -> bool {
+        self.has_real_screen
+    }
+
+    // Updates camera room/screen tracking from SimWorld player chunk position (smoothly tracking within room).
+    pub fn update_from_sim(inout self: Self, in sim: rw_game.SimWorld, in scenario: scen.Scenario, dt_sec: f32) needs Alloc {
+        self.time_sec = self.time_sec + dt_sec
+        self.rain_time = self.rain_time + (dt_sec * (1.0f32 + (sim.meta.global_rain.intensity * 2.5f32)))
+
+        let ridx = sim.meta.player_room_idx
+        if ridx == rw_game.INVALID_ROOM {
+            return
+        }
+        let room_changed = ridx != self.room_idx
+        self.room_idx = ridx
+
+        let rm = scen.Scenario.room(in scenario, ridx) catch |_| { return }
+        let room_h_px = f32.from(rm.height) * rwc.TILE_SIZE
+        let room_w_px = f32.from(rm.width) * rwc.TILE_SIZE
+
+        // Read player head/body position in room Y-up space, then convert to room top-down pixels.
+        var px = room_w_px * 0.5f32
+        var py_down = room_h_px * 0.5f32
+        match rw_game.SimWorld.room_slot(in sim, ridx) {
+            .Some(slot) => {
+                for pi in 0usize..Vec.len(sim.rooms[slot].players.players) {
+                    let p = sim.rooms[slot].players.players[pi]
+                    if p.alive {
+                        let bi = usize.from(p.body_chunk)
+                        if bi < Vec.len(sim.rooms[slot].chunks.alive) {
+                            px = sim.rooms[slot].chunks.pos_x[bi]
+                            py_down = room_h_px - sim.rooms[slot].chunks.pos_y[bi]
+                        }
+                        break
+                    }
+                }
+            }
+            .None => {},
+        }
+
+        // Choose nearest room camera directly from zero-copy WorldPack (zero per-frame heap allocations!).
+        let prev_cam_idx = self.cam_idx
+        if rm.camera_count > 0u32 {
+            var best_ci: u32 = 0u32
+            var best_d2: f32 = 1.0e20f32
+            var best_cx: f32 = 0.0f32
+            var best_cy: f32 = 0.0f32
+            for ci in 0u32..rm.camera_count {
+                let cpos = pworld.WorldPack.camera(in scenario.world, rm.camera_first + ci) catch |_| { continue }
+                let cx = f32.from(cpos.x) + (ct.CANONICAL_WIDTH * 0.5f32)
+                let cy = f32.from(cpos.y) + (ct.CANONICAL_HEIGHT * 0.5f32)
+                let dx = px - cx
+                let dy = py_down - cy
+                let d2 = (dx * dx) + (dy * dy)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_ci = ci
+                    best_cx = f32.from(cpos.x)
+                    best_cy = f32.from(cpos.y)
+                }
+            }
+            let cam_cut = room_changed or (best_ci != prev_cam_idx)
+            self.cam_idx = best_ci
+            self.target_cam_x = best_cx
+            self.target_cam_y = best_cy
+            // Always snap on discrete room or static camera screen cuts so entities never drift across a swapped screen.
+            if cam_cut {
+                self.cam_x = self.target_cam_x
+                self.cam_y = self.target_cam_y
+            } else {
+                self.cam_x = self.cam_x + ((self.target_cam_x - self.cam_x) * 0.25f32)
+                self.cam_y = self.cam_y + ((self.target_cam_y - self.cam_y) * 0.25f32)
+            }
+        } else {
+            self.cam_idx = 0u32
+            let max_cx = math.max_f32(0.0f32, room_w_px - ct.CANONICAL_WIDTH)
+            let max_cy = math.max_f32(0.0f32, room_h_px - ct.CANONICAL_HEIGHT)
+            self.target_cam_x = math.clamp_f32(px - (ct.CANONICAL_WIDTH * 0.5f32), 0.0f32, max_cx)
+            self.target_cam_y = math.clamp_f32(py_down - (ct.CANONICAL_HEIGHT * 0.5f32), 0.0f32, max_cy)
+            if room_changed {
+                self.cam_x = self.target_cam_x
+                self.cam_y = self.target_cam_y
+            } else {
+                self.cam_x = self.cam_x + ((self.target_cam_x - self.cam_x) * 0.2f32)
+                self.cam_y = self.cam_y + ((self.target_cam_y - self.cam_y) * 0.2f32)
+            }
+        }
+    }
+
+    pub fn needs_synthetic_resynth(in self: Self) -> bool {
+        (!self.has_real_screen) and
+            ((math.abs_f32(self.cam_x - self.loaded_cam_x) > 0.5f32) or (math.abs_f32(self.cam_y - self.loaded_cam_y) > 0.5f32))
+    }
+
+    // Uploads room palette A/B and M77 _LevelTex to VulkanStageRenderer whenever room_idx, cam_idx, or synthetic scroll changes.
+    pub fn sync_gpu_assets(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        inout renderer: gpu_ren.VulkanStageRenderer,
+        in dev: pgpu.GpuDevice,
+    ) needs Alloc fails rerr.RenderError {
+        if self.room_idx == rw_game.INVALID_ROOM {
+            return
+        }
+        let same_cam = (self.room_idx == self.loaded_room_idx) and (self.cam_idx == self.loaded_cam_idx)
+        if same_cam and (!Self.needs_synthetic_resynth(in self)) {
+            return
+        }
+        let rm = scen.Scenario.room(in scenario, self.room_idx) catch |e| {
+            fail rerr.RenderError.from_pack(move e)
+        }
+        if same_cam and Self.needs_synthetic_resynth(in self) {
+            let syn_w: u32 = 683u32
+            let syn_h: u32 = 384u32
+            let syn_px = synthesize_level_tex_from_room(in scenario, in rm, self.cam_x, self.cam_y, syn_w, syn_h)
+            gpu_ren.VulkanStageRenderer.upload_level_texture(inout renderer, in dev, syn_w, syn_h, Vec.as_slice(syn_px))?
+            self.level_tex_w = syn_w
+            self.level_tex_h = syn_h
+            self.loaded_cam_x = self.cam_x
+            self.loaded_cam_y = self.cam_y
+            return
+        }
+        let reg_pal = (scen.Scenario.region(in scenario, rm.region_idx) catch |_| pworld.RegionEntry.{
+            code_off: 0u32,
+            code_len: 0u32,
+            display_name_off: 0u32,
+            display_name_len: 0u32,
+            default_palette: 0i32,
+            water_palette: 0i32,
+            first_prop: 0u32,
+            prop_count: 0u32,
+            first_room: 0u32,
+            room_count: 0u32,
+            first_gate: 0u32,
+            gate_count: 0u32,
+            first_shelter: 0u32,
+            shelter_count: 0u32,
+            first_subregion: 0u32,
+            subregion_count: 0u32,
+            first_template: 0u32,
+            template_count: 0u32,
+        }).default_palette
+        let settings = match scen.Scenario.room_settings(in scenario, self.room_idx) catch |_| Option.[pworld.RoomSettingsEntry].None {
+            .Some(s) => s,
+            .None => pworld.RoomSettingsEntry.default_entry(),
+        }
+        let pal_a_id = if settings.palette >= 0i32 { settings.palette } else { reg_pal }
+        let pal_b_id = if settings.fade_palette >= 0i32 { settings.fade_palette } else { pal_a_id }
+        self.palette_a_id = pal_a_id
+        self.palette_b_id = pal_b_id
+        self.fade_coord = math.clamp_f32(settings.fade_strength, 0.0f32, 1.0f32)
+        self.grime = math.clamp_f32(settings.grime, 0.0f32, 1.0f32)
+        self.clouds_speed = if settings.clouds > 0.0f32 { settings.clouds } else { 0.15f32 }
+
+        let pal_a = load_palette_rgba8_from_scenario(in scenario, pal_a_id, settings.effect_color_a, settings.effect_color_b)
+        let pal_b = load_palette_rgba8_from_scenario(in scenario, pal_b_id, settings.effect_color_a, settings.effect_color_b)
+        self.sky_color = ct.Color4.lerp(pal_color_at(Vec.as_slice(pal_a), 0usize, 0usize), pal_color_at(Vec.as_slice(pal_b), 0usize, 0usize), self.fade_coord)
+        self.water_surface_color = ct.Color4.lerp(pal_color_at(Vec.as_slice(pal_a), 4usize, 0usize), pal_color_at(Vec.as_slice(pal_b), 4usize, 0usize), self.fade_coord)
+        self.water_deep_color = ct.Color4.lerp(pal_color_at(Vec.as_slice(pal_a), 6usize, 0usize), pal_color_at(Vec.as_slice(pal_b), 6usize, 0usize), self.fade_coord)
+
+        gpu_ren.VulkanStageRenderer.upload_palette_pair(inout renderer, in dev, Vec.as_slice(pal_a), Vec.as_slice(pal_b))?
+
+        // Decode real M77 room screen from screens.m77pack, or synthesize authentic depth map from TileCells!
+        let scr = scen.Scenario.decode_screen_rgba8(in scenario, self.room_idx, self.cam_idx) catch |_| cmedia.ImageRgba8.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+        if (scr.width > 0u32) and (scr.height > 0u32) {
+            self.level_tex_w = scr.width
+            self.level_tex_h = scr.height
+            self.has_real_screen = true
+            gpu_ren.VulkanStageRenderer.upload_level_texture(inout renderer, in dev, scr.width, scr.height, Vec.as_slice(scr.pixels))?
+        } else {
+            let syn_w: u32 = 683u32
+            let syn_h: u32 = 384u32
+            let syn_px = synthesize_level_tex_from_room(in scenario, in rm, self.cam_x, self.cam_y, syn_w, syn_h)
+            self.level_tex_w = syn_w
+            self.level_tex_h = syn_h
+            self.has_real_screen = false
+            gpu_ren.VulkanStageRenderer.upload_level_texture(inout renderer, in dev, syn_w, syn_h, Vec.as_slice(syn_px))?
+        }
+
+        self.loaded_room_idx = self.room_idx
+        self.loaded_cam_idx = self.cam_idx
+        self.loaded_cam_x = self.cam_x
+        self.loaded_cam_y = self.cam_y
+    }
+
+    pub fn build_uniforms(in self: Self, in sim: rw_game.SimWorld) -> rwsh.RoomUniformData {
+        var u = rwsh.RoomUniformData.default_canonical()
+        u.screen_w = ct.CANONICAL_WIDTH
+        u.screen_h = ct.CANONICAL_HEIGHT
+        u.cam_rect_x = self.cam_x
+        u.cam_rect_y = self.cam_y
+        u.cam_rect_w = f32.from(self.level_tex_w)
+        u.cam_rect_h = f32.from(self.level_tex_h)
+        u.rain_time = self.rain_time
+        u.light_level = math.clamp_f32(self.light_level - (sim.meta.global_rain.intensity * 0.45f32), 0.15f32, 1.0f32)
+        u.darkness = math.clamp_f32(self.darkness + (sim.meta.global_rain.intensity * 0.35f32), 0.0f32, 0.95f32)
+        u.fog_amount = math.clamp_f32(self.fog_amount + (sim.meta.global_rain.intensity * 0.2f32), 0.0f32, 0.9f32)
+        u.palette_fade = self.fade_coord
+        u.clouds_speed = self.clouds_speed
+        u.grime = self.grime
+        u.sky_color = self.sky_color
+        u.water_surface_color = self.water_surface_color
+        u.water_deep_color = self.water_deep_color
+        u.time_sec = self.time_sec
+        u.palette_layer_count = 2.0f32
+        u
+    }
+
+    // Returns overscan offset (ov_x, ov_y) aligning 1400x800 Rain World screens with the 1366x768 canonical viewport.
+    pub fn level_overscan(in self: Self) -> ct.Vec2F {
+        let ov_x = if self.has_real_screen and (self.level_tex_w >= ct.CANONICAL_WIDTH_U32) {
+            -0.5f32 * (f32.from(self.level_tex_w) - ct.CANONICAL_WIDTH)
+        } else {
+            0.0f32
+        }
+        let ov_y = if self.has_real_screen and (self.level_tex_h >= ct.CANONICAL_HEIGHT_U32) {
+            -0.5f32 * (f32.from(self.level_tex_h) - ct.CANONICAL_HEIGHT)
+        } else {
+            0.0f32
+        }
+        ct.Vec2F.new(ov_x, ov_y)
+    }
+
+    pub fn world_to_screen(in self: Self, room_h_px: f32, wx: f32, wy_up: f32) -> ct.Vec2F {
+        let ov = Self.level_overscan(in self)
+        ct.Vec2F.new((wx - self.cam_x) + ov.x, ((room_h_px - wy_up) - self.cam_y) + ov.y)
+    }
+
+    // Populates all 12 Stage layers from live pkgs/sim state (Room terrain, shortcuts, items, Slugcat, doors, water, lights, rain, bloom).
+    pub fn draw_world(
+        inout self: Self,
+        in sim: rw_game.SimWorld,
+        in scenario: scen.Scenario,
+        inout stage: stg.Stage,
+    ) needs Alloc {
+        let ridx = self.room_idx
+        if ridx == rw_game.INVALID_ROOM {
+            return
+        }
+        let slot = match rw_game.SimWorld.room_slot(in sim, ridx) {
+            .Some(s) => s,
+            .None => { return }
+        }
+        let rm = sim.rooms[slot].rm
+        let room_h_px = f32.from(rm.height) * rwc.TILE_SIZE
+
+        // 1. Shadows layer (layer 0): Room LevelColor quad decoding _LevelTex + Sampler2DArray palette,
+        // placed at layer 0 so BackgroundShortcuts (layer 1) and Background (layer 2) composite cleanly on top.
+        let ov = Self.level_overscan(in self)
+        let quad_w = if self.has_real_screen { f32.from(self.level_tex_w) } else { ct.CANONICAL_WIDTH }
+        let quad_h = if self.has_real_screen { f32.from(self.level_tex_h) } else { ct.CANONICAL_HEIGHT }
+        stg.Stage.add_rect_params(
+            inout stage,
+            ct.ContainerLayer.Shadows,
+            ct.ShaderId.LevelColor,
+            ct.TEX_LEVEL,
+            ov.x,
+            ov.y,
+            quad_w,
+            quad_h,
+            ct.Color4.white(),
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        )
+
+        // 2. Shortcuts & BackgroundShortcuts layers: glowing entrance symbols & pipe indicators.
+        for si in 0u32..rm.shortcut_count {
+            let sp = scen.Scenario.shortcut(in scenario, rm.shortcut_first + si) catch |_| { continue }
+            let wx = (f32.from(sp.start_x) + 0.5f32) * rwc.TILE_SIZE
+            let wy_down = (f32.from(sp.start_y) + 0.5f32) * rwc.TILE_SIZE
+            let sx = (wx - self.cam_x) + ov.x
+            let sy = (wy_down - self.cam_y) + ov.y
+            if (sx < -32.0f32) or (sx > (ct.CANONICAL_WIDTH + 32.0f32)) or (sy < -32.0f32) or (sy > (ct.CANONICAL_HEIGHT + 32.0f32)) {
+                continue
+            }
+            let pulse = 0.65f32 + (0.35f32 * f32.trunc(math.sin(f64.from(self.time_sec * 3.5f32))))
+            let sc_col = if sp.shortcut_type == pworld.SHORTCUT_ROOM_EXIT {
+                ct.Color4.rgba(0.95f32, 0.92f32, 0.72f32, 0.9f32 * pulse)
+            } else {
+                ct.Color4.rgba(0.75f32, 0.88f32, 0.95f32, 0.75f32 * pulse)
+            }
+            stg.Stage.add_circle(inout stage, ct.ContainerLayer.BackgroundShortcuts, ct.ShaderId.Basic, sx, sy, 8.0f32, 12u32, ct.Color4.rgba(0.05f32, 0.06f32, 0.08f32, 0.8f32))
+            stg.Stage.add_ring(inout stage, ct.ContainerLayer.Shortcuts, ct.ShaderId.Basic, sx, sy, 4.0f32, 7.0f32, 12u32, sc_col)
+            if sp.shortcut_type == pworld.SHORTCUT_ROOM_EXIT {
+                stg.Stage.add_circle(inout stage, ct.ContainerLayer.Shortcuts, ct.ShaderId.Basic, sx, sy, 2.5f32, 8u32, ct.Color4.white())
+            }
+        }
+
+        let draw_ctx = cr_h.DrawCtx.{
+            cam_x: self.cam_x,
+            cam_y: self.cam_y,
+            ov_x: ov.x,
+            ov_y: ov.y,
+            room_h_px: room_h_px,
+            time_sec: self.time_sec,
+            darkness: self.darkness,
+            has_mark_of_communication: sim.meta.save.has_mark_of_communication,
+        }
+
+        // 3. Items & ForegroundLights layers: all 17 Rain World ItemKinds + additive LightSources!
+        cr_slug.draw_items(in draw_ctx, in sim.rooms[slot], inout stage)
+
+        // 4. Foreground layer: ShelterDoor, RegionGate, Tier 1/2/3 Creatures, Story & Effects, and Procedural Slugcat!
+        match sim.rooms[slot].shelter {
+            .Some(door) => {
+                let dp = Self.world_to_screen(in self, room_h_px, door.door_x, door.door_y)
+                let slide = door.closed_fac * 36.0f32
+                let metal = ct.Color4.rgba(0.24f32, 0.26f32, 0.30f32, 1.0f32)
+                let trim = ct.Color4.rgba(0.55f32, 0.58f32, 0.62f32, 1.0f32)
+                stg.Stage.add_rect(inout stage, ct.ContainerLayer.Foreground, ct.ShaderId.Basic, dp.x - 42.0f32, dp.y - 44.0f32 + slide, 84.0f32, 22.0f32, metal)
+                stg.Stage.add_rect(inout stage, ct.ContainerLayer.Foreground, ct.ShaderId.Basic, dp.x - 42.0f32, dp.y + 22.0f32 - slide, 84.0f32, 22.0f32, metal)
+                stg.Stage.add_rect_outline(inout stage, ct.ContainerLayer.Foreground, dp.x - 42.0f32, dp.y - 44.0f32 + slide, 84.0f32, 22.0f32, 2.0f32, trim)
+                stg.Stage.add_rect_outline(inout stage, ct.ContainerLayer.Foreground, dp.x - 42.0f32, dp.y + 22.0f32 - slide, 84.0f32, 22.0f32, 2.0f32, trim)
+            }
+            .None => {},
+        }
+
+        match sim.rooms[slot].gate {
+            .Some(gate) => {
+                let gp = Self.world_to_screen(in self, room_h_px, gate.mid_x, room_h_px * 0.5f32)
+                let door_h = 160.0f32 * (1.0f32 - gate.middle_open_fac)
+                let gate_col = ct.Color4.rgba(0.22f32, 0.25f32, 0.28f32, 1.0f32)
+                stg.Stage.add_rect(inout stage, ct.ContainerLayer.Foreground, ct.ShaderId.Basic, gp.x - 14.0f32, gp.y - 80.0f32, 28.0f32, door_h, gate_col)
+                // Karma gate requirement hologram rings on left & right chambers.
+                let holo = ct.Color4.rgba(0.75f32, 0.92f32, 1.0f32, 0.72f32)
+                stg.Stage.add_ring(inout stage, ct.ContainerLayer.ForegroundLights, ct.ShaderId.BasicAdditive, gp.x - 95.0f32, gp.y - 30.0f32, 14.0f32, 18.0f32, 20u32, holo)
+                stg.Stage.add_ring(inout stage, ct.ContainerLayer.ForegroundLights, ct.ShaderId.BasicAdditive, gp.x + 95.0f32, gp.y - 30.0f32, 14.0f32, 18.0f32, 20u32, holo)
+                if gate.steam_level > 0.05f32 {
+                    stg.Stage.add_rect_params(
+                        inout stage,
+                        ct.ContainerLayer.GrabShaders,
+                        ct.ShaderId.Steam,
+                        ct.TEX_WHITE,
+                        gp.x - 120.0f32,
+                        gp.y - 90.0f32,
+                        240.0f32,
+                        180.0f32,
+                        ct.Color4.rgba(0.92f32, 0.95f32, 0.98f32, gate.steam_level * 0.7f32),
+                        [0.0f32, 0.0f32, 0.0f32, 2.0f32],
+                    )
+                }
+            }
+            .None => {},
+        }
+
+        // Draw Tier 1, Tier 2, Tier 3 creatures, WormGrass, ScavengerToll, Oracles, Echoes, VoidSea, and Smoke/Splash effects.
+        cr_t1.draw_tier1_creatures(in draw_ctx, in sim.rooms[slot], inout stage)
+        cr_t2.draw_tier2_creatures(in draw_ctx, in sim.rooms[slot], inout stage)
+        cr_t3.draw_tier3_creatures(in draw_ctx, in sim.rooms[slot], inout stage)
+        cr_story.draw_story_and_effects(in draw_ctx, in sim.rooms[slot], inout stage)
+
+        // Draw every alive, non-shortcut-vessel Slugcat in the active room.
+        for pi in 0usize..Vec.len(sim.rooms[slot].players.players) {
+            let p = sim.rooms[slot].players.players[pi]
+            if (!p.alive) or p.pending_transfer or rw_env.ShortcutHandler.is_in_vessel(in sim.rooms[slot].shortcuts, rw_env.VESSEL_ENTITY_PLAYER, p.player_id) {
+                continue
+            }
+            cr_slug.draw_slugcat(in draw_ctx, in p, in sim.rooms[slot], inout stage)
+        }
+
+        // 5. Water layer: animated WaterSurface wave strip + DeepWater underwater fill!
+        if sim.rooms[slot].water.enabled {
+            Self.draw_water(in self, in sim.rooms[slot], room_h_px, inout stage)
+        }
+
+        // 6. GrabShaders layer: DeathRain streaks when rain intensity > 0.05!
+        let rain_i = math.max_f32(sim.meta.global_rain.intensity, sim.rooms[slot].rain.intensity)
+        if rain_i > 0.05f32 {
+            stg.Stage.add_rect_params(
+                inout stage,
+                ct.ContainerLayer.GrabShaders,
+                ct.ShaderId.DeathRain,
+                ct.TEX_WHITE,
+                0.0f32,
+                0.0f32,
+                ct.CANONICAL_WIDTH,
+                ct.CANONICAL_HEIGHT,
+                ct.Color4.rgba(0.76f32, 0.85f32, 0.94f32, math.clamp_f32(rain_i * 0.75f32, 0.1f32, 0.85f32)),
+                [0.4f32, rain_i, 0.0f32, 0.0f32],
+            )
+        }
+
+        // 7. Bloom layer: subtle bright highlight pass over the composited scene!
+        if self.enable_bloom {
+            stg.Stage.add_rect_params(
+                inout stage,
+                ct.ContainerLayer.Bloom,
+                ct.ShaderId.Bloom,
+                ct.TEX_WHITE,
+                0.0f32,
+                0.0f32,
+                ct.CANONICAL_WIDTH,
+                ct.CANONICAL_HEIGHT,
+                ct.Color4.rgba(1.0f32, 0.98f32, 0.95f32, 0.55f32),
+                [0.62f32, 0.0f32, 0.0f32, 0.0f32],
+            )
+        }
+    }
+
+    fn draw_water(
+        in self: Self,
+        in rsim: rw_game.RoomSim,
+        room_h_px: f32,
+        inout stage: stg.Stage,
+    ) needs Alloc {
+        if (!math.is_finite_f32(rsim.water.current_level)) or (!math.is_finite_f32(room_h_px)) or
+            (!math.is_finite_f32(self.cam_x)) or (!math.is_finite_f32(self.cam_y)) or (!math.is_finite_f32(self.time_sec)) {
+            return
+        }
+        let base_p = Self.world_to_screen(in self, room_h_px, 0.0f32, rsim.water.current_level)
+        if (!math.is_finite_f32(base_p.y)) or (base_p.y >= (ct.CANONICAL_HEIGHT + 40.0f32)) {
+            return
+        }
+        let npts = Vec.len(rsim.water.points)
+        let samples: usize = if npts > 64usize { 64usize } else if npts > 2usize { npts } else { 32usize }
+        let zero_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let ov = Self.level_overscan(in self)
+
+        // Pass 1: DeepWater body mesh emitted directly into Stage's reusable scratch buffers (zero heap allocations!).
+        stg.Stage.begin_scratch_mesh(inout stage)
+        for i in 0usize..samples {
+            let u = f32.from(i) / f32.from(samples - 1usize)
+            let sx = u * ct.CANONICAL_WIDTH
+            let world_x = (self.cam_x - ov.x) + sx
+            let raw_sy = if npts > 0usize {
+                let ti = f32.to_i32_sat(math.floor_f32(world_x * rwc.INV_TILE_SIZE))
+                let ci = if ti < 0i32 { 0usize } else if usize.trunc(ti) >= npts { npts - 1usize } else { usize.trunc(ti) }
+                let h_off = rsim.water.points[ci].height
+                rsim.water.current_level + (if math.is_finite_f32(h_off) { h_off } else { 0.0f32 })
+            } else {
+                rsim.water.current_level
+            }
+            let sim_sy = if math.is_finite_f32(raw_sy) { raw_sy } else { rsim.water.current_level }
+            let ripple = f32.trunc(math.sin(f64.from((u * 18.0f32) + (self.time_sec * 3.0f32)))) * 2.5f32
+            let raw_surf_y = (((room_h_px - sim_sy) - self.cam_y) + ov.y) + ripple
+            let surf_y = if math.is_finite_f32(raw_surf_y) { math.clamp_f32(raw_surf_y, -200.0f32, ct.CANONICAL_HEIGHT + 200.0f32) } else { base_p.y }
+            let bot_y = ct.CANONICAL_HEIGHT
+            let _ = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(sx, surf_y, u, 0.0f32, ct.Color4.rgba(1.0f32, 1.0f32, 1.0f32, 0.92f32), zero_p))
+            let _ = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(sx, bot_y, u, 1.0f32, ct.Color4.rgba(1.0f32, 1.0f32, 1.0f32, 0.96f32), zero_p))
+            if (i + 1usize) < samples {
+                let b = u32.trunc(i * 2usize)
+                stg.Stage.push_scratch_tri(inout stage, b, b + 2u32, b + 3u32)
+                stg.Stage.push_scratch_tri(inout stage, b, b + 3u32, b + 1u32)
+            }
+        }
+        stg.Stage.end_scratch_mesh(inout stage, ct.ContainerLayer.Water, ct.ShaderId.DeepWater, ct.TEX_WHITE)
+
+        // Pass 2: WaterSurface wave crest mesh emitted directly into Stage's reusable scratch buffers (zero heap allocations!).
+        stg.Stage.begin_scratch_mesh(inout stage)
+        for i in 0usize..samples {
+            let u = f32.from(i) / f32.from(samples - 1usize)
+            let sx = u * ct.CANONICAL_WIDTH
+            let world_x = (self.cam_x - ov.x) + sx
+            let raw_sy = if npts > 0usize {
+                let ti = f32.to_i32_sat(math.floor_f32(world_x * rwc.INV_TILE_SIZE))
+                let ci = if ti < 0i32 { 0usize } else if usize.trunc(ti) >= npts { npts - 1usize } else { usize.trunc(ti) }
+                let h_off = rsim.water.points[ci].height
+                rsim.water.current_level + (if math.is_finite_f32(h_off) { h_off } else { 0.0f32 })
+            } else {
+                rsim.water.current_level
+            }
+            let sim_sy = if math.is_finite_f32(raw_sy) { raw_sy } else { rsim.water.current_level }
+            let ripple = f32.trunc(math.sin(f64.from((u * 18.0f32) + (self.time_sec * 3.0f32)))) * 2.5f32
+            let raw_surf_y = (((room_h_px - sim_sy) - self.cam_y) + ov.y) + ripple
+            let surf_y = if math.is_finite_f32(raw_surf_y) { math.clamp_f32(raw_surf_y, -200.0f32, ct.CANONICAL_HEIGHT + 200.0f32) } else { base_p.y }
+            let _ = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(sx, surf_y - 8.0f32, u, 0.0f32, ct.Color4.rgba(1.0f32, 1.0f32, 1.0f32, 0.95f32), zero_p))
+            let _ = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(sx, surf_y + 18.0f32, u, 1.0f32, ct.Color4.rgba(1.0f32, 1.0f32, 1.0f32, 0.85f32), zero_p))
+            if (i + 1usize) < samples {
+                let b = u32.trunc(i * 2usize)
+                stg.Stage.push_scratch_tri(inout stage, b, b + 2u32, b + 3u32)
+                stg.Stage.push_scratch_tri(inout stage, b, b + 3u32, b + 1u32)
+            }
+        }
+        stg.Stage.end_scratch_mesh(inout stage, ct.ContainerLayer.Water, ct.ShaderId.WaterSurface, ct.TEX_WHITE)
+    }
+}
+
+test "room camera uniforms overscan alignment camera cut snap and all 4 slope directions" {
+    var cam = RoomCamera.new()
+    RoomCamera.set_palette_fade(inout cam, 0.4f32)
+    RoomCamera.set_darkness(inout cam, 0.25f32)
+    assert((cam.fade_coord > 0.39f32) and (cam.fade_coord < 0.41f32))
+    assert((cam.darkness > 0.24f32) and (cam.darkness < 0.26f32))
+
+    // Verify 1400x800 overscan alignment: room pixel (cam_x + 17, cam_y + 16) maps to screen (0, 0).
+    cam.has_real_screen = true
+    cam.level_tex_w = 1400u32
+    cam.level_tex_h = 800u32
+    cam.cam_x = 100.0f32
+    cam.cam_y = 200.0f32
+    let ov = RoomCamera.level_overscan(in cam)
+    assert((math.abs_f32(ov.x + 17.0f32) < 0.01f32) and (math.abs_f32(ov.y + 16.0f32) < 0.01f32))
+    // Room height = 1000 px: world (117, 1000 - 216) -> wy_down = 216 -> screen (117-100-17, 216-200-16) = (0, 0)!
+    let p_aligned = RoomCamera.world_to_screen(in cam, 1000.0f32, 117.0f32, 784.0f32)
+    assert((math.abs_f32(p_aligned.x) < 0.01f32) and (math.abs_f32(p_aligned.y) < 0.01f32))
+
+    // Verify synthetic scroll triggers needs_synthetic_resynth.
+    cam.has_real_screen = false
+    cam.loaded_cam_x = 0.0f32
+    cam.loaded_cam_y = 0.0f32
+    cam.cam_x = 12.0f32
+    assert(RoomCamera.needs_synthetic_resynth(in cam))
+
+    // Verify all 4 slope directions in synthesize_level_tex_from_room using a 4x1 synthetic room!
+    var wb = pworld.WorldPackBuilder.new()
+    let disp = pworld.WorldPackBuilder.intern(inout wb, "Slopes") catch |_| {
+        assert(false)
+        return
+    }
+    let reg_idx = pworld.WorldPackBuilder.add_region(inout wb, "SL", pworld.RegionEntry.{
+        code_off: 0u32,
+        code_len: 0u32,
+        display_name_off: disp.off,
+        display_name_len: disp.len,
+        default_palette: 0i32,
+        water_palette: 0i32,
+        first_prop: 0u32,
+        prop_count: 0u32,
+        first_room: 0u32,
+        room_count: 1u32,
+        first_gate: 0u32,
+        gate_count: 0u32,
+        first_shelter: 0u32,
+        shelter_count: 0u32,
+        first_subregion: 0u32,
+        subregion_count: 0u32,
+        first_template: 0u32,
+        template_count: 0u32,
+    }) catch |_| {
+        assert(false)
+        return
+    }
+    // Tiles in column-major order: 4 columns x 1 row -> 4 slope orientations.
+    Vec.push(inout wb.tiles, pworld.TileCell.{ terrain: pworld.TERRAIN_SLOPE, flags: 0u8, slope_dir: pworld.SLOPE_DOWN_LEFT, shortcut_type: 0u8 })
+    Vec.push(inout wb.tiles, pworld.TileCell.{ terrain: pworld.TERRAIN_SLOPE, flags: 0u8, slope_dir: pworld.SLOPE_DOWN_RIGHT, shortcut_type: 0u8 })
+    Vec.push(inout wb.tiles, pworld.TileCell.{ terrain: pworld.TERRAIN_SLOPE, flags: 0u8, slope_dir: pworld.SLOPE_UP_LEFT, shortcut_type: 0u8 })
+    Vec.push(inout wb.tiles, pworld.TileCell.{ terrain: pworld.TERRAIN_SLOPE, flags: 0u8, slope_dir: pworld.SLOPE_UP_RIGHT, shortcut_type: 0u8 })
+    for _ in 0usize..4usize {
+        Vec.push(inout wb.terrain_prox, 0u8)
+        Vec.push(inout wb.aimap, 0u8)
+    }
+    Vec.push(inout wb.cameras, pworld.CameraPos.{ x: 0i32, y: 0i32 })
+    Vec.push(inout wb.cameras, pworld.CameraPos.{ x: 800i32, y: 0i32 })
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SL_TEST", pworld.RoomEntry.{
+        name_off: 0u32,
+        name_len: 0u32,
+        region_idx: reg_idx,
+        subregion_idx: 0xFFFF_FFFFu32,
+        width: 4u32,
+        height: 1u32,
+        water_level: -1i32,
+        default_water: -1i32,
+        flags: 0u32,
+        camera_first: 0u32,
+        camera_count: 2u32,
+        tile_offset: 0u32,
+        tile_len: 4u32,
+        exit_first: 0u32,
+        exit_count: 0u32,
+        shortcut_first: 0u32,
+        shortcut_count: 0u32,
+        node_first: 0u32,
+        node_count: 0u32,
+        placed_obj_first: 0u32,
+        placed_obj_count: 0u32,
+        effect_first: 0u32,
+        effect_count: 0u32,
+        ambient_sound_first: 0u32,
+        ambient_sound_count: 0u32,
+        spawn_first: 0u32,
+        spawn_count: 0u32,
+        settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32,
+        terrain_prox_offset: 0u32,
+        aimap_offset: 0u32,
+        reserved: 0u32,
+    }) catch |_| 0u32
+    let wbytes = pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new()
+    let ab = patlas.AtlasPackBuilder.new()
+    let abytes = patlas.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new()
+    let aub = paudio.AudioPackBuilder.new()
+    let aubytes = paudio.AudioPackBuilder.build(in aub) catch |_| Vec.[u8].new()
+    let ib = pimg.ImagePackBuilder.new()
+    let ibytes = pimg.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new()
+    let sb = pscr.ScreenPackBuilder.new()
+    let sbytes = pscr.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new()
+    var sc = scen.Scenario.from_buffers(move wbytes, move abytes, move aubytes, move ibytes, move sbytes) catch |_| {
+        assert(false)
+        return
+    }
+    let rm0 = scen.Scenario.room(in sc, 0u32) catch |_| {
+        scen.Scenario.close(inout sc)
+        assert(false)
+        return
+    }
+    let img = synthesize_level_tex_from_room(in sc, in rm0, 0.0f32, 0.0f32, 1366u32, 768u32)
+    // Helper: red channel at pixel (x, y)
+    let w_px = 1366usize
+    // Tile 0: SLOPE_DOWN_LEFT (|\): solid BL (1,18), air TR (18,1)
+    assert(img[((18usize * w_px) + 1usize) * 4usize] == 94u8)
+    assert(img[((1usize * w_px) + 18usize) * 4usize] == 0u8)
+    // Tile 1: SLOPE_DOWN_RIGHT (/|): solid BR (20+18, 18), air TL (20+1, 1)
+    assert(img[((18usize * w_px) + 38usize) * 4usize] == 94u8)
+    assert(img[((1usize * w_px) + 21usize) * 4usize] == 0u8)
+    // Tile 2: SLOPE_UP_LEFT (|/): solid TL (40+1, 1), air BR (40+18, 18)
+    assert(img[((1usize * w_px) + 41usize) * 4usize] == 94u8)
+    assert(img[((18usize * w_px) + 58usize) * 4usize] == 0u8)
+    // Tile 3: SLOPE_UP_RIGHT (\|): solid TR (60+18, 1), air BL (60+1, 18)
+    assert(img[((1usize * w_px) + 78usize) * 4usize] == 94u8)
+    assert(img[((18usize * w_px) + 61usize) * 4usize] == 0u8)
+
+    // Verify discrete camera cut snaps immediately (cam_x jumps straight to 800 on cut from cam 0 -> cam 1).
+    var sim = rw_game.SimWorld.load_region(in sc, 0u32, rw_player.SlugcatClass.Survivor, 1200i32)
+    var cam2 = RoomCamera.new()
+    RoomCamera.update_from_sim(inout cam2, in sim, in sc, 0.025f32)
+    assert((cam2.cam_idx == 0u32) and (math.abs_f32(cam2.cam_x) < 0.01f32))
+    // Move player near camera 1 (x = 1200) and update once: must SNAP directly to 800.0 (not lerp)!
+    let bi = usize.from(sim.rooms[0usize].players.players[0usize].body_chunk)
+    sim.rooms[0usize].chunks.pos_x[bi] = 1200.0f32
+    RoomCamera.update_from_sim(inout cam2, in sim, in sc, 0.025f32)
+    assert((cam2.cam_idx == 1u32) and (math.abs_f32(cam2.cam_x - 800.0f32) < 0.01f32))
+    scen.Scenario.close(inout sc)
+}

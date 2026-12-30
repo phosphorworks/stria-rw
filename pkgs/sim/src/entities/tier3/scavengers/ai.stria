@@ -1,0 +1,439 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Scavenger item valuation, gesture postures, trade, and pack AI.
+
+module entities/tier3/scavengers/ai
+
+import ai/world as sw
+import entities/items as items_mod
+import math/custom as rwc
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/cmd as rcmd
+
+pub const INVALID_SCAV_ID: u32 = 0xFFFF_FFFFu32
+pub const KILL_SQUAD_REP_THRESHOLD: f32 = -0.55f32
+
+@flat
+pub enum ScavengerPosture {
+    Idle,
+    Wave,
+    Point,
+    Threaten,
+    Trade,
+    Combat,
+}
+
+@no_drop_alloc
+pub fn scavenger_posture_to_u8(p: ScavengerPosture) -> u8 {
+    match p {
+        .Idle => 0u8,
+        .Wave => 1u8,
+        .Point => 2u8,
+        .Threaten => 3u8,
+        .Trade => 4u8,
+        .Combat => 5u8,
+    }
+}
+
+@flat
+pub enum ScavengerRole {
+    Wanderer,
+    TollGuard,
+    SquadLeader,
+    SquadGuard,
+}
+
+@no_drop_alloc
+pub fn scavenger_role_to_u8(r: ScavengerRole) -> u8 {
+    match r {
+        .Wanderer => 0u8,
+        .TollGuard => 1u8,
+        .SquadLeader => 2u8,
+        .SquadGuard => 3u8,
+    }
+}
+
+@no_drop_alloc
+pub fn scavenger_role_from_u8(v: u8) -> ScavengerRole {
+    if v == 1u8 { return ScavengerRole.TollGuard }
+    if v == 2u8 { return ScavengerRole.SquadLeader }
+    if v == 3u8 { return ScavengerRole.SquadGuard }
+    ScavengerRole.Wanderer
+}
+
+// Vanilla Rain World Scavenger item valuation table.
+@no_drop_alloc
+pub fn scavenger_item_value(kind: items_mod.ItemKind) -> i32 {
+    match kind {
+        .Pearl => 10i32,
+        .KingVultureMask => 8i32,
+        .KarmaFlower => 7i32,
+        .OverseerEye => 5i32,
+        .VultureMask => 5i32,
+        .ExplosiveSpear => 4i32,
+        .ScavengerBomb => 4i32,
+        .Spear => 3i32,
+        .Lantern => 3i32,
+        .FlashBang => 2i32,
+        .SporePuff => 2i32,
+        _ => 0i32,
+    }
+}
+
+@flat
+pub struct ScavengerState {
+    alive: bool,
+    posture: ScavengerPosture,
+    role: ScavengerRole,
+    has_traded: bool,
+    held_item: items_mod.ItemHandle,
+    back_spear: items_mod.ItemHandle,
+    squad_id: u16,
+    gesture_timer: u16,
+    throw_cooldown: u16,
+    dodge_cooldown: u16,
+    trade_value_received: i32,
+    trade_partner_id: u32,
+    trade_drop_timer: u16,
+    flank_side: i8,
+    quiver_spears: u8,
+    aim_x: f32,
+    aim_y: f32,
+}
+
+impl ScavengerState {
+    @no_drop_alloc
+    pub fn new(seed: u32) -> Self {
+        let flank: i8 = if (rwc.lowbias32(seed) & 1u32) == 0u32 { 1i8 } else { -1i8 }
+        Self.{
+            alive: true,
+            posture: ScavengerPosture.Idle,
+            role: ScavengerRole.Wanderer,
+            has_traded: false,
+            held_item: items_mod.ItemHandle.invalid(),
+            back_spear: items_mod.ItemHandle.invalid(),
+            squad_id: 0u16,
+            gesture_timer: 0u16,
+            throw_cooldown: 0u16,
+            dodge_cooldown: 0u16,
+            trade_value_received: 0i32,
+            trade_partner_id: INVALID_SCAV_ID,
+            trade_drop_timer: 0u16,
+            flank_side: flank,
+            quiver_spears: 3u8,
+            aim_x: 1.0f32,
+            aim_y: 0.0f32,
+        }
+    }
+
+    pub fn release_items(inout self: Self, inout items: items_mod.ItemStore, inout chunks: pchunks.BodyChunkTable) {
+        if items_mod.ItemStore.is_handle_mode(in items, self.held_item, items_mod.ItemMode.Carried) {
+            items_mod.ItemStore.set_free(inout items, inout chunks, self.held_item.idx, 0.0f32, 2.0f32)
+        }
+        self.held_item = items_mod.ItemHandle.invalid()
+        if items_mod.ItemStore.is_handle_mode(in items, self.back_spear, items_mod.ItemMode.OnBack) {
+            items_mod.ItemStore.set_free(inout items, inout chunks, self.back_spear.idx, 0.0f32, 1.5f32)
+        }
+        self.back_spear = items_mod.ItemHandle.invalid()
+    }
+
+    // Evaluates Scavenger posture from global COMM_SCAVENGERS rep, individual SocialMemory like/fear, toll state, and squad hostility.
+    @no_drop_alloc
+    pub fn evaluate_posture(
+        in self: Self,
+        comm_rep: f32,
+        pers_like: f32,
+        pers_fear: f32,
+        toll_posture: ScavengerPosture,
+        kill_squad_active: bool,
+        player_holding_weapon: bool,
+    ) -> ScavengerPosture {
+        let safe_comm = if math.is_finite_f32(comm_rep) { math.clamp_f32(comm_rep, -1.0f32, 1.0f32) } else { 0.0f32 }
+        let safe_like = if math.is_finite_f32(pers_like) { math.clamp_f32(pers_like, -1.0f32, 1.0f32) } else { 0.0f32 }
+        let safe_fear = if math.is_finite_f32(pers_fear) { math.clamp_f32(pers_fear, 0.0f32, 1.0f32) } else { 0.0f32 }
+        let combined = math.clamp_f32((safe_comm * 0.65f32) + (safe_like * 0.65f32), -1.0f32, 1.0f32)
+
+        if self.trade_drop_timer > 0u16 {
+            return ScavengerPosture.Trade
+        }
+        if scavenger_posture_to_u8(toll_posture) == scavenger_posture_to_u8(ScavengerPosture.Combat) {
+            return ScavengerPosture.Combat
+        }
+        if kill_squad_active or (safe_comm <= KILL_SQUAD_REP_THRESHOLD) or (combined <= -0.45f32) {
+            return ScavengerPosture.Combat
+        }
+        if scavenger_posture_to_u8(toll_posture) == scavenger_posture_to_u8(ScavengerPosture.Threaten) {
+            return ScavengerPosture.Threaten
+        }
+        if scavenger_posture_to_u8(toll_posture) == scavenger_posture_to_u8(ScavengerPosture.Wave) {
+            return ScavengerPosture.Wave
+        }
+        if (combined < -0.15f32) or (player_holding_weapon and (combined < 0.25f32)) or (safe_fear > 0.55f32) {
+            return ScavengerPosture.Threaten
+        }
+        if combined >= 0.45f32 {
+            return ScavengerPosture.Wave
+        }
+        if self.gesture_timer > 0u16 {
+            return ScavengerPosture.Point
+        }
+        ScavengerPosture.Idle
+    }
+
+    // Recognizes a player-dropped valuable item: raises COMM_SCAVENGERS rep + personal SocialMemory like,
+    // queues a reciprocal trade item drop, and returns the item's Scavenger valuation.
+    pub fn accept_player_gift(
+        inout self: Self,
+        item_kind: items_mod.ItemKind,
+        player_id: u32,
+        region_idx: u32,
+        inout social: sw.SocialMemory,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> i32 needs Alloc {
+        let val = scavenger_item_value(item_kind)
+        if val <= 0i32 {
+            return 0i32
+        }
+        let rep_gain = math.clamp_f32(f32.from(val) * 0.065f32, 0.08f32, 0.65f32)
+        sw.SocialMemory.modify_like(inout social, player_id, rep_gain, rep_gain * 0.4f32)
+        sw.SocialMemory.modify_fear(inout social, player_id, -0.25f32)
+        Vec.push(inout out_cmds, rcmd.RoomCmd.ModifyCommunityRep(rcmd.CommunityRepCmd.{
+            community_id: sw.COMM_SCAVENGERS,
+            pad0: 0u8,
+            pad1: 0u16,
+            region_idx: region_idx,
+            delta: rep_gain,
+        }))
+        self.trade_value_received = self.trade_value_received + val
+        self.trade_partner_id = player_id
+        self.posture = ScavengerPosture.Trade
+        self.gesture_timer = 35u16
+        if (!self.has_traded) and (val >= 3i32) {
+            self.trade_drop_timer = 10u16
+        }
+        val
+    }
+
+    // Completes a pending reciprocal trade drop (spawns a Spear or Lantern for the player).
+    pub fn step_trade_drop(
+        inout self: Self,
+        room_idx: u32,
+        pos_x: f32,
+        pos_y: f32,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if self.trade_drop_timer == 0u16 {
+            return false
+        }
+        if self.trade_drop_timer > 1u16 {
+            self.trade_drop_timer = self.trade_drop_timer - 1u16
+            return false
+        }
+        self.trade_drop_timer = 0u16
+        self.has_traded = true
+        self.posture = ScavengerPosture.Wave
+        let drop_kind = if self.trade_value_received >= 10i32 {
+            items_mod.ItemKind.Lantern
+        } else {
+            items_mod.ItemKind.Spear
+        }
+        let px = if math.is_finite_f32(pos_x) { pos_x } else { 40.0f32 }
+        let py = if math.is_finite_f32(pos_y) { pos_y + 8.0f32 } else { 48.0f32 }
+        Vec.push(inout out_cmds, rcmd.RoomCmd.SpawnItem(rcmd.SpawnItemCmd.{
+            room_idx: room_idx,
+            item_kind: items_mod.item_kind_to_u8(drop_kind),
+            flags: rcmd.SPAWN_ITEM_FLAG_SCAV_CLAIMED,
+            pad1: 0u16,
+            pos_x: px,
+            pos_y: py,
+        }))
+        true
+    }
+
+    // Dodge / backstep hop away from close threat or incoming projectile.
+    pub fn try_dodge_backstep(
+        inout self: Self,
+        head_chunk: u32,
+        threat_pos: rwc.Vec2,
+        inout chunks: pchunks.BodyChunkTable,
+    ) -> bool {
+        if self.dodge_cooldown > 0u16 {
+            return false
+        }
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) or chunks.kinematic[hu] {
+            return false
+        }
+        let hx = chunks.pos_x[hu]
+        let hy = chunks.pos_y[hu]
+        if !math.is_finite_f32(hx) or !math.is_finite_f32(hy) or !math.is_finite_f32(threat_pos.x) or !math.is_finite_f32(threat_pos.y) {
+            return false
+        }
+        let dx = hx - threat_pos.x
+        let away_x: f32 = if dx >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        chunks.vel_x[hu] = away_x * 7.8f32
+        chunks.vel_y[hu] = math.max_f32(chunks.vel_y[hu] + 5.2f32, 5.5f32)
+        self.dodge_cooldown = 36u16
+        true
+    }
+
+    // Throws a held Spear/ExplosiveSpear/ScavengerBomb (or draws from quiver) accurately along LOS via ItemStore!
+    pub fn try_throw_weapon(
+        inout self: Self,
+        room_idx: u32,
+        creature_id: u32,
+        creature_slot_idx: u32,
+        head_pos: rwc.Vec2,
+        target_pos: rwc.Vec2,
+        inout chunks: pchunks.BodyChunkTable,
+        inout items: items_mod.ItemStore,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if self.throw_cooldown > 0u16 {
+            return false
+        }
+        if !math.is_finite_f32(head_pos.x) or !math.is_finite_f32(head_pos.y) or !math.is_finite_f32(target_pos.x) or !math.is_finite_f32(target_pos.y) {
+            return false
+        }
+        let d = rwc.dist(head_pos, target_pos)
+        if !math.is_finite_f32(d) or !(d >= 24.0f32) or (d > 420.0f32) {
+            return false
+        }
+        if !rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head_pos, target_pos) {
+            return false
+        }
+        let dir = rwc.Vec2.normalized(rwc.Vec2.sub(target_pos, head_pos))
+        if (dir.x == 0.0f32) and (dir.y == 0.0f32) {
+            return false
+        }
+        self.aim_x = dir.x
+        self.aim_y = dir.y
+
+        var throw_idx = items_mod.INVALID_ITEM
+        if items_mod.ItemStore.is_handle_mode(in items, self.held_item, items_mod.ItemMode.Carried) {
+            let k = items.kind[usize.from(self.held_item.idx)]
+            let is_weapon = match k {
+                .Spear | .ExplosiveSpear | .ScavengerBomb | .Rock => true,
+                _ => false,
+            }
+            if is_weapon {
+                throw_idx = self.held_item.idx
+                self.held_item = items_mod.ItemHandle.invalid()
+            }
+        }
+        if (throw_idx == items_mod.INVALID_ITEM) and items_mod.ItemStore.is_handle_mode(in items, self.back_spear, items_mod.ItemMode.OnBack) {
+            throw_idx = self.back_spear.idx
+            self.back_spear = items_mod.ItemHandle.invalid()
+        }
+        if (throw_idx == items_mod.INVALID_ITEM) and (self.quiver_spears > 0u8) {
+            self.quiver_spears = self.quiver_spears - 1u8
+            let sx = head_pos.x + (dir.x * 12.0f32)
+            let sy = head_pos.y + (dir.y * 12.0f32)
+            throw_idx = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.Spear, sx, sy)
+        }
+        if throw_idx == items_mod.INVALID_ITEM {
+            return false
+        }
+
+        let start_x = head_pos.x + (dir.x * 12.0f32)
+        let start_y = head_pos.y + (dir.y * 12.0f32)
+        items_mod.ItemStore.throw_item_by_creature(
+            inout items,
+            inout chunks,
+            throw_idx,
+            creature_id,
+            creature_slot_idx,
+            start_x,
+            start_y,
+            dir.x,
+            dir.y,
+            1.05f32,
+        )
+        self.throw_cooldown = 42u16
+        self.posture = ScavengerPosture.Combat
+        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+            room_idx: room_idx,
+            sound_kind: rcmd.SOUND_HINT_SCAV_SPEAR,
+            pad0: 0u16,
+            pos_x: start_x,
+            pos_y: start_y,
+            volume: 0.9f32,
+        }))
+        true
+    }
+
+    pub fn step_timers(inout self: Self) {
+        if self.gesture_timer > 0u16 { self.gesture_timer = self.gesture_timer - 1u16 }
+        if self.throw_cooldown > 0u16 { self.throw_cooldown = self.throw_cooldown - 1u16 }
+        if self.dodge_cooldown > 0u16 { self.dodge_cooldown = self.dodge_cooldown - 1u16 }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_u8(inout h, scavenger_posture_to_u8(self.posture))
+        rwc.StateHasher.write_u8(inout h, scavenger_role_to_u8(self.role))
+        rwc.StateHasher.write_bool(inout h, self.has_traded)
+        rwc.StateHasher.write_u32(inout h, self.held_item.idx)
+        rwc.StateHasher.write_u32(inout h, self.held_item.gen)
+        rwc.StateHasher.write_u32(inout h, self.back_spear.idx)
+        rwc.StateHasher.write_u32(inout h, self.back_spear.gen)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.squad_id))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.gesture_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.throw_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.dodge_cooldown))
+        rwc.StateHasher.write_i32(inout h, self.trade_value_received)
+        rwc.StateHasher.write_u32(inout h, self.trade_partner_id)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.trade_drop_timer))
+        rwc.StateHasher.write_u8(inout h, bitcast.[u8](self.flank_side))
+        rwc.StateHasher.write_u8(inout h, self.quiver_spears)
+        rwc.StateHasher.write_f32(inout h, self.aim_x)
+        rwc.StateHasher.write_f32(inout h, self.aim_y)
+    }
+}
+
+pub struct ScavengerPool {
+    states: Vec[ScavengerState],
+}
+
+impl ScavengerPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[ScavengerState].new() }
+    }
+
+    pub fn alloc(inout self: Self, seed: u32) -> u32 needs Alloc {
+        let st = ScavengerState.new(seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            ScavengerState.hash_into(in self.states[i], inout h)
+        }
+    }
+}

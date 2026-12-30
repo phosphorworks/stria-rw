@@ -1,0 +1,871 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Offline Rain World audio pack inspector, sound/procedural music renderer, determinism verifier, and RT mixer benchmark CLI (stria-rw audio).
+
+module cli/audio
+
+import audio as saudio
+import audio/core/format as sfmt
+import audio/dsp/resampler as resamp
+import audio/mixer/voice as svoice
+import codecs as codecs
+import codecs/core/media as cmedia
+import pack/audio as paudio
+import pack/error as perr
+import pack/mmap/blob as mblob
+import rwaudio as rwa
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/io as std_io
+import std/math as math
+import std/strconv as strconv
+import std/text/parse as tparse
+import std/time/duration as dur
+import std/time/instant as instant
+
+struct AudioCliOptions {
+    pack_dir: String,
+    inspect: bool,
+    sound_name: String,
+    proc_region: String,
+    threat: f32,
+    high_karma: bool,
+    ticks: u32,
+    ticks_set: bool,
+    sample_rate: u32,
+    out_wav: String,
+    verify_determinism: bool,
+    bench: bool,
+}
+
+fn print_line(s: Str) {
+    std_io.write_line(s)
+}
+
+fn print_kv_u64(label: Str, v: u64) needs Alloc {
+    var line = String.from_str(label)
+    strconv.append_u64_radix(inout line, v, 10u32, false)
+    std_io.write_line(String.as_str(line))
+}
+
+fn print_kv_hex64(label: Str, v: u64) needs Alloc {
+    var line = String.from_str(label)
+    String.push_str(inout line, "0x")
+    strconv.append_u64_radix(inout line, v, 16u32, false)
+    std_io.write_line(String.as_str(line))
+}
+
+fn append_fixed2(inout out: String, v: f64) needs Alloc {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = f64.to_i64_sat((a * 100.0) + 0.5)
+    let whole = u64.trunc(scaled / 100i64)
+    let frac = u64.trunc(scaled % 100i64)
+    if neg {
+        String.push_str(inout out, "-")
+    }
+    strconv.append_u64_radix(inout out, whole, 10u32, false)
+    String.push_str(inout out, ".")
+    if frac < 10u64 {
+        String.push_str(inout out, "0")
+    }
+    strconv.append_u64_radix(inout out, frac, 10u32, false)
+}
+
+fn print_kv_f64(label: Str, v: f64) needs Alloc {
+    var line = String.from_str(label)
+    append_fixed2(inout line, v)
+    std_io.write_line(String.as_str(line))
+}
+
+pub fn print_help() {
+    print_line("stria-rw audio: Pure-Stria Rain World audio pack inspector, offline renderer, and RT mixer benchmark CLI")
+    print_line("")
+    print_line("Usage:")
+    print_line("  stria-rw audio --pack-dir <dir> --inspect")
+    print_line("  stria-rw audio --pack-dir <dir> [--sound <SoundID>] [--proc-region <XX> --threat <0..1> [--high-karma]] [--ticks <N>] [--sample-rate <Hz>] [--out-wav <path>] [--verify-determinism]")
+    print_line("  stria-rw audio --verify-determinism [--ticks <N>] [--threat <0..1>] [--high-karma] [--sample-rate <Hz>]")
+    print_line("  stria-rw audio --bench [--ticks <N>] [--sample-rate <Hz>]")
+    print_line("  stria-rw audio --help")
+    print_line("")
+    print_line("Options:")
+    print_line("  --pack-dir <dir>          Directory containing compiled audio.rwbin")
+    print_line("  --inspect                 Print clip, format, category, SoundID, and procedural music summary")
+    print_line("  --sound <SoundID>         Trigger a SoundID through VirtualMicrophone and render offline PCM")
+    print_line("  --proc-region <XX>        Run ProceduralMusic for region XX at 40 Hz and render offline PCM")
+    print_line("  --threat <0.0..1.0>       Threat level for procedural music (default: 0.5)")
+    print_line("  --high-karma              Enable HIGHKARMA procedural tracks")
+    print_line("  --ticks <N>               Number of 40 Hz ticks to render (default: 40 = 1.0 s)")
+    print_line("  --sample-rate <Hz>        Output sample rate in Hz (default: 48000)")
+    print_line("  --out-wav <path>          Write rendered PCM16 WAV file to path")
+    print_line("  --verify-determinism      Run two independent offline renders and assert bit-exact FNV-1a64 hash")
+    print_line("  --bench                   Benchmark MixerEngine.render_block throughput vs real-time budget")
+}
+
+fn parse_u32_decimal(s: Str) -> Option[u32] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return Option.[u32].None
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let ch = s[i]
+        if (ch < 48u8) or (ch > 57u8) {
+            return Option.[u32].None
+        }
+        acc = (acc * 10u64) + u64.from(ch - 48u8)
+        if acc > 0xFFFF_FFFFu64 {
+            return Option.[u32].None
+        }
+    }
+    Option.[u32].Some(u32.trunc(acc))
+}
+
+fn parse_f32_value(s: Str) -> Option[f32] {
+    if Slice.len(s) == 0usize {
+        return Option.[f32].None
+    }
+    let v = tparse.parse_f64(s) catch |_| {
+        return Option.[f32].None
+    }
+    Option.[f32].Some(f32.trunc(v))
+}
+
+fn open_audio_pack_from_dir(pack_dir: Str) -> paudio.AudioPack needs Alloc fails perr.PackError {
+    let p = fs_path.join(pack_dir, "audio.rwbin")
+    let lim = perr.PackLimits.default_limits()
+    paudio.AudioPack.open_file(String.as_str(p), in lim)?
+}
+
+fn inspect_pack(in pack: paudio.AudioPack) -> i32 needs Alloc {
+    let clip_n = paudio.AudioPack.clip_count(in pack)
+    let sid_n = paudio.AudioPack.sound_id_count(in pack)
+    let var_n = paudio.AudioPack.variant_count(in pack)
+    let preg_n = paudio.AudioPack.proc_region_count(in pack)
+    let ptrk_n = paudio.AudioPack.proc_track_count(in pack)
+    let play_n = paudio.AudioPack.proc_layer_count(in pack)
+    let pltr_n = paudio.AudioPack.proc_layer_track_count(in pack)
+
+    var fmt_unk: u64 = 0u64
+    var fmt_wav: u64 = 0u64
+    var fmt_ogg: u64 = 0u64
+    var fmt_fsb: u64 = 0u64
+    var fmt_mp3: u64 = 0u64
+    var fmt_pcm: u64 = 0u64
+    var fmt_adp: u64 = 0u64
+
+    var cat_sfx: u64 = 0u64
+    var cat_amb: u64 = 0u64
+    var cat_prc: u64 = 0u64
+    var cat_sng: u64 = 0u64
+    var total_payload_bytes: u64 = 0u64
+
+    for i in 0u32..clip_n {
+        let c = paudio.AudioPack.clip(in pack, i) catch |_| { continue }
+        total_payload_bytes = total_payload_bytes + u64.from(c.payload_len)
+        if c.format == paudio.AUDIO_FMT_WAV {
+            fmt_wav = fmt_wav + 1u64
+        } else if c.format == paudio.AUDIO_FMT_OGG_VORBIS {
+            fmt_ogg = fmt_ogg + 1u64
+        } else if c.format == paudio.AUDIO_FMT_FSB5_VORBIS {
+            fmt_fsb = fmt_fsb + 1u64
+        } else if c.format == paudio.AUDIO_FMT_MP3 {
+            fmt_mp3 = fmt_mp3 + 1u64
+        } else if c.format == paudio.AUDIO_FMT_PCM16 {
+            fmt_pcm = fmt_pcm + 1u64
+        } else if c.format == paudio.AUDIO_FMT_ADPCM {
+            fmt_adp = fmt_adp + 1u64
+        } else {
+            fmt_unk = fmt_unk + 1u64
+        }
+
+        if c.category == paudio.AUDIO_CAT_SFX {
+            cat_sfx = cat_sfx + 1u64
+        } else if c.category == paudio.AUDIO_CAT_AMBIENT {
+            cat_amb = cat_amb + 1u64
+        } else if c.category == paudio.AUDIO_CAT_MUSIC_PROC {
+            cat_prc = cat_prc + 1u64
+        } else if c.category == paudio.AUDIO_CAT_MUSIC_SONG {
+            cat_sng = cat_sng + 1u64
+        }
+    }
+
+    print_line("=== stria-rw audio Pack Inspection ===")
+    print_kv_u64("  pack bytes:          ", u64.from(paudio.AudioPack.byte_len(in pack)))
+    print_kv_u64("  payload bytes:       ", total_payload_bytes)
+    print_kv_f64("  global_volume:       ", f64.from(paudio.AudioPack.global_volume(in pack)))
+    print_kv_f64("  volume_exponent:     ", f64.from(paudio.AudioPack.volume_exponent(in pack)))
+    print_kv_u64("  clips:               ", u64.from(clip_n))
+    print_kv_u64("    WAV:               ", fmt_wav)
+    print_kv_u64("    OGG_VORBIS:        ", fmt_ogg)
+    print_kv_u64("    FSB5:              ", fmt_fsb)
+    print_kv_u64("    MP3:               ", fmt_mp3)
+    print_kv_u64("    PCM16:             ", fmt_pcm)
+    print_kv_u64("    ADPCM:             ", fmt_adp)
+    print_kv_u64("    UNKNOWN:           ", fmt_unk)
+    print_kv_u64("  categories:          ", u64.from(clip_n))
+    print_kv_u64("    SFX:               ", cat_sfx)
+    print_kv_u64("    AMBIENT:           ", cat_amb)
+    print_kv_u64("    MUSIC_PROC:        ", cat_prc)
+    print_kv_u64("    MUSIC_SONG:        ", cat_sng)
+    print_kv_u64("  sound_ids:           ", u64.from(sid_n))
+    print_kv_u64("  sound_variants:      ", u64.from(var_n))
+    print_kv_u64("  proc_music_regions:  ", u64.from(preg_n))
+    print_kv_u64("  proc_music_tracks:   ", u64.from(ptrk_n))
+    print_kv_u64("  proc_music_layers:   ", u64.from(play_n))
+    print_kv_u64("  proc_layer_refs:     ", u64.from(pltr_n))
+
+    if preg_n > 0u32 {
+        var rline = String.from_str("  regions:             ")
+        for ri in 0u32..preg_n {
+            if ri > 0u32 {
+                String.push_str(inout rline, ", ")
+            }
+            let code = paudio.AudioPack.proc_region_code(in pack, ri) catch |_| String.from_str("?")
+            let reg = paudio.AudioPack.proc_region(in pack, ri) catch |_| {
+                continue
+            }
+            String.push_str(inout rline, String.as_str(code))
+            String.push_str(inout rline, "(")
+            strconv.append_u64_radix(inout rline, u64.from(reg.track_count), 10u32, false)
+            String.push_str(inout rline, "t/")
+            strconv.append_u64_radix(inout rline, u64.from(reg.layer_count), 10u32, false)
+            String.push_str(inout rline, "l)")
+        }
+        print_line(String.as_str(rline))
+    }
+    0i32
+}
+
+fn build_synthetic_render_pack(sample_rate: u32) -> paudio.AudioPack needs Alloc {
+    var pb = paudio.AudioPackBuilder.new()
+    let freqs: [f64; 4] = [440.0, 110.0, 220.0, 330.0]
+    let names: [Str; 4] = ["synth_sfx", "TH_SU - BASS", "TH_SU - PERC", "TH_SU - LEAD"]
+    for i in 0usize..4usize {
+        var pcm = cmedia.AudioPcmF32.new(sample_rate, 1u16)
+        let frames = usize.from(sample_rate / 10u32)
+        for f in 0usize..frames {
+            let ph = (math.TAU * freqs[i] * f64.from(f)) / f64.from(sample_rate)
+            Vec.push(inout pcm.samples, f32.trunc(math.sin(ph)) * 0.4f32)
+        }
+        let wav = codecs.encode_wav_pcm16(in pcm) catch |_| Vec.[u8].new()
+        let cat = if i == 0usize { paudio.AUDIO_CAT_SFX } else { paudio.AUDIO_CAT_MUSIC_PROC }
+        let _ = paudio.AudioPackBuilder.add_clip(
+            inout pb,
+            names[i],
+            paudio.AUDIO_FMT_WAV,
+            cat,
+            1u8,
+            16u8,
+            sample_rate,
+            100u32,
+            move wav,
+        ) catch |_| 0u32
+    }
+    let sid = paudio.AudioPackBuilder.begin_sound_id(
+        inout pb,
+        "Slugcat_Normal_Jump",
+        0u32,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        1200.0f32,
+    ) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(
+        inout pb,
+        sid,
+        "synth_sfx",
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+    ) catch |_| {}
+    let ridx = paudio.AudioPackBuilder.begin_proc_music_region(inout pb, "SU") catch |_| 0u32
+    let t0 = paudio.AudioPackBuilder.add_proc_track(inout pb, ridx, "TH_SU - BASS", "NEUTRAL", paudio.PROC_TAG_NEUTRAL) catch |_| 0u32
+    let t1 = paudio.AudioPackBuilder.add_proc_track(inout pb, ridx, "TH_SU - PERC", "DANGER", paudio.PROC_TAG_DANGER) catch |_| 0u32
+    let t2 = paudio.AudioPackBuilder.add_proc_track(inout pb, ridx, "TH_SU - LEAD", "HIGHKARMA", paudio.PROC_TAG_HIGHKARMA) catch |_| 0u32
+    let l0: [u32; 1] = [t0]
+    let l1: [u32; 2] = [t0, t1]
+    let l2: [u32; 3] = [t0, t1, t2]
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, ridx, 0u32, 0.0f32, Slice.as_view(l0)) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, ridx, 1u32, 0.35f32, Slice.as_view(l1)) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, ridx, 2u32, 0.65f32, Slice.as_view(l2)) catch |_| {}
+    let raw = paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
+    let lim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in lim) catch |_| mblob.MmapBlob.empty()
+    paudio.AudioPack.open_blob(move blob, in lim) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+fn render_with_system(
+    in opts: AudioCliOptions,
+    in pack: paudio.AudioPack,
+) -> (Vec[f32], u64) needs Alloc fails rwa.RwAudioError {
+    var cfg = rwa.RwAudioConfig.default()
+    cfg.sample_rate = opts.sample_rate
+    var sys = rwa.RwAudioSystem.new_offline(cfg)?
+
+    let has_proc = String.len(opts.proc_region) > 0usize
+    let has_sound = String.len(opts.sound_name) > 0usize
+    if has_proc {
+        let ok = rwa.RwAudioSystem.load_procedural_region(inout sys, in pack, String.as_str(opts.proc_region))?
+        if !ok {
+            fail rwa.RwAudioError.ClipNotFound(String.from_str(String.as_str(opts.proc_region)))
+        }
+    }
+    if has_sound {
+        let _ = rwa.RwAudioSystem.play_sound(
+            inout sys,
+            in pack,
+            String.as_str(opts.sound_name),
+            0u32,
+            683.0f32,
+            384.0f32,
+            1.0f32,
+            1.0f32,
+        )?
+    }
+
+    var pctx = rwa.ProcMusicContext.default()
+    pctx.threat = opts.threat
+    pctx.danger = opts.threat
+    pctx.high_karma = opts.high_karma
+    if opts.high_karma {
+        pctx.karma = 5i32
+    }
+
+    let ticks = if opts.ticks == 0u32 { 40u32 } else { opts.ticks }
+    let frames_per_tick = usize.from(opts.sample_rate / 40u32)
+    var out = Vec.[f32].with_capacity(usize.from(ticks) * frames_per_tick * 2usize)
+    let no_hints = Vec.[rwa.SoundHintCmd].new()
+    for _ in 0u32..ticks {
+        let _ = rwa.RwAudioSystem.step_40hz(inout sys, in pack, Vec.as_slice(no_hints), in pctx)?
+        let block = rwa.RwAudioSystem.render_tick_f32(inout sys)?
+        for i in 0usize..Vec.len(in block) {
+            Vec.push(inout out, block[i])
+        }
+    }
+    let h = rwa.pcm_hash_fnv1a64(Vec.as_slice(out))
+    (move out, h)
+}
+
+// Benchmarks MixerEngine.render_block throughput vs real-time budget with 32 active voices + 8 phase-locked stems.
+fn run_benchmark(sample_rate: u32, ticks: u32) -> i32 needs Alloc {
+    let spec = saudio.AudioSpec.new(sample_rate, 2u16, 256u32) catch |_| {
+        print_line("Invalid sample rate for benchmark")
+        return 2i32
+    }
+    var mcfg = saudio.MixerConfig.with_spec(spec, 64usize)
+    mcfg.clip_pool_samples = 262144usize
+    let (mc_raw, me_raw) = saudio.create_mixer(mcfg) catch |_| {
+        print_line("Failed to initialize mixer for benchmark")
+        return 1i32
+    }
+    var ctrl = move mc_raw
+    var eng = move me_raw
+
+    var stem_ids = Vec.[saudio.ClipId].with_capacity(8usize)
+    var stem_gains = Vec.[f32].with_capacity(8usize)
+    for s in 0usize..8usize {
+        var samples = Vec.[f32].with_capacity(4096usize)
+        let freq = 110.0 + (f64.from(s) * 55.0)
+        for i in 0usize..4096usize {
+            let ph = (math.TAU * freq * f64.from(i)) / f64.from(sample_rate)
+            Vec.push(inout samples, f32.trunc(math.sin(ph)) * 0.12f32)
+        }
+        let clip = saudio.AudioClip.new(move samples, sample_rate, 1u16) catch |_| {
+            print_line("Failed to create synthetic benchmark clip")
+            return 1i32
+        }
+        let cid = saudio.MixerControl.register_clip(inout ctrl, in clip) catch |_| {
+            print_line("Failed to register benchmark clip")
+            return 1i32
+        }
+        Vec.push(inout stem_ids, cid)
+        Vec.push(inout stem_gains, 0.5f32)
+    }
+
+    let _ = saudio.MixerControl.start_stem_group(
+        inout ctrl,
+        0u8,
+        svoice.BUS_MUSIC,
+        Vec.as_slice(stem_ids),
+        Vec.as_slice(stem_gains),
+        1.0f32,
+        0.8f32,
+        true,
+        resamp.ResampleQuality.Hermite,
+    ) catch |_| {
+        print_line("Failed to start benchmark stem group")
+        return 1i32
+    }
+
+    let voice_count: usize = 32usize
+    for v in 0usize..voice_count {
+        var pp = saudio.PlayParams.for_clip(stem_ids[v % 8usize])
+        pp.bus = svoice.BUS_SFX
+        pp.gain = 0.04f32
+        pp.pan = -1.0f32 + ((2.0f32 * f32.from(v)) / f32.from(voice_count))
+        pp.pitch = 0.85f32 + (0.01f32 * f32.from(v))
+        pp.looping = true
+        let _ = saudio.MixerControl.play(inout ctrl, pp) catch |_| {
+            print_line("Failed to start benchmark voice")
+            return 1i32
+        }
+    }
+
+    let bench_ticks = if ticks == 0u32 { 400u32 } else { ticks }
+    let total_frames = usize.from(bench_ticks) * usize.from(sample_rate / 40u32)
+    let block_frames: usize = 256usize
+    let blocks = (total_frames + block_frames - 1usize) / block_frames
+    var block = Vec.[f32].new()
+    Vec.resize(inout block, block_frames * 2usize, 0.0f32)
+
+    // Warm up 4 blocks so initial SPSC commands drain cleanly.
+    for _ in 0usize..4usize {
+        var bm = Vec.as_mut_slice(inout block)
+        saudio.MixerEngine.render_block(inout eng, inout bm)
+    }
+
+    let t0 = instant.Instant.now()
+    var checksum: u64 = 0u64
+    for _ in 0usize..blocks {
+        var bm = Vec.as_mut_slice(inout block)
+        saudio.MixerEngine.render_block(inout eng, inout bm)
+        checksum = checksum ^ u64.from(bitcast.[u32](block[0usize]))
+    }
+    let elapsed_us = dur.Duration.as_micros(instant.Instant.elapsed(t0))
+    let rendered_frames = u64.from(blocks) * u64.from(block_frames)
+    let audio_sec = f64.from(rendered_frames) / f64.from(sample_rate)
+    let elapsed_sec = if elapsed_us == 0u64 { 0.000001 } else { f64.from(elapsed_us) / 1_000_000.0 }
+    let rt_mult = audio_sec / elapsed_sec
+    let cpu_pct = (elapsed_sec / audio_sec) * 100.0
+
+    print_line("=== stria-rw audio Hard-RT Mixer Benchmark ===")
+    print_kv_u64("  sample_rate (Hz):    ", u64.from(sample_rate))
+    print_kv_u64("  active voices:       ", u64.from(voice_count))
+    print_kv_u64("  phase-locked stems:  ", 8u64)
+    print_kv_u64("  rendered frames:     ", rendered_frames)
+    print_kv_f64("  audio duration (s):  ", audio_sec)
+    print_kv_u64("  elapsed (us):        ", elapsed_us)
+    print_kv_f64("  speed (x realtime):  ", rt_mult)
+    print_kv_f64("  RT budget used (%):  ", cpu_pct)
+    print_kv_hex64("  sink guard:          ", checksum)
+    0i32
+}
+
+fn write_wav_atomic(
+    path: Str,
+    samples: view [f32],
+    sample_rate: u32,
+    channels: u16,
+) needs Alloc fails rwa.RwAudioError {
+    let bytes = rwa.encode_wav_pcm16(samples, sample_rate, channels)?
+    var tmp = String.from_str(path)
+    String.push_str(inout tmp, ".tmp")
+    let tmp_s = String.as_str(tmp)
+    fs_ops.write_file(tmp_s, Vec.as_slice(bytes)) catch |_| {
+        let _ = fs_ops.remove_file(tmp_s) catch |_| {}
+        fail rwa.RwAudioError.IoError(String.from_str("failed to write temporary WAV file"))
+    }
+    fs_ops.rename(tmp_s, path) catch |_| {
+        let _ = fs_ops.remove_file(tmp_s) catch |_| {}
+        fail rwa.RwAudioError.IoError(String.from_str("failed to atomically rename temporary WAV file"))
+    }
+}
+
+fn execute_render(in opts: AudioCliOptions, in pack: paudio.AudioPack) -> i32 needs Alloc {
+    let (pcm1, h1) = render_with_system(in opts, in pack) catch |e| {
+        let msg = rwa.RwAudioError.describe(move e)
+        print_line("Offline render failed:")
+        print_line(String.as_str(msg))
+        return 1i32
+    }
+    let metrics = rwa.compute_metrics(Vec.as_slice(pcm1), 2u16)
+    print_line("=== stria-rw audio Offline Render ===")
+    print_kv_u64("  sample_rate (Hz):    ", u64.from(opts.sample_rate))
+    print_kv_u64("  ticks (40 Hz):       ", u64.from(opts.ticks))
+    print_kv_u64("  rendered frames:     ", u64.from(metrics.frame_count))
+    print_kv_f64("  rms_left:            ", f64.from(metrics.rms_left))
+    print_kv_f64("  rms_right:           ", f64.from(metrics.rms_right))
+    print_kv_f64("  peak_left:           ", f64.from(metrics.peak_left))
+    print_kv_f64("  peak_right:          ", f64.from(metrics.peak_right))
+    print_kv_hex64("  pcm_fnv1a64 (run 1): ", h1)
+
+    if opts.verify_determinism {
+        let (_pcm2, h2) = render_with_system(in opts, in pack) catch |e| {
+            let msg = rwa.RwAudioError.describe(move e)
+            print_line("Second determinism render failed:")
+            print_line(String.as_str(msg))
+            return 1i32
+        }
+        print_kv_hex64("  pcm_fnv1a64 (run 2): ", h2)
+        if h1 != h2 {
+            print_line("DETERMINISM MISMATCH: run 1 PCM hash != run 2 PCM hash")
+            return 3i32
+        }
+        print_line("  determinism:         BIT-EXACT MATCH")
+    }
+
+    if String.len(opts.out_wav) > 0usize {
+        write_wav_atomic(String.as_str(opts.out_wav), Vec.as_slice(pcm1), opts.sample_rate, 2u16) catch |e| {
+            let msg = rwa.RwAudioError.describe(move e)
+            print_line("Failed to write WAV output:")
+            print_line(String.as_str(msg))
+            return 1i32
+        }
+        print_line("  wrote_wav:           OK")
+    }
+    0i32
+}
+
+fn execute_cli(in opts: AudioCliOptions) -> i32 needs Alloc {
+    let has_pack = String.len(opts.pack_dir) > 0usize
+    let has_sound = String.len(opts.sound_name) > 0usize
+    let has_proc = String.len(opts.proc_region) > 0usize
+    let has_out_wav = String.len(opts.out_wav) > 0usize
+
+    // Validate required --pack-dir upfront before running benchmark or render (Finding 14).
+    if opts.inspect and (!has_pack) {
+        print_line("Missing --pack-dir for --inspect")
+        return 2i32
+    }
+    if (!has_pack) and (has_sound or has_proc or has_out_wav) {
+        print_line("Missing --pack-dir for --sound, --proc-region, or --out-wav")
+        return 2i32
+    }
+
+    if opts.bench {
+        let bench_ticks = if opts.ticks_set { opts.ticks } else { 400u32 }
+        let rc = run_benchmark(opts.sample_rate, bench_ticks)
+        if rc != 0i32 {
+            return rc
+        }
+        if (!opts.inspect) and (!opts.verify_determinism) and (!has_sound) and (!has_proc) and (!has_out_wav) {
+            return 0i32
+        }
+    }
+
+    let needs_render = opts.verify_determinism or has_sound or has_proc or has_out_wav
+    if (!opts.inspect) and (!needs_render) and (!opts.bench) {
+        print_help()
+        return 0i32
+    }
+
+    if has_pack {
+        var pack = open_audio_pack_from_dir(String.as_str(opts.pack_dir)) catch |_| {
+            print_line("Failed to open audio.rwbin from --pack-dir")
+            return 1i32
+        }
+        var rc: i32 = 0i32
+        if opts.inspect {
+            rc = inspect_pack(in pack)
+        }
+        if (rc == 0i32) and needs_render {
+            rc = execute_render(in opts, in pack)
+        }
+        paudio.AudioPack.close(inout pack)
+        return rc
+    }
+
+    // Standalone synthetic self-check mode: only reached for --verify-determinism with no --pack-dir.
+    var synth_opts = AudioCliOptions.{
+        pack_dir: String.new(),
+        inspect: false,
+        sound_name: String.from_str("Slugcat_Normal_Jump"),
+        proc_region: String.from_str("SU"),
+        threat: opts.threat,
+        high_karma: opts.high_karma,
+        ticks: opts.ticks,
+        ticks_set: opts.ticks_set,
+        sample_rate: opts.sample_rate,
+        out_wav: String.new(),
+        verify_determinism: true,
+        bench: false,
+    }
+    var spack = build_synthetic_render_pack(opts.sample_rate)
+    let rc = execute_render(in synth_opts, in spack)
+    paudio.AudioPack.close(inout spack)
+    rc
+}
+
+pub fn dispatch_args(in args: Vec[String]) -> i32 needs Alloc {
+    let argc = Vec.len(args)
+    if argc < 2usize {
+        print_help()
+        return 0i32
+    }
+    var opts = AudioCliOptions.{
+        pack_dir: String.new(),
+        inspect: false,
+        sound_name: String.new(),
+        proc_region: String.new(),
+        threat: 0.5f32,
+        high_karma: false,
+        ticks: 40u32,
+        ticks_set: false,
+        sample_rate: 48000u32,
+        out_wav: String.new(),
+        verify_determinism: false,
+        bench: false,
+    }
+    var i: usize = 1usize
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = String.as_str(args[i])
+        if (arg == "--help") or (arg == "-h") or (arg == "help") {
+            print_help()
+            return 0i32
+        } else if arg == "--pack-dir" {
+            if (i + 1usize) >= argc {
+                print_line("Missing value for --pack-dir")
+                return 2i32
+            }
+            let v = String.as_str(args[i + 1usize])
+            if Slice.len(v) == 0usize {
+                print_line("Empty value for --pack-dir")
+                return 2i32
+            }
+            opts.pack_dir = String.from_str(v)
+            i = i + 2usize
+        } else if arg == "--inspect" {
+            opts.inspect = true
+            i = i + 1usize
+        } else if arg == "--sound" {
+            if (i + 1usize) >= argc {
+                print_line("Missing value for --sound")
+                return 2i32
+            }
+            let v = String.as_str(args[i + 1usize])
+            if Slice.len(v) == 0usize {
+                print_line("Empty value for --sound")
+                return 2i32
+            }
+            opts.sound_name = String.from_str(v)
+            i = i + 2usize
+        } else if arg == "--proc-region" {
+            if (i + 1usize) >= argc {
+                print_line("Missing value for --proc-region")
+                return 2i32
+            }
+            let v = String.as_str(args[i + 1usize])
+            if Slice.len(v) == 0usize {
+                print_line("Empty value for --proc-region")
+                return 2i32
+            }
+            opts.proc_region = String.from_str(v)
+            i = i + 2usize
+        } else if arg == "--threat" {
+            if (i + 1usize) >= argc {
+                print_line("Missing value for --threat")
+                return 2i32
+            }
+            match parse_f32_value(String.as_str(args[i + 1usize])) {
+                .Some(v) => {
+                    if !((v >= 0.0f32) and (v <= 1.0f32)) {
+                        print_line("--threat must be in [0.0, 1.0]")
+                        return 2i32
+                    }
+                    opts.threat = v
+                }
+                .None => {
+                    print_line("Invalid --threat value")
+                    return 2i32
+                }
+            }
+            i = i + 2usize
+        } else if arg == "--high-karma" {
+            opts.high_karma = true
+            i = i + 1usize
+        } else if arg == "--ticks" {
+            if (i + 1usize) >= argc {
+                print_line("Missing value for --ticks")
+                return 2i32
+            }
+            match parse_u32_decimal(String.as_str(args[i + 1usize])) {
+                .Some(v) => {
+                    if v == 0u32 {
+                        print_line("--ticks must be >= 1")
+                        return 2i32
+                    }
+                    opts.ticks = v
+                    opts.ticks_set = true
+                }
+                .None => {
+                    print_line("Invalid --ticks value")
+                    return 2i32
+                }
+            }
+            i = i + 2usize
+        } else if arg == "--sample-rate" {
+            if (i + 1usize) >= argc {
+                print_line("Missing value for --sample-rate")
+                return 2i32
+            }
+            match parse_u32_decimal(String.as_str(args[i + 1usize])) {
+                .Some(v) => {
+                    if (v < sfmt.MIN_SAMPLE_RATE) or (v > sfmt.MAX_SAMPLE_RATE) {
+                        print_line("--sample-rate must be in [8000, 384000]")
+                        return 2i32
+                    }
+                    opts.sample_rate = v
+                }
+                .None => {
+                    print_line("Invalid --sample-rate value")
+                    return 2i32
+                }
+            }
+            i = i + 2usize
+        } else if arg == "--out-wav" {
+            if (i + 1usize) >= argc {
+                print_line("Missing value for --out-wav")
+                return 2i32
+            }
+            let v = String.as_str(args[i + 1usize])
+            let vlen = Slice.len(v)
+            if vlen == 0usize {
+                print_line("Empty value for --out-wav")
+                return 2i32
+            }
+            if v[vlen - 1usize] == '/' {
+                print_line("--out-wav must be a file path, not a directory")
+                return 2i32
+            }
+            opts.out_wav = String.from_str(v)
+            i = i + 2usize
+        } else if arg == "--verify-determinism" {
+            opts.verify_determinism = true
+            i = i + 1usize
+        } else if arg == "--bench" {
+            opts.bench = true
+            i = i + 1usize
+        } else {
+            print_line("Unknown argument:")
+            print_line(arg)
+            return 2i32
+        }
+    }
+    execute_cli(in opts)
+}
+
+test "rwaudio cli argument parsing inspection determinism and benchmark" {
+    match parse_u32_decimal("48000") {
+        .Some(v) => assert(v == 48000u32),
+        .None => assert(false),
+    }
+    match parse_u32_decimal("bad") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match parse_f32_value("0.75") {
+        .Some(v) => assert((v > 0.74f32) and (v < 0.76f32)),
+        .None => assert(false),
+    }
+
+    var help_args = Vec.[String].new()
+    Vec.push(inout help_args, String.from_str("rwaudio"))
+    Vec.push(inout help_args, String.from_str("--help"))
+    assert(dispatch_args(in help_args) == 0i32)
+
+    var bad_threat = Vec.[String].new()
+    Vec.push(inout bad_threat, String.from_str("rwaudio"))
+    Vec.push(inout bad_threat, String.from_str("--threat"))
+    Vec.push(inout bad_threat, String.from_str("1.5"))
+    assert(dispatch_args(in bad_threat) == 2i32)
+
+    var missing_dir = Vec.[String].new()
+    Vec.push(inout missing_dir, String.from_str("rwaudio"))
+    Vec.push(inout missing_dir, String.from_str("--inspect"))
+    assert(dispatch_args(in missing_dir) == 2i32)
+
+    // Regression (Finding 12): --sample-rate enforces [8000, 384000] bounds.
+    let bad_srs: [Str; 3] = ["0", "4000", "500000"]
+    for i in 0usize..3usize {
+        var sr_args = Vec.[String].new()
+        Vec.push(inout sr_args, String.from_str("rwaudio"))
+        Vec.push(inout sr_args, String.from_str("--sample-rate"))
+        Vec.push(inout sr_args, String.from_str(bad_srs[i]))
+        Vec.push(inout sr_args, String.from_str("--bench"))
+        assert(dispatch_args(in sr_args) == 2i32)
+    }
+
+    // Regression (Finding 16): NaN, negative, empty --threat and --ticks 0 return 2.
+    let bad_threats: [Str; 3] = ["NaN", "-0.1", ""]
+    for i in 0usize..3usize {
+        var th_args = Vec.[String].new()
+        Vec.push(inout th_args, String.from_str("rwaudio"))
+        Vec.push(inout th_args, String.from_str("--threat"))
+        Vec.push(inout th_args, String.from_str(bad_threats[i]))
+        assert(dispatch_args(in th_args) == 2i32)
+    }
+    var zero_ticks = Vec.[String].new()
+    Vec.push(inout zero_ticks, String.from_str("rwaudio"))
+    Vec.push(inout zero_ticks, String.from_str("--ticks"))
+    Vec.push(inout zero_ticks, String.from_str("0"))
+    assert(dispatch_args(in zero_ticks) == 2i32)
+
+    // Regression (Finding 14): --sound and --proc-region without --pack-dir return 2.
+    var no_pack_sound = Vec.[String].new()
+    Vec.push(inout no_pack_sound, String.from_str("rwaudio"))
+    Vec.push(inout no_pack_sound, String.from_str("--sound"))
+    Vec.push(inout no_pack_sound, String.from_str("Slugcat_Normal_Jump"))
+    assert(dispatch_args(in no_pack_sound) == 2i32)
+
+    var no_pack_proc = Vec.[String].new()
+    Vec.push(inout no_pack_proc, String.from_str("rwaudio"))
+    Vec.push(inout no_pack_proc, String.from_str("--proc-region"))
+    Vec.push(inout no_pack_proc, String.from_str("SU"))
+    assert(dispatch_args(in no_pack_proc) == 2i32)
+
+    // Regression (Finding 15): trailing '/' on --out-wav returns 2; atomic write succeeds and nonexistent dir cleans .tmp.
+    var dir_wav = Vec.[String].new()
+    Vec.push(inout dir_wav, String.from_str("rwaudio"))
+    Vec.push(inout dir_wav, String.from_str("--out-wav"))
+    Vec.push(inout dir_wav, String.from_str("/tmp/dir/"))
+    assert(dispatch_args(in dir_wav) == 2i32)
+
+    let sample_pair: [f32; 4] = [0.25f32, -0.25f32, 0.5f32, -0.5f32]
+    let ok_wav_path = "/tmp/rwaudio-atomic-test.wav"
+    let _ = fs_ops.remove_file(ok_wav_path) catch |_| {}
+    write_wav_atomic(ok_wav_path, Slice.as_view(sample_pair), 48000u32, 2u16) catch |_| assert(false)
+    let written = fs_ops.read_file(ok_wav_path) catch |_| Vec.[u8].new()
+    assert(Vec.len(in written) >= 44usize)
+    assert((written[0usize] == 'R') and (written[1usize] == 'I') and (written[2usize] == 'F') and (written[3usize] == 'F'))
+    let _ = fs_ops.remove_file(ok_wav_path) catch |_| {}
+    assert(!fs_ops.exists("/tmp/rwaudio-atomic-test.wav.tmp"))
+
+    var bad_dir_failed = false
+    write_wav_atomic("/tmp/nonexistent-rwaudio-dir-xyz/out.wav", Slice.as_view(sample_pair), 48000u32, 2u16) catch |_| {
+        bad_dir_failed = true
+    }
+    assert(bad_dir_failed)
+    assert(!fs_ops.exists("/tmp/nonexistent-rwaudio-dir-xyz/out.wav.tmp"))
+
+    // Standalone determinism verification over synthetic SoundID + ProceduralMusic.
+    var det_args = Vec.[String].new()
+    Vec.push(inout det_args, String.from_str("rwaudio"))
+    Vec.push(inout det_args, String.from_str("--verify-determinism"))
+    Vec.push(inout det_args, String.from_str("--ticks"))
+    Vec.push(inout det_args, String.from_str("8"))
+    Vec.push(inout det_args, String.from_str("--threat"))
+    Vec.push(inout det_args, String.from_str("0.8"))
+    Vec.push(inout det_args, String.from_str("--high-karma"))
+    assert(dispatch_args(in det_args) == 0i32)
+
+    // Regression (Finding 13): explicit --bench --ticks 10 honors 10 ticks without jumping to 400.
+    var bench_args = Vec.[String].new()
+    Vec.push(inout bench_args, String.from_str("rwaudio"))
+    Vec.push(inout bench_args, String.from_str("--bench"))
+    Vec.push(inout bench_args, String.from_str("--ticks"))
+    Vec.push(inout bench_args, String.from_str("10"))
+    assert(dispatch_args(in bench_args) == 0i32)
+}

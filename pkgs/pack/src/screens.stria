@@ -1,0 +1,721 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Indexed zero-copy M77 planar room-camera screen pack (screens.m77pack).
+
+module screens
+
+import codecs as codecs
+import codecs/m77/codec as m77
+import error as perr
+import io as pio
+import mmap/blob as mblob
+import std/fs/ops as fs_ops
+import std/hash/crc32 as crc32
+import std/strconv as strconv
+
+pub const SCREEN_HEADER_SIZE: usize = 72usize
+pub const SCREEN_ENTRY_SIZE: usize = 48usize
+
+@flat
+pub struct ScreenEntry {
+    screen_id: u32,
+    room_name_off: u32,
+    room_name_len: u32,
+    cam_idx: u32,
+    payload_off: u64,
+    payload_len: u32,
+    width: u32,
+    height: u32,
+    payload_crc32: u32,
+    compression: u8,
+    layer_count: u8,
+    flags: u16,
+}
+
+// Formats the canonical lookup key "<room_name>#<cam_idx>".
+pub fn make_screen_key(room_name: Str, cam_idx: u32) -> String needs Alloc {
+    var out = String.with_capacity(Slice.len(room_name) + 12usize)
+    String.push_str(inout out, room_name)
+    String.push_str(inout out, "#")
+    strconv.append_u64_radix(inout out, u64.from(cam_idx), 10u32, false)
+    move out
+}
+
+// Encodes an RGBA8 room level image into a lossless 3-plane (R, G, B) M77Screen.
+pub fn rgba8_to_m77_rgb(
+    width: u32,
+    height: u32,
+    rgba8: view [u8],
+) -> codecs.M77Screen needs Alloc fails perr.PackError {
+    let px_u64 = perr.checked_mul_u64(u64.from(width), u64.from(height))?
+    let need_rgba = perr.checked_mul_u64(px_u64, 4u64)?
+    if u64.from(Slice.len(rgba8)) < need_rgba {
+        fail perr.PackError.InvalidData
+    }
+    var scr = codecs.M77Screen.new(width, height, 3u8) catch |_| {
+        fail perr.PackError.CodecError
+    }
+    let px = usize.trunc(px_u64)
+    var dst = Vec.as_mut_slice(inout scr.planes)
+    let p1 = px
+    let p2 = px * 2usize
+    for i in 0usize..px {
+        let o = i * 4usize
+        dst[i] = rgba8[o]
+        dst[p1 + i] = rgba8[o + 1usize]
+        dst[p2 + i] = rgba8[o + 2usize]
+    }
+    move scr
+}
+
+// Converts a decoded M77Screen back to RGBA8 (handles both 3-plane RGB8 and paletted multi-layer M77).
+pub fn m77_screen_to_rgba8(in scr: codecs.M77Screen) -> codecs.ImageRgba8 needs Alloc fails perr.PackError {
+    if Vec.len(scr.palette) >= 4usize {
+        return m77.composite_m77_rgba8(in scr) catch |_| {
+            fail perr.PackError.CodecError
+        }
+    }
+    let px_u64 = perr.checked_mul_u64(u64.from(scr.width), u64.from(scr.height))?
+    let px = usize.trunc(px_u64)
+    let planes = Vec.as_slice(scr.planes)
+    let expected_planes = perr.checked_mul_usize(px, 3usize)?
+    if (scr.layer_count == 3u8) and (Slice.len(planes) == expected_planes) {
+        let out_bytes = perr.checked_mul_usize(px, 4usize)?
+        var rgba = Vec.[u8].new()
+        Vec.resize(inout rgba, out_bytes, 255u8)
+        var dst = Vec.as_mut_slice(inout rgba)
+        let p1 = px
+        let p2 = px * 2usize
+        for i in 0usize..px {
+            let o = i * 4usize
+            dst[o] = planes[i]
+            dst[o + 1usize] = planes[p1 + i]
+            dst[o + 2usize] = planes[p2 + i]
+            dst[o + 3usize] = 255u8
+        }
+        return codecs.ImageRgba8.from_pixels(scr.width, scr.height, move rgba) catch |_| {
+            fail perr.PackError.CodecError
+        }
+    }
+    fail perr.PackError.InvalidData
+}
+
+struct PendingScreen {
+    screen_id: u32,
+    room_ref: pio.StrRef,
+    cam_idx: u32,
+    width: u32,
+    height: u32,
+    compression: u8,
+    layer_count: u8,
+    flags: u16,
+    payload_crc32: u32,
+    payload: Vec[u8],
+}
+
+pub struct ScreenPackBuilder {
+    pool: pio.StringPoolBuilder,
+    hash: pio.NameHashBuilder,
+    items: Vec[PendingScreen],
+}
+
+impl ScreenPackBuilder {
+    pub fn new() -> Self {
+        Self.{
+            pool: pio.StringPoolBuilder.new(),
+            hash: pio.NameHashBuilder.new(true),
+            items: Vec.[PendingScreen].new(),
+        }
+    }
+
+    pub fn count(in self: Self) -> u32 {
+        u32.trunc(Vec.len(self.items))
+    }
+
+    pub fn add_screen(
+        inout self: Self,
+        room_name: Str,
+        cam_idx: u32,
+        screen_id: u32,
+        in scr: codecs.M77Screen,
+        compression: codecs.M77Compression,
+    ) needs Alloc fails perr.PackError {
+        let encoded = m77.encode_m77_screen(in scr, compression) catch |_| {
+            fail perr.PackError.CodecError
+        }
+        let room_ref = pio.StringPoolBuilder.intern(inout self.pool, room_name)?
+        let key = make_screen_key(room_name, cam_idx)
+        let key_ref = pio.StringPoolBuilder.intern(inout self.pool, String.as_str(key))?
+        let idx = u32.trunc(Vec.len(self.items))
+        pio.NameHashBuilder.add(inout self.hash, String.as_str(key), key_ref, idx)
+        let bcrc = crc32.ieee(Vec.as_slice(encoded))
+        Vec.push(inout self.items, PendingScreen.{
+            screen_id: screen_id,
+            room_ref: room_ref,
+            cam_idx: cam_idx,
+            width: scr.width,
+            height: scr.height,
+            compression: codecs.M77Compression.to_u8(in compression),
+            layer_count: scr.layer_count,
+            flags: 0u16,
+            payload_crc32: bcrc,
+            payload: move encoded,
+        })
+    }
+
+    pub fn add_rgba8_screen(
+        inout self: Self,
+        room_name: Str,
+        cam_idx: u32,
+        screen_id: u32,
+        width: u32,
+        height: u32,
+        rgba8: view [u8],
+        compression: codecs.M77Compression,
+    ) needs Alloc fails perr.PackError {
+        let scr = rgba8_to_m77_rgb(width, height, rgba8)?
+        Self.add_screen(inout self, room_name, cam_idx, screen_id, in scr, compression)?
+    }
+
+    pub fn build(in self: Self) -> Vec[u8] needs Alloc fails perr.PackError {
+        let count = Vec.len(self.items)
+        if u64.from(count) > 0xFFFF_FFFFu64 {
+            fail perr.PackError.LimitExceeded
+        }
+        var w = pio.PackWriter.with_capacity(SCREEN_HEADER_SIZE + (count * SCREEN_ENTRY_SIZE) + 1024usize)
+        // Reserve 72-byte header.
+        pio.PackWriter.write_zeros(inout w, SCREEN_HEADER_SIZE)
+
+        let entries_off = u64.from(pio.PackWriter.len(in w))
+        let entries_start_pos = pio.PackWriter.len(in w)
+        // Placeholder entries table (patched after payloads offset is known).
+        pio.PackWriter.write_zeros(inout w, count * SCREEN_ENTRY_SIZE)
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let hash_off = u64.from(pio.PackWriter.len(in w))
+        pio.NameHashBuilder.write_into(in self.hash, inout w)?
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let strings_off = u64.from(pio.PackWriter.len(in w))
+        let strings_len = u64.from(pio.StringPoolBuilder.len(in self.pool))
+        pio.PackWriter.write_bytes(inout w, pio.StringPoolBuilder.as_slice(in self.pool))
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let payloads_off = u64.from(pio.PackWriter.len(in w))
+        var cur_payload_off = payloads_off
+        for i in 0usize..count {
+            let it_len = Vec.len(self.items[i].payload)
+            if u64.from(it_len) > 0xFFFF_FFFFu64 {
+                fail perr.PackError.LimitExceeded
+            }
+            let e_off = entries_start_pos + (i * SCREEN_ENTRY_SIZE)
+            pio.PackWriter.patch_u32(inout w, e_off, self.items[i].screen_id)?
+            pio.PackWriter.patch_u32(inout w, e_off + 4usize, self.items[i].room_ref.off)?
+            pio.PackWriter.patch_u32(inout w, e_off + 8usize, self.items[i].room_ref.len)?
+            pio.PackWriter.patch_u32(inout w, e_off + 12usize, self.items[i].cam_idx)?
+            pio.PackWriter.patch_u64(inout w, e_off + 16usize, cur_payload_off)?
+            pio.PackWriter.patch_u32(inout w, e_off + 24usize, u32.trunc(it_len))?
+            pio.PackWriter.patch_u32(inout w, e_off + 28usize, self.items[i].width)?
+            pio.PackWriter.patch_u32(inout w, e_off + 32usize, self.items[i].height)?
+            let tail_word = self.items[i].payload_crc32
+            pio.PackWriter.patch_u32(inout w, e_off + 36usize, tail_word)?
+            let packed_meta = u32.from(self.items[i].compression) |
+            (u32.from(self.items[i].layer_count) << 8u32) |
+            (u32.from(self.items[i].flags) << 16u32)
+            pio.PackWriter.patch_u32(inout w, e_off + 40usize, packed_meta)?
+            pio.PackWriter.patch_u32(inout w, e_off + 44usize, 0u32)?
+            cur_payload_off = perr.checked_add_u64(cur_payload_off, u64.from(it_len))?
+            let aligned = perr.checked_add_u64(cur_payload_off, 7u64)? & ~7u64
+            cur_payload_off = aligned
+        }
+
+        // Compute CRC32 over index region [entries_off, payloads_off).
+        let index_crc = crc32.ieee(Slice.sub(
+            pio.PackWriter.as_slice(in w),
+            usize.trunc(entries_off),
+            usize.trunc(payloads_off),
+        ))
+
+        for i in 0usize..count {
+            pio.PackWriter.write_bytes(inout w, Vec.as_slice(self.items[i].payload))
+            pio.PackWriter.align(inout w, 8usize)?
+        }
+
+        let total_size = u64.from(pio.PackWriter.len(in w))
+        pio.PackWriter.patch_u32(inout w, 0usize, perr.M77PACK_MAGIC)?
+        pio.PackWriter.patch_u32(inout w, 4usize, perr.PACK_FORMAT_VERSION)?
+        pio.PackWriter.patch_u32(inout w, 8usize, 0u32)?
+        pio.PackWriter.patch_u32(inout w, 12usize, u32.trunc(count))?
+        pio.PackWriter.patch_u64(inout w, 16usize, entries_off)?
+        pio.PackWriter.patch_u64(inout w, 24usize, hash_off)?
+        pio.PackWriter.patch_u64(inout w, 32usize, strings_off)?
+        pio.PackWriter.patch_u64(inout w, 40usize, strings_len)?
+        pio.PackWriter.patch_u64(inout w, 48usize, payloads_off)?
+        pio.PackWriter.patch_u32(inout w, 56usize, index_crc)?
+        pio.PackWriter.patch_u32(inout w, 60usize, 0u32)?
+        pio.PackWriter.patch_u64(inout w, 64usize, total_size)?
+
+        pio.PackWriter.into_vec(move w)
+    }
+
+    // Streams header + index followed by M77 payloads directly to disk without double-buffering.
+    pub fn write_to_file(in self: Self, path: Str) needs Alloc fails perr.PackError {
+        let count = Vec.len(self.items)
+        if u64.from(count) > 0xFFFF_FFFFu64 {
+            fail perr.PackError.LimitExceeded
+        }
+        var w = pio.PackWriter.with_capacity(SCREEN_HEADER_SIZE + (count * SCREEN_ENTRY_SIZE) + 1024usize)
+        pio.PackWriter.write_zeros(inout w, SCREEN_HEADER_SIZE)
+
+        let entries_off = u64.from(pio.PackWriter.len(in w))
+        let entries_start_pos = pio.PackWriter.len(in w)
+        pio.PackWriter.write_zeros(inout w, count * SCREEN_ENTRY_SIZE)
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let hash_off = u64.from(pio.PackWriter.len(in w))
+        pio.NameHashBuilder.write_into(in self.hash, inout w)?
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let strings_off = u64.from(pio.PackWriter.len(in w))
+        let strings_len = u64.from(pio.StringPoolBuilder.len(in self.pool))
+        pio.PackWriter.write_bytes(inout w, pio.StringPoolBuilder.as_slice(in self.pool))
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let payloads_off = u64.from(pio.PackWriter.len(in w))
+        var cur_payload_off = payloads_off
+        for i in 0usize..count {
+            let it_len = Vec.len(self.items[i].payload)
+            if u64.from(it_len) > 0xFFFF_FFFFu64 {
+                fail perr.PackError.LimitExceeded
+            }
+            let e_off = entries_start_pos + (i * SCREEN_ENTRY_SIZE)
+            pio.PackWriter.patch_u32(inout w, e_off, self.items[i].screen_id)?
+            pio.PackWriter.patch_u32(inout w, e_off + 4usize, self.items[i].room_ref.off)?
+            pio.PackWriter.patch_u32(inout w, e_off + 8usize, self.items[i].room_ref.len)?
+            pio.PackWriter.patch_u32(inout w, e_off + 12usize, self.items[i].cam_idx)?
+            pio.PackWriter.patch_u64(inout w, e_off + 16usize, cur_payload_off)?
+            pio.PackWriter.patch_u32(inout w, e_off + 24usize, u32.trunc(it_len))?
+            pio.PackWriter.patch_u32(inout w, e_off + 28usize, self.items[i].width)?
+            pio.PackWriter.patch_u32(inout w, e_off + 32usize, self.items[i].height)?
+            pio.PackWriter.patch_u32(inout w, e_off + 36usize, self.items[i].payload_crc32)?
+            let packed_meta = u32.from(self.items[i].compression) |
+            (u32.from(self.items[i].layer_count) << 8u32) |
+            (u32.from(self.items[i].flags) << 16u32)
+            pio.PackWriter.patch_u32(inout w, e_off + 40usize, packed_meta)?
+            pio.PackWriter.patch_u32(inout w, e_off + 44usize, 0u32)?
+            cur_payload_off = perr.checked_add_u64(cur_payload_off, u64.from(it_len))?
+            cur_payload_off = perr.checked_add_u64(cur_payload_off, 7u64)? & ~7u64
+        }
+
+        let index_crc = crc32.ieee(Slice.sub(
+            pio.PackWriter.as_slice(in w),
+            usize.trunc(entries_off),
+            usize.trunc(payloads_off),
+        ))
+        let total_size = cur_payload_off
+
+        pio.PackWriter.patch_u32(inout w, 0usize, perr.M77PACK_MAGIC)?
+        pio.PackWriter.patch_u32(inout w, 4usize, perr.PACK_FORMAT_VERSION)?
+        pio.PackWriter.patch_u32(inout w, 8usize, 0u32)?
+        pio.PackWriter.patch_u32(inout w, 12usize, u32.trunc(count))?
+        pio.PackWriter.patch_u64(inout w, 16usize, entries_off)?
+        pio.PackWriter.patch_u64(inout w, 24usize, hash_off)?
+        pio.PackWriter.patch_u64(inout w, 32usize, strings_off)?
+        pio.PackWriter.patch_u64(inout w, 40usize, strings_len)?
+        pio.PackWriter.patch_u64(inout w, 48usize, payloads_off)?
+        pio.PackWriter.patch_u32(inout w, 56usize, index_crc)?
+        pio.PackWriter.patch_u32(inout w, 60usize, 0u32)?
+        pio.PackWriter.patch_u64(inout w, 64usize, total_size)?
+
+        let f = fs_ops.File.create(path) catch |_| { fail perr.PackError.IoError }
+        write_all_at(in f, 0u64, pio.PackWriter.as_slice(in w)) catch |e| {
+            let _ = fs_ops.File.close(move f) catch |_| {}
+            fail e
+        }
+        var fpos = payloads_off
+        let zeros: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        for i in 0usize..count {
+            let p = Vec.as_slice(self.items[i].payload)
+            write_all_at(in f, fpos, p) catch |e| {
+                let _ = fs_ops.File.close(move f) catch |_| {}
+                fail e
+            }
+            fpos = fpos + u64.from(Slice.len(p))
+            let rem = usize.trunc(fpos & 7u64)
+            if rem != 0usize {
+                let pad = 8usize - rem
+                write_all_at(in f, fpos, Slice.sub(Slice.as_view(zeros), 0usize, pad)) catch |e| {
+                    let _ = fs_ops.File.close(move f) catch |_| {}
+                    fail e
+                }
+                fpos = fpos + u64.from(pad)
+            }
+        }
+        fs_ops.File.close(move f) catch |_| { fail perr.PackError.IoError }
+    }
+}
+
+fn write_all_at(in f: fs_ops.File, offset: u64, data: view [u8]) fails perr.PackError {
+    var done: usize = 0usize
+    let total = Slice.len(data)
+    loop {
+        if done >= total {
+            break
+        }
+        let nw = fs_ops.File.write_at(in f, offset + u64.from(done), Slice.sub(data, done, total)) catch |_| {
+            fail perr.PackError.IoError
+        }
+        if nw == 0usize {
+            fail perr.PackError.IoError
+        }
+        done = done + nw
+    }
+}
+
+@flat
+struct ParsedScreenHeader {
+    entry_count: u32,
+    entries_off: usize,
+    strings_off: usize,
+    strings_len: usize,
+    payloads_off: usize,
+    index_crc32: u32,
+    name_index: pio.NameHashIndex,
+}
+
+fn parse_screen_header(in blob: mblob.MmapBlob, in limits: perr.PackLimits) -> ParsedScreenHeader fails perr.PackError {
+    let total = mblob.MmapBlob.len(in blob)
+    if total < SCREEN_HEADER_SIZE {
+        fail perr.PackError.UnexpectedEof
+    }
+    let magic = mblob.MmapBlob.read_u32_le(in blob, 0usize)?
+    if magic != perr.M77PACK_MAGIC {
+        fail perr.PackError.InvalidMagic
+    }
+    let ver = mblob.MmapBlob.read_u32_le(in blob, 4usize)?
+    if ver != perr.PACK_FORMAT_VERSION {
+        fail perr.PackError.UnsupportedVersion
+    }
+    let count = perr.PackLimits.validate_entry_count(in limits, mblob.MmapBlob.read_u32_le(in blob, 12usize)?)?
+    let entries_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 16usize)?
+    let hash_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 24usize)?
+    let strings_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 32usize)?
+    let strings_len_u64 = mblob.MmapBlob.read_u64_le(in blob, 40usize)?
+    if strings_len_u64 > u64.from(limits.max_string_bytes) {
+        fail perr.PackError.LimitExceeded
+    }
+    let payloads_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 48usize)?
+    let expected_crc = mblob.MmapBlob.read_u32_le(in blob, 56usize)?
+    let total_size = mblob.MmapBlob.read_u64_le(in blob, 64usize)?
+    if total_size != u64.from(total) {
+        fail perr.PackError.InvalidHeader
+    }
+    let entries_off = perr.validate_table_range(total, entries_off_u64, count, SCREEN_ENTRY_SIZE)?
+    let strings_off = perr.validate_range(total, strings_off_u64, strings_len_u64)?
+    let strings_len = usize.trunc(strings_len_u64)
+    let payloads_off = perr.validate_range(total, payloads_off_u64, 0u64)?
+    if payloads_off < entries_off {
+        fail perr.PackError.InvalidHeader
+    }
+    let actual_crc = mblob.MmapBlob.crc32_range(in blob, entries_off, payloads_off - entries_off)?
+    if actual_crc != expected_crc {
+        fail perr.PackError.ChecksumMismatch
+    }
+    let name_index = pio.NameHashIndex.open(
+        in blob,
+        hash_off_u64,
+        strings_off,
+        strings_len,
+        true,
+        in limits,
+    )?
+    ParsedScreenHeader.{
+        entry_count: count,
+        entries_off: entries_off,
+        strings_off: strings_off,
+        strings_len: strings_len,
+        payloads_off: payloads_off,
+        index_crc32: expected_crc,
+        name_index: name_index,
+    }
+}
+
+pub struct ScreenPack {
+    blob: mblob.MmapBlob,
+    limits: perr.PackLimits,
+    entry_count: u32,
+    entries_off: usize,
+    strings_off: usize,
+    strings_len: usize,
+    payloads_off: usize,
+    index_crc32: u32,
+    name_index: pio.NameHashIndex,
+}
+
+impl ScreenPack {
+    pub fn open_blob(move blob: mblob.MmapBlob, in limits: perr.PackLimits) -> Self fails perr.PackError {
+        var b = move blob
+        let hdr = parse_screen_header(in b, in limits) catch |e| {
+            mblob.MmapBlob.close(inout b)
+            fail e
+        }
+        Self.{
+            blob: move b,
+            limits: limits,
+            entry_count: hdr.entry_count,
+            entries_off: hdr.entries_off,
+            strings_off: hdr.strings_off,
+            strings_len: hdr.strings_len,
+            payloads_off: hdr.payloads_off,
+            index_crc32: hdr.index_crc32,
+            name_index: hdr.name_index,
+        }
+    }
+
+    pub fn open_file(path: Str, in limits: perr.PackLimits) -> Self needs Alloc fails perr.PackError {
+        let blob = mblob.MmapBlob.open_file(path, in limits)?
+        Self.open_blob(move blob, in limits)?
+    }
+
+    pub fn close(inout self: Self) {
+        mblob.MmapBlob.close(inout self.blob)
+        self.entry_count = 0u32
+    }
+
+    pub fn count(in self: Self) -> u32 {
+        self.entry_count
+    }
+
+    pub fn byte_len(in self: Self) -> usize {
+        mblob.MmapBlob.len(in self.blob)
+    }
+
+    pub fn index_crc32(in self: Self) -> u32 {
+        self.index_crc32
+    }
+
+    pub fn entry(in self: Self, idx: u32) -> ScreenEntry fails perr.PackError {
+        if idx >= self.entry_count {
+            fail perr.PackError.OutOfBounds
+        }
+        let off = self.entries_off + (usize.from(idx) * SCREEN_ENTRY_SIZE)
+        let packed_meta = mblob.MmapBlob.read_u32_le(in self.blob, off + 40usize)?
+        ScreenEntry.{
+            screen_id: mblob.MmapBlob.read_u32_le(in self.blob, off)?,
+            room_name_off: mblob.MmapBlob.read_u32_le(in self.blob, off + 4usize)?,
+            room_name_len: mblob.MmapBlob.read_u32_le(in self.blob, off + 8usize)?,
+            cam_idx: mblob.MmapBlob.read_u32_le(in self.blob, off + 12usize)?,
+            payload_off: mblob.MmapBlob.read_u64_le(in self.blob, off + 16usize)?,
+            payload_len: mblob.MmapBlob.read_u32_le(in self.blob, off + 24usize)?,
+            width: mblob.MmapBlob.read_u32_le(in self.blob, off + 28usize)?,
+            height: mblob.MmapBlob.read_u32_le(in self.blob, off + 32usize)?,
+            payload_crc32: mblob.MmapBlob.read_u32_le(in self.blob, off + 36usize)?,
+            compression: u8.trunc(packed_meta & 0xFFu32),
+            layer_count: u8.trunc((packed_meta >> 8u32) & 0xFFu32),
+            flags: u16.trunc((packed_meta >> 16u32) & 0xFFFFu32),
+        }
+    }
+
+    pub fn entry_room_name(in self: Self, idx: u32) -> String needs Alloc fails perr.PackError {
+        let e = Self.entry(in self, idx)?
+        let off = usize.from(e.room_name_off)
+        let len = usize.from(e.room_name_len)
+        if (off > self.strings_len) or (len > (self.strings_len - off)) {
+            fail perr.PackError.OutOfBounds
+        }
+        mblob.MmapBlob.read_string(in self.blob, self.strings_off + off, len)?
+    }
+
+    pub fn find(in self: Self, room_name: Str, cam_idx: u32) -> Option[u32] needs Alloc {
+        let key = make_screen_key(room_name, cam_idx)
+        pio.NameHashIndex.find(in self.name_index, in self.blob, String.as_str(key))
+    }
+
+    pub fn find_by_key(in self: Self, key: Str) -> Option[u32] {
+        pio.NameHashIndex.find(in self.name_index, in self.blob, key)
+    }
+
+    pub fn find_by_id(in self: Self, screen_id: u32) -> Option[u32] {
+        for i in 0u32..self.entry_count {
+            let e = Self.entry(in self, i) catch |_| {
+                return Option.[u32].None
+            }
+            if e.screen_id == screen_id {
+                return Option.[u32].Some(i)
+            }
+        }
+        Option.[u32].None
+    }
+
+    pub fn decode_screen(in self: Self, idx: u32) -> codecs.M77Screen needs Alloc fails perr.PackError {
+        let e = Self.entry(in self, idx)?
+        if (e.width > self.limits.max_image_dim) or (e.height > self.limits.max_image_dim) {
+            fail perr.PackError.LimitExceeded
+        }
+        let plen = perr.PackLimits.validate_payload_bytes(in self.limits, u64.from(e.payload_len))?
+        let total = mblob.MmapBlob.len(in self.blob)
+        let p_off = perr.validate_range(total, e.payload_off, u64.from(e.payload_len))?
+        let raw = mblob.MmapBlob.copy_range(in self.blob, p_off, plen)?
+        if crc32.ieee(Vec.as_slice(raw)) != e.payload_crc32 {
+            fail perr.PackError.ChecksumMismatch
+        }
+        let raw_s = Vec.as_slice(raw)
+        if Slice.len(raw_s) < 28usize {
+            fail perr.PackError.InvalidData
+        }
+        let hdr_w = u32.from(raw_s[8usize]) |
+        (u32.from(raw_s[9usize]) << 8u32) |
+        (u32.from(raw_s[10usize]) << 16u32) |
+        (u32.from(raw_s[11usize]) << 24u32)
+        let hdr_h = u32.from(raw_s[12usize]) |
+        (u32.from(raw_s[13usize]) << 8u32) |
+        (u32.from(raw_s[14usize]) << 16u32) |
+        (u32.from(raw_s[15usize]) << 24u32)
+        if (hdr_w > self.limits.max_image_dim) or (hdr_h > self.limits.max_image_dim) {
+            fail perr.PackError.LimitExceeded
+        }
+        m77.decode_m77_screen(raw_s) catch |_| {
+            fail perr.PackError.CodecError
+        }
+    }
+
+    pub fn decode_rgba8(in self: Self, idx: u32) -> codecs.ImageRgba8 needs Alloc fails perr.PackError {
+        let scr = Self.decode_screen(in self, idx)?
+        m77_screen_to_rgba8(in scr)?
+    }
+
+    pub fn verify_all_payloads(in self: Self) fails perr.PackError {
+        let total = mblob.MmapBlob.len(in self.blob)
+        for i in 0u32..self.entry_count {
+            let e = Self.entry(in self, i)?
+            let p_off = perr.validate_range(total, e.payload_off, u64.from(e.payload_len))?
+            let actual = mblob.MmapBlob.crc32_range(in self.blob, p_off, usize.from(e.payload_len))?
+            if actual != e.payload_crc32 {
+                fail perr.PackError.ChecksumMismatch
+            }
+        }
+    }
+}
+
+test "screen pack roundtrip and rgba8 decode" {
+    var b = ScreenPackBuilder.new()
+    var rgba = Vec.[u8].new()
+    for y in 0u32..4u32 {
+        for x in 0u32..4u32 {
+            Vec.push(inout rgba, u8.trunc((x * 30u32) + y))
+            Vec.push(inout rgba, u8.trunc((y * 40u32) + 10u32))
+            Vec.push(inout rgba, 99u8)
+            Vec.push(inout rgba, 255u8)
+        }
+    }
+    let _ = ScreenPackBuilder.add_rgba8_screen(
+        inout b,
+        "SU_A01",
+        0u32,
+        101u32,
+        4u32,
+        4u32,
+        Vec.as_slice(rgba),
+        codecs.M77Compression.DeltaRle,
+    ) catch |_| assert(false)
+
+    let raw = ScreenPackBuilder.build(in b) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let lim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in lim) catch |_| {
+        assert(false)
+        mblob.MmapBlob.empty()
+    }
+    var sp = ScreenPack.open_blob(move blob, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(ScreenPack.count(in sp) == 1u32)
+    let idx = match ScreenPack.find(in sp, "su_a01", 0u32) {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let decoded = ScreenPack.decode_rgba8(in sp, idx) catch |_| {
+        assert(false)
+        return
+    }
+    assert((decoded.width == 4u32) and (decoded.height == 4u32))
+    assert(Vec.as_slice(decoded.pixels) == Vec.as_slice(rgba))
+    let _ = ScreenPack.verify_all_payloads(in sp) catch |_| assert(false)
+    ScreenPack.close(inout sp)
+
+    // Regression: 2-layer paletted screen preserves compression & layer_count metadata; tight limits enforced.
+    var pal_scr = codecs.M77Screen.new(4u32, 4u32, 2u8) catch |_| {
+        assert(false)
+        return
+    }
+    let pal_bytes: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 200u8, 100u8, 50u8, 255u8]
+    for pi in 0usize..8usize {
+        Vec.push(inout pal_scr.palette, pal_bytes[pi])
+    }
+    let _ = codecs.M77Screen.set_pixel(inout pal_scr, 1u8, 2u32, 2u32, 1u8) catch |_| assert(false)
+    var b2 = ScreenPackBuilder.new()
+    let _ = ScreenPackBuilder.add_screen(
+        inout b2,
+        "SYN_PAL",
+        0u32,
+        7u32,
+        in pal_scr,
+        codecs.M77Compression.DeltaRle,
+    ) catch |_| assert(false)
+    let raw2 = ScreenPackBuilder.build(in b2) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let blob2 = mblob.MmapBlob.from_vec(move raw2, in lim) catch |_| {
+        assert(false)
+        mblob.MmapBlob.empty()
+    }
+    var sp2 = ScreenPack.open_blob(move blob2, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    let e2 = ScreenPack.entry(in sp2, 0u32) catch |_| {
+        assert(false)
+        return
+    }
+    assert(e2.compression == codecs.M77Compression.to_u8(in codecs.M77Compression.DeltaRle))
+    assert(e2.layer_count == 2u8)
+    ScreenPack.close(inout sp2)
+
+    // Tight max_image_dim rejects decode_screen; bad magic rejected cleanly.
+    let raw3 = ScreenPackBuilder.build(in b2) catch |_| Vec.[u8].new()
+    var tight = perr.PackLimits.default_limits()
+    tight.max_image_dim = 2u32
+    let blob3 = mblob.MmapBlob.from_vec(move raw3, in tight) catch |_| mblob.MmapBlob.empty()
+    var sp3 = ScreenPack.open_blob(move blob3, in tight) catch |_| {
+        assert(false)
+        return
+    }
+    var dim_rejected = false
+    let _ = ScreenPack.decode_screen(in sp3, 0u32) catch |e| {
+        dim_rejected = perr.PackError.eq(in e, in perr.PackError.LimitExceeded)
+        codecs.M77Screen.{ width: 0u32, height: 0u32, layer_count: 0u8, palette: Vec.[u8].new(), planes: Vec.[u8].new() }
+    }
+    assert(dim_rejected)
+    ScreenPack.close(inout sp3)
+
+    var bad = Vec.[u8].new()
+    Vec.resize(inout bad, SCREEN_HEADER_SIZE, 0u8)
+    let bad_blob = mblob.MmapBlob.from_vec(move bad, in lim) catch |_| mblob.MmapBlob.empty()
+    assert(screen_open_fails_with(move bad_blob, in lim, in perr.PackError.InvalidMagic))
+}
+
+fn screen_open_fails_with(blob: mblob.MmapBlob, in limits: perr.PackLimits, in expected: perr.PackError) -> bool {
+    var sp = ScreenPack.open_blob(move blob, in limits) catch |e| {
+        return perr.PackError.eq(in e, in expected)
+    }
+    ScreenPack.close(inout sp)
+    false
+}

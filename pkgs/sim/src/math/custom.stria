@@ -1,0 +1,761 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Rain World math types (RWCustom), pack-to-sim Y-axis conversion, ray tracing, stateless keyed RNG, and state hashing.
+
+module math/custom
+
+import pack/atlases as patlas_rwc
+import pack/audio as paudio_rwc
+import pack/images as pimg_rwc
+import pack/screens as pscr_rwc
+import pack/world as pworld
+import scenario as scen
+import std/math as math
+
+pub const TILE_SIZE: f32 = 20.0f32
+pub const HALF_TILE: f32 = 10.0f32
+pub const INV_TILE_SIZE: f32 = 0.05f32
+pub const TICKS_PER_SECOND: u32 = 40u32
+
+@flat
+pub struct Vec2 {
+    x: f32,
+    y: f32,
+}
+
+impl Vec2 {
+    pub fn zero() -> Self {
+        Self.{ x: 0.0f32, y: 0.0f32 }
+    }
+
+    pub fn new(x: f32, y: f32) -> Self {
+        Self.{ x: x, y: y }
+    }
+
+    pub fn add(a: Self, b: Self) -> Self {
+        Self.{ x: a.x + b.x, y: a.y + b.y }
+    }
+
+    pub fn sub(a: Self, b: Self) -> Self {
+        Self.{ x: a.x - b.x, y: a.y - b.y }
+    }
+
+    pub fn scale(v: Self, s: f32) -> Self {
+        Self.{ x: v.x * s, y: v.y * s }
+    }
+
+    pub fn dot(a: Self, b: Self) -> f32 {
+        (a.x * b.x) + (a.y * b.y)
+    }
+
+    pub fn len_sq(v: Self) -> f32 {
+        (v.x * v.x) + (v.y * v.y)
+    }
+
+    pub fn len(v: Self) -> f32 {
+        math.sqrt_f32((v.x * v.x) + (v.y * v.y))
+    }
+
+    pub fn normalized(v: Self) -> Self {
+        if !math.is_finite_f32(v.x) or !math.is_finite_f32(v.y) {
+            return Self.zero()
+        }
+        let l = Self.len(v)
+        if !math.is_finite_f32(l) or !(l > 1.0e-6f32) {
+            return Self.zero()
+        }
+        let nx = v.x / l
+        let ny = v.y / l
+        if !math.is_finite_f32(nx) or !math.is_finite_f32(ny) {
+            return Self.zero()
+        }
+        Self.{ x: nx, y: ny }
+    }
+
+    pub fn lerp(a: Self, b: Self, t: f32) -> Self {
+        Self.{
+            x: a.x + ((b.x - a.x) * t),
+            y: a.y + ((b.y - a.y) * t),
+        }
+    }
+}
+
+@flat
+pub struct IntVec2 {
+    x: i32,
+    y: i32,
+}
+
+impl IntVec2 {
+    pub fn zero() -> Self {
+        Self.{ x: 0i32, y: 0i32 }
+    }
+
+    pub fn new(x: i32, y: i32) -> Self {
+        Self.{ x: x, y: y }
+    }
+
+    pub fn add(a: Self, b: Self) -> Self {
+        Self.{ x: a.x + b.x, y: a.y + b.y }
+    }
+
+    pub fn sub(a: Self, b: Self) -> Self {
+        Self.{ x: a.x - b.x, y: a.y - b.y }
+    }
+
+    pub fn eq(a: Self, b: Self) -> bool {
+        (a.x == b.x) and (a.y == b.y)
+    }
+}
+
+@flat
+pub struct FloatRect {
+    left: f32,
+    bottom: f32,
+    right: f32,
+    top: f32,
+}
+
+impl FloatRect {
+    pub fn new(left: f32, bottom: f32, right: f32, top: f32) -> Self {
+        Self.{ left: left, bottom: bottom, right: right, top: top }
+    }
+
+    pub fn contains(r: Self, p: Vec2) -> bool {
+        (p.x >= r.left) and (p.x <= r.right) and (p.y >= r.bottom) and (p.y <= r.top)
+    }
+
+    pub fn width(r: Self) -> f32 {
+        r.right - r.left
+    }
+
+    pub fn height(r: Self) -> f32 {
+        r.top - r.bottom
+    }
+
+    pub fn center(r: Self) -> Vec2 {
+        Vec2.{
+            x: (r.left + r.right) * 0.5f32,
+            y: (r.bottom + r.top) * 0.5f32,
+        }
+    }
+}
+
+// ---- Pack Y (0 = top, height-1 = bottom) <-> Simulation Y (0 = bottom, height-1 = top) ----
+
+pub fn sim_ty_to_pack_y(sim_ty: i32, room_height: u32) -> i32 {
+    i32.trunc(i64.from(room_height) - 1i64 - i64.from(sim_ty))
+}
+
+pub fn pack_y_to_sim_ty(pack_y: i32, room_height: u32) -> i32 {
+    i32.trunc(i64.from(room_height) - 1i64 - i64.from(pack_y))
+}
+
+// Queries a room tile in Y-up simulation tile coordinates (sim_ty = 0 is bottom floor).
+pub fn query_room_tile(
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    sim_tx: i32,
+    sim_ty: i32,
+) -> pworld.TileCell {
+    let rw = i32.trunc(rm.width)
+    let rh = i32.trunc(rm.height)
+    if (sim_tx < 0i32) or (sim_ty < 0i32) or (sim_tx >= rw) or (sim_ty >= rh) {
+        if (rm.flags & pworld.ROOM_FLAG_BORDER_SOLID) != 0u32 {
+            return pworld.TileCell.{
+                terrain: pworld.TERRAIN_SOLID,
+                flags: 0u8,
+                shortcut_type: pworld.SHORTCUT_NONE,
+                slope_dir: pworld.SLOPE_NONE,
+            }
+        }
+        return pworld.TileCell.air()
+    }
+    let pack_y = sim_ty_to_pack_y(sim_ty, rm.height)
+    scen.Scenario.tile_at_entry(in scenario, in rm, u32.trunc(sim_tx), u32.trunc(pack_y)) catch |_| pworld.TileCell.air()
+}
+
+// Queries precomputed TerrainProximity in Y-up simulation tile coordinates.
+pub fn query_room_terrain_prox(
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    sim_tx: i32,
+    sim_ty: i32,
+) -> u8 {
+    let rw = i32.trunc(rm.width)
+    let rh = i32.trunc(rm.height)
+    if (sim_tx < 0i32) or (sim_ty < 0i32) or (sim_tx >= rw) or (sim_ty >= rh) {
+        return 0u8
+    }
+    let pack_y = sim_ty_to_pack_y(sim_ty, rm.height)
+    scen.Scenario.terrain_proximity_at_entry(in scenario, in rm, u32.trunc(sim_tx), u32.trunc(pack_y)) catch |_| 0u8
+}
+
+// Queries precomputed AImap flags in Y-up simulation tile coordinates.
+pub fn query_room_aimap(
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    sim_tx: i32,
+    sim_ty: i32,
+) -> u8 {
+    let rw = i32.trunc(rm.width)
+    let rh = i32.trunc(rm.height)
+    if (sim_tx < 0i32) or (sim_ty < 0i32) or (sim_tx >= rw) or (sim_ty >= rh) {
+        return 0u8
+    }
+    let pack_y = sim_ty_to_pack_y(sim_ty, rm.height)
+    scen.Scenario.aimap_at_entry(in scenario, in rm, u32.trunc(sim_tx), u32.trunc(pack_y)) catch |_| 0u8
+}
+
+pub fn dist_sq(a: Vec2, b: Vec2) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    (dx * dx) + (dy * dy)
+}
+
+pub fn dist(a: Vec2, b: Vec2) -> f32 {
+    math.sqrt_f32(dist_sq(a, b))
+}
+
+pub fn dist_less(a: Vec2, b: Vec2, threshold: f32) -> bool {
+    if !(threshold > 0.0f32) {
+        return false
+    }
+    dist_sq(a, b) < (threshold * threshold)
+}
+
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + ((b - a) * t)
+}
+
+pub fn lerp_and_tick(a: f32, b: f32, lerp_fac: f32, tick_step: f32) -> f32 {
+    let lerped = lerp(a, b, lerp_fac)
+    if lerped < b {
+        let next = lerped + tick_step
+        return if next > b { b } else { next }
+    }
+    if lerped > b {
+        let next = lerped - tick_step
+        return if next < b { b } else { next }
+    }
+    b
+}
+
+pub fn s_curve(x: f32, k: f32) -> f32 {
+    let xc = math.clamp_f32(x, 0.0f32, 1.0f32)
+    let x2 = (xc * 2.0f32) - 1.0f32
+    let kk = math.clamp_f32(k, -0.9999f32, 0.9999f32)
+    let denom = (1.0f32 - kk) + (kk * math.abs_f32(x2))
+    let curved = if !(math.abs_f32(denom) > 1.0e-6f32) {
+        x2
+    } else {
+        ((1.0f32 - kk) * x2) / denom
+    }
+    math.clamp_f32((curved * 0.5f32) + 0.5f32, 0.0f32, 1.0f32)
+}
+
+pub fn clamped_map(val: f32, from_a: f32, from_b: f32, to_a: f32, to_b: f32) -> f32 {
+    let span = from_b - from_a
+    if !(math.abs_f32(span) > 1.0e-7f32) {
+        return to_a
+    }
+    let t = math.clamp_f32((val - from_a) / span, 0.0f32, 1.0f32)
+    lerp(to_a, to_b, t)
+}
+
+// Rain World convention: 0 degrees points +Y (up), 90 degrees points +X (right).
+pub fn deg_to_vec(deg: f32) -> Vec2 {
+    let rad = math.to_radians_f32(deg)
+    Vec2.{ x: math.sin_f32(rad), y: math.cos_f32(rad) }
+}
+
+pub fn vec_to_deg(v: Vec2) -> f32 {
+    if (v.x == 0.0f32) and (v.y == 0.0f32) {
+        return 0.0f32
+    }
+    math.to_degrees_f32(math.atan2_f32(v.x, v.y))
+}
+
+pub fn aim_from_to(from: Vec2, to: Vec2) -> f32 {
+    vec_to_deg(Vec2.sub(to, from))
+}
+
+pub fn perpendicular(v: Vec2) -> Vec2 {
+    Vec2.{ x: -v.y, y: v.x }
+}
+
+pub fn rotate_around_origo(v: Vec2, deg: f32) -> Vec2 {
+    let rad = math.to_radians_f32(deg)
+    let c = math.cos_f32(rad)
+    let s = math.sin_f32(rad)
+    Vec2.{
+        x: (v.x * c) - (v.y * s),
+        y: (v.x * s) + (v.y * c),
+    }
+}
+
+pub fn line_intersection(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Option[Vec2] {
+    if !math.is_finite_f32(a1.x) or !math.is_finite_f32(a1.y) or !math.is_finite_f32(a2.x) or !math.is_finite_f32(a2.y) or !math.is_finite_f32(b1.x) or !math.is_finite_f32(b1.y) or !math.is_finite_f32(b2.x) or !math.is_finite_f32(b2.y) {
+        return Option.[Vec2].None
+    }
+    let dax = a2.x - a1.x
+    let day = a2.y - a1.y
+    let dbx = b2.x - b1.x
+    let dby = b2.y - b1.y
+    let denom = (dax * dby) - (day * dbx)
+    if !(math.abs_f32(denom) > 1.0e-6f32) {
+        return Option.[Vec2].None
+    }
+    let dx = b1.x - a1.x
+    let dy = b1.y - a1.y
+    let t = ((dx * dby) - (dy * dbx)) / denom
+    let u = ((dx * day) - (dy * dax)) / denom
+    if !((t >= 0.0f32) and (t <= 1.0f32) and (u >= 0.0f32) and (u <= 1.0f32)) {
+        return Option.[Vec2].None
+    }
+    let hx = a1.x + (t * dax)
+    let hy = a1.y + (t * day)
+    if !math.is_finite_f32(hx) or !math.is_finite_f32(hy) {
+        return Option.[Vec2].None
+    }
+    Option.[Vec2].Some(Vec2.{ x: hx, y: hy })
+}
+
+pub fn tile_center(tx: i32, ty: i32) -> Vec2 {
+    Vec2.{
+        x: (f32.from(tx) * TILE_SIZE) + HALF_TILE,
+        y: (f32.from(ty) * TILE_SIZE) + HALF_TILE,
+    }
+}
+
+pub fn pos_to_tile(p: Vec2) -> IntVec2 {
+    IntVec2.{
+        x: f32.to_i32_sat(math.floor_f32(p.x * INV_TILE_SIZE)),
+        y: f32.to_i32_sat(math.floor_f32(p.y * INV_TILE_SIZE)),
+    }
+}
+
+// Cohen-Sutherland outcode bits for exact f64 segment clipping without catastrophic cancellation at huge coordinates.
+fn outcode_f64(x: f64, y: f64, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> u8 {
+    var code: u8 = 0u8
+    if x < min_x { code = code | 1u8 } else if x > max_x { code = code | 2u8 }
+    if y < min_y { code = code | 4u8 } else if y > max_y { code = code | 8u8 }
+    code
+}
+
+// Clips segment (sx0, sy0) -> (ex0, ey0) to [min_x, max_x] x [min_y, max_y] in f64 with full precision even at +-1e20.
+fn clip_segment_aabb_f64(
+    sx0: f64,
+    sy0: f64,
+    ex0: f64,
+    ey0: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> Option[(f64, f64, f64, f64)] {
+    var x0 = sx0
+    var y0 = sy0
+    var x1 = ex0
+    var y1 = ey0
+    var c0 = outcode_f64(x0, y0, min_x, min_y, max_x, max_y)
+    var c1 = outcode_f64(x1, y1, min_x, min_y, max_x, max_y)
+
+    for _ in 0u32..16u32 {
+        if (c0 | c1) == 0u8 {
+            return Option.[(f64, f64, f64, f64)].Some((x0, y0, x1, y1))
+        }
+        if (c0 & c1) != 0u8 {
+            return Option.[(f64, f64, f64, f64)].None
+        }
+        let c_out = if c0 != 0u8 { c0 } else { c1 }
+        let dx = x1 - x0
+        let dy = y1 - y0
+        var nx = x0
+        var ny = y0
+        if (c_out & 8u8) != 0u8 {
+            // Above max_y
+            ny = max_y
+            nx = if dy == 0.0 { x0 } else { x0 + (dx * ((max_y - y0) / dy)) }
+        } else if (c_out & 4u8) != 0u8 {
+            // Below min_y
+            ny = min_y
+            nx = if dy == 0.0 { x0 } else { x0 + (dx * ((min_y - y0) / dy)) }
+        } else if (c_out & 2u8) != 0u8 {
+            // Right of max_x
+            nx = max_x
+            ny = if dx == 0.0 { y0 } else { y0 + (dy * ((max_x - x0) / dx)) }
+        } else {
+            // Left of min_x
+            nx = min_x
+            ny = if dx == 0.0 { y0 } else { y0 + (dy * ((min_x - x0) / dx)) }
+        }
+        if c_out == c0 {
+            x0 = nx
+            y0 = ny
+            c0 = outcode_f64(x0, y0, min_x, min_y, max_x, max_y)
+        } else {
+            x1 = nx
+            y1 = ny
+            c1 = outcode_f64(x1, y1, min_x, min_y, max_x, max_y)
+        }
+    }
+    Option.[(f64, f64, f64, f64)].None
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+// Overflow-safe, room-clipped DDA tile ray trace from start_pos to end_pos in Y-up simulation coordinates.
+// Returns true when line of sight is unobstructed by solid terrain.
+pub fn ray_trace_tiles_for_terrain(
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    start_pos: Vec2,
+    end_pos: Vec2,
+) -> bool {
+    if !math.is_finite_f32(start_pos.x) or !math.is_finite_f32(start_pos.y) or !math.is_finite_f32(end_pos.x) or !math.is_finite_f32(end_pos.y) {
+        return false
+    }
+    let border_solid = (rm.flags & pworld.ROOM_FLAG_BORDER_SOLID) != 0u32
+    let rw = i64.from(rm.width)
+    let rh = i64.from(rm.height)
+    if (rw == 0i64) or (rh == 0i64) {
+        return !border_solid
+    }
+    let max_px = f64.from(rw) * 20.0
+    let max_py = f64.from(rh) * 20.0
+    let sx0 = f64.from(start_pos.x)
+    let sy0 = f64.from(start_pos.y)
+    let ex0 = f64.from(end_pos.x)
+    let ey0 = f64.from(end_pos.y)
+
+    let start_outside = (sx0 < 0.0) or (sy0 < 0.0) or (sx0 >= max_px) or (sy0 >= max_py)
+    let end_outside = (ex0 < 0.0) or (ey0 < 0.0) or (ex0 >= max_px) or (ey0 >= max_py)
+    if border_solid and (start_outside or end_outside) {
+        return false
+    }
+
+    let (csx, csy, cex, cey) = match clip_segment_aabb_f64(sx0, sy0, ex0, ey0, 0.0, 0.0, max_px - 1.0e-4, max_py - 1.0e-4) {
+        .Some(quad) => quad,
+        .None => { return !border_solid }
+    }
+
+    var x0 = clamp_i64(f64.to_i64_sat(math.floor(csx * 0.05)), 0i64, rw - 1i64)
+    var y0 = clamp_i64(f64.to_i64_sat(math.floor(csy * 0.05)), 0i64, rh - 1i64)
+    let x1 = clamp_i64(f64.to_i64_sat(math.floor(cex * 0.05)), 0i64, rw - 1i64)
+    let y1 = clamp_i64(f64.to_i64_sat(math.floor(cey * 0.05)), 0i64, rh - 1i64)
+
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+    let step_x: i64 = if x0 < x1 { 1i64 } else { -1i64 }
+    let step_y: i64 = if y0 < y1 { 1i64 } else { -1i64 }
+    var dda_err = dx - dy
+
+    var steps: i64 = 0i64
+    let max_steps = dx + dy + 2i64
+    loop {
+        let cell = query_room_tile(in scenario, in rm, i32.trunc(x0), i32.trunc(y0))
+        if cell.terrain == pworld.TERRAIN_SOLID {
+            return false
+        }
+        if (x0 == x1) and (y0 == y1) {
+            return true
+        }
+        steps = steps + 1i64
+        if steps > max_steps {
+            return true
+        }
+        let e2 = dda_err * 2i64
+        if e2 > -dy {
+            dda_err = dda_err - dy
+            x0 = x0 + step_x
+        }
+        if e2 < dx {
+            dda_err = dda_err + dx
+            y0 = y0 + step_y
+        }
+    }
+    true
+}
+
+// ---- Stateless keyed deterministic RNG (lowbias32) ----
+// Guarantees bit-identical outputs across 1 and N threads regardless of room execution order.
+
+@flat
+pub struct RngKey {
+    tick: u32,
+    room_idx: u32,
+    entity_id: u32,
+    salt: u32,
+}
+
+impl RngKey {
+    pub fn new(tick: u32, room_idx: u32, entity_id: u32, salt: u32) -> Self {
+        Self.{
+            tick: tick,
+            room_idx: room_idx,
+            entity_id: entity_id,
+            salt: salt,
+        }
+    }
+
+    pub fn next_u32(self: Self) -> u32 {
+        rng_u32(self.tick, self.room_idx, self.entity_id, self.salt)
+    }
+
+    pub fn next_f32(self: Self) -> f32 {
+        rng_f32(self.tick, self.room_idx, self.entity_id, self.salt)
+    }
+}
+
+pub fn lowbias32(x_in: u32) -> u32 {
+    var x = x_in
+    x = x ^ (x >> 16u32)
+    x = x *% 0x7FEB_352Du32
+    x = x ^ (x >> 15u32)
+    x = x *% 0x846C_A68Bu32
+    x = x ^ (x >> 16u32)
+    x
+}
+
+pub fn rng_u32(tick: u32, room_idx: u32, entity_id: u32, salt: u32) -> u32 {
+    var h = lowbias32(tick ^ 0x9E37_79B9u32)
+    h = lowbias32(h ^ (room_idx *% 0x85EB_CA6Bu32))
+    h = lowbias32(h ^ (entity_id *% 0xC2B2_AE35u32))
+    lowbias32(h ^ (salt *% 0x27D4_EB2Fu32))
+}
+
+// Deterministic uniform f32 in [0.0, 1.0).
+pub fn rng_f32(tick: u32, room_idx: u32, entity_id: u32, salt: u32) -> f32 {
+    let bits = rng_u32(tick, room_idx, entity_id, salt) >> 8u32
+    f32.from(bits) * (1.0f32 / 16777216.0f32)
+}
+
+// Deterministic integer in [min_inc, max_exc). Returns min_inc if max_exc <= min_inc.
+pub fn rng_range_i32(tick: u32, room_idx: u32, entity_id: u32, salt: u32, min_inc: i32, max_exc: i32) -> i32 {
+    if max_exc <= min_inc {
+        return min_inc
+    }
+    let span = u32.trunc(i64.from(max_exc) - i64.from(min_inc))
+    let r = rng_u32(tick, room_idx, entity_id, salt) % span
+    i32.trunc(i64.from(min_inc) + i64.from(r))
+}
+
+// ---- Canonical bit-exact 64-bit FNV-1a + SplitMix64 state hasher ----
+
+@flat
+pub struct StateHasher {
+    state: u64,
+}
+
+impl StateHasher {
+    pub fn new() -> Self {
+        Self.{ state: 0xCBF2_9CE4_8422_2325u64 }
+    }
+
+    pub fn write_u8(inout self: Self, v: u8) {
+        self.state = (self.state ^ u64.from(v)) *% 0x0000_0100_0000_01B3u64
+    }
+
+    pub fn write_bool(inout self: Self, v: bool) {
+        Self.write_u8(inout self, if v { 1u8 } else { 0u8 })
+    }
+
+    pub fn write_u32(inout self: Self, v: u32) {
+        self.state = (self.state ^ u64.from(v)) *% 0x0000_0100_0000_01B3u64
+    }
+
+    pub fn write_i32(inout self: Self, v: i32) {
+        Self.write_u32(inout self, bitcast.[u32](v))
+    }
+
+    pub fn write_u64(inout self: Self, v: u64) {
+        self.state = (self.state ^ v) *% 0x0000_0100_0000_01B3u64
+    }
+
+    pub fn write_f32(inout self: Self, v: f32) {
+        // Canonicalize -0.0f32 -> +0.0f32 and NaN -> canonical quiet NaN.
+        let bits = if math.is_nan_f32(v) {
+            0x7FC0_0000u32
+        } else if v == 0.0f32 {
+            0u32
+        } else {
+            bitcast.[u32](v)
+        }
+        Self.write_u32(inout self, bits)
+    }
+
+    pub fn finish(in self: Self) -> u64 {
+        var z = self.state +% 0x9E37_79B9_7F4A_7C15u64
+        z = (z ^ (z >> 30u64)) *% 0xBF58_476D_1CE4_E5B9u64
+        z = (z ^ (z >> 27u64)) *% 0x94D0_49BB_1331_11EBu64
+        z ^ (z >> 31u64)
+    }
+}
+
+test "rw_custom math helpers rng determinism and state hasher" {
+    let a = Vec2.new(0.0f32, 0.0f32)
+    let b = Vec2.new(3.0f32, 4.0f32)
+    assert(math.approx_eq_f32(dist(a, b), 5.0f32, 1.0e-5f32))
+    assert(dist_less(a, b, 5.1f32))
+    assert(!dist_less(a, b, 4.9f32))
+    assert(math.approx_eq_f32(lerp(10.0f32, 20.0f32, 0.25f32), 12.5f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(lerp_and_tick(0.0f32, 10.0f32, 0.5f32, 1.0f32), 6.0f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(clamped_map(15.0f32, 10.0f32, 20.0f32, 0.0f32, 100.0f32), 50.0f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(s_curve(0.5f32, 0.5f32), 0.5f32, 1.0e-4f32))
+
+    // Y-axis involution check: sim_ty=0 (bottom) <-> pack_y=H-1.
+    assert(sim_ty_to_pack_y(0i32, 10u32) == 9i32)
+    assert(pack_y_to_sim_ty(9i32, 10u32) == 0i32)
+    assert(sim_ty_to_pack_y(9i32, 10u32) == 0i32)
+
+    let up = deg_to_vec(0.0f32)
+    assert(math.approx_eq_f32(up.x, 0.0f32, 1.0e-5f32) and math.approx_eq_f32(up.y, 1.0f32, 1.0e-5f32))
+    let right = deg_to_vec(90.0f32)
+    assert(math.approx_eq_f32(right.x, 1.0f32, 1.0e-5f32) and math.approx_eq_f32(right.y, 0.0f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(aim_from_to(a, right), 90.0f32, 1.0e-3f32))
+
+    let perp = perpendicular(Vec2.new(1.0f32, 0.0f32))
+    assert(math.approx_eq_f32(perp.x, 0.0f32, 1.0e-5f32) and math.approx_eq_f32(perp.y, 1.0f32, 1.0e-5f32))
+    let rot = rotate_around_origo(Vec2.new(1.0f32, 0.0f32), 90.0f32)
+    assert(math.approx_eq_f32(rot.x, 0.0f32, 1.0e-4f32) and math.approx_eq_f32(rot.y, 1.0f32, 1.0e-4f32))
+
+    match line_intersection(
+        Vec2.new(0.0f32, 0.0f32),
+        Vec2.new(10.0f32, 10.0f32),
+        Vec2.new(0.0f32, 10.0f32),
+        Vec2.new(10.0f32, 0.0f32),
+    ) {
+        .Some(hit) => {
+            assert(math.approx_eq_f32(hit.x, 5.0f32, 1.0e-4f32))
+            assert(math.approx_eq_f32(hit.y, 5.0f32, 1.0e-4f32))
+        }
+        .None => assert(false),
+    }
+
+    // Regression (Finding 13): NaN and Inf inputs to line_intersection return None.
+    match line_intersection(
+        Vec2.new(math.nan_f32(), 0.0f32),
+        Vec2.new(10.0f32, 10.0f32),
+        Vec2.new(0.0f32, 10.0f32),
+        Vec2.new(10.0f32, 0.0f32),
+    ) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match line_intersection(
+        Vec2.new(math.infinity_f32(), 0.0f32),
+        Vec2.new(10.0f32, 10.0f32),
+        Vec2.new(0.0f32, 10.0f32),
+        Vec2.new(10.0f32, 0.0f32),
+    ) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    let tc = tile_center(2i32, 3i32)
+    assert(math.approx_eq_f32(tc.x, 50.0f32, 1.0e-5f32) and math.approx_eq_f32(tc.y, 70.0f32, 1.0e-5f32))
+    let back = pos_to_tile(tc)
+    assert((back.x == 2i32) and (back.y == 3i32))
+
+    // Stateless keyed RNG is identical across repeated calls and distinct across keys.
+    let r1 = rng_u32(10u32, 4u32, 1u32, 7u32)
+    let r2 = rng_u32(10u32, 4u32, 1u32, 7u32)
+    let r3 = rng_u32(10u32, 4u32, 2u32, 7u32)
+    assert(r1 == r2)
+    assert(r1 != r3)
+    for s in 0u32..32u32 {
+        let f = rng_f32(42u32, 1u32, 0u32, s)
+        assert((f >= 0.0f32) and (f < 1.0f32))
+        let ri = rng_range_i32(42u32, 1u32, 0u32, s, -5i32, 5i32)
+        assert((ri >= -5i32) and (ri < 5i32))
+    }
+
+    // StateHasher canonicalizes -0.0 and +0.0.
+    var h1 = StateHasher.new()
+    var h2 = StateHasher.new()
+    StateHasher.write_f32(inout h1, 0.0f32)
+    StateHasher.write_f32(inout h2, -0.0f32)
+    assert(StateHasher.finish(in h1) == StateHasher.finish(in h2))
+}
+
+test "ray_trace_tiles_for_terrain huge coords clip safely without i32 overflow" {
+    var wb = pworld.WorldPackBuilder.new()
+    // 10x4 room with solid vertical wall at x=5 in pack order.
+    for x in 0u32..10u32 {
+        for _ in 0u32..4u32 {
+            var cell = pworld.TileCell.air()
+            if x == 5u32 {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if x == 5u32 { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SYN_RAY", pworld.RoomEntry.{
+        name_off: 0u32,
+        name_len: 0u32,
+        region_idx: 0u32,
+        subregion_idx: 0xFFFF_FFFFu32,
+        width: 10u32,
+        height: 4u32,
+        water_level: -1i32,
+        default_water: -1i32,
+        flags: 0u32,
+        camera_first: 0u32,
+        camera_count: 0u32,
+        tile_offset: 0u32,
+        tile_len: 40u32,
+        exit_first: 0u32,
+        exit_count: 0u32,
+        shortcut_first: 0u32,
+        shortcut_count: 0u32,
+        node_first: 0u32,
+        node_count: 0u32,
+        placed_obj_first: 0u32,
+        placed_obj_count: 0u32,
+        effect_first: 0u32,
+        effect_count: 0u32,
+        ambient_sound_first: 0u32,
+        ambient_sound_count: 0u32,
+        spawn_first: 0u32,
+        spawn_count: 0u32,
+        settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32,
+        terrain_prox_offset: 0u32,
+        aimap_offset: 0u32,
+        reserved: 0u32,
+    }) catch |_| 0u32
+    let ab = patlas_rwc.AtlasPackBuilder.new()
+    let aub = paudio_rwc.AudioPackBuilder.new()
+    let ib = pimg_rwc.ImagePackBuilder.new()
+    let sb = pscr_rwc.ScreenPackBuilder.new()
+    var sc = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        patlas_rwc.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new(),
+        paudio_rwc.AudioPackBuilder.build(in aub) catch |_| Vec.[u8].new(),
+        pimg_rwc.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new(),
+        pscr_rwc.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    // Huge coordinates crossing solid wall at x=5 must return false cleanly without trapping or hanging.
+    assert(!ray_trace_tiles_for_terrain(in sc, in rm, Vec2.new(-1.0e20f32, 10.0f32), Vec2.new(1.0e20f32, 10.0f32)))
+    // Clear vertical ray inside x=2 returns true.
+    assert(ray_trace_tiles_for_terrain(in sc, in rm, Vec2.new(50.0f32, 10.0f32), Vec2.new(50.0f32, 70.0f32)))
+    // NaN ray returns false.
+    assert(!ray_trace_tiles_for_terrain(in sc, in rm, Vec2.new(math.nan_f32(), 10.0f32), Vec2.new(50.0f32, 10.0f32)))
+    scen.Scenario.close(inout sc)
+}

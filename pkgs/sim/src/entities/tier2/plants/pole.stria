@@ -1,0 +1,352 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// PoleMimic disguised pole trap, prey grab, reel-in, and spear release AI.
+
+module entities/tier2/plants/pole
+
+import math/custom as rwc
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/cmd as rcmd
+
+pub const AMBUSH_GRAB_NONE: u8 = 0u8
+pub const AMBUSH_GRAB_PLAYER: u8 = 1u8
+pub const AMBUSH_GRAB_CREATURE: u8 = 2u8
+
+@flat
+pub struct AmbushConsumeEvent {
+    consumed: bool,
+    target_type: u8,
+    pad0: u16,
+    target_id: u32,
+}
+
+impl AmbushConsumeEvent {
+    @no_drop_alloc
+    pub fn none() -> Self {
+        Self.{
+            consumed: false,
+            target_type: AMBUSH_GRAB_NONE,
+            pad0: 0u16,
+            target_id: 0u32,
+        }
+    }
+}
+
+// ---- PoleMimic ----
+
+@flat
+pub struct PoleMimicState {
+    alive: bool,
+    revealed: bool,
+    grab_target_type: u8,
+    pad0: u8,
+    anchor_x: f32,
+    anchor_y: f32,
+    stalk_height: f32,
+    stalk_top_y: f32,
+    mimic_progress: f32,
+    reel_progress: f32,
+    grab_target_id: u32,
+    grab_chunk: u32,
+    reveal_timer: u16,
+    retract_timer: u16,
+    consume_timer: u16,
+    grab_cooldown: u16,
+}
+
+impl PoleMimicState {
+    @no_drop_alloc
+    pub fn new(anchor_x: f32, anchor_y: f32, seed: u32) -> Self {
+        let ax = if math.is_finite_f32(anchor_x) { anchor_x } else { 0.0f32 }
+        let ay = if math.is_finite_f32(anchor_y) { anchor_y } else { 0.0f32 }
+        let extra = f32.from(rwc.lowbias32(seed) % 5u32) * 20.0f32
+        let h = 120.0f32 + extra
+        Self.{
+            alive: true,
+            revealed: false,
+            grab_target_type: AMBUSH_GRAB_NONE,
+            pad0: 0u8,
+            anchor_x: ax,
+            anchor_y: ay,
+            stalk_height: h,
+            stalk_top_y: ay + h,
+            mimic_progress: 1.0f32,
+            reel_progress: 0.0f32,
+            grab_target_id: 0u32,
+            grab_chunk: pchunks.INVALID_CHUNK,
+            reveal_timer: 0u16,
+            retract_timer: 0u16,
+            consume_timer: 0u16,
+            grab_cooldown: 0u16,
+        }
+    }
+
+    pub fn release_grab(inout self: Self) {
+        self.grab_target_type = AMBUSH_GRAB_NONE
+        self.grab_target_id = 0u32
+        self.grab_chunk = pchunks.INVALID_CHUNK
+        self.reel_progress = 0.0f32
+        self.consume_timer = 0u16
+        if self.grab_cooldown < 30u16 {
+            self.grab_cooldown = 30u16
+        }
+    }
+
+    // Spear or rock hit reveals disguise, releases grabbed prey immediately, and retracts briefly!
+    pub fn on_hit(inout self: Self) {
+        self.revealed = true
+        self.reveal_timer = 180u16
+        self.retract_timer = 50u16
+        self.mimic_progress = 0.15f32
+        Self.release_grab(inout self)
+    }
+
+    // Computes unobstructed vertical stalk ceiling above anchor_x/anchor_y.
+    fn compute_max_stalk_top(in self: Self, in scenario: scen.Scenario, in rm: pworld.RoomEntry) -> f32 {
+        let base_tile = rwc.pos_to_tile(rwc.Vec2.new(self.anchor_x, self.anchor_y))
+        let max_tiles = f32.to_i32_sat(math.ceil_f32(self.stalk_height * rwc.INV_TILE_SIZE))
+        let rh = i32.trunc(rm.height)
+        var top_ty = base_tile.y
+        var dy: i32 = 1i32
+        loop {
+            if (dy > max_tiles) or ((base_tile.y + dy) >= (rh - 1i32)) {
+                break
+            }
+            let c = rwc.query_room_tile(in scenario, in rm, base_tile.x, base_tile.y + dy)
+            if c.terrain == pworld.TERRAIN_SOLID {
+                break
+            }
+            top_ty = base_tile.y + dy
+            dy = dy + 1i32
+        }
+        let ceiling_y = (f32.from(top_ty) * rwc.TILE_SIZE) + rwc.HALF_TILE
+        let desired = self.anchor_y + self.stalk_height
+        let clamped_top = if ceiling_y < desired { ceiling_y } else { desired }
+        if clamped_top < self.anchor_y { self.anchor_y } else { clamped_top }
+    }
+
+    pub fn sync_chunks(in self: Self, chunk_indices: [u32; 8], chunk_count: u8, inout chunks: pchunks.BodyChunkTable) {
+        let cur_top = self.anchor_y + ((self.stalk_top_y - self.anchor_y) * self.mimic_progress)
+        let nc = if usize.from(chunk_count) > 8usize { 8usize } else { usize.from(chunk_count) }
+        if nc == 0usize {
+            return
+        }
+        let denom = if nc > 1usize { f32.from(u32.trunc(nc - 1usize)) } else { 1.0f32 }
+        // Distribute chunks evenly from tip (ci == 0 -> cur_top) to base (ci == nc-1 -> anchor_y) so mid-stalk hits connect!
+        for ci in 0usize..nc {
+            let cidx = chunk_indices[ci]
+            let cu = usize.from(cidx)
+            if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                let frac = if nc == 1usize { 1.0f32 } else { 1.0f32 - (f32.from(u32.trunc(ci)) / denom) }
+                let target_y = self.anchor_y + ((cur_top - self.anchor_y) * frac)
+                pchunks.BodyChunkTable.set_pos(inout chunks, cidx, self.anchor_x, target_y)
+                chunks.vel_x[cu] = 0.0f32
+                chunks.vel_y[cu] = 0.0f32
+                chunks.kinematic[cu] = true
+                chunks.collide_with_terrain[cu] = false
+                chunks.collide_with_objects[cu] = true
+            }
+        }
+    }
+
+    // Steps retract animation while stunned so a speared PoleMimic retracts instead of freezing mid-air!
+    pub fn step_stunned(
+        inout self: Self,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+    ) {
+        if self.retract_timer > 0u16 {
+            self.retract_timer = self.retract_timer - 1u16
+        }
+        self.mimic_progress = math.max_f32(0.05f32, self.mimic_progress - 0.06f32)
+        self.stalk_top_y = Self.compute_max_stalk_top(in self, in scenario, in rm)
+        Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+    }
+
+    // Retracts dead PoleMimic cleanly to its base tile so corpse chunks do not float mid-air!
+    pub fn step_dead(inout self: Self, chunk_indices: [u32; 8], chunk_count: u8, inout chunks: pchunks.BodyChunkTable) {
+        self.mimic_progress = math.max_f32(0.0f32, self.mimic_progress - 0.1f32)
+        Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+    }
+
+    // Returns true if (px, py) touches or climbs the extended vertical stalk.
+    pub fn touches_stalk(in self: Self, px: f32, py: f32) -> bool {
+        if !math.is_finite_f32(px) or !math.is_finite_f32(py) or (self.mimic_progress < 0.25f32) {
+            return false
+        }
+        let dx = math.abs_f32(px - self.anchor_x)
+        let cur_top = self.anchor_y + ((self.stalk_top_y - self.anchor_y) * self.mimic_progress)
+        (dx <= 18.0f32) and (py >= (self.anchor_y - 10.0f32)) and (py <= (cur_top + 12.0f32))
+    }
+
+    // Steps PoleMimic disguise extension, prey contact grab, and reeling into its den!
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        has_cand: bool,
+        cand_type: u8,
+        cand_id: u32,
+        cand_chunk: u32,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> AmbushConsumeEvent needs Alloc {
+        if self.grab_cooldown > 0u16 {
+            self.grab_cooldown = self.grab_cooldown - 1u16
+        }
+        if self.retract_timer > 0u16 {
+            self.retract_timer = self.retract_timer - 1u16
+            self.mimic_progress = math.max_f32(0.05f32, self.mimic_progress - 0.06f32)
+        } else if self.grab_target_type == AMBUSH_GRAB_NONE {
+            self.mimic_progress = math.min_f32(1.0f32, self.mimic_progress + 0.03f32)
+        }
+
+        if self.reveal_timer > 0u16 {
+            self.reveal_timer = self.reveal_timer - 1u16
+            if (self.reveal_timer == 0u16) and (self.grab_target_type == AMBUSH_GRAB_NONE) {
+                self.revealed = false
+            }
+        }
+
+        self.stalk_top_y = Self.compute_max_stalk_top(in self, in scenario, in rm)
+        Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+
+        // 1. Active grab: reel prey straight down into den base and consume (with minimum 12-tick escape window)!
+        if self.grab_target_type != AMBUSH_GRAB_NONE {
+            let gu = usize.from(self.grab_chunk)
+            if (self.grab_chunk == pchunks.INVALID_CHUNK) or (gu >= Vec.len(chunks.alive)) or (!chunks.alive[gu]) or chunks.kinematic[gu] {
+                Self.release_grab(inout self)
+                return AmbushConsumeEvent.none()
+            }
+            self.revealed = true
+            self.reveal_timer = 140u16
+            self.reel_progress = math.min_f32(1.0f32, self.reel_progress + 0.035f32)
+            self.mimic_progress = math.max_f32(0.1f32, 1.0f32 - (self.reel_progress * 0.85f32))
+
+            let tx = chunks.pos_x[gu]
+            let ty = chunks.pos_y[gu]
+            if !math.is_finite_f32(tx) or !math.is_finite_f32(ty) {
+                Self.release_grab(inout self)
+                return AmbushConsumeEvent.none()
+            }
+            let dx = self.anchor_x - tx
+            let dy = self.anchor_y - ty
+            let d = math.sqrt_f32((dx * dx) + (dy * dy))
+            if math.is_finite_f32(d) and (d > 1.0e-4f32) {
+                let pull = 4.6f32
+                chunks.vel_x[gu] = rwc.lerp(chunks.vel_x[gu], (dx / d) * pull, 0.5f32)
+                chunks.vel_y[gu] = rwc.lerp(chunks.vel_y[gu], (dy / d) * pull, 0.5f32)
+            }
+
+            self.consume_timer = self.consume_timer + 1u16
+            if (self.consume_timer >= 12u16) and ((math.is_finite_f32(d) and (d <= 22.0f32)) or (self.consume_timer >= 48u16)) {
+                let ev = AmbushConsumeEvent.{
+                    consumed: true,
+                    target_type: self.grab_target_type,
+                    pad0: 0u16,
+                    target_id: self.grab_target_id,
+                }
+                Self.release_grab(inout self)
+                self.retract_timer = 45u16
+                return ev
+            }
+            return AmbushConsumeEvent.none()
+        }
+
+        // 2. Idle disguised pole: grab any prey touching/climbing stalk!
+        if (self.retract_timer == 0u16) and (self.grab_cooldown == 0u16) and has_cand and (cand_chunk != pchunks.INVALID_CHUNK) {
+            let cu = usize.from(cand_chunk)
+            if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] and (!chunks.kinematic[cu]) {
+                let px = chunks.pos_x[cu]
+                let py = chunks.pos_y[cu]
+                if Self.touches_stalk(in self, px, py) {
+                    self.revealed = true
+                    self.reveal_timer = 180u16
+                    self.grab_target_type = cand_type
+                    self.grab_target_id = cand_id
+                    self.grab_chunk = cand_chunk
+                    self.reel_progress = 0.0f32
+                    self.consume_timer = 0u16
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_POLE_MIMIC,
+                        pad0: 0u16,
+                        pos_x: px,
+                        pos_y: py,
+                        volume: 0.9f32,
+                    }))
+                }
+            }
+        }
+        AmbushConsumeEvent.none()
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.revealed)
+        rwc.StateHasher.write_u8(inout h, self.grab_target_type)
+        rwc.StateHasher.write_f32(inout h, self.anchor_x)
+        rwc.StateHasher.write_f32(inout h, self.anchor_y)
+        rwc.StateHasher.write_f32(inout h, self.stalk_height)
+        rwc.StateHasher.write_f32(inout h, self.stalk_top_y)
+        rwc.StateHasher.write_f32(inout h, self.mimic_progress)
+        rwc.StateHasher.write_f32(inout h, self.reel_progress)
+        rwc.StateHasher.write_u32(inout h, self.grab_target_id)
+        rwc.StateHasher.write_u32(inout h, self.grab_chunk)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.reveal_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.retract_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.consume_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.grab_cooldown))
+    }
+}
+
+pub struct PoleMimicPool {
+    states: Vec[PoleMimicState],
+}
+
+impl PoleMimicPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[PoleMimicState].new() }
+    }
+
+    pub fn alloc(inout self: Self, x: f32, y: f32, seed: u32) -> u32 needs Alloc {
+        let st = PoleMimicState.new(x, y, seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            PoleMimicState.hash_into(in self.states[i], inout h)
+        }
+    }
+}

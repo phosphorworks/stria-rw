@@ -1,0 +1,267 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// JetFish aquatic boost, fruit feeding reputation, and player carry-swim AI.
+
+module entities/tier2/fauna/jetfish
+
+import ai/world as sw
+import entities/items as items_mod
+import math/custom as rwc
+import physics/chunks as pchunks
+import std/math as math
+import world/cmd as rcmd
+
+// ---- JetFish ----
+
+@flat
+pub struct JetFishState {
+    alive: bool,
+    carried_by_player: bool,
+    pad0: u16,
+    jet_cooldown: u16,
+    jet_burst_ticks: u16,
+    fed_cooldown: u16,
+    leap_cooldown: u16,
+    swim_phase: f32,
+    steal_target_item: items_mod.ItemHandle,
+}
+
+impl JetFishState {
+    @no_drop_alloc
+    pub fn new(seed: u32) -> Self {
+        let ph = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        Self.{
+            alive: true,
+            carried_by_player: false,
+            pad0: 0u16,
+            jet_cooldown: 20u16,
+            jet_burst_ticks: 0u16,
+            fed_cooldown: 0u16,
+            leap_cooldown: 0u16,
+            swim_phase: ph,
+            steal_target_item: items_mod.ItemHandle.invalid(),
+        }
+    }
+
+    // Finds nearest free edible fruit (DangleFruit / SlimeMold) within 260px using generational ItemHandle!
+    fn find_nearby_fruit(in items: items_mod.ItemStore, in chunks: pchunks.BodyChunkTable, pos: rwc.Vec2) -> items_mod.ItemHandle {
+        var best = items_mod.ItemHandle.invalid()
+        var best_d2: f32 = 260.0f32 * 260.0f32
+        let n = Vec.len(items.alive)
+        for i in 0usize..n {
+            if !items.alive[i] {
+                continue
+            }
+            let is_fruit = match items.kind[i] {
+                .DangleFruit => true,
+                .SlimeMold => true,
+                _ => false,
+            }
+            if !is_fruit {
+                continue
+            }
+            let is_free = match items.mode[i] {
+                .Free => true,
+                .Thrown => true,
+                _ => false,
+            }
+            if !is_free {
+                continue
+            }
+            let ci = usize.from(items.chunk_idx[i])
+            if (ci >= Vec.len(chunks.alive)) or (!chunks.alive[ci]) {
+                continue
+            }
+            let d2 = rwc.dist_sq(pos, rwc.Vec2.new(chunks.pos_x[ci], chunks.pos_y[ci]))
+            if d2 < best_d2 {
+                best_d2 = d2
+                best = items_mod.ItemStore.handle_of(in items, u32.trunc(i))
+            }
+        }
+        best
+    }
+
+    // Steps JetFish jet bursts, water leaps, fruit chasing & COMM_JET_FISH feeding rep!
+    // Returns true if JetFish ate a fruit this tick.
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        region_idx: u32,
+        head_chunk: u32,
+        water_y: f32,
+        has_goal: bool,
+        goal_pos: rwc.Vec2,
+        inout chunks: pchunks.BodyChunkTable,
+        inout items: items_mod.ItemStore,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if self.jet_cooldown > 0u16 { self.jet_cooldown = self.jet_cooldown - 1u16 }
+        if self.jet_burst_ticks > 0u16 { self.jet_burst_ticks = self.jet_burst_ticks - 1u16 }
+        if self.fed_cooldown > 0u16 { self.fed_cooldown = self.fed_cooldown - 1u16 }
+        if self.leap_cooldown > 0u16 { self.leap_cooldown = self.leap_cooldown - 1u16 }
+
+        if self.carried_by_player {
+            self.steal_target_item = items_mod.ItemHandle.invalid()
+            return false
+        }
+
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return false
+        }
+        let pos = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+        if !math.is_finite_f32(pos.x) or !math.is_finite_f32(pos.y) {
+            return false
+        }
+
+        self.swim_phase = self.swim_phase + 0.35f32
+        if self.swim_phase > 6.283185f32 {
+            self.swim_phase = self.swim_phase - 6.283185f32
+        }
+
+        // Validate or acquire fruit target via generational ItemHandle!
+        if !items_mod.ItemStore.is_handle_valid(in items, self.steal_target_item) {
+            self.steal_target_item = items_mod.ItemHandle.invalid()
+        } else {
+            let smode = items.mode[usize.from(self.steal_target_item.idx)]
+            let still_avail = match smode {
+                .Free => true,
+                .Thrown => true,
+                _ => false,
+            }
+            if !still_avail {
+                self.steal_target_item = items_mod.ItemHandle.invalid()
+            }
+        }
+        if (!items_mod.ItemHandle.is_valid(self.steal_target_item)) and (self.fed_cooldown == 0u16) {
+            self.steal_target_item = Self.find_nearby_fruit(in items, in chunks, pos)
+        }
+
+        var steer_target = if has_goal and math.is_finite_f32(goal_pos.x) and math.is_finite_f32(goal_pos.y) {
+            goal_pos
+        } else {
+            rwc.Vec2.new(pos.x + (math.cos_f32(self.swim_phase * 0.25f32) * 80.0f32), pos.y)
+        }
+        var chasing_fruit = false
+        if items_mod.ItemHandle.is_valid(self.steal_target_item) {
+            let ii = usize.from(self.steal_target_item.idx)
+            let ici = usize.from(items.chunk_idx[ii])
+            if (ici < Vec.len(chunks.alive)) and chunks.alive[ici] {
+                let fpos = rwc.Vec2.new(chunks.pos_x[ici], chunks.pos_y[ici])
+                steer_target = fpos
+                chasing_fruit = true
+                if rwc.dist_less(pos, fpos, 22.0f32) {
+                    // Consume fruit & raise COMM_JET_FISH reputation!
+                    items_mod.ItemStore.despawn(inout items, inout chunks, self.steal_target_item.idx)
+                    self.steal_target_item = items_mod.ItemHandle.invalid()
+                    self.fed_cooldown = 80u16
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.ModifyCommunityRep(rcmd.CommunityRepCmd.{
+                        community_id: sw.COMM_JET_FISH,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                        region_idx: region_idx,
+                        delta: 0.25f32,
+                    }))
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_SLUGCAT_EAT,
+                        pad0: 0u16,
+                        pos_x: pos.x,
+                        pos_y: pos.y,
+                        volume: 0.55f32,
+                    }))
+                    return true
+                }
+            }
+        }
+
+        let sub = chunks.submersion[hu]
+        let safe_wy = if math.is_finite_f32(water_y) { water_y } else { -10000.0f32 }
+        if sub > 0.2f32 {
+            let dir = rwc.Vec2.normalized(rwc.Vec2.sub(steer_target, pos))
+            let swim_spd = if self.jet_burst_ticks > 0u16 { 9.2f32 } else { 5.4f32 }
+            chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * swim_spd, 0.3f32)
+            chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * swim_spd) + 0.2f32, 0.3f32)
+
+            // Fire periodic water jet burst!
+            if self.jet_cooldown == 0u16 {
+                self.jet_cooldown = 36u16
+                self.jet_burst_ticks = 12u16
+                let bx = if (dir.x == 0.0f32) and (dir.y == 0.0f32) { 1.0f32 } else { dir.x }
+                chunks.vel_x[hu] = chunks.vel_x[hu] + (bx * 7.5f32)
+                chunks.vel_y[hu] = chunks.vel_y[hu] + (dir.y * 5.0f32)
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_JETFISH_BOOST,
+                    pad0: 0u16,
+                    pos_x: pos.x,
+                    pos_y: pos.y,
+                    volume: 0.7f32,
+                }))
+            }
+
+            // Leap out of water when near surface and target is above water!
+            let near_surface = math.abs_f32(pos.y - safe_wy) <= 22.0f32
+            if near_surface and (self.leap_cooldown == 0u16) and (chasing_fruit or (steer_target.y > (safe_wy + 16.0f32))) {
+                self.leap_cooldown = 55u16
+                chunks.vel_y[hu] = 10.5f32
+                chunks.vel_x[hu] = chunks.vel_x[hu] + (dir.x * 5.5f32)
+            }
+        }
+        false
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.carried_by_player)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.jet_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.jet_burst_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.fed_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.leap_cooldown))
+        rwc.StateHasher.write_f32(inout h, self.swim_phase)
+        rwc.StateHasher.write_u32(inout h, self.steal_target_item.idx)
+        rwc.StateHasher.write_u32(inout h, self.steal_target_item.gen)
+    }
+}
+
+pub struct JetFishPool {
+    states: Vec[JetFishState],
+}
+
+impl JetFishPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[JetFishState].new() }
+    }
+
+    pub fn alloc(inout self: Self, seed: u32) -> u32 needs Alloc {
+        let st = JetFishState.new(seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            JetFishState.hash_into(in self.states[i], inout h)
+        }
+    }
+}

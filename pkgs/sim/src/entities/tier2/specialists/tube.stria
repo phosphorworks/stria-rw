@@ -1,0 +1,286 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// TubeWorm carryable tongue grapple swing and detach AI.
+
+module entities/tier2/specialists/tube
+
+import math/custom as rwc
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/cmd as rcmd
+
+// ---- TubeWorm (Carryable Grapple Worm) ----
+
+@flat
+pub enum TubeGrappleState {
+    Idle,
+    Shooting,
+    Attached,
+    Retracting,
+}
+
+@no_drop_alloc
+pub fn tube_grapple_state_to_u8(s: TubeGrappleState) -> u8 {
+    match s {
+        .Idle => 0u8,
+        .Shooting => 1u8,
+        .Attached => 2u8,
+        .Retracting => 3u8,
+    }
+}
+
+@flat
+pub struct TubeWormState {
+    alive: bool,
+    grapple_state: TubeGrappleState,
+    carried_by_player: bool,
+    pad0: u8,
+    anchor_x: f32,
+    anchor_y: f32,
+    tip_x: f32,
+    tip_y: f32,
+    dir_x: f32,
+    dir_y: f32,
+    rope_len: f32,
+    shoot_ticks: u16,
+    cooldown: u16,
+}
+
+impl TubeWormState {
+    @no_drop_alloc
+    pub fn new(x: f32, y: f32) -> Self {
+        let ax = if math.is_finite_f32(x) { x } else { 0.0f32 }
+        let ay = if math.is_finite_f32(y) { y } else { 0.0f32 }
+        Self.{
+            alive: true,
+            grapple_state: TubeGrappleState.Idle,
+            carried_by_player: false,
+            pad0: 0u8,
+            anchor_x: ax,
+            anchor_y: ay,
+            tip_x: ax,
+            tip_y: ay,
+            dir_x: 0.7f32,
+            dir_y: 0.714f32,
+            rope_len: 80.0f32,
+            shoot_ticks: 0u16,
+            cooldown: 0u16,
+        }
+    }
+
+    pub fn detach(inout self: Self) {
+        self.grapple_state = TubeGrappleState.Idle
+        self.shoot_ticks = 0u16
+    }
+
+    // Steps carried TubeWorm grapple tongue: fires on mid-air Jump via ray_trace_tiles_for_terrain,
+    // attaches to solid/beam tiles, pulls/swings Slugcat toward anchor, and detaches on any Jump press (even grounded)!
+    pub fn step_carried_grapple(
+        inout self: Self,
+        room_idx: u32,
+        player_head_chunk: u32,
+        player_body_chunk: u32,
+        player_facing: i8,
+        input_x: i8,
+        input_y: i8,
+        jump_pressed: bool,
+        grounded: bool,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        self.carried_by_player = true
+        if self.cooldown > 0u16 {
+            self.cooldown = self.cooldown - 1u16
+        }
+        let hi = usize.from(player_head_chunk)
+        let bi = usize.from(player_body_chunk)
+        if (hi >= Vec.len(chunks.alive)) or (bi >= Vec.len(chunks.alive)) or (!chunks.alive[hi]) or (!chunks.alive[bi]) {
+            Self.detach(inout self)
+            return
+        }
+        let origin = rwc.Vec2.new(chunks.pos_x[hi], chunks.pos_y[hi])
+        if !math.is_finite_f32(origin.x) or !math.is_finite_f32(origin.y) {
+            Self.detach(inout self)
+            return
+        }
+
+        match self.grapple_state {
+            .Idle => {
+                self.tip_x = origin.x
+                self.tip_y = origin.y
+                if jump_pressed and (!grounded) and (self.cooldown == 0u16) {
+                    let aim_x = if input_x != 0i8 { f32.from(input_x) * 0.72f32 } else { f32.from(player_facing) * 0.7f32 }
+                    let aim_y = if input_y < 0i8 { 0.35f32 } else { 0.75f32 }
+                    let dir = rwc.Vec2.normalized(rwc.Vec2.new(aim_x, aim_y))
+                    self.dir_x = if (dir.x == 0.0f32) and (dir.y == 0.0f32) { 0.7f32 } else { dir.x }
+                    self.dir_y = if (dir.x == 0.0f32) and (dir.y == 0.0f32) { 0.714f32 } else { dir.y }
+                    self.tip_x = origin.x
+                    self.tip_y = origin.y
+                    self.shoot_ticks = 12u16
+                    self.grapple_state = TubeGrappleState.Shooting
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_TUBE_GRAPPLE,
+                        pad0: 0u16,
+                        pos_x: origin.x,
+                        pos_y: origin.y,
+                        volume: 0.75f32,
+                    }))
+                }
+            }
+            .Shooting => {
+                let prev = rwc.Vec2.new(self.tip_x, self.tip_y)
+                let step_len = 26.0f32
+                let next = rwc.Vec2.new(prev.x + (self.dir_x * step_len), prev.y + (self.dir_y * step_len))
+                let ray_clear = rwc.ray_trace_tiles_for_terrain(in scenario, in rm, prev, next)
+                var attached = false
+                var hit_x = next.x
+                var hit_y = next.y
+                // Sub-step along segment so we latch cleanly onto the first solid/pole tile without tunneling!
+                for s in 1u32..8u32 {
+                    let frac = f32.from(s) * (1.0f32 / 7.0f32)
+                    let px = rwc.lerp(prev.x, next.x, frac)
+                    let py = rwc.lerp(prev.y, next.y, frac)
+                    let tile = rwc.pos_to_tile(rwc.Vec2.new(px, py))
+                    let cell = rwc.query_room_tile(in scenario, in rm, tile.x, tile.y)
+                    let is_anchor = (cell.terrain == pworld.TERRAIN_SOLID) or
+                        ((cell.flags & (pworld.TILE_FLAG_VERTICAL_BEAM | pworld.TILE_FLAG_HORIZONTAL_BEAM)) != 0u8)
+                    if is_anchor {
+                        attached = true
+                        hit_x = px
+                        hit_y = py
+                        break
+                    }
+                }
+                if (!attached) and (!ray_clear) {
+                    attached = true
+                    hit_x = prev.x
+                    hit_y = prev.y
+                }
+                if attached {
+                    self.grapple_state = TubeGrappleState.Attached
+                    self.anchor_x = hit_x
+                    self.anchor_y = hit_y
+                    self.tip_x = hit_x
+                    self.tip_y = hit_y
+                    self.rope_len = math.clamp_f32(rwc.dist(origin, rwc.Vec2.new(hit_x, hit_y)), 24.0f32, 260.0f32)
+                } else {
+                    self.tip_x = next.x
+                    self.tip_y = next.y
+                    if (self.shoot_ticks <= 1u16) or (!rwc.dist_less(origin, next, 260.0f32)) {
+                        self.grapple_state = TubeGrappleState.Retracting
+                    } else {
+                        self.shoot_ticks = self.shoot_ticks - 1u16
+                    }
+                }
+            }
+            .Attached => {
+                if jump_pressed {
+                    // Release grapple with clean swing launch boost!
+                    self.grapple_state = TubeGrappleState.Retracting
+                    self.cooldown = 8u16
+                    chunks.vel_y[hi] = math.max_f32(chunks.vel_y[hi] + 4.5f32, 6.0f32)
+                    chunks.vel_y[bi] = math.max_f32(chunks.vel_y[bi] + 4.0f32, 5.5f32)
+                    return
+                }
+                let anchor = rwc.Vec2.new(self.anchor_x, self.anchor_y)
+                self.tip_x = anchor.x
+                self.tip_y = anchor.y
+                // Reel rope shorter when pressing Up, extend slightly on Down.
+                if input_y > 0i8 {
+                    self.rope_len = math.max_f32(22.0f32, self.rope_len - 3.2f32)
+                } else if input_y < 0i8 {
+                    self.rope_len = math.min_f32(260.0f32, self.rope_len + 2.5f32)
+                }
+                let to_a = rwc.Vec2.sub(anchor, origin)
+                let d = rwc.Vec2.len(to_a)
+                if d > 1.0e-4f32 {
+                    let dir = rwc.Vec2.normalized(to_a)
+                    let tension = if d > self.rope_len {
+                        math.min_f32((d - self.rope_len) * 0.25f32 + 2.2f32, 8.5f32)
+                    } else {
+                        1.6f32
+                    }
+                    chunks.vel_x[hi] = chunks.vel_x[hi] + (dir.x * tension) + (f32.from(input_x) * 0.45f32)
+                    chunks.vel_y[hi] = chunks.vel_y[hi] + (dir.y * tension) + 0.55f32
+                    chunks.vel_x[bi] = chunks.vel_x[bi] + (dir.x * tension * 0.7f32)
+                    chunks.vel_y[bi] = chunks.vel_y[bi] + (dir.y * tension * 0.7f32) + 0.4f32
+                }
+            }
+            .Retracting => {
+                let to_o = rwc.Vec2.sub(origin, rwc.Vec2.new(self.tip_x, self.tip_y))
+                let d = rwc.Vec2.len(to_o)
+                if d <= 32.0f32 {
+                    self.tip_x = origin.x
+                    self.tip_y = origin.y
+                    self.grapple_state = TubeGrappleState.Idle
+                } else {
+                    let dir = rwc.Vec2.normalized(to_o)
+                    self.tip_x = self.tip_x + (dir.x * 32.0f32)
+                    self.tip_y = self.tip_y + (dir.y * 32.0f32)
+                }
+            }
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_u8(inout h, tube_grapple_state_to_u8(self.grapple_state))
+        rwc.StateHasher.write_bool(inout h, self.carried_by_player)
+        rwc.StateHasher.write_f32(inout h, self.anchor_x)
+        rwc.StateHasher.write_f32(inout h, self.anchor_y)
+        rwc.StateHasher.write_f32(inout h, self.tip_x)
+        rwc.StateHasher.write_f32(inout h, self.tip_y)
+        rwc.StateHasher.write_f32(inout h, self.dir_x)
+        rwc.StateHasher.write_f32(inout h, self.dir_y)
+        rwc.StateHasher.write_f32(inout h, self.rope_len)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.shoot_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.cooldown))
+    }
+}
+
+pub struct TubeWormPool {
+    states: Vec[TubeWormState],
+}
+
+impl TubeWormPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[TubeWormState].new() }
+    }
+
+    pub fn alloc(inout self: Self, x: f32, y: f32) -> u32 needs Alloc {
+        let st = TubeWormState.new(x, y)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            TubeWormState.hash_into(in self.states[i], inout h)
+        }
+    }
+}

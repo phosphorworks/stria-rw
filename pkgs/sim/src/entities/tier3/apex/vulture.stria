@@ -1,0 +1,399 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Vulture and KingVulture sky swoop, mask detachment, and laser harpoon AI.
+
+module entities/tier3/apex/vulture
+
+import entities/items as items_mod
+import entities/tier3/apex/harpoon as harpoon_mod
+import math/custom as rwc
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/cmd as rcmd
+
+@flat
+pub enum VultureFlightState {
+    OffscreenSky,
+    Descending,
+    Hunting,
+    Retreating,
+    Dead,
+}
+
+@no_drop_alloc
+pub fn vulture_flight_state_to_u8(s: VultureFlightState) -> u8 {
+    match s {
+        .OffscreenSky => 0u8,
+        .Descending => 1u8,
+        .Hunting => 2u8,
+        .Retreating => 3u8,
+        .Dead => 4u8,
+    }
+}
+
+@flat
+pub struct VultureState {
+    alive: bool,
+    is_king: bool,
+    has_mask: bool,
+    flight_state: VultureFlightState,
+    wing_phase: f32,
+    neck_x: f32,
+    neck_y: f32,
+    target_x: f32,
+    target_y: f32,
+    bite_cooldown: u16,
+    roar_cooldown: u16,
+    sky_timer: u16,
+    laser_aim_ticks: [u16; 2],
+    harpoon_cooldown: [u16; 2],
+    laser_dir_x: [f32; 2],
+    laser_dir_y: [f32; 2],
+}
+
+impl VultureState {
+    @no_drop_alloc
+    pub fn new(is_king: bool, x: f32, y: f32, seed: u32) -> Self {
+        let sx = if math.is_finite_f32(x) { x } else { 100.0f32 }
+        let sy = if math.is_finite_f32(y) { y } else { 160.0f32 }
+        let ph = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        Self.{
+            alive: true,
+            is_king: is_king,
+            has_mask: true,
+            flight_state: VultureFlightState.Descending,
+            wing_phase: ph,
+            neck_x: sx,
+            neck_y: sy - 14.0f32,
+            target_x: sx,
+            target_y: sy - 80.0f32,
+            bite_cooldown: 0u16,
+            roar_cooldown: 0u16,
+            sky_timer: 900u16,
+            laser_aim_ticks: [0u16, 0u16],
+            harpoon_cooldown: [0u16, 0u16],
+            laser_dir_x: [1.0f32, -1.0f32],
+            laser_dir_y: [-0.5f32, -0.5f32],
+        }
+    }
+
+    // Detaches VultureMask / KingVultureMask when struck on head (chunk 0) with a Spear!
+    pub fn try_detach_mask(
+        inout self: Self,
+        local_chunk_idx: u8,
+        item_kind: items_mod.ItemKind,
+        room_idx: u32,
+        hit_x: f32,
+        hit_y: f32,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if (!self.has_mask) or (local_chunk_idx != 0u8) {
+            return false
+        }
+        let is_spear = match item_kind {
+            .Spear | .ExplosiveSpear => true,
+            _ => false,
+        }
+        if !is_spear {
+            return false
+        }
+        self.has_mask = false
+        let mask_kind = if self.is_king { items_mod.ItemKind.KingVultureMask } else { items_mod.ItemKind.VultureMask }
+        let px = if math.is_finite_f32(hit_x) { hit_x } else { self.neck_x }
+        let py = if math.is_finite_f32(hit_y) { hit_y } else { self.neck_y }
+        Vec.push(inout out_cmds, rcmd.RoomCmd.SpawnItem(rcmd.SpawnItemCmd.{
+            room_idx: room_idx,
+            item_kind: items_mod.item_kind_to_u8(mask_kind),
+            flags: 0u8,
+            pad1: 0u16,
+            pos_x: px,
+            pos_y: py + 6.0f32,
+        }))
+        true
+    }
+
+    // Steps Vulture / KingVulture flight, articulated wing thrust, neck bite, retreat-to-sky when wounded (< 35% hp),
+    // and KingVulture dual laser-aim telegraph -> harpoon_mod.VultureHarpoonPool firing!
+    // Returns true when neck bite strikes target at close range.
+    pub fn step_flight_and_combat(
+        inout self: Self,
+        room_idx: u32,
+        creature_id: u32,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        hp_frac: f32,
+        has_target: bool,
+        target_pos: rwc.Vec2,
+        room_height_px: f32,
+        inout chunks: pchunks.BodyChunkTable,
+        inout harpoons: harpoon_mod.VultureHarpoonPool,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if self.bite_cooldown > 0u16 { self.bite_cooldown = self.bite_cooldown - 1u16 }
+        if self.roar_cooldown > 0u16 { self.roar_cooldown = self.roar_cooldown - 1u16 }
+        for s in 0usize..2usize {
+            if self.harpoon_cooldown[s] > 0u16 { self.harpoon_cooldown[s] = self.harpoon_cooldown[s] - 1u16 }
+        }
+        self.wing_phase = self.wing_phase + 0.24f32
+        if self.wing_phase > 6.283185f32 {
+            self.wing_phase = self.wing_phase - 6.283185f32
+        }
+
+        let hu = usize.from(chunk_indices[0usize])
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return false
+        }
+        let head = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+        if !math.is_finite_f32(head.x) or !math.is_finite_f32(head.y) {
+            return false
+        }
+
+        // Wounded retreat threshold: hp < 35% -> ascend back to sky!
+        let safe_hp = if math.is_finite_f32(hp_frac) { hp_frac } else { 1.0f32 }
+        if (safe_hp < 0.35f32) and (vulture_flight_state_to_u8(self.flight_state) != vulture_flight_state_to_u8(VultureFlightState.OffscreenSky)) {
+            self.flight_state = VultureFlightState.Retreating
+            self.laser_aim_ticks[0usize] = 0u16
+            self.laser_aim_ticks[1usize] = 0u16
+        }
+
+        let safe_target = has_target and math.is_finite_f32(target_pos.x) and math.is_finite_f32(target_pos.y)
+        if safe_target {
+            self.target_x = target_pos.x
+            self.target_y = target_pos.y
+        }
+        let wing_lift = 0.92f32 + (math.sin_f32(self.wing_phase) * 0.65f32)
+        let nc = if usize.from(chunk_count) > 8usize { 8usize } else { usize.from(chunk_count) }
+        let sky_exit_y = math.max_f32(room_height_px - 16.0f32, 160.0f32)
+
+        match self.flight_state {
+            .OffscreenSky => {
+                for ci in 0usize..nc {
+                    let cu = usize.from(chunk_indices[ci])
+                    if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                        chunks.kinematic[cu] = true
+                        chunks.collide_with_terrain[cu] = false
+                        chunks.collide_with_objects[cu] = false
+                        chunks.vel_x[cu] = 0.0f32
+                        chunks.vel_y[cu] = 0.0f32
+                    }
+                }
+                return false
+            }
+            .Descending => {
+                for ci in 0usize..nc {
+                    let cu = usize.from(chunk_indices[ci])
+                    if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                        chunks.kinematic[cu] = false
+                        chunks.collide_with_terrain[cu] = true
+                        chunks.collide_with_objects[cu] = true
+                    }
+                }
+                let goal_y = if safe_target { target_pos.y + 64.0f32 } else { sky_exit_y * 0.6f32 }
+                let goal_x = if safe_target { target_pos.x } else { head.x }
+                let dir = rwc.Vec2.normalized(rwc.Vec2.sub(rwc.Vec2.new(goal_x, goal_y), head))
+                chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * 6.5f32, 0.25f32)
+                chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * 6.5f32) + wing_lift, 0.25f32)
+                if self.roar_cooldown == 0u16 {
+                    self.roar_cooldown = 180u16
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_VULTURE_ROAR,
+                        pad0: 0u16,
+                        pos_x: head.x,
+                        pos_y: head.y,
+                        volume: 1.0f32,
+                    }))
+                }
+                if (head.y <= (goal_y + 28.0f32)) or (chunks.contact_y[hu] == -1i8) {
+                    self.flight_state = VultureFlightState.Hunting
+                }
+            }
+            .Hunting => {
+                for ci in 0usize..nc {
+                    let cu = usize.from(chunk_indices[ci])
+                    if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                        chunks.kinematic[cu] = false
+                        chunks.collide_with_terrain[cu] = true
+                        chunks.collide_with_objects[cu] = true
+                    }
+                }
+                if self.sky_timer > 0u16 {
+                    self.sky_timer = self.sky_timer - 1u16
+                } else {
+                    self.flight_state = VultureFlightState.Retreating
+                }
+                let hover_goal = if safe_target {
+                    rwc.Vec2.new(target_pos.x, target_pos.y + 42.0f32)
+                } else {
+                    rwc.Vec2.new(head.x + (math.cos_f32(self.wing_phase * 0.5f32) * 30.0f32), math.min_f32(sky_exit_y * 0.65f32, head.y + 12.0f32))
+                }
+                let steer = rwc.Vec2.normalized(rwc.Vec2.sub(hover_goal, head))
+                let spd = if self.is_king { 6.2f32 } else { 5.4f32 }
+                chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], steer.x * spd, 0.24f32)
+                chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (steer.y * spd) + wing_lift, 0.24f32)
+                for ci in 1usize..nc {
+                    let cu = usize.from(chunk_indices[ci])
+                    if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                        chunks.vel_y[cu] = chunks.vel_y[cu] + (wing_lift * 0.9f32)
+                    }
+                }
+
+                // Articulated neck extends toward target!
+                if safe_target {
+                    let to_t = rwc.Vec2.sub(target_pos, head)
+                    let td = rwc.Vec2.len(to_t)
+                    let neck_reach = math.min_f32(td, 46.0f32)
+                    let ndir = rwc.Vec2.normalized(to_t)
+                    self.neck_x = head.x + (ndir.x * neck_reach)
+                    self.neck_y = head.y + (ndir.y * neck_reach)
+
+                    // KingVulture dual harpoon laser-aim telegraph -> fire into room-level harpoon_mod.VultureHarpoonPool!
+                    if self.is_king and (td >= 60.0f32) and (td <= 380.0f32) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head, target_pos) {
+                        for s in 0usize..2usize {
+                            if self.harpoon_cooldown[s] == 0u16 {
+                                self.laser_dir_x[s] = ndir.x
+                                self.laser_dir_y[s] = ndir.y
+                                self.laser_aim_ticks[s] = self.laser_aim_ticks[s] + 1u16
+                                if self.laser_aim_ticks[s] >= 16u16 {
+                                    self.laser_aim_ticks[s] = 0u16
+                                    self.harpoon_cooldown[s] = 95u16
+                                    let side_off: f32 = if s == 0usize { -10.0f32 } else { 10.0f32 }
+                                    let sx = head.x + side_off + (ndir.x * 12.0f32)
+                                    let sy = head.y + (ndir.y * 12.0f32)
+                                    let spawned = harpoon_mod.VultureHarpoonPool.spawn(inout harpoons, harpoon_mod.VultureHarpoon.{
+                                        active: true,
+                                        state: harpoon_mod.VultureHarpoonState.Flying,
+                                        side: u8.trunc(s),
+                                        target_is_player: false,
+                                        owner_id: creature_id,
+                                        target_id: harpoon_mod.INVALID_APEX_ID,
+                                        target_chunk: pchunks.INVALID_CHUNK,
+                                        pos_x: sx,
+                                        pos_y: sy,
+                                        vel_x: ndir.x * 26.0f32,
+                                        vel_y: ndir.y * 26.0f32,
+                                        life_ticks: 36u16,
+                                        reel_ticks: 0u16,
+                                    })
+                                    if spawned {
+                                        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                                            room_idx: room_idx,
+                                            sound_kind: rcmd.SOUND_HINT_VULTURE_HARPOON,
+                                            pad0: 0u16,
+                                            pos_x: sx,
+                                            pos_y: sy,
+                                            volume: 0.95f32,
+                                        }))
+                                    }
+                                    // Stagger second harpoon slightly.
+                                    if (s == 0usize) and (self.harpoon_cooldown[1usize] < 18u16) {
+                                        self.harpoon_cooldown[1usize] = 18u16
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    } else {
+                        self.laser_aim_ticks[0usize] = 0u16
+                        self.laser_aim_ticks[1usize] = 0u16
+                    }
+
+                    // Close neck bite strike!
+                    if (self.bite_cooldown == 0u16) and rwc.dist_less(rwc.Vec2.new(self.neck_x, self.neck_y), target_pos, 28.0f32) {
+                        self.bite_cooldown = 32u16
+                        return true
+                    }
+                } else {
+                    self.neck_x = head.x
+                    self.neck_y = head.y - 16.0f32
+                    self.laser_aim_ticks[0usize] = 0u16
+                    self.laser_aim_ticks[1usize] = 0u16
+                }
+            }
+            .Retreating => {
+                // Strong upward wing thrust back out of the sky!
+                for ci in 0usize..nc {
+                    let cu = usize.from(chunk_indices[ci])
+                    if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                        chunks.kinematic[cu] = false
+                        chunks.collide_with_terrain[cu] = true
+                        chunks.collide_with_objects[cu] = true
+                        chunks.vel_y[cu] = rwc.lerp(chunks.vel_y[cu], 8.5f32, 0.35f32)
+                    }
+                }
+                if head.y >= sky_exit_y {
+                    self.flight_state = VultureFlightState.OffscreenSky
+                }
+            }
+            .Dead => {},
+        }
+        false
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.is_king)
+        rwc.StateHasher.write_bool(inout h, self.has_mask)
+        rwc.StateHasher.write_u8(inout h, vulture_flight_state_to_u8(self.flight_state))
+        rwc.StateHasher.write_f32(inout h, self.wing_phase)
+        rwc.StateHasher.write_f32(inout h, self.neck_x)
+        rwc.StateHasher.write_f32(inout h, self.neck_y)
+        rwc.StateHasher.write_f32(inout h, self.target_x)
+        rwc.StateHasher.write_f32(inout h, self.target_y)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.bite_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.roar_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.sky_timer))
+        for s in 0usize..2usize {
+            rwc.StateHasher.write_u32(inout h, u32.from(self.laser_aim_ticks[s]))
+            rwc.StateHasher.write_u32(inout h, u32.from(self.harpoon_cooldown[s]))
+            rwc.StateHasher.write_f32(inout h, self.laser_dir_x[s])
+            rwc.StateHasher.write_f32(inout h, self.laser_dir_y[s])
+        }
+    }
+}
+
+pub struct VulturePool {
+    states: Vec[VultureState],
+}
+
+impl VulturePool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[VultureState].new() }
+    }
+
+    pub fn alloc(inout self: Self, is_king: bool, x: f32, y: f32, seed: u32) -> u32 needs Alloc {
+        let st = VultureState.new(is_king, x, y, seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            VultureState.hash_into(in self.states[i], inout h)
+        }
+    }
+}

@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Room-level flat zero-alloc ScavengerToll payment and trespass tracking.
+
+module entities/tier3/scavengers/toll
+
+import ai/world as sw
+import entities/tier3/scavengers/ai as scav_ai
+import math/custom as rwc
+import std/math as math
+import world/cmd as rcmd
+
+pub const TOLL_REQUIRED_VALUE: i32 = 10i32
+
+// ---- Room-Level ScavengerToll (flat zero-alloc, persisted in SaveState.scavenger_tolls_paid) ----
+
+@flat
+pub struct ScavengerToll {
+    enabled: bool,
+    paid: bool,
+    trespass_triggered: bool,
+    approach_side: i8,
+    toll_x: f32,
+    payment_accumulated: i32,
+    required_payment: i32,
+    warn_ticks: u16,
+    hostile_timer: u16,
+}
+
+impl ScavengerToll {
+    @no_drop_alloc
+    pub fn none() -> Self {
+        Self.{
+            enabled: false,
+            paid: false,
+            trespass_triggered: false,
+            approach_side: -1i8,
+            toll_x: 0.0f32,
+            payment_accumulated: 0i32,
+            required_payment: TOLL_REQUIRED_VALUE,
+            warn_ticks: 0u16,
+            hostile_timer: 0u16,
+        }
+    }
+
+    // approach_side: -1 means player approaches from the left (trespassing when x > toll_x); +1 means from the right (trespassing when x < toll_x).
+    @no_drop_alloc
+    pub fn new(toll_x: f32, approach_side: i8) -> Self {
+        let tx = if math.is_finite_f32(toll_x) { toll_x } else { 200.0f32 }
+        let side: i8 = if approach_side >= 0i8 { 1i8 } else { -1i8 }
+        Self.{
+            enabled: true,
+            paid: false,
+            trespass_triggered: false,
+            approach_side: side,
+            toll_x: tx,
+            payment_accumulated: 0i32,
+            required_payment: TOLL_REQUIRED_VALUE,
+            warn_ticks: 0u16,
+            hostile_timer: 0u16,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn is_trespassing(in self: Self, player_x: f32) -> bool {
+        if (!self.enabled) or self.paid or !math.is_finite_f32(player_x) {
+            return false
+        }
+        if self.approach_side < 0i8 {
+            player_x > (self.toll_x + 12.0f32)
+        } else {
+            player_x < (self.toll_x - 12.0f32)
+        }
+    }
+
+    @no_drop_alloc
+    pub fn is_approaching(in self: Self, player_x: f32) -> bool {
+        if (!self.enabled) or !math.is_finite_f32(player_x) {
+            return false
+        }
+        let d = math.abs_f32(player_x - self.toll_x)
+        d <= 140.0f32
+    }
+
+    pub fn record_payment(
+        inout self: Self,
+        room_idx: u32,
+        region_idx: u32,
+        value: i32,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if (!self.enabled) or (value <= 0i32) {
+            return false
+        }
+        self.payment_accumulated = self.payment_accumulated + value
+        if (!self.paid) and (self.payment_accumulated >= self.required_payment) {
+            self.paid = true
+            self.trespass_triggered = false
+            self.hostile_timer = 0u16
+            Vec.push(inout out_cmds, rcmd.RoomCmd.ScavengerTollPaid(rcmd.ScavengerTollPaidCmd.{
+                room_idx: room_idx,
+            }))
+            Vec.push(inout out_cmds, rcmd.RoomCmd.ModifyCommunityRep(rcmd.CommunityRepCmd.{
+                community_id: sw.COMM_SCAVENGERS,
+                pad0: 0u8,
+                pad1: 0u16,
+                region_idx: region_idx,
+                delta: 0.2f32,
+            }))
+            return true
+        }
+        false
+    }
+
+    // Evaluates toll status for this tick and returns the toll guards' collective posture!
+    pub fn step(
+        inout self: Self,
+        player_present: bool,
+        player_x: f32,
+        comm_rep: f32,
+    ) -> scav_ai.ScavengerPosture {
+        if !self.enabled {
+            return scav_ai.ScavengerPosture.Idle
+        }
+        if self.hostile_timer > 0u16 {
+            self.hostile_timer = self.hostile_timer - 1u16
+            if self.hostile_timer == 0u16 {
+                self.trespass_triggered = false
+            }
+        }
+        if !player_present {
+            return scav_ai.ScavengerPosture.Idle
+        }
+        let safe_rep = if math.is_finite_f32(comm_rep) { comm_rep } else { 0.0f32 }
+        // Chieftain high reputation or paid toll grants peaceful wave & passage!
+        if self.paid or (safe_rep >= 0.85f32) {
+            if Self.is_approaching(in self, player_x) {
+                return scav_ai.ScavengerPosture.Wave
+            }
+            return scav_ai.ScavengerPosture.Idle
+        }
+        if Self.is_trespassing(in self, player_x) {
+            self.trespass_triggered = true
+            self.hostile_timer = 240u16
+            return scav_ai.ScavengerPosture.Combat
+        }
+        if self.trespass_triggered and (self.hostile_timer > 0u16) {
+            return scav_ai.ScavengerPosture.Combat
+        }
+        if Self.is_approaching(in self, player_x) {
+            self.warn_ticks = self.warn_ticks +% 1u16
+            return scav_ai.ScavengerPosture.Threaten
+        }
+        scav_ai.ScavengerPosture.Idle
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.enabled)
+        if !self.enabled {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.paid)
+        rwc.StateHasher.write_bool(inout h, self.trespass_triggered)
+        rwc.StateHasher.write_u8(inout h, bitcast.[u8](self.approach_side))
+        rwc.StateHasher.write_f32(inout h, self.toll_x)
+        rwc.StateHasher.write_i32(inout h, self.payment_accumulated)
+        rwc.StateHasher.write_i32(inout h, self.required_payment)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.warn_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.hostile_timer))
+    }
+}
