@@ -21,3 +21,6 @@ All notable changes to `stria-rw` appear in this file.
 - Deterministic `SoundHintCmd` constants and per-tick ascending-order sound hint drain in `rw-sim`.
 - Hard real-time audio engine (`rw-audio`) with `VirtualMicrophone`, `MenuMicrophone`, `SoundLoader`, `ThreatTracker`, phase-locked `ProceduralMusic`, `MusicPlayer`, and `RwAudioSystem`.
 - Offline audio pack inspector, PCM/WAV renderer, determinism verifier, and mixer benchmark CLI (`tools/rwaudio`).
+- Flat zero-GC 12-layer Futile-replacement `Stage`, 19 pure-Stria SPIR-V 1.5 Rain World shaders, and `VulkanStageRenderer` with `Sampler2DArray` palettes and `vkCmdCopyImage` grabs (`rw-render`).
+- `RoomCamera`, five HUD widgets (`FoodMeter`, `KarmaMeter`, `RainMeter`, `RegionMap`, `DialogBox`), and five core menu screens (`rw-render`).
+- Live Wayland and headless Vulkan viewer, PNG renderer, determinism verifier, and GPU benchmark CLI (`tools/rwview`).

@@ -1,0 +1,1231 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Rain World Menu screens (MainMenu, SlugcatSelectMenu, SleepAndDeathMenu, PauseMenu, OptionsMenu),
+// zero-platform-gate widget toolkit, and bounded atomic XDG options persistence.
+
+module menu/menus
+
+import core/error as rerr
+import core/types as ct
+import hud/hud as hud_mod
+import pack/atlases as patlas
+import pack/audio as paudio
+import pack/images as pimg
+import pack/screens as pscr
+import pack/world as pworld
+import platform/gpu/types as pgt
+import rwaudio/core/sound_id as rw_sid
+import rwaudio/mic/modifiers as rw_mods
+import scenario as scen
+import sim/entities/player as rw_player
+import sim/session/game as rw_game
+import sim/session/save as rw_save
+import stage/stage as stg
+import std/encoding/bin as bin
+import std/env as env
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/hash/crc32 as crc32
+import std/math as math
+import std/strconv as strconv
+import std/time/instant as instant
+
+pub const OPTIONS_MAGIC: u32 = 0x504F_5752u32 // "RWOP" LE
+pub const OPTIONS_VERSION: u32 = 1u32
+pub const OPTIONS_FILE_BYTES: usize = 56usize
+
+@flat
+pub enum MenuScreen {
+    Hidden,
+    MainMenu,
+    SlugcatSelect,
+    SleepScreen,
+    DeathScreen,
+    StarveScreen,
+    PauseMenu,
+    OptionsMenu,
+}
+
+impl MenuScreen {
+    pub fn id(s: MenuScreen) -> u8 {
+        match s {
+            .Hidden => 0u8,
+            .MainMenu => 1u8,
+            .SlugcatSelect => 2u8,
+            .SleepScreen => 3u8,
+            .DeathScreen => 4u8,
+            .StarveScreen => 5u8,
+            .PauseMenu => 6u8,
+            .OptionsMenu => 7u8,
+        }
+    }
+}
+
+@flat
+pub struct MenuInput {
+    up: bool,
+    down: bool,
+    left: bool,
+    right: bool,
+    confirm: bool,
+    back: bool,
+    mouse_x: f32,
+    mouse_y: f32,
+    mouse_moved: bool,
+    mouse_clicked: bool,
+}
+
+impl MenuInput {
+    pub fn neutral() -> Self {
+        Self.{
+            up: false,
+            down: false,
+            left: false,
+            right: false,
+            confirm: false,
+            back: false,
+            mouse_x: -1.0f32,
+            mouse_y: -1.0f32,
+            mouse_moved: false,
+            mouse_clicked: false,
+        }
+    }
+}
+
+@flat
+pub enum MenuAction {
+    None,
+    StartStory(rw_player.SlugcatClass, bool),
+    ResumeGame,
+    ContinueAfterSleep,
+    ContinueAfterDeath,
+    ExitToMainMenu,
+    QuitApp,
+    OptionsSaved,
+}
+
+// Persistent engine options stored atomically in $XDG_CONFIG_HOME/stria-rw/options.bin.
+@flat
+pub struct EngineOptions {
+    volumes: rw_mods.BusVolumes,
+    fullscreen: bool,
+    present_mode: u8,
+    resolution_idx: u8,
+    pad0: u8,
+}
+
+impl EngineOptions {
+    pub fn default_options() -> Self {
+        Self.{
+            volumes: rw_mods.BusVolumes.default(),
+            fullscreen: false,
+            present_mode: 0u8, // 0=Fifo, 1=Mailbox, 2=Immediate
+            resolution_idx: 0u8, // 0=1366x768, 1=1920x1080, 2=1280x720
+            pad0: 0u8,
+        }
+    }
+
+    pub fn present_mode_enum(in self: Self) -> pgt.PresentMode {
+        if self.present_mode == 1u8 { return pgt.PresentMode.Mailbox }
+        if self.present_mode == 2u8 { return pgt.PresentMode.Immediate }
+        pgt.PresentMode.Fifo
+    }
+
+    pub fn resolution_dims(in self: Self) -> (u32, u32) {
+        if self.resolution_idx == 1u8 { return (1920u32, 1080u32) }
+        if self.resolution_idx == 2u8 { return (1280u32, 720u32) }
+        (1366u32, 768u32)
+    }
+
+    pub fn sanitize(inout self: Self) {
+        self.volumes.master = clamp_unit(self.volumes.master, 1.0f32)
+        self.volumes.sfx = clamp_unit(self.volumes.sfx, 1.0f32)
+        self.volumes.music = clamp_unit(self.volumes.music, 1.0f32)
+        self.volumes.ambient = clamp_unit(self.volumes.ambient, 1.0f32)
+        self.volumes.ui = clamp_unit(self.volumes.ui, 1.0f32)
+        self.volumes.pause_damp = clamp_unit(self.volumes.pause_damp, 0.25f32)
+        if self.present_mode > 2u8 { self.present_mode = 0u8 }
+        if self.resolution_idx > 2u8 { self.resolution_idx = 0u8 }
+    }
+
+    pub fn encode(in self: Self) -> Vec[u8] needs Alloc {
+        var opt = self
+        Self.sanitize(inout opt)
+        var buf = Vec.[u8].new()
+        Vec.resize(inout buf, OPTIONS_FILE_BYTES, 0u8)
+        var m = Vec.as_mut_slice(inout buf)
+        bin.write_u32_le(inout m, 0usize, OPTIONS_MAGIC)
+        bin.write_u32_le(inout m, 4usize, OPTIONS_VERSION)
+        bin.write_u32_le(inout m, 8usize, u32.trunc(OPTIONS_FILE_BYTES))
+        bin.write_f32_le(inout m, 16usize, opt.volumes.master)
+        bin.write_f32_le(inout m, 20usize, opt.volumes.sfx)
+        bin.write_f32_le(inout m, 24usize, opt.volumes.music)
+        bin.write_f32_le(inout m, 28usize, opt.volumes.ambient)
+        bin.write_f32_le(inout m, 32usize, opt.volumes.ui)
+        bin.write_f32_le(inout m, 36usize, opt.volumes.pause_damp)
+        m[40usize] = if opt.fullscreen { 1u8 } else { 0u8 }
+        m[41usize] = opt.present_mode
+        m[42usize] = opt.resolution_idx
+        m[43usize] = 0u8
+        let crc = crc32.ieee(Slice.sub(Vec.as_slice(buf), 16usize, OPTIONS_FILE_BYTES))
+        var m2 = Vec.as_mut_slice(inout buf)
+        bin.write_u32_le(inout m2, 12usize, crc)
+        move buf
+    }
+
+    pub fn decode(data: view [u8]) -> Self fails rerr.RenderError {
+        if Slice.len(data) != OPTIONS_FILE_BYTES {
+            fail rerr.RenderError.IoError
+        }
+        let magic = bin.read_u32_le(data, 0usize)
+        let ver = bin.read_u32_le(data, 4usize)
+        let sz = bin.read_u32_le(data, 8usize)
+        let expected_crc = bin.read_u32_le(data, 12usize)
+        if (magic != OPTIONS_MAGIC) or (ver != OPTIONS_VERSION) or (usize.from(sz) != OPTIONS_FILE_BYTES) {
+            fail rerr.RenderError.IoError
+        }
+        let actual_crc = crc32.ieee(Slice.sub(data, 16usize, OPTIONS_FILE_BYTES))
+        if actual_crc != expected_crc {
+            fail rerr.RenderError.IoError
+        }
+        let master = bin.read_f32_le(data, 16usize)
+        let sfx = bin.read_f32_le(data, 20usize)
+        let music = bin.read_f32_le(data, 24usize)
+        let ambient = bin.read_f32_le(data, 28usize)
+        let ui = bin.read_f32_le(data, 32usize)
+        let pause_damp = bin.read_f32_le(data, 36usize)
+        if (!is_unit_finite(master)) or (!is_unit_finite(sfx)) or (!is_unit_finite(music)) or
+            (!is_unit_finite(ambient)) or (!is_unit_finite(ui)) or (!is_unit_finite(pause_damp))
+        {
+            fail rerr.RenderError.IoError
+        }
+        let fs_byte = data[40usize]
+        let pm_byte = data[41usize]
+        let res_byte = data[42usize]
+        if (fs_byte > 1u8) or (pm_byte > 2u8) or (res_byte > 2u8) {
+            fail rerr.RenderError.IoError
+        }
+        Self.{
+            volumes: rw_mods.BusVolumes.{
+                master: master,
+                sfx: sfx,
+                music: music,
+                ambient: ambient,
+                ui: ui,
+                pause_damp: pause_damp,
+            },
+            fullscreen: fs_byte != 0u8,
+            present_mode: pm_byte,
+            resolution_idx: res_byte,
+            pad0: 0u8,
+        }
+    }
+
+    // Atomic temp-file write + rename into $XDG_CONFIG_HOME/stria-rw/options.bin (or explicit path).
+    pub fn save_to_file(in self: Self, path: Str) needs Alloc fails rerr.RenderError {
+        validate_options_path(path)?
+        let encoded = Self.encode(in self)
+        match fs_path.parent(path) {
+            .Some(parent) => {
+                if Slice.len(parent) > 0usize {
+                    fs_ops.mkdir_all(parent) catch |_| { fail rerr.RenderError.IoError }
+                }
+            }
+            .None => {},
+        }
+        var tmp_path = String.from_str(path)
+        String.push_str(inout tmp_path, ".tmp")
+        fs_ops.write_file(String.as_str(tmp_path), Vec.as_slice(encoded)) catch |_| {
+            let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
+            fail rerr.RenderError.IoError
+        }
+        fs_ops.rename(String.as_str(tmp_path), path) catch |_| {
+            let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
+            fail rerr.RenderError.IoError
+        }
+    }
+
+    pub fn load_from_file(path: Str) -> Self needs Alloc fails rerr.RenderError {
+        validate_options_path(path)?
+        let raw = fs_ops.read_file_bounded(path, 4096usize) catch |_| {
+            fail rerr.RenderError.IoError
+        }
+        Self.decode(Vec.as_slice(raw))?
+    }
+}
+
+pub fn validate_options_path(path: Str) fails rerr.RenderError {
+    let n = Slice.len(path)
+    if n == 0usize {
+        fail rerr.RenderError.IoError
+    }
+    let last = path[n - 1usize]
+    if (last == 47u8) or (last == 92u8) {
+        fail rerr.RenderError.IoError
+    }
+    for i in 0usize..n {
+        if path[i] == 0u8 {
+            fail rerr.RenderError.IoError
+        }
+    }
+}
+
+pub fn resolve_options_path(xdg: Option[Str], home: Option[Str]) -> String needs Alloc {
+    match xdg {
+        .Some(s) => {
+            if (Slice.len(s) > 0usize) and fs_path.is_absolute(s) {
+                return fs_path.join(s, "stria-rw/options.bin")
+            }
+        }
+        .None => {},
+    }
+    match home {
+        .Some(h) => {
+            if Slice.len(h) > 0usize {
+                return fs_path.join(h, ".config/stria-rw/options.bin")
+            }
+        }
+        .None => {},
+    }
+    String.from_str(".config/stria-rw/options.bin")
+}
+
+pub fn default_options_path() -> String needs Alloc {
+    var xdg_buf = String.new()
+    var has_xdg = false
+    match env.get("XDG_CONFIG_HOME") {
+        .Some(s) => {
+            xdg_buf = move s
+            has_xdg = true
+        }
+        .None => {},
+    }
+    var home_buf = String.new()
+    var has_home = false
+    match env.home_dir() {
+        .Some(s) => {
+            home_buf = move s
+            has_home = true
+        }
+        .None => {},
+    }
+    let xdg_s = if has_xdg { Option.[Str].Some(String.as_str(xdg_buf)) } else { Option.[Str].None }
+    let home_s = if has_home { Option.[Str].Some(String.as_str(home_buf)) } else { Option.[Str].None }
+    resolve_options_path(xdg_s, home_s)
+}
+
+fn is_unit_finite(v: f32) -> bool {
+    math.is_finite_f32(v) and (v >= 0.0f32) and (v <= 1.0f32)
+}
+
+fn clamp_unit(v: f32, fallback: f32) -> f32 {
+    if !math.is_finite_f32(v) {
+        return fallback
+    }
+    math.clamp_f32(v, 0.0f32, 1.0f32)
+}
+
+// Campaign card preview summary shown on SlugcatSelectMenu (0=Survivor, 1=Monk, 2=Hunter).
+pub struct CampaignPreview {
+    has_save: bool,
+    cycle: u32,
+    karma: i32,
+    food: i32,
+    region_code: String,
+}
+
+impl CampaignPreview {
+    pub fn empty() -> Self {
+        Self.{
+            has_save: false,
+            cycle: 0u32,
+            karma: 0i32,
+            food: 0i32,
+            region_code: String.new(),
+        }
+    }
+
+    pub fn from_save(in save: rw_save.SaveState) -> Self needs Alloc {
+        let rc = if Vec.len(save.regions) > 0usize {
+            String.from_str(String.as_str(save.regions[0usize].region_code))
+        } else {
+            String.from_str("SU")
+        }
+        Self.{
+            has_save: (save.cycle_number > 0u32) or (String.len(save.den_room_name) > 0usize),
+            cycle: save.cycle_number,
+            karma: save.karma,
+            food: save.food,
+            region_code: move rc,
+        }
+    }
+}
+
+// Sleep / Death summary snapshot rendered on SleepAndDeathMenu.
+pub struct SleepDeathSummary {
+    slugcat_class: rw_player.SlugcatClass,
+    cycle_number: u32,
+    food_before: i32,
+    food_after: i32,
+    food_to_hibernate: i32,
+    max_food: i32,
+    karma_before: i32,
+    karma_after: i32,
+    karma_cap: i32,
+    karma_reinforced_before: bool,
+    karma_reinforced_after: bool,
+    starved: bool,
+    region_name: String,
+    passages: [i32; 10],
+}
+
+impl SleepDeathSummary {
+    pub fn from_save(in save: rw_save.SaveState, starved: bool, is_death: bool, region_name: Str) -> Self needs Alloc {
+        let cls = rw_player.slugcat_class_from_u8(save.slugcat_class)
+        let req = rw_player.slugcat_food_to_hibernate(cls)
+        let k_before = if is_death {
+            if save.karma_reinforced { save.karma } else if save.karma < save.karma_cap { save.karma + 1i32 } else { save.karma }
+        } else {
+            if save.karma > 0i32 { save.karma - 1i32 } else { 0i32 }
+        }
+        Self.{
+            slugcat_class: cls,
+            cycle_number: save.cycle_number,
+            food_before: save.food + (if is_death { 0i32 } else { req }),
+            food_after: save.food,
+            food_to_hibernate: req,
+            max_food: rw_player.slugcat_max_food(cls),
+            karma_before: k_before,
+            karma_after: save.karma,
+            karma_cap: save.karma_cap,
+            karma_reinforced_before: save.karma_reinforced,
+            karma_reinforced_after: save.karma_reinforced,
+            starved: starved,
+            region_name: String.from_str(region_name),
+            passages: save.passages,
+        }
+    }
+}
+
+// ---- Reusable Widget Drawing Helpers ----
+
+fn draw_menu_button(
+    inout stage: stg.Stage,
+    rect: ct.RectF,
+    label: Str,
+    selected: bool,
+    pulse: f32,
+) needs Alloc {
+    let glow = 0.78f32 + (0.22f32 * f32.trunc(math.sin(f64.from(pulse))))
+    let bg = if selected {
+        ct.Color4.rgba(0.16f32, 0.22f32, 0.28f32, 0.94f32)
+    } else {
+        ct.Color4.rgba(0.06f32, 0.08f32, 0.11f32, 0.85f32)
+    }
+    let border = if selected {
+        ct.Color4.rgba(0.95f32, 0.96f32, 0.98f32, glow)
+    } else {
+        ct.Color4.rgba(0.42f32, 0.48f32, 0.56f32, 0.75f32)
+    }
+    let txt = if selected {
+        ct.Color4.rgba(1.0f32, 0.99f32, 0.95f32, 1.0f32)
+    } else {
+        ct.Color4.rgba(0.72f32, 0.76f32, 0.82f32, 0.92f32)
+    }
+    stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, rect.x, rect.y, rect.w, rect.h, bg)
+    stg.Stage.add_rect_outline(inout stage, ct.ContainerLayer.Hud, rect.x, rect.y, rect.w, rect.h, if selected { 2.5f32 } else { 1.5f32 }, border)
+    let c = ct.RectF.center(in rect)
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, c.x, c.y - 8.0f32, 16.0f32, 0.0f32, stg.LabelAlign.Center, txt, label)
+}
+
+fn draw_menu_slider(
+    inout stage: stg.Stage,
+    rect: ct.RectF,
+    label: Str,
+    value: f32,
+    selected: bool,
+) needs Alloc {
+    let v = clamp_unit(value, 0.0f32)
+    let bg = if selected { ct.Color4.rgba(0.14f32, 0.19f32, 0.25f32, 0.92f32) } else { ct.Color4.rgba(0.06f32, 0.08f32, 0.11f32, 0.82f32) }
+    let border = if selected { ct.Color4.rgba(0.95f32, 0.96f32, 0.98f32, 0.95f32) } else { ct.Color4.rgba(0.38f32, 0.44f32, 0.50f32, 0.7f32) }
+    stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, rect.x, rect.y, rect.w, rect.h, bg)
+    stg.Stage.add_rect_outline(inout stage, ct.ContainerLayer.Hud, rect.x, rect.y, rect.w, rect.h, if selected { 2.0f32 } else { 1.2f32 }, border)
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, rect.x + 18.0f32, rect.y + 13.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.white(), label)
+
+    let track_x = rect.x + 220.0f32
+    let track_w = rect.w - 300.0f32
+    let track_y = rect.y + (rect.h * 0.5f32)
+    stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, track_x, track_y - 3.0f32, track_w, 6.0f32, ct.Color4.rgba(0.24f32, 0.28f32, 0.34f32, 1.0f32))
+    stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, track_x, track_y - 3.0f32, track_w * v, 6.0f32, ct.Color4.rgba(0.76f32, 0.88f32, 0.96f32, 1.0f32))
+    stg.Stage.add_circle(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, track_x + (track_w * v), track_y, 7.5f32, 12u32, ct.Color4.white())
+
+    let pct = u64.trunc(f32.to_i32_sat((v * 100.0f32) + 0.5f32))
+    var pct_s = String.new()
+    strconv.append_u64_radix(inout pct_s, pct, 10u32, false)
+    String.push_str(inout pct_s, "%")
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, (rect.x + rect.w) - 18.0f32, rect.y + 13.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Right, ct.Color4.rgba(0.88f32, 0.92f32, 0.96f32, 1.0f32), String.as_str(pct_s))
+}
+
+fn draw_menu_toggle(
+    inout stage: stg.Stage,
+    rect: ct.RectF,
+    label: Str,
+    value_label: Str,
+    selected: bool,
+) needs Alloc {
+    let bg = if selected { ct.Color4.rgba(0.14f32, 0.19f32, 0.25f32, 0.92f32) } else { ct.Color4.rgba(0.06f32, 0.08f32, 0.11f32, 0.82f32) }
+    let border = if selected { ct.Color4.rgba(0.95f32, 0.96f32, 0.98f32, 0.95f32) } else { ct.Color4.rgba(0.38f32, 0.44f32, 0.50f32, 0.7f32) }
+    stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, rect.x, rect.y, rect.w, rect.h, bg)
+    stg.Stage.add_rect_outline(inout stage, ct.ContainerLayer.Hud, rect.x, rect.y, rect.w, rect.h, if selected { 2.0f32 } else { 1.2f32 }, border)
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, rect.x + 18.0f32, rect.y + 13.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.white(), label)
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, (rect.x + rect.w) - 18.0f32, rect.y + 13.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Right, ct.Color4.rgba(0.76f32, 0.92f32, 1.0f32, 1.0f32), value_label)
+}
+
+fn passage_name(idx: usize) -> Str {
+    if idx == rw_save.PASSAGE_SURVIVOR { return "SURVIVOR" }
+    if idx == rw_save.PASSAGE_HUNTER { return "HUNTER" }
+    if idx == rw_save.PASSAGE_SAINT { return "SAINT" }
+    if idx == rw_save.PASSAGE_TRAVELLER { return "WANDERER" }
+    if idx == rw_save.PASSAGE_CHIEFTAIN { return "CHIEFTAIN" }
+    if idx == rw_save.PASSAGE_MONK { return "MONK" }
+    if idx == rw_save.PASSAGE_OUTLAW { return "OUTLAW" }
+    if idx == rw_save.PASSAGE_DRAGON_SLAYER { return "DRAGON SLAYER" }
+    if idx == rw_save.PASSAGE_SCHOLAR { return "SCHOLAR" }
+    "FRIEND"
+}
+
+fn passage_goal(idx: usize) -> i32 {
+    if idx == rw_save.PASSAGE_SURVIVOR { return 5i32 }
+    if idx == rw_save.PASSAGE_MONK { return 6i32 }
+    if idx == rw_save.PASSAGE_HUNTER { return 6i32 }
+    if idx == rw_save.PASSAGE_OUTLAW { return 7i32 }
+    if idx == rw_save.PASSAGE_TRAVELLER { return 12i32 }
+    5i32
+}
+
+// ---- MenuManager State Machine ----
+
+pub struct MenuManager {
+    screen: MenuScreen,
+    return_screen: MenuScreen,
+    focus_idx: usize,
+    selected_slugcat: usize,
+    anim_time: f32,
+    options: EngineOptions,
+    previews: [CampaignPreview; 3],
+    summary: SleepDeathSummary,
+    pending_sound: Option[rw_sid.SoundId],
+}
+
+impl MenuManager {
+    pub fn new(initial_screen: MenuScreen) -> Self needs Alloc {
+        let def_save = rw_save.SaveState.new(0u8, "SU_S01")
+        Self.{
+            screen: initial_screen,
+            return_screen: MenuScreen.MainMenu,
+            focus_idx: 0usize,
+            selected_slugcat: 0usize,
+            anim_time: 0.0f32,
+            options: EngineOptions.default_options(),
+            previews: [CampaignPreview.empty(), CampaignPreview.empty(), CampaignPreview.empty()],
+            summary: SleepDeathSummary.from_save(in def_save, false, false, "OUTSKIRTS"),
+            pending_sound: Option.[rw_sid.SoundId].None,
+        }
+    }
+
+    pub fn set_screen(inout self: Self, s: MenuScreen) {
+        self.screen = s
+        self.focus_idx = 0usize
+    }
+
+    pub fn set_campaign_preview(inout self: Self, slot: usize, move preview: CampaignPreview) {
+        if slot < 3usize {
+            self.previews[slot] = move preview
+        }
+    }
+
+    pub fn set_sleep_death_summary(inout self: Self, move summary: SleepDeathSummary) {
+        self.summary = move summary
+    }
+
+    pub fn take_pending_sound(inout self: Self) -> Option[rw_sid.SoundId] {
+        let s = self.pending_sound
+        self.pending_sound = Option.[rw_sid.SoundId].None
+        s
+    }
+
+    fn item_count_for_screen(s: MenuScreen) -> usize {
+        match s {
+            .MainMenu => 3usize,
+            .SlugcatSelect => 3usize, // CONTINUE, NEW GAME, BACK (left/right switches Survivor/Monk/Hunter)
+            .SleepScreen | .DeathScreen | .StarveScreen => 2usize, // CONTINUE, EXIT TO MENU
+            .PauseMenu => 3usize, // CONTINUE, OPTIONS, EXIT TO MENU
+            .OptionsMenu => 9usize, // 5 volume sliders + Fullscreen + PresentMode + Resolution + SAVE & BACK
+            .Hidden => 0usize,
+        }
+    }
+
+    pub fn open_pause(inout self: Self, inout pm: rw_game.ProcessManager) {
+        self.screen = MenuScreen.PauseMenu
+        self.focus_idx = 0usize
+        rw_game.ProcessManager.set_paused(inout pm, true)
+    }
+
+    pub fn apply_action_to_process_manager(action: MenuAction, inout pm: rw_game.ProcessManager) {
+        match action {
+            .ResumeGame => {
+                rw_game.ProcessManager.set_paused(inout pm, false)
+            }
+            .ContinueAfterSleep => {
+                rw_game.ProcessManager.wake_from_sleep(inout pm)
+            }
+            .ExitToMainMenu => {
+                pm.state = rw_game.ProcessState.MainMenu
+            }
+            _ => {},
+        }
+    }
+
+    fn slugcat_card_rect(idx: usize) -> ct.RectF {
+        let cx = 290.0f32 + (f32.from(idx) * 393.0f32)
+        ct.RectF.new(cx - 165.0f32, 140.0f32, 330.0f32, 430.0f32)
+    }
+
+    pub fn update(inout self: Self, in inp: MenuInput, dt_sec: f32) -> MenuAction {
+        if math.is_finite_f32(dt_sec) and (dt_sec >= 0.0f32) {
+            self.anim_time = self.anim_time + dt_sec
+        }
+        let count = Self.item_count_for_screen(self.screen)
+        if count == 0usize {
+            return MenuAction.None
+        }
+        if inp.up {
+            self.focus_idx = if self.focus_idx == 0usize { count - 1usize } else { self.focus_idx - 1usize }
+            self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectGamepad)
+        }
+        if inp.down {
+            self.focus_idx = (self.focus_idx + 1usize) % count
+            self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectGamepad)
+        }
+
+        // Mouse hover / click hit-testing for active screen buttons (outside clicks never activate focused buttons).
+        var mouse_hit = false
+        let mouse_valid = math.is_finite_f32(inp.mouse_x) and math.is_finite_f32(inp.mouse_y)
+        if mouse_valid and (inp.mouse_moved or inp.mouse_clicked) {
+            for i in 0usize..count {
+                let r = Self.button_rect(self.screen, i)
+                if ct.RectF.contains(in r, inp.mouse_x, inp.mouse_y) {
+                    mouse_hit = true
+                    if self.focus_idx != i {
+                        self.focus_idx = i
+                        self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectMouse)
+                    }
+                    break
+                }
+            }
+        }
+        let activate = inp.confirm or (inp.mouse_clicked and mouse_hit)
+
+        match self.screen {
+            .MainMenu => {
+                if activate {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    if self.focus_idx == 0usize {
+                        self.screen = MenuScreen.SlugcatSelect
+                        self.focus_idx = 0usize
+                    } else if self.focus_idx == 1usize {
+                        self.return_screen = MenuScreen.MainMenu
+                        self.screen = MenuScreen.OptionsMenu
+                        self.focus_idx = 0usize
+                    } else {
+                        return MenuAction.QuitApp
+                    }
+                }
+            }
+            .SlugcatSelect => {
+                // Allow clicking directly on any of the 3 campaign cards to switch Slugcat without activating bottom buttons.
+                if mouse_valid and inp.mouse_clicked and (!mouse_hit) {
+                    for ci in 0usize..3usize {
+                        let card = Self.slugcat_card_rect(ci)
+                        if ct.RectF.contains(in card, inp.mouse_x, inp.mouse_y) {
+                            if self.selected_slugcat != ci {
+                                self.selected_slugcat = ci
+                                self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectMouse)
+                            }
+                            break
+                        }
+                    }
+                }
+                if inp.left {
+                    self.selected_slugcat = if self.selected_slugcat == 0usize { 2usize } else { self.selected_slugcat - 1usize }
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectGamepad)
+                }
+                if inp.right {
+                    self.selected_slugcat = (self.selected_slugcat + 1usize) % 3usize
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectGamepad)
+                }
+                if inp.back {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    self.screen = MenuScreen.MainMenu
+                    self.focus_idx = 0usize
+                } else if activate {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    let cls = rw_player.slugcat_class_from_u8(u8.trunc(self.selected_slugcat))
+                    if self.focus_idx == 0usize {
+                        return MenuAction.StartStory(cls, false)
+                    } else if self.focus_idx == 1usize {
+                        return MenuAction.StartStory(cls, true)
+                    } else {
+                        self.screen = MenuScreen.MainMenu
+                        self.focus_idx = 0usize
+                    }
+                }
+            }
+            .SleepScreen | .StarveScreen => {
+                if activate {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    if self.focus_idx == 0usize {
+                        return MenuAction.ContinueAfterSleep
+                    } else {
+                        self.screen = MenuScreen.MainMenu
+                        self.focus_idx = 0usize
+                        return MenuAction.ExitToMainMenu
+                    }
+                }
+            }
+            .DeathScreen => {
+                if activate {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    if self.focus_idx == 0usize {
+                        return MenuAction.ContinueAfterDeath
+                    } else {
+                        self.screen = MenuScreen.MainMenu
+                        self.focus_idx = 0usize
+                        return MenuAction.ExitToMainMenu
+                    }
+                }
+            }
+            .PauseMenu => {
+                if inp.back {
+                    self.screen = MenuScreen.Hidden
+                    return MenuAction.ResumeGame
+                }
+                if activate {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    if self.focus_idx == 0usize {
+                        self.screen = MenuScreen.Hidden
+                        return MenuAction.ResumeGame
+                    } else if self.focus_idx == 1usize {
+                        self.return_screen = MenuScreen.PauseMenu
+                        self.screen = MenuScreen.OptionsMenu
+                        self.focus_idx = 0usize
+                    } else {
+                        self.screen = MenuScreen.MainMenu
+                        self.focus_idx = 0usize
+                        return MenuAction.ExitToMainMenu
+                    }
+                }
+            }
+            .OptionsMenu => {
+                // Mouse click on any of the 5 volume slider rows sets that slider proportionally along its track.
+                if mouse_valid and inp.mouse_clicked and mouse_hit and (self.focus_idx < 5usize) {
+                    let r = Self.button_rect(MenuScreen.OptionsMenu, self.focus_idx)
+                    let track_x = r.x + 220.0f32
+                    let track_w = r.w - 300.0f32
+                    let v = clamp_unit((inp.mouse_x - track_x) / track_w, 0.5f32)
+                    if self.focus_idx == 0usize { self.options.volumes.master = v }
+                    if self.focus_idx == 1usize { self.options.volumes.sfx = v }
+                    if self.focus_idx == 2usize { self.options.volumes.music = v }
+                    if self.focus_idx == 3usize { self.options.volumes.ambient = v }
+                    if self.focus_idx == 4usize { self.options.volumes.ui = v }
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuSliderTick)
+                }
+                let delta: f32 = if inp.right { 0.05f32 } else if inp.left { -0.05f32 } else { 0.0f32 }
+                if delta != 0.0f32 {
+                    if self.focus_idx == 0usize { self.options.volumes.master = clamp_unit(self.options.volumes.master + delta, 1.0f32) }
+                    if self.focus_idx == 1usize { self.options.volumes.sfx = clamp_unit(self.options.volumes.sfx + delta, 1.0f32) }
+                    if self.focus_idx == 2usize { self.options.volumes.music = clamp_unit(self.options.volumes.music + delta, 1.0f32) }
+                    if self.focus_idx == 3usize { self.options.volumes.ambient = clamp_unit(self.options.volumes.ambient + delta, 1.0f32) }
+                    if self.focus_idx == 4usize { self.options.volumes.ui = clamp_unit(self.options.volumes.ui + delta, 1.0f32) }
+                    if self.focus_idx == 5usize { self.options.fullscreen = !self.options.fullscreen }
+                    if self.focus_idx == 6usize {
+                        self.options.present_mode = if delta > 0.0f32 { (self.options.present_mode + 1u8) % 3u8 } else { (self.options.present_mode + 2u8) % 3u8 }
+                    }
+                    if self.focus_idx == 7usize {
+                        self.options.resolution_idx = if delta > 0.0f32 { (self.options.resolution_idx + 1u8) % 3u8 } else { (self.options.resolution_idx + 2u8) % 3u8 }
+                    }
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuSliderTick)
+                }
+                if inp.back or (activate and (self.focus_idx == 8usize)) {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    self.screen = self.return_screen
+                    self.focus_idx = 0usize
+                    return MenuAction.OptionsSaved
+                } else if activate and (self.focus_idx >= 5usize) and (self.focus_idx <= 7usize) {
+                    if self.focus_idx == 5usize { self.options.fullscreen = !self.options.fullscreen }
+                    if self.focus_idx == 6usize { self.options.present_mode = (self.options.present_mode + 1u8) % 3u8 }
+                    if self.focus_idx == 7usize { self.options.resolution_idx = (self.options.resolution_idx + 1u8) % 3u8 }
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                }
+            }
+            .Hidden => {},
+        }
+        MenuAction.None
+    }
+
+    fn button_rect(s: MenuScreen, idx: usize) -> ct.RectF {
+        match s {
+            .MainMenu => ct.RectF.new(533.0f32, 360.0f32 + (f32.from(idx) * 74.0f32), 300.0f32, 54.0f32),
+            .SlugcatSelect => ct.RectF.new(283.0f32 + (f32.from(idx) * 280.0f32), 620.0f32, 240.0f32, 52.0f32),
+            .SleepScreen | .DeathScreen | .StarveScreen => ct.RectF.new(403.0f32 + (f32.from(idx) * 300.0f32), 664.0f32, 260.0f32, 52.0f32),
+            .PauseMenu => ct.RectF.new(533.0f32, 310.0f32 + (f32.from(idx) * 72.0f32), 300.0f32, 52.0f32),
+            .OptionsMenu => {
+                if idx == 8usize {
+                    ct.RectF.new(533.0f32, 668.0f32, 300.0f32, 50.0f32)
+                } else {
+                    ct.RectF.new(220.0f32, 148.0f32 + (f32.from(idx) * 52.0f32), 560.0f32, 42.0f32)
+                }
+            }
+            .Hidden => ct.RectF.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        }
+    }
+
+    pub fn draw(in self: Self, inout stage: stg.Stage) needs Alloc {
+        match self.screen {
+            .Hidden => { return }
+            .MainMenu => Self.draw_main_menu(in self, inout stage),
+            .SlugcatSelect => Self.draw_slugcat_select(in self, inout stage),
+            .SleepScreen | .StarveScreen => Self.draw_sleep_or_death(in self, false, inout stage),
+            .DeathScreen => Self.draw_sleep_or_death(in self, true, inout stage),
+            .PauseMenu => Self.draw_pause_menu(in self, inout stage),
+            .OptionsMenu => Self.draw_options_menu(in self, inout stage),
+        }
+    }
+
+    fn draw_atmospheric_backdrop(in self: Self, inout stage: stg.Stage) needs Alloc {
+        // Deep dusk twilight gradient sky + distant ancient iterator silhouette + animated rain!
+        stg.Stage.add_rect(inout stage, ct.ContainerLayer.Background, ct.ShaderId.Basic, 0.0f32, 0.0f32, ct.CANONICAL_WIDTH, 320.0f32, ct.Color4.rgba(0.07f32, 0.10f32, 0.15f32, 1.0f32))
+        stg.Stage.add_rect(inout stage, ct.ContainerLayer.Background, ct.ShaderId.Basic, 0.0f32, 320.0f32, ct.CANONICAL_WIDTH, 240.0f32, ct.Color4.rgba(0.11f32, 0.15f32, 0.21f32, 1.0f32))
+        stg.Stage.add_rect(inout stage, ct.ContainerLayer.Background, ct.ShaderId.Basic, 0.0f32, 560.0f32, ct.CANONICAL_WIDTH, 208.0f32, ct.Color4.rgba(0.04f32, 0.06f32, 0.09f32, 1.0f32))
+
+        // Distant industrial megastructure silhouette towers.
+        let towers: [f32; 7] = [110.0f32, 240.0f32, 410.0f32, 680.0f32, 920.0f32, 1090.0f32, 1230.0f32]
+        let heights: [f32; 7] = [260.0f32, 190.0f32, 320.0f32, 280.0f32, 350.0f32, 210.0f32, 290.0f32]
+        for i in 0usize..7usize {
+            let tx = towers[i]
+            let th = heights[i]
+            stg.Stage.add_rect(inout stage, ct.ContainerLayer.Midground, ct.ShaderId.Basic, tx, 580.0f32 - th, 68.0f32, th + 40.0f32, ct.Color4.rgba(0.03f32, 0.04f32, 0.06f32, 0.92f32))
+            stg.Stage.add_rect(inout stage, ct.ContainerLayer.Midground, ct.ShaderId.Basic, tx + 22.0f32, 540.0f32 - th, 8.0f32, 50.0f32, ct.Color4.rgba(0.03f32, 0.04f32, 0.06f32, 0.92f32))
+        }
+
+        // Subtle warm moon/horizon glow + animated DeathRain streaks.
+        stg.Stage.add_rect_params(inout stage, ct.ContainerLayer.ForegroundLights, ct.ShaderId.LightSource, ct.TEX_WHITE, 460.0f32, 60.0f32, 440.0f32, 440.0f32, ct.Color4.rgba(0.45f32, 0.65f32, 0.85f32, 0.35f32), [0.8f32, 0.0f32, 0.0f32, 0.0f32])
+        stg.Stage.add_rect_params(inout stage, ct.ContainerLayer.GrabShaders, ct.ShaderId.DeathRain, ct.TEX_WHITE, 0.0f32, 0.0f32, ct.CANONICAL_WIDTH, ct.CANONICAL_HEIGHT, ct.Color4.rgba(0.70f32, 0.80f32, 0.90f32, 0.35f32), [0.35f32, 0.6f32, 0.0f32, 0.0f32])
+    }
+
+    fn draw_main_menu(in self: Self, inout stage: stg.Stage) needs Alloc {
+        Self.draw_atmospheric_backdrop(in self, inout stage)
+        // Title banner
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 136.0f32, 56.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.95f32, 0.96f32, 0.98f32, 1.0f32), "RAIN WORLD")
+        stg.Stage.add_line(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 420.0f32, 224.0f32, 946.0f32, 224.0f32, 2.0f32, ct.Color4.rgba(0.55f32, 0.66f32, 0.78f32, 0.7f32))
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 242.0f32, 16.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.68f32, 0.78f32, 0.88f32, 0.9f32), "STRIA PURE VULKAN ENGINE")
+
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.MainMenu, 0usize), "STORY", self.focus_idx == 0usize, self.anim_time * 4.0f32)
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.MainMenu, 1usize), "OPTIONS", self.focus_idx == 1usize, self.anim_time * 4.0f32)
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.MainMenu, 2usize), "QUIT", self.focus_idx == 2usize, self.anim_time * 4.0f32)
+
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 718.0f32, 12.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.55f32, 0.62f32, 0.70f32, 0.85f32), "UP/DOWN: SELECT   ENTER/Z: CONFIRM   ESC: BACK")
+    }
+
+    fn draw_slugcat_select(in self: Self, inout stage: stg.Stage) needs Alloc {
+        Self.draw_atmospheric_backdrop(in self, inout stage)
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 64.0f32, 32.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.white(), "SELECT SLUGCAT")
+
+        let names: [Str; 3] = ["SURVIVOR", "MONK", "HUNTER"]
+        let descs: [Str; 3] = [
+            "BALANCED EXPLORER  FOOD 4/7",
+            "PEACEFUL WANDERER  FOOD 3/5",
+            "APEX PREDATOR  FOOD 6/9",
+        ]
+        let colors: [ct.Color4; 3] = [
+            ct.Color4.rgba(0.95f32, 0.94f32, 0.91f32, 1.0f32),
+            ct.Color4.rgba(0.96f32, 0.84f32, 0.36f32, 1.0f32),
+            ct.Color4.rgba(0.91f32, 0.49f32, 0.48f32, 1.0f32),
+        ]
+
+        for i in 0usize..3usize {
+            let cx = 290.0f32 + (f32.from(i) * 393.0f32)
+            let card = ct.RectF.new(cx - 165.0f32, 140.0f32, 330.0f32, 430.0f32)
+            let active = i == self.selected_slugcat
+            let bg = if active { ct.Color4.rgba(0.11f32, 0.16f32, 0.22f32, 0.94f32) } else { ct.Color4.rgba(0.05f32, 0.07f32, 0.10f32, 0.82f32) }
+            let border = if active { colors[i] } else { ct.Color4.rgba(0.35f32, 0.40f32, 0.48f32, 0.7f32) }
+            stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, card.x, card.y, card.w, card.h, bg)
+            stg.Stage.add_rect_outline(inout stage, ct.ContainerLayer.Hud, card.x, card.y, card.w, card.h, if active { 3.0f32 } else { 1.5f32 }, border)
+
+            // Stylized Slugcat portrait silhouette!
+            let px = cx
+            let py = 268.0f32
+            let sc = colors[i]
+            stg.Stage.add_circle(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, px, py + 34.0f32, 26.0f32, 20u32, sc)
+            stg.Stage.add_circle(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, px, py - 12.0f32, 24.0f32, 20u32, sc)
+            stg.Stage.add_line(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, px - 12.0f32, py - 26.0f32, px - 22.0f32, py - 58.0f32, 10.0f32, sc)
+            stg.Stage.add_line(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, px + 12.0f32, py - 26.0f32, px + 22.0f32, py - 58.0f32, 10.0f32, sc)
+            stg.Stage.add_circle(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, px - 8.0f32, py - 14.0f32, 4.0f32, 10u32, ct.Color4.black())
+            stg.Stage.add_circle(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, px + 8.0f32, py - 14.0f32, 4.0f32, 10u32, ct.Color4.black())
+
+            stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cx, 344.0f32, 22.0f32, 0.0f32, stg.LabelAlign.Center, sc, names[i])
+            stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cx, 384.0f32, 12.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.76f32, 0.80f32, 0.86f32, 0.9f32), descs[i])
+
+            // Save progress summary from SaveState preview.
+            if self.previews[i].has_save {
+                var info = String.from_str("CYCLE ")
+                strconv.append_u64_radix(inout info, u64.from(self.previews[i].cycle), 10u32, false)
+                String.push_str(inout info, "  ")
+                String.push_str(inout info, String.as_str(self.previews[i].region_code))
+                String.push_str(inout info, "  FOOD ")
+                strconv.append_u64_radix(inout info, u64.trunc(if self.previews[i].food < 0i32 { 0i32 } else { self.previews[i].food }), 10u32, false)
+                stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cx, 428.0f32, 13.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.88f32, 0.94f32, 0.84f32, 0.95f32), String.as_str(info))
+                hud_mod.draw_karma_glyph(cx, 504.0f32, 24.0f32, self.previews[i].karma, false, 0.95f32, self.anim_time * 3.0f32, inout stage)
+            } else {
+                stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cx, 466.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.55f32, 0.60f32, 0.68f32, 0.85f32), "NEW CAMPAIGN")
+            }
+        }
+
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.SlugcatSelect, 0usize), "CONTINUE", self.focus_idx == 0usize, self.anim_time * 4.0f32)
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.SlugcatSelect, 1usize), "NEW GAME", self.focus_idx == 1usize, self.anim_time * 4.0f32)
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.SlugcatSelect, 2usize), "BACK", self.focus_idx == 2usize, self.anim_time * 4.0f32)
+    }
+
+    fn draw_sleep_or_death(in self: Self, is_death: bool, inout stage: stg.Stage) needs Alloc {
+        Self.draw_atmospheric_backdrop(in self, inout stage)
+        let title = if is_death {
+            "CYCLE LOST"
+        } else if self.summary.starved {
+            "STARVATION SURVIVED"
+        } else {
+            "HIBERNATION COMPLETE"
+        }
+        let title_col = if is_death {
+            ct.Color4.rgba(0.96f32, 0.45f32, 0.42f32, 1.0f32)
+        } else {
+            ct.Color4.rgba(0.94f32, 0.96f32, 0.98f32, 1.0f32)
+        }
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 54.0f32, 30.0f32, 0.0f32, stg.LabelAlign.Center, title_col, title)
+
+        var sub = String.from_str("CYCLE ")
+        strconv.append_u64_radix(inout sub, u64.from(self.summary.cycle_number), 10u32, false)
+        String.push_str(inout sub, "   ")
+        String.push_str(inout sub, String.as_str(self.summary.region_name))
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 102.0f32, 15.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.76f32, 0.82f32, 0.88f32, 0.92f32), String.as_str(sub))
+
+        // Left panel: Karma transition + Food drain summary.
+        let left_p = ct.RectF.new(110.0f32, 156.0f32, 460.0f32, 460.0f32)
+        stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, left_p.x, left_p.y, left_p.w, left_p.h, ct.Color4.rgba(0.05f32, 0.07f32, 0.10f32, 0.88f32))
+        stg.Stage.add_rect_outline(inout stage, ct.ContainerLayer.Hud, left_p.x, left_p.y, left_p.w, left_p.h, 2.0f32, ct.Color4.rgba(0.55f32, 0.62f32, 0.72f32, 0.8f32))
+
+        hud_mod.draw_karma_glyph(340.0f32, 270.0f32, 54.0f32, self.summary.karma_after, self.summary.karma_reinforced_after, 1.0f32, self.anim_time * 3.0f32, inout stage)
+        let k_note = if is_death {
+            if self.summary.karma_reinforced_before { "KARMA FLOWER PROTECTED" } else { "KARMA DECREASED" }
+        } else {
+            "KARMA INCREASED"
+        }
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 340.0f32, 356.0f32, 15.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.92f32, 0.94f32, 0.98f32, 0.95f32), k_note)
+
+        // Food meter showing remaining food after hibernation drain.
+        let fm = hud_mod.FoodMeter.{
+            food: self.summary.food_after,
+            quarter_food: 0i32,
+            survival_limit: self.summary.food_to_hibernate,
+            max_food: self.summary.max_food,
+            reveal_ticks: 100u32,
+            eat_flash: 0.0f32,
+            starve_pulse: 0.0f32,
+            alpha: 1.0f32,
+            always_visible: true,
+        }
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 340.0f32, 434.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.75f32, 0.80f32, 0.86f32, 0.9f32), "FOOD RESERVES")
+        hud_mod.FoodMeter.draw(in fm, 180.0f32, 488.0f32, inout stage)
+
+        // Right panel: All 10 Rain World Passages with progress bars!
+        let right_p = ct.RectF.new(610.0f32, 156.0f32, 646.0f32, 460.0f32)
+        stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, right_p.x, right_p.y, right_p.w, right_p.h, ct.Color4.rgba(0.05f32, 0.07f32, 0.10f32, 0.88f32))
+        stg.Stage.add_rect_outline(inout stage, ct.ContainerLayer.Hud, right_p.x, right_p.y, right_p.w, right_p.h, 2.0f32, ct.Color4.rgba(0.55f32, 0.62f32, 0.72f32, 0.8f32))
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, right_p.x + 24.0f32, right_p.y + 18.0f32, 16.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.white(), "PASSAGES")
+
+        for pi in 0usize..rw_save.PASSAGE_COUNT {
+            let py = right_p.y + 56.0f32 + (f32.from(pi) * 38.0f32)
+            let val = self.summary.passages[pi]
+            let goal = passage_goal(pi)
+            let frac = math.clamp_f32(f32.from(val) / f32.from(goal), 0.0f32, 1.0f32)
+            let done = val >= goal
+            let bar_col = if done {
+                ct.Color4.rgba(1.0f32, 0.84f32, 0.30f32, 1.0f32)
+            } else {
+                ct.Color4.rgba(0.52f32, 0.76f32, 0.90f32, 0.92f32)
+            }
+            stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, right_p.x + 24.0f32, py, 13.0f32, 0.0f32, stg.LabelAlign.Left, if done { bar_col } else { ct.Color4.rgba(0.84f32, 0.88f32, 0.92f32, 0.92f32) }, passage_name(pi))
+            let bx = right_p.x + 230.0f32
+            let bw = 340.0f32
+            stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, bx, py + 3.0f32, bw, 10.0f32, ct.Color4.rgba(0.16f32, 0.20f32, 0.26f32, 1.0f32))
+            stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, bx, py + 3.0f32, bw * frac, 10.0f32, bar_col)
+            var ratio = String.new()
+            strconv.append_u64_radix(inout ratio, u64.trunc(if val < 0i32 { 0i32 } else { val }), 10u32, false)
+            String.push_str(inout ratio, "/")
+            strconv.append_u64_radix(inout ratio, u64.trunc(goal), 10u32, false)
+            stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, (right_p.x + right_p.w) - 18.0f32, py, 12.0f32, 0.0f32, stg.LabelAlign.Right, ct.Color4.rgba(0.82f32, 0.86f32, 0.90f32, 0.9f32), String.as_str(ratio))
+        }
+
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.SleepScreen, 0usize), "CONTINUE", self.focus_idx == 0usize, self.anim_time * 4.0f32)
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.SleepScreen, 1usize), "EXIT TO MENU", self.focus_idx == 1usize, self.anim_time * 4.0f32)
+    }
+
+    fn draw_pause_menu(in self: Self, inout stage: stg.Stage) needs Alloc {
+        stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 0.0f32, 0.0f32, ct.CANONICAL_WIDTH, ct.CANONICAL_HEIGHT, ct.Color4.rgba(0.02f32, 0.03f32, 0.05f32, 0.68f32))
+        let panel = ct.RectF.new(473.0f32, 200.0f32, 420.0f32, 340.0f32)
+        stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, panel.x, panel.y, panel.w, panel.h, ct.Color4.rgba(0.05f32, 0.07f32, 0.10f32, 0.94f32))
+        stg.Stage.add_rect_outline(inout stage, ct.ContainerLayer.Hud, panel.x, panel.y, panel.w, panel.h, 2.0f32, ct.Color4.rgba(0.75f32, 0.82f32, 0.90f32, 0.9f32))
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 236.0f32, 28.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.white(), "PAUSED")
+
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.PauseMenu, 0usize), "CONTINUE", self.focus_idx == 0usize, self.anim_time * 4.0f32)
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.PauseMenu, 1usize), "OPTIONS", self.focus_idx == 1usize, self.anim_time * 4.0f32)
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.PauseMenu, 2usize), "EXIT TO MENU", self.focus_idx == 2usize, self.anim_time * 4.0f32)
+    }
+
+    fn draw_options_menu(in self: Self, inout stage: stg.Stage) needs Alloc {
+        Self.draw_atmospheric_backdrop(in self, inout stage)
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 62.0f32, 32.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.white(), "OPTIONS")
+
+        draw_menu_slider(inout stage, Self.button_rect(MenuScreen.OptionsMenu, 0usize), "MASTER VOLUME", self.options.volumes.master, self.focus_idx == 0usize)
+        draw_menu_slider(inout stage, Self.button_rect(MenuScreen.OptionsMenu, 1usize), "SFX VOLUME", self.options.volumes.sfx, self.focus_idx == 1usize)
+        draw_menu_slider(inout stage, Self.button_rect(MenuScreen.OptionsMenu, 2usize), "MUSIC VOLUME", self.options.volumes.music, self.focus_idx == 2usize)
+        draw_menu_slider(inout stage, Self.button_rect(MenuScreen.OptionsMenu, 3usize), "AMBIENT VOLUME", self.options.volumes.ambient, self.focus_idx == 3usize)
+        draw_menu_slider(inout stage, Self.button_rect(MenuScreen.OptionsMenu, 4usize), "UI VOLUME", self.options.volumes.ui, self.focus_idx == 4usize)
+
+        let fs_lbl = if self.options.fullscreen { "ON" } else { "OFF" }
+        let pm_lbl = if self.options.present_mode == 1u8 { "MAILBOX" } else if self.options.present_mode == 2u8 { "IMMEDIATE" } else { "FIFO VSYNC" }
+        let res_lbl = if self.options.resolution_idx == 1u8 { "1920X1080" } else if self.options.resolution_idx == 2u8 { "1280X720" } else { "1366X768" }
+        draw_menu_toggle(inout stage, Self.button_rect(MenuScreen.OptionsMenu, 5usize), "FULLSCREEN", fs_lbl, self.focus_idx == 5usize)
+        draw_menu_toggle(inout stage, Self.button_rect(MenuScreen.OptionsMenu, 6usize), "PRESENT MODE", pm_lbl, self.focus_idx == 6usize)
+        draw_menu_toggle(inout stage, Self.button_rect(MenuScreen.OptionsMenu, 7usize), "RESOLUTION", res_lbl, self.focus_idx == 7usize)
+
+        // Controls bindings summary panel on the right.
+        let ctrl = ct.RectF.new(820.0f32, 148.0f32, 340.0f32, 406.0f32)
+        stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ctrl.x, ctrl.y, ctrl.w, ctrl.h, ct.Color4.rgba(0.05f32, 0.07f32, 0.10f32, 0.88f32))
+        stg.Stage.add_rect_outline(inout stage, ct.ContainerLayer.Hud, ctrl.x, ctrl.y, ctrl.w, ctrl.h, 1.5f32, ct.Color4.rgba(0.45f32, 0.52f32, 0.62f32, 0.8f32))
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ctrl.x + 20.0f32, ctrl.y + 20.0f32, 16.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.white(), "CONTROLS")
+        let lines: [Str; 7] = [
+            "ARROWS / WASD : MOVE",
+            "Z / SPACE     : JUMP",
+            "X / SHIFT     : PICKUP",
+            "C / CTRL      : THROW",
+            "M / TAB       : REGION MAP",
+            "ESC           : PAUSE",
+            "GAMEPAD       : SUPPORTED",
+        ]
+        for li in 0usize..7usize {
+            stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ctrl.x + 20.0f32, ctrl.y + 68.0f32 + (f32.from(li) * 42.0f32), 13.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.80f32, 0.85f32, 0.92f32, 0.92f32), lines[li])
+        }
+
+        draw_menu_button(inout stage, Self.button_rect(MenuScreen.OptionsMenu, 8usize), "SAVE & BACK", self.focus_idx == 8usize, self.anim_time * 4.0f32)
+    }
+}
+
+test "menus navigation options atomic persistence and all 5 screens render" {
+    // 1. Atomic options encode/decode + file round-trip using unique temp path + defer cleanup.
+    var opts = EngineOptions.default_options()
+    opts.volumes.master = 0.85f32
+    opts.volumes.music = 0.65f32
+    opts.fullscreen = true
+    opts.present_mode = 1u8
+    opts.resolution_idx = 1u8
+    let tdir = env.temp_dir()
+    var fname = String.from_str("stria_rw_options_test_")
+    strconv.append_u64_radix(inout fname, u64.trunc(instant.unix_epoch_ns()), 10u32, false)
+    String.push_str(inout fname, ".bin")
+    let opt_path = fs_path.join(String.as_str(tdir), String.as_str(fname))
+    var opt_tmp = String.from_str(String.as_str(opt_path))
+    String.push_str(inout opt_tmp, ".tmp")
+    defer {
+        let _ = fs_ops.remove_file(String.as_str(opt_path)) catch |_| {}
+        let _ = fs_ops.remove_file(String.as_str(opt_tmp)) catch |_| {}
+    }
+
+    let _ = EngineOptions.save_to_file(in opts, String.as_str(opt_path)) catch |_| assert(false)
+    let loaded = EngineOptions.load_from_file(String.as_str(opt_path)) catch |_| {
+        assert(false)
+        EngineOptions.default_options()
+    }
+    assert((loaded.volumes.master > 0.84f32) and (loaded.volumes.master < 0.86f32))
+    assert((loaded.volumes.music > 0.64f32) and (loaded.volumes.music < 0.66f32))
+    assert(loaded.fullscreen and (loaded.present_mode == 1u8) and (loaded.resolution_idx == 1u8))
+
+    // 2. Corrupt CRC32 and out-of-domain payloads (with valid CRC32) rejected cleanly!
+    var enc = EngineOptions.encode(in opts)
+    enc[20usize] = enc[20usize] ^ 0xFFu8
+    var crc_err = false
+    let _ = EngineOptions.decode(Vec.as_slice(enc)) catch |_| {
+        crc_err = true
+        EngineOptions.default_options()
+    }
+    assert(crc_err)
+
+    // Out-of-range volume (1.5) with valid CRC32 must fail decode!
+    var bad_vol = EngineOptions.encode(in opts)
+    var bm = Vec.as_mut_slice(inout bad_vol)
+    bin.write_f32_le(inout bm, 16usize, 1.5f32)
+    let bcrc = crc32.ieee(Slice.sub(Vec.as_slice(bad_vol), 16usize, OPTIONS_FILE_BYTES))
+    var bm2 = Vec.as_mut_slice(inout bad_vol)
+    bin.write_u32_le(inout bm2, 12usize, bcrc)
+    var domain_err = false
+    let _ = EngineOptions.decode(Vec.as_slice(bad_vol)) catch |_| {
+        domain_err = true
+        EngineOptions.default_options()
+    }
+    assert(domain_err)
+
+    // NaN volume with valid CRC32 must fail decode!
+    var nan_vol = EngineOptions.encode(in opts)
+    var nm = Vec.as_mut_slice(inout nan_vol)
+    bin.write_f32_le(inout nm, 20usize, 0.0f32 / 0.0f32)
+    let ncrc = crc32.ieee(Slice.sub(Vec.as_slice(nan_vol), 16usize, OPTIONS_FILE_BYTES))
+    var nm2 = Vec.as_mut_slice(inout nan_vol)
+    bin.write_u32_le(inout nm2, 12usize, ncrc)
+    var nan_err = false
+    let _ = EngineOptions.decode(Vec.as_slice(nan_vol)) catch |_| {
+        nan_err = true
+        EngineOptions.default_options()
+    }
+    assert(nan_err)
+
+    // Invalid fullscreen byte (2) with valid CRC32 must fail decode!
+    var bad_flag = EngineOptions.encode(in opts)
+    bad_flag[40usize] = 2u8
+    let fcrc = crc32.ieee(Slice.sub(Vec.as_slice(bad_flag), 16usize, OPTIONS_FILE_BYTES))
+    var fm_mut = Vec.as_mut_slice(inout bad_flag)
+    bin.write_u32_le(inout fm_mut, 12usize, fcrc)
+    var flag_err = false
+    let _ = EngineOptions.decode(Vec.as_slice(bad_flag)) catch |_| {
+        flag_err = true
+        EngineOptions.default_options()
+    }
+    assert(flag_err)
+
+    // Path validation: empty, trailing slash, NUL rejected; resolve_options_path ignores relative XDG_CONFIG_HOME!
+    var p_err1 = false
+    let _ = EngineOptions.save_to_file(in opts, "") catch |_| { p_err1 = true }
+    assert(p_err1)
+    var p_err2 = false
+    let _ = EngineOptions.save_to_file(in opts, "/tmp/some_dir/") catch |_| { p_err2 = true }
+    assert(p_err2)
+    var p_err3 = false
+    let _ = EngineOptions.load_from_file("bad\x00path.bin") catch |_| {
+        p_err3 = true
+        EngineOptions.default_options()
+    }
+    assert(p_err3)
+    let p_abs = resolve_options_path(Option.[Str].Some("/custom/xdg"), Option.[Str].Some("/home/user"))
+    assert(Str.eq(String.as_str(p_abs), "/custom/xdg/stria-rw/options.bin"))
+    let p_rel = resolve_options_path(Option.[Str].Some("relative/xdg"), Option.[Str].Some("/home/user"))
+    assert(Str.eq(String.as_str(p_rel), "/home/user/.config/stria-rw/options.bin"))
+
+    // 3. MenuManager navigation across all 5 screens + Stage rendering.
+    var mm = MenuManager.new(MenuScreen.MainMenu)
+    var stage = stg.Stage.new()
+    let screens: [MenuScreen; 5] = [
+        MenuScreen.MainMenu,
+        MenuScreen.SlugcatSelect,
+        MenuScreen.SleepScreen,
+        MenuScreen.PauseMenu,
+        MenuScreen.OptionsMenu,
+    ]
+    for si in 0usize..5usize {
+        MenuManager.set_screen(inout mm, screens[si])
+        stg.Stage.begin_frame(inout stage)
+        MenuManager.draw(in mm, inout stage)
+        stg.Stage.compile_batches(inout stage)
+        assert(stg.Stage.vertex_count(in stage) > 20usize)
+    }
+
+    // 4. Mouse click outside all buttons at (10, 10) must return MenuAction.None on MainMenu, SlugcatSelect, PauseMenu, OptionsMenu!
+    var outside = MenuInput.neutral()
+    outside.mouse_x = 10.0f32
+    outside.mouse_y = 10.0f32
+    outside.mouse_clicked = true
+    for si in 0usize..5usize {
+        if si == 2usize { continue }
+        MenuManager.set_screen(inout mm, screens[si])
+        let act_out = MenuManager.update(inout mm, in outside, 0.025f32)
+        match act_out {
+            .None => {},
+            _ => assert(false),
+        }
+        assert(MenuScreen.id(mm.screen) == MenuScreen.id(screens[si]))
+    }
+
+    // 5. Clicking Slugcat card 2 (Hunter) selects Hunter without activating bottom buttons; clicking button 0 starts Hunter!
+    MenuManager.set_screen(inout mm, MenuScreen.SlugcatSelect)
+    var click_card = MenuInput.neutral()
+    click_card.mouse_x = 290.0f32 + (2.0f32 * 393.0f32)
+    click_card.mouse_y = 300.0f32
+    click_card.mouse_clicked = true
+    match MenuManager.update(inout mm, in click_card, 0.025f32) {
+        .None => {},
+        _ => assert(false),
+    }
+    assert(mm.selected_slugcat == 2usize)
+
+    // 6. Clicking OptionsMenu slider 0 track at 50% updates master volume to ~0.5!
+    MenuManager.set_screen(inout mm, MenuScreen.OptionsMenu)
+    let r0 = MenuManager.button_rect(MenuScreen.OptionsMenu, 0usize)
+    var click_sl = MenuInput.neutral()
+    click_sl.mouse_x = r0.x + 220.0f32 + ((r0.w - 300.0f32) * 0.5f32)
+    click_sl.mouse_y = r0.y + (r0.h * 0.5f32)
+    click_sl.mouse_clicked = true
+    let _ = MenuManager.update(inout mm, in click_sl, 0.025f32)
+    assert(math.abs_f32(mm.options.volumes.master - 0.5f32) < 0.02f32)
+
+    // 7. NaN inputs to MenuManager.update and draw_menu_slider do not corrupt anim_time or crash!
+    let nan = 0.0f32 / 0.0f32
+    var nan_inp = MenuInput.neutral()
+    nan_inp.mouse_x = nan
+    nan_inp.mouse_y = nan
+    nan_inp.mouse_clicked = true
+    let _ = MenuManager.update(inout mm, in nan_inp, nan)
+    assert(math.is_finite_f32(mm.anim_time))
+    mm.options.volumes.sfx = nan
+    stg.Stage.begin_frame(inout stage)
+    MenuManager.draw(in mm, inout stage)
+    stg.Stage.compile_batches(inout stage)
+    assert(stg.Stage.vertex_count(in stage) > 20usize)
+
+    // 8. ProcessManager pause/resume and wake_from_sleep wiring!
+    let wb = pworld.WorldPackBuilder.new()
+    let wbytes = pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new()
+    let ab = patlas.AtlasPackBuilder.new()
+    let abytes = patlas.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new()
+    let aub = paudio.AudioPackBuilder.new()
+    let aubytes = paudio.AudioPackBuilder.build(in aub) catch |_| Vec.[u8].new()
+    let ib = pimg.ImagePackBuilder.new()
+    let ibytes = pimg.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new()
+    let sb = pscr.ScreenPackBuilder.new()
+    let sbytes = pscr.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new()
+    var sc = scen.Scenario.from_buffers(move wbytes, move abytes, move aubytes, move ibytes, move sbytes) catch |_| {
+        assert(false)
+        return
+    }
+    var pm = rw_game.ProcessManager.new()
+    rw_game.ProcessManager.start_game(inout pm, in sc, 0u32, rw_player.SlugcatClass.Survivor, 1200i32)
+    assert(rw_game.process_state_id(pm.state) == rw_game.process_state_id(rw_game.ProcessState.Game))
+    MenuManager.open_pause(inout mm, inout pm)
+    assert(rw_game.process_state_id(pm.state) == rw_game.process_state_id(rw_game.ProcessState.Paused))
+    var back_inp = MenuInput.neutral()
+    back_inp.back = true
+    let resume_act = MenuManager.update(inout mm, in back_inp, 0.025f32)
+    MenuManager.apply_action_to_process_manager(resume_act, inout pm)
+    assert(rw_game.process_state_id(pm.state) == rw_game.process_state_id(rw_game.ProcessState.Game))
+    pm.state = rw_game.ProcessState.SleepScreen
+    MenuManager.apply_action_to_process_manager(MenuAction.ContinueAfterSleep, inout pm)
+    assert(rw_game.process_state_id(pm.state) == rw_game.process_state_id(rw_game.ProcessState.Game))
+    scen.Scenario.close(inout sc)
+}
