@@ -1359,12 +1359,23 @@ impl VulkanStageRenderer {
         let orig_grab_layout = self.grab_tex.current_layout
         let orig_grabs = self.grab_copy_count
 
+        let (init_src_stage, init_src_access) = if orig_scene_layout == raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, raw_en.VK_ACCESS_2_SHADER_READ_BIT)
+        } else if orig_scene_layout == raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT, raw_en.VK_ACCESS_2_TRANSFER_READ_BIT)
+        } else if orig_scene_layout == raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+        } else if orig_scene_layout == raw_en.VK_IMAGE_LAYOUT_UNDEFINED {
+            (raw_en.VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0u64)
+        } else {
+            (raw_en.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, raw_en.VK_ACCESS_2_MEMORY_READ_BIT | raw_en.VK_ACCESS_2_MEMORY_WRITE_BIT)
+        }
         let to_color = vk_rec.ImageBarrierDesc.color_transition(
             self.scene_tex.image.handle,
             orig_scene_layout,
             raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            raw_en.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            raw_en.VK_ACCESS_2_MEMORY_READ_BIT | raw_en.VK_ACCESS_2_MEMORY_WRITE_BIT,
+            init_src_stage,
+            init_src_access,
             raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
             raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
         )
@@ -1395,14 +1406,21 @@ impl VulkanStageRenderer {
             vk_rec.RecordingCmd.bind_index_buffer(in rec, in self.index_buf.inner, 0u64, raw_en.VK_INDEX_TYPE_UINT32)
 
             // True immediately after the initial clear so a grab shader on batch 0 captures the cleared scene_tex.
-            var drew_since_grab = true
+            // Coalesce consecutive grab batches within the same ContainerLayer (e.g. DeepWater + WaterSurface in
+            // ContainerLayer.Water) so they share one pre-layer grab snapshot instead of redundant full-screen copies.
+            var scene_dirty_for_grab = true
+            var grab_layer_idx: usize = 0xFFFFusize
+            var bound_pipe_idx: usize = 0xFFFFusize
+            var bound_bg_idx: usize = 0xFFFFusize
             for bi in 0usize..batch_n {
                 let batch = stage.batches[bi]
                 if batch.index_count == 0u32 {
                     continue
                 }
-                // Insert real vkCmdCopyImage (scene_tex -> grab_tex) when a batch requires screen grab!
-                if batch.needs_grab and drew_since_grab {
+                let layer_idx = ct.ContainerLayer.index(batch.layer)
+                let same_grab_layer = grab_layer_idx == layer_idx
+                // Insert real vkCmdCopyImage (scene_tex -> grab_tex) when a batch requires a fresh screen grab!
+                if batch.needs_grab and scene_dirty_for_grab and (!same_grab_layer) {
                     vk_rec.RecordingCmd.end_rendering(in rec) catch |e| {
                         fail rerr.RenderError.from_vulkan(move e)
                     }
@@ -1484,7 +1502,10 @@ impl VulkanStageRenderer {
                         fail rerr.RenderError.from_vulkan(move e)
                     }
                     vk_rec.RecordingCmd.bind_index_buffer(in rec, in self.index_buf.inner, 0u64, raw_en.VK_INDEX_TYPE_UINT32)
-                    drew_since_grab = false
+                    bound_pipe_idx = 0xFFFFusize
+                    bound_bg_idx = 0xFFFFusize
+                    scene_dirty_for_grab = false
+                    grab_layer_idx = layer_idx
                 }
 
                 let p_idx = ct.ShaderId.index(batch.shader)
@@ -1493,18 +1514,27 @@ impl VulkanStageRenderer {
                 } else {
                     0usize
                 }
-                vk_rec.RecordingCmd.bind_graphics_pipeline(in rec, in self.pipelines[p_idx].inner)
-                vk_rec.RecordingCmd.bind_descriptor_set(
-                    in rec,
-                    raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    in self.pipeline_layout.inner,
-                    0u32,
-                    self.bind_groups[bg_idx].set,
-                ) catch |e| {
-                    fail rerr.RenderError.from_vulkan(move e)
+                if p_idx != bound_pipe_idx {
+                    vk_rec.RecordingCmd.bind_graphics_pipeline(in rec, in self.pipelines[p_idx].inner)
+                    bound_pipe_idx = p_idx
+                }
+                if bg_idx != bound_bg_idx {
+                    vk_rec.RecordingCmd.bind_descriptor_set(
+                        in rec,
+                        raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        in self.pipeline_layout.inner,
+                        0u32,
+                        self.bind_groups[bg_idx].set,
+                    ) catch |e| {
+                        fail rerr.RenderError.from_vulkan(move e)
+                    }
+                    bound_bg_idx = bg_idx
                 }
                 vk_rec.RecordingCmd.draw_indexed(in rec, batch.index_count, 1u32, batch.first_index, 0, 0u32)
-                drew_since_grab = true
+                scene_dirty_for_grab = true
+                if !batch.needs_grab {
+                    grab_layer_idx = 0xFFFFusize
+                }
             }
         }
 
@@ -1569,12 +1599,21 @@ impl VulkanStageRenderer {
         let rec = vk_rec.begin_recording(in dev.vk_device, in dev.immediate_cmd, true) catch |e| {
             fail rerr.RenderError.from_vulkan(move e)
         }
+        let (rb_src_stage, rb_src_access) = if self.scene_tex.current_layout == raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, raw_en.VK_ACCESS_2_SHADER_READ_BIT)
+        } else if self.scene_tex.current_layout == raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+        } else if self.scene_tex.current_layout == raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL {
+            (raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT, raw_en.VK_ACCESS_2_TRANSFER_READ_BIT)
+        } else {
+            (raw_en.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, raw_en.VK_ACCESS_2_MEMORY_READ_BIT | raw_en.VK_ACCESS_2_MEMORY_WRITE_BIT)
+        }
         let to_src = vk_rec.ImageBarrierDesc.color_transition(
             self.scene_tex.image.handle,
             self.scene_tex.current_layout,
             raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            raw_en.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            raw_en.VK_ACCESS_2_MEMORY_READ_BIT | raw_en.VK_ACCESS_2_MEMORY_WRITE_BIT,
+            rb_src_stage,
+            rb_src_access,
             raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             raw_en.VK_ACCESS_2_TRANSFER_READ_BIT,
         )
