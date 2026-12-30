@@ -20,7 +20,7 @@ fit each prompt.
 
 ## Overview
 
-Pure-Stria Rain World engine, offline asset compiler (`rwassets`), and room-sharded SoA simulation.
+Pure-Stria Rain World engine, offline asset compiler (`rwassets`), room-sharded SoA simulation (`rw-sim`), and hard real-time audio (`rw-audio`).
 This repository contains clean-room engine code and synthetic test fixtures only, with zero copyrighted game assets.
 
 ## Layout
@@ -31,8 +31,10 @@ This repository contains clean-room engine code and synthetic test fixtures only
 | `rw-pack/` | 5-blob binary pack format definitions, zero-copy `mmap` readers, and pack writers |
 | `rw-scenario/` | Immutable zero-copy `mmap` frozen `Scenario` loader and O(1) query API |
 | `rw-sim/` | Deterministic room-sharded SoA simulation kernel, Slugcat physics, doors, items, and XDG saves |
+| `rw-audio/` | Hard real-time Rain World audio engine, `VirtualMicrophone`, `MenuMicrophone`, and phase-locked procedural music |
 | `tools/rwassets/` | Pure-Stria offline Rain World asset compiler and pack inspector CLI |
 | `tools/rwsim/` | Headless simulation, determinism verifier, and performance benchmark CLI |
+| `tools/rwaudio/` | Audio pack inspector, offline PCM/WAV renderer, determinism verifier, and real-time mixer benchmark CLI |
 | `LICENSES/` | Full SPDX license texts (`GPL-3.0-or-later`, `CC0-1.0`) |
 
 ## Build and test
@@ -47,8 +49,10 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c rw-pack
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c rw-scenario
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c rw-sim
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c rw-audio
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c tools/rwassets
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c tools/rwsim
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c tools/rwaudio
 ```
 
 ## Rules

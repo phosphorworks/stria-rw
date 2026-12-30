@@ -416,7 +416,7 @@ impl RoomSim {
         }
 
         if has_chunks {
-            env_mod.Water.apply_to_chunks(inout water, inout chunks)
+            env_mod.Water.apply_to_chunks_with_hints(inout water, ridx, inout chunks, inout out_cmds)
             env_mod.RoomRain.apply_to_chunks(in rain_val, inout chunks, in scenario, in rm)
         }
 
@@ -604,6 +604,7 @@ pub struct SimWorld {
     meta: WorldMeta,
     rooms: Vec[RoomSim],
     room_to_slot: Vec[u32],
+    sound_hints: Vec[rcmd.SoundHintCmd],
 }
 
 // Finds a safe non-solid spawn coordinate standing on solid/floor terrain in Y-up simulation coordinates (Finding 1).
@@ -816,7 +817,16 @@ impl SimWorld {
             },
             rooms: move rms,
             room_to_slot: move room_to_slot,
+            sound_hints: Vec.[rcmd.SoundHintCmd].with_capacity(64usize),
         }
+    }
+
+    pub fn sound_hints(in self: Self) -> view [rcmd.SoundHintCmd] {
+        Vec.as_slice(self.sound_hints)
+    }
+
+    pub fn clear_sound_hints(inout self: Self) {
+        Vec.clear(inout self.sound_hints)
     }
 
     pub fn loaded_room_count(in self: Self) -> usize {
@@ -989,8 +999,9 @@ impl SimWorld {
                         self.meta.save.flower_pos_x = c.pos_x
                         self.meta.save.flower_pos_y = c.pos_y
                     }
-                    .EmitSoundHint(_) => {
+                    .EmitSoundHint(c) => {
                         self.meta.sound_hint_count = self.meta.sound_hint_count + 1u64
+                        Vec.push(inout self.sound_hints, c)
                     }
                 }
             }
@@ -1044,6 +1055,7 @@ impl SimWorld {
     }
 
     pub fn step_sequential(inout self: Self, in scenario: scen.Scenario, in input: player_mod.PlayerInput) needs Alloc {
+        Vec.clear(inout self.sound_hints)
         let tick = self.meta.tick
         env_mod.GlobalRain.step(inout self.meta.global_rain, tick)
         let ctx = TickContext.{
@@ -1068,6 +1080,7 @@ impl SimWorld {
         in input: player_mod.PlayerInput,
         num_threads: u32,
     ) needs Alloc, Tasks {
+        Vec.clear(inout self.sound_hints)
         let tick = self.meta.tick
         env_mod.GlobalRain.step(inout self.meta.global_rain, tick)
         let ctx = TickContext.{
@@ -1098,6 +1111,11 @@ impl SimWorld {
         rwc.StateHasher.write_u32(inout h, u32.trunc(n))
         for i in 0usize..n {
             RoomSim.hash_into(in self.rooms[i], inout h)
+        }
+        let hn = Vec.len(self.sound_hints)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(hn))
+        for hi in 0usize..hn {
+            rcmd.hash_room_cmd(inout h, rcmd.RoomCmd.EmitSoundHint(self.sound_hints[hi]))
         }
         rwc.StateHasher.finish(in h)
     }
@@ -1246,6 +1264,10 @@ impl RainWorldGame {
         }
     }
 
+    pub fn sound_hints(in self: Self) -> view [rcmd.SoundHintCmd] {
+        SimWorld.sound_hints(in self.session.world)
+    }
+
     pub fn step(
         inout self: Self,
         in scenario: scen.Scenario,
@@ -1253,6 +1275,7 @@ impl RainWorldGame {
         num_threads: u32,
     ) needs Alloc, Tasks {
         if self.paused {
+            SimWorld.clear_sound_hints(inout self.session.world)
             return
         }
         SimWorld.step_parallel(inout self.session.world, in scenario, in input, num_threads)
@@ -1353,7 +1376,16 @@ impl ProcessManager {
                     .None => {},
                 }
             }
-            _ => {},
+            _ => {
+                match core.replace(inout self.game, Option.[RainWorldGame].None) {
+                    .Some(g_val) => {
+                        var g = move g_val
+                        SimWorld.clear_sound_hints(inout g.session.world)
+                        self.game = Option.[RainWorldGame].Some(move g)
+                    }
+                    .None => {},
+                }
+            }
         }
     }
 }
@@ -1691,5 +1723,94 @@ test "load_region handles out of range first_room without u32 underflow" {
     }
     let w = SimWorld.load_region(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1000i32)
     assert(SimWorld.loaded_room_count(in w) == 0usize)
+    scen.Scenario.close(inout sc)
+}
+
+test "sound_hints drain clears per tick and preserves ascending room_idx order" {
+    var sc = make_two_region_scenario()
+    var g = RainWorldGame.new_region(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32)
+    // Settle Slugcat onto floor.
+    for _ in 0u32..8u32 {
+        RainWorldGame.step(inout g, in sc, in player_mod.PlayerInput.neutral(), 1u32)
+    }
+    // Trigger jump -> should emit SOUND_HINT_SLUGCAT_JUMP in sound_hints for this tick.
+    var jmp = player_mod.PlayerInput.neutral()
+    jmp.jmp = true
+    RainWorldGame.step(inout g, in sc, in jmp, 2u32)
+    let hints = RainWorldGame.sound_hints(in g)
+    var saw_jump = false
+    for i in 0usize..Slice.len(hints) {
+        if hints[i].sound_kind == rcmd.SOUND_HINT_SLUGCAT_JUMP {
+            saw_jump = true
+        }
+        if i > 0usize {
+            assert(hints[i].room_idx >= hints[i - 1usize].room_idx)
+        }
+    }
+    assert(saw_jump)
+    // Next tick clears previous tick's hints.
+    RainWorldGame.step(inout g, in sc, in player_mod.PlayerInput.neutral(), 2u32)
+    let next_hints = RainWorldGame.sound_hints(in g)
+    var still_has_jump = false
+    for i in 0usize..Slice.len(next_hints) {
+        if next_hints[i].sound_kind == rcmd.SOUND_HINT_SLUGCAT_JUMP {
+            still_has_jump = true
+        }
+    }
+    assert(!still_has_jump)
+
+    // Regression (Finding 11): paused RainWorldGame.step and non-Game ProcessManager.step clear stale sound_hints!
+    for _ in 0u32..30u32 {
+        RainWorldGame.step(inout g, in sc, in player_mod.PlayerInput.neutral(), 1u32)
+    }
+    RainWorldGame.step(inout g, in sc, in jmp, 1u32)
+    assert(Slice.len(RainWorldGame.sound_hints(in g)) > 0usize)
+    g.paused = true
+    RainWorldGame.step(inout g, in sc, in player_mod.PlayerInput.neutral(), 1u32)
+    assert(Slice.len(RainWorldGame.sound_hints(in g)) == 0usize)
+
+    var pm = ProcessManager.new()
+    ProcessManager.start_game(inout pm, in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32)
+    for _ in 0u32..10u32 {
+        ProcessManager.step(inout pm, in sc, in player_mod.PlayerInput.neutral(), 1u32)
+    }
+    ProcessManager.step(inout pm, in sc, in jmp, 1u32)
+    ProcessManager.set_paused(inout pm, true)
+    // Pausing preserves the transition tick's hints until the next step runs while Paused.
+    match core.replace(inout pm.game, Option.[RainWorldGame].None) {
+        .Some(gv) => {
+            assert(Slice.len(RainWorldGame.sound_hints(in gv)) > 0usize)
+            pm.game = Option.[RainWorldGame].Some(move gv)
+        }
+        .None => assert(false),
+    }
+    ProcessManager.step(inout pm, in sc, in player_mod.PlayerInput.neutral(), 1u32)
+    match core.replace(inout pm.game, Option.[RainWorldGame].None) {
+        .Some(gv) => {
+            assert(Slice.len(RainWorldGame.sound_hints(in gv)) == 0usize)
+            // Also verify SleepScreen clears stale hints on step!
+            var gv_mut = move gv
+            Vec.push(inout gv_mut.session.world.sound_hints, rcmd.SoundHintCmd.{
+                room_idx: 0u32,
+                sound_kind: rcmd.SOUND_HINT_SHELTER_DOOR,
+                pad0: 0u16,
+                pos_x: 10.0f32,
+                pos_y: 10.0f32,
+                volume: 0.9f32,
+            })
+            pm.state = ProcessState.SleepScreen
+            pm.game = Option.[RainWorldGame].Some(move gv_mut)
+        }
+        .None => assert(false),
+    }
+    ProcessManager.step(inout pm, in sc, in player_mod.PlayerInput.neutral(), 1u32)
+    match core.replace(inout pm.game, Option.[RainWorldGame].None) {
+        .Some(gv) => {
+            assert(Slice.len(RainWorldGame.sound_hints(in gv)) == 0usize)
+            pm.game = Option.[RainWorldGame].Some(move gv)
+        }
+        .None => assert(false),
+    }
+
     scen.Scenario.close(inout sc)
 }

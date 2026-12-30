@@ -1,0 +1,437 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Generational preallocated SoundEmitter pool for positioned, chunk, rectangular, disembodied, and ambient emitters.
+
+module mic/emitter
+
+import audio as saudio
+import core/error as rerr
+import pack/error as perr
+
+pub const MAX_EMITTERS: usize = 128usize
+pub const NO_SIBLING: u32 = 0xFFFF_FFFFu32
+
+@flat
+pub enum SoundEmitterKind {
+    Positioned,
+    Chunk,
+    Rectangular,
+    Disembodied,
+    AmbientLoop,
+}
+
+@flat
+pub struct EmitterHandle {
+    index: u32,
+    generation: u32,
+}
+
+impl EmitterHandle {
+    @no_drop_alloc
+    pub fn invalid() -> Self {
+        Self.{ index: 0u32, generation: 0u32 }
+    }
+
+    @no_drop_alloc
+    pub fn is_valid(h: Self) -> bool {
+        (h.generation != 0u32) and (usize.from(h.index) < MAX_EMITTERS)
+    }
+
+    @no_drop_alloc
+    pub fn eq(a: Self, b: Self) -> bool {
+        (a.index == b.index) and (a.generation == b.generation)
+    }
+}
+
+@flat
+pub struct EmitterSlot {
+    active: bool,
+    generation: u32,
+    kind: SoundEmitterKind,
+    voice_id: saudio.VoiceId,
+    clip_idx: u32,
+    next_sibling: u32,
+    sibling_gen: u32,
+    room_idx: u32,
+    inherit_room: bool,
+    looping: bool,
+    require_active_upkeep: bool,
+    alive_this_tick: bool,
+    fading_out: bool,
+    pending_stop: bool,
+    fade_gain: f32,
+    fade_rate: f32,
+    base_vol: f32,
+    base_pitch: f32,
+    doppler_fac: f32,
+    min_distance: f32,
+    max_distance: f32,
+    pos_x: f32,
+    pos_y: f32,
+    vel_x: f32,
+    vel_y: f32,
+    rect_min_x: f32,
+    rect_min_y: f32,
+    rect_max_x: f32,
+    rect_max_y: f32,
+    terrain_occlusion: f32,
+    last_gain: f32,
+    last_pan: f32,
+    last_pitch: f32,
+    ticks_alive: u32,
+}
+
+impl EmitterSlot {
+    @no_drop_alloc
+    pub fn empty() -> Self {
+        Self.{
+            active: false,
+            generation: 0u32,
+            kind: SoundEmitterKind.Positioned,
+            voice_id: saudio.VoiceId.invalid(),
+            clip_idx: perr.INVALID_INDEX,
+            next_sibling: NO_SIBLING,
+            sibling_gen: 0u32,
+            room_idx: 0u32,
+            inherit_room: false,
+            looping: false,
+            require_active_upkeep: false,
+            alive_this_tick: false,
+            fading_out: false,
+            pending_stop: false,
+            fade_gain: 1.0f32,
+            fade_rate: 0.1f32,
+            base_vol: 1.0f32,
+            base_pitch: 1.0f32,
+            doppler_fac: 1.0f32,
+            min_distance: 0.0f32,
+            max_distance: 1000.0f32,
+            pos_x: 0.0f32,
+            pos_y: 0.0f32,
+            vel_x: 0.0f32,
+            vel_y: 0.0f32,
+            rect_min_x: 0.0f32,
+            rect_min_y: 0.0f32,
+            rect_max_x: 0.0f32,
+            rect_max_y: 0.0f32,
+            terrain_occlusion: 0.0f32,
+            last_gain: -1.0f32,
+            last_pan: 2.0f32,
+            last_pitch: -1.0f32,
+            ticks_alive: 0u32,
+        }
+    }
+}
+
+// Fixed-capacity flat slot pool guaranteeing zero heap allocations during 40 Hz gameplay ticks.
+pub struct EmitterPool {
+    slots: Vec[EmitterSlot],
+    active_count: usize,
+}
+
+impl EmitterPool {
+    pub fn empty() -> Self {
+        Self.{
+            slots: Vec.[EmitterSlot].new(),
+            active_count: 0usize,
+        }
+    }
+
+    pub fn new() -> Self needs Alloc {
+        var slots = Vec.[EmitterSlot].with_capacity(MAX_EMITTERS)
+        for _ in 0usize..MAX_EMITTERS {
+            Vec.push(inout slots, EmitterSlot.empty())
+        }
+        Self.{
+            slots: move slots,
+            active_count: 0usize,
+        }
+    }
+
+    pub fn active_count(in self: Self) -> usize {
+        self.active_count
+    }
+
+    pub fn alloc_slot(inout self: Self, init: EmitterSlot) -> EmitterHandle fails rerr.RwAudioError {
+        let n = Vec.len(self.slots)
+        for i in 0usize..n {
+            if !self.slots[i].active {
+                var next_gen = self.slots[i].generation +% 1u32
+                if next_gen == 0u32 {
+                    next_gen = 1u32
+                }
+                var slot = init
+                slot.active = true
+                slot.generation = next_gen
+                slot.alive_this_tick = true
+                slot.fading_out = false
+                slot.pending_stop = false
+                slot.fade_gain = 1.0f32
+                slot.ticks_alive = 0u32
+                slot.next_sibling = NO_SIBLING
+                slot.sibling_gen = 0u32
+                self.slots[i] = slot
+                self.active_count = self.active_count + 1usize
+                return EmitterHandle.{ index: u32.trunc(i), generation: next_gen }
+            }
+        }
+        fail rerr.RwAudioError.EmitterPoolFull
+    }
+
+    pub fn is_alive(in self: Self, h: EmitterHandle) -> bool {
+        if !EmitterHandle.is_valid(h) {
+            return false
+        }
+        let idx = usize.from(h.index)
+        if idx >= Vec.len(self.slots) {
+            return false
+        }
+        self.slots[idx].active and (self.slots[idx].generation == h.generation)
+    }
+
+    // Appends sibling to the intrusive sibling chain rooted at head (for SOUND_FLAG_PLAY_ALL multi-variant groups).
+    pub fn link_sibling(inout self: Self, head: EmitterHandle, sibling: EmitterHandle) -> bool {
+        if (!Self.is_alive(in self, head)) or (!Self.is_alive(in self, sibling)) or EmitterHandle.eq(head, sibling) {
+            return false
+        }
+        var cur = head
+        for _ in 0usize..MAX_EMITTERS {
+            let idx = usize.from(cur.index)
+            let nxt_idx = self.slots[idx].next_sibling
+            let nxt_gen = self.slots[idx].sibling_gen
+            if nxt_idx == NO_SIBLING {
+                self.slots[idx].next_sibling = sibling.index
+                self.slots[idx].sibling_gen = sibling.generation
+                return true
+            }
+            let nxt = EmitterHandle.{ index: nxt_idx, generation: nxt_gen }
+            if !Self.is_alive(in self, nxt) {
+                self.slots[idx].next_sibling = sibling.index
+                self.slots[idx].sibling_gen = sibling.generation
+                return true
+            }
+            cur = nxt
+        }
+        false
+    }
+
+    pub fn next_live_sibling(in self: Self, h: EmitterHandle) -> Option[EmitterHandle] {
+        if !Self.is_alive(in self, h) {
+            return Option.[EmitterHandle].None
+        }
+        let idx = usize.from(h.index)
+        let nxt_idx = self.slots[idx].next_sibling
+        if nxt_idx == NO_SIBLING {
+            return Option.[EmitterHandle].None
+        }
+        let nxt = EmitterHandle.{ index: nxt_idx, generation: self.slots[idx].sibling_gen }
+        if Self.is_alive(in self, nxt) {
+            Option.[EmitterHandle].Some(nxt)
+        } else {
+            Option.[EmitterHandle].None
+        }
+    }
+
+    pub fn keep_alive(inout self: Self, h: EmitterHandle) -> bool {
+        if !Self.is_alive(in self, h) {
+            return false
+        }
+        var cur = h
+        for _ in 0usize..MAX_EMITTERS {
+            self.slots[usize.from(cur.index)].alive_this_tick = true
+            match Self.next_live_sibling(in self, cur) {
+                .Some(nxt) => { cur = nxt },
+                .None => { break },
+            }
+        }
+        true
+    }
+
+    pub fn update_position(
+        inout self: Self,
+        h: EmitterHandle,
+        x: f32,
+        y: f32,
+        vx: f32,
+        vy: f32,
+    ) -> bool {
+        if !Self.is_alive(in self, h) {
+            return false
+        }
+        var cur = h
+        for _ in 0usize..MAX_EMITTERS {
+            let idx = usize.from(cur.index)
+            self.slots[idx].pos_x = x
+            self.slots[idx].pos_y = y
+            self.slots[idx].vel_x = vx
+            self.slots[idx].vel_y = vy
+            match Self.next_live_sibling(in self, cur) {
+                .Some(nxt) => { cur = nxt },
+                .None => { break },
+            }
+        }
+        true
+    }
+
+    pub fn set_occlusion(inout self: Self, h: EmitterHandle, occlusion: f32) -> bool {
+        if !Self.is_alive(in self, h) {
+            return false
+        }
+        var cur = h
+        for _ in 0usize..MAX_EMITTERS {
+            self.slots[usize.from(cur.index)].terrain_occlusion = occlusion
+            match Self.next_live_sibling(in self, cur) {
+                .Some(nxt) => { cur = nxt },
+                .None => { break },
+            }
+        }
+        true
+    }
+
+    pub fn begin_fade_out(inout self: Self, h: EmitterHandle, fade_ticks: u32) -> bool {
+        if !Self.is_alive(in self, h) {
+            return false
+        }
+        let rate = if fade_ticks == 0u32 { 1.0f32 } else { 1.0f32 / f32.from(fade_ticks) }
+        var cur = h
+        for _ in 0usize..MAX_EMITTERS {
+            let idx = usize.from(cur.index)
+            self.slots[idx].fading_out = true
+            self.slots[idx].fade_rate = rate
+            match Self.next_live_sibling(in self, cur) {
+                .Some(nxt) => { cur = nxt },
+                .None => { break },
+            }
+        }
+        true
+    }
+
+    // Releases slot idx, splices out of any sibling chain, and returns its previously pinned pack clip_idx (or INVALID_INDEX).
+    pub fn release_slot(inout self: Self, idx: usize) -> u32 {
+        if (idx < Vec.len(self.slots)) and self.slots[idx].active {
+            let dead_idx = u32.trunc(idx)
+            let dead_gen = self.slots[idx].generation
+            let dead_next = self.slots[idx].next_sibling
+            let dead_next_gen = self.slots[idx].sibling_gen
+            let cidx = self.slots[idx].clip_idx
+            self.slots[idx] = EmitterSlot.empty()
+            self.slots[idx].generation = dead_gen
+            if self.active_count > 0usize {
+                self.active_count = self.active_count - 1usize
+            }
+            for i in 0usize..Vec.len(self.slots) {
+                if self.slots[i].active and (self.slots[i].next_sibling == dead_idx) and (self.slots[i].sibling_gen == dead_gen) {
+                    self.slots[i].next_sibling = dead_next
+                    self.slots[i].sibling_gen = dead_next_gen
+                }
+            }
+            return cidx
+        }
+        perr.INVALID_INDEX
+    }
+
+    // Releases the slot matching vid and returns its pinned clip_idx (or INVALID_INDEX).
+    pub fn on_voice_finished(inout self: Self, vid: saudio.VoiceId) -> u32 {
+        for i in 0usize..Vec.len(self.slots) {
+            if self.slots[i].active and saudio.VoiceId.eq(self.slots[i].voice_id, vid) {
+                return Self.release_slot(inout self, i)
+            }
+        }
+        perr.INVALID_INDEX
+    }
+
+    // Fades out emitters belonging to old rooms unless marked inherit_room (which transition to new_room_idx).
+    pub fn on_room_changed(inout self: Self, new_room_idx: u32, fade_ticks: u32) {
+        let rate = if fade_ticks == 0u32 { 1.0f32 } else { 1.0f32 / f32.from(fade_ticks) }
+        for i in 0usize..Vec.len(self.slots) {
+            if !self.slots[i].active {
+                continue
+            }
+            let is_disembodied = match self.slots[i].kind {
+                .Disembodied => true,
+                _ => false,
+            }
+            if is_disembodied or self.slots[i].inherit_room {
+                self.slots[i].room_idx = new_room_idx
+            } else if self.slots[i].room_idx != new_room_idx {
+                self.slots[i].fading_out = true
+                self.slots[i].fade_rate = rate
+            }
+        }
+    }
+}
+
+test "emitter pool generational reuse upkeep and room transition inheritance" {
+    var pool = EmitterPool.new()
+    var s1 = EmitterSlot.empty()
+    s1.room_idx = 0u32
+    s1.inherit_room = false
+    let h1 = EmitterPool.alloc_slot(inout pool, s1) catch |_| {
+        assert(false)
+        EmitterHandle.invalid()
+    }
+    var s2 = EmitterSlot.empty()
+    s2.room_idx = 0u32
+    s2.inherit_room = true
+    let h2 = EmitterPool.alloc_slot(inout pool, s2) catch |_| {
+        assert(false)
+        EmitterHandle.invalid()
+    }
+    assert(EmitterPool.active_count(in pool) == 2usize)
+    assert(EmitterPool.is_alive(in pool, h1) and EmitterPool.is_alive(in pool, h2))
+
+    // Room transition fades non-inherited h1 and moves inherited h2 to room 3.
+    EmitterPool.on_room_changed(inout pool, 3u32, 10u32)
+    assert(pool.slots[usize.from(h1.index)].fading_out)
+    assert(!pool.slots[usize.from(h2.index)].fading_out)
+    assert(pool.slots[usize.from(h2.index)].room_idx == 3u32)
+
+    // Releasing h1 and reallocating bumps generation so stale h1 is rejected.
+    let _ = EmitterPool.release_slot(inout pool, usize.from(h1.index))
+    assert(!EmitterPool.is_alive(in pool, h1))
+    let h3 = EmitterPool.alloc_slot(inout pool, s1) catch |_| {
+        assert(false)
+        EmitterHandle.invalid()
+    }
+    assert(h3.index == h1.index)
+    assert(h3.generation == (h1.generation + 1u32))
+    assert(!EmitterPool.is_alive(in pool, h1))
+    assert(EmitterPool.is_alive(in pool, h3))
+}
+
+test "emitter pool middle sibling release splices chain cleanly" {
+    var pool = EmitterPool.new()
+    var s = EmitterSlot.empty()
+    let ha = EmitterPool.alloc_slot(inout pool, s) catch |_| {
+        assert(false)
+        EmitterHandle.invalid()
+    }
+    let hb = EmitterPool.alloc_slot(inout pool, s) catch |_| {
+        assert(false)
+        EmitterHandle.invalid()
+    }
+    let hc = EmitterPool.alloc_slot(inout pool, s) catch |_| {
+        assert(false)
+        EmitterHandle.invalid()
+    }
+    assert(EmitterPool.link_sibling(inout pool, ha, hb))
+    assert(EmitterPool.link_sibling(inout pool, ha, hc))
+
+    // Release middle node B; chain must splice cleanly so A -> C stays intact.
+    let _ = EmitterPool.release_slot(inout pool, usize.from(hb.index))
+    match EmitterPool.next_live_sibling(in pool, ha) {
+        .Some(nxt) => assert(EmitterHandle.eq(nxt, hc)),
+        .None => assert(false),
+    }
+
+    pool.slots[usize.from(ha.index)].alive_this_tick = false
+    pool.slots[usize.from(hc.index)].alive_this_tick = false
+    assert(EmitterPool.keep_alive(inout pool, ha))
+    assert(EmitterPool.update_position(inout pool, ha, 123.0f32, 456.0f32, 1.0f32, 2.0f32))
+    assert(pool.slots[usize.from(hc.index)].alive_this_tick)
+    assert(pool.slots[usize.from(hc.index)].pos_x == 123.0f32)
+    assert(pool.slots[usize.from(hc.index)].pos_y == 456.0f32)
+    assert(pool.slots[usize.from(hc.index)].vel_x == 1.0f32)
+    assert(pool.slots[usize.from(hc.index)].vel_y == 2.0f32)
+}

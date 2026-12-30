@@ -1,0 +1,434 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Pure @no_drop_alloc Rain World acoustic math: distance falloff, screen stereo pan, Doppler, underwater, mushroom, and occlusion.
+
+module mic/modifiers
+
+import audio/dsp/pan_spatial as spatial
+import core/math as cmath
+
+pub const DEFAULT_SCREEN_WIDTH: f32 = 1366.0f32
+pub const DEFAULT_SCREEN_HEIGHT: f32 = 768.0f32
+pub const DEFAULT_GLOBAL_VOLUME: f32 = 6.0f32
+pub const DEFAULT_VOLUME_EXPONENT: f32 = 1.8f32
+pub const SPEED_OF_SOUND_PX_PER_TICK: f32 = 250.0f32
+pub const AUDIBLE_GAIN_EPSILON: f32 = 0.0005f32
+
+const LOG2_E_F32: f32 = 1.4426950408889634f32
+
+@no_drop_alloc
+fn is_finite(x: f32) -> bool {
+    cmath.is_finite_f32(x)
+}
+
+@no_drop_alloc
+pub fn sanitize_f32(x: f32, fallback: f32) -> f32 {
+    cmath.sanitize_f32(x, fallback)
+}
+
+@no_drop_alloc
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    cmath.clamp_f32(x, lo, hi)
+}
+
+@no_drop_alloc
+fn abs_f32(x: f32) -> f32 {
+    cmath.abs_f32(x)
+}
+
+@no_drop_alloc
+fn fast_log2_pos(x: f32) -> f32 {
+    if (!is_finite(x)) or (!(x > 0.0f32)) {
+        return 0.0f32
+    }
+    let bits = bitcast.[u32](x)
+    let exp_unbiased = i32.from(u32.trunc((bits >> 23u32) & 0xFFu32)) - 127
+    let mant_bits = (bits & 0x007F_FFFFu32) | 0x3F80_0000u32
+    let m = bitcast.[f32](mant_bits)
+    let z = (m - 1.0f32) / (m + 1.0f32)
+    let z2 = z * z
+    let ln_m = (2.0f32 * z) * (1.0f32 + (z2 * (0.33333334f32 + (z2 * (0.2f32 + (z2 * (0.14285715f32 + (z2 * 0.11111111f32))))))))
+    f32.from(exp_unbiased) + (ln_m * LOG2_E_F32)
+}
+
+@no_drop_alloc
+fn fast_pow_unit(base: f32, exp: f32) -> f32 {
+    let b = clamp_f32(base, 0.0f32, 1.0f32)
+    if b <= 0.0f32 {
+        return 0.0f32
+    }
+    if b >= 1.0f32 {
+        return 1.0f32
+    }
+    let e = clamp_f32(exp, 0.1f32, 8.0f32)
+    clamp_f32(spatial.fast_exp2_f32(e * fast_log2_pos(b)), 0.0f32, 1.0f32)
+}
+
+// Global bus volume settings and pause damping.
+@flat
+pub struct BusVolumes {
+    master: f32,
+    sfx: f32,
+    music: f32,
+    ambient: f32,
+    ui: f32,
+    pause_damp: f32,
+}
+
+impl BusVolumes {
+    @no_drop_alloc
+    pub fn default() -> Self {
+        Self.{
+            master: 1.0f32,
+            sfx: 1.0f32,
+            music: 1.0f32,
+            ambient: 1.0f32,
+            ui: 1.0f32,
+            pause_damp: 0.25f32,
+        }
+    }
+}
+
+// Snapshot of room-space listener state and Rain World acoustic environment modifiers.
+@flat
+pub struct AcousticContext {
+    listener_x: f32,
+    listener_y: f32,
+    listener_vx: f32,
+    listener_vy: f32,
+    screen_width: f32,
+    screen_height: f32,
+    global_volume: f32,
+    volume_exponent: f32,
+    underwater_fac: f32,
+    mushroom_fac: f32,
+    time_scale: f32,
+    paused: bool,
+}
+
+impl AcousticContext {
+    @no_drop_alloc
+    pub fn default() -> Self {
+        Self.{
+            listener_x: DEFAULT_SCREEN_WIDTH * 0.5f32,
+            listener_y: DEFAULT_SCREEN_HEIGHT * 0.5f32,
+            listener_vx: 0.0f32,
+            listener_vy: 0.0f32,
+            screen_width: DEFAULT_SCREEN_WIDTH,
+            screen_height: DEFAULT_SCREEN_HEIGHT,
+            global_volume: DEFAULT_GLOBAL_VOLUME,
+            volume_exponent: DEFAULT_VOLUME_EXPONENT,
+            underwater_fac: 0.0f32,
+            mushroom_fac: 0.0f32,
+            time_scale: 1.0f32,
+            paused: false,
+        }
+    }
+}
+
+// Computed per-emitter voice gain, stereo pan, pitch, distance, and audibility flag.
+@flat
+pub struct SoundModifiers {
+    gain: f32,
+    pan: f32,
+    pitch: f32,
+    distance: f32,
+    audible: bool,
+}
+
+// Returns the closest point inside axis-aligned rectangle [min_x..max_x, min_y..max_y] to (px, py).
+@no_drop_alloc
+pub fn closest_point_in_rect(
+    px: f32,
+    py: f32,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> (f32, f32) {
+    let x0 = sanitize_f32(min_x, 0.0f32)
+    let x1 = sanitize_f32(max_x, x0)
+    let y0 = sanitize_f32(min_y, 0.0f32)
+    let y1 = sanitize_f32(max_y, y0)
+    let lo_x = if x0 <= x1 { x0 } else { x1 }
+    let hi_x = if x0 <= x1 { x1 } else { x0 }
+    let lo_y = if y0 <= y1 { y0 } else { y1 }
+    let hi_y = if y0 <= y1 { y1 } else { y0 }
+    (clamp_f32(px, lo_x, hi_x), clamp_f32(py, lo_y, hi_y))
+}
+
+// Computes overflow-safe 2D Euclidean distance between two room-space points.
+// Non-finite inputs or overflowed deltas return +Inf so corrupt coordinates attenuate to silence.
+@no_drop_alloc
+pub fn distance_2d(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    if (!is_finite(ax)) or (!is_finite(ay)) or (!is_finite(bx)) or (!is_finite(by)) {
+        return cmath.pos_inf_f32()
+    }
+    let dx = ax - bx
+    let dy = ay - by
+    if (!is_finite(dx)) or (!is_finite(dy)) {
+        return cmath.pos_inf_f32()
+    }
+    let adx = abs_f32(dx)
+    let ady = abs_f32(dy)
+    let m = if adx > ady { adx } else { ady }
+    if m == 0.0f32 {
+        return 0.0f32
+    }
+    let sx = dx / m
+    let sy = dy / m
+    let d = m * f32.sqrt((sx * sx) + (sy * sy))
+    if is_finite(d) { d } else { cmath.pos_inf_f32() }
+}
+
+// Rain World distance attenuation using global_volume, volume_exponent, min_distance, max_distance, and off-screen falloff.
+@no_drop_alloc
+pub fn compute_distance_attenuation(
+    dist: f32,
+    min_distance: f32,
+    max_distance: f32,
+    global_volume: f32,
+    volume_exponent: f32,
+) -> f32 {
+    if (!is_finite(dist)) or (dist < 0.0f32) {
+        return 0.0f32
+    }
+    let gvol = clamp_f32(sanitize_f32(global_volume, DEFAULT_GLOBAL_VOLUME), 0.0f32, 24.0f32)
+    if gvol <= 0.0f32 {
+        return 0.0f32
+    }
+    let g_scale = clamp_f32(gvol / DEFAULT_GLOBAL_VOLUME, 0.0f32, 2.0f32)
+    let min_d = clamp_f32(sanitize_f32(min_distance, 0.0f32), 0.0f32, 100000.0f32)
+    let raw_max = sanitize_f32(max_distance, 1000.0f32)
+    let max_d = if raw_max <= min_d { min_d + 1.0f32 } else { raw_max }
+    if dist >= max_d {
+        return 0.0f32
+    }
+    if dist <= min_d {
+        return clamp_f32(g_scale, 0.0f32, 2.0f32)
+    }
+    let t = clamp_f32((dist - min_d) / (max_d - min_d), 0.0f32, 1.0f32)
+    let exp = clamp_f32(sanitize_f32(volume_exponent, DEFAULT_VOLUME_EXPONENT), 0.25f32, 4.0f32)
+    let curve = fast_pow_unit(1.0f32 - t, exp)
+    clamp_f32(curve * g_scale, 0.0f32, 2.0f32)
+}
+
+// Rain World stereo pan from room-space listener X and screen width -> [-1.0, +1.0].
+@no_drop_alloc
+pub fn compute_stereo_pan(emitter_x: f32, listener_x: f32, screen_width: f32) -> f32 {
+    let sw = clamp_f32(sanitize_f32(screen_width, DEFAULT_SCREEN_WIDTH), 16.0f32, 16384.0f32)
+    let half_w = sw * 0.5f32
+    let dx = sanitize_f32(emitter_x - listener_x, 0.0f32)
+    clamp_f32(dx / half_w, -1.0f32, 1.0f32)
+}
+
+// Safe finite Doppler pitch multiplier in [0.5, 2.0] along the emitter-listener axis.
+@no_drop_alloc
+pub fn compute_doppler_pitch(
+    emitter_x: f32,
+    emitter_y: f32,
+    emitter_vx: f32,
+    emitter_vy: f32,
+    listener_x: f32,
+    listener_y: f32,
+    listener_vx: f32,
+    listener_vy: f32,
+    doppler_fac: f32,
+) -> f32 {
+    let df = clamp_f32(sanitize_f32(doppler_fac, 0.0f32), 0.0f32, 2.0f32)
+    if df <= 0.0f32 {
+        return 1.0f32
+    }
+    let dist = distance_2d(emitter_x, emitter_y, listener_x, listener_y)
+    if (!is_finite(dist)) or (dist < 1.0e-3f32) {
+        return 1.0f32
+    }
+    let dx = emitter_x - listener_x
+    let dy = emitter_y - listener_y
+    if (!is_finite(dx)) or (!is_finite(dy)) {
+        return 1.0f32
+    }
+    let nx = dx / dist
+    let ny = dy / dist
+    let lvx = sanitize_f32(listener_vx, 0.0f32)
+    let lvy = sanitize_f32(listener_vy, 0.0f32)
+    let evx = sanitize_f32(emitter_vx, 0.0f32)
+    let evy = sanitize_f32(emitter_vy, 0.0f32)
+    // Listener moving toward emitter increases pitch; emitter moving away lowers pitch.
+    let v_l = (lvx * nx) + (lvy * ny)
+    let v_e = (evx * nx) + (evy * ny)
+    let c = SPEED_OF_SOUND_PX_PER_TICK
+    let min_v = 0.2f32 * c
+    let num = clamp_f32(c + (df * v_l), min_v, 4.0f32 * c)
+    let den = clamp_f32(c + (df * v_e), min_v, 4.0f32 * c)
+    clamp_f32(num / den, 0.5f32, 2.0f32)
+}
+
+// Applies underwater submersion muffling (attenuates gain and lowers pitch).
+@no_drop_alloc
+pub fn apply_underwater_muffle(gain: f32, pitch: f32, underwater_fac: f32) -> (f32, f32) {
+    let u = clamp_f32(underwater_fac, 0.0f32, 1.0f32)
+    let g = clamp_f32(gain * (1.0f32 - (0.55f32 * u)), 0.0f32, 4.0f32)
+    let p = clamp_f32(pitch * (1.0f32 - (0.35f32 * u)), 0.2f32, 4.0f32)
+    (g, p)
+}
+
+// Applies Rain World mushroom / slow-motion pitch scaling cleanly.
+@no_drop_alloc
+pub fn apply_mushroom_time_scale(pitch: f32, mushroom_fac: f32, time_scale: f32) -> f32 {
+    let m = clamp_f32(mushroom_fac, 0.0f32, 1.0f32)
+    let ts = clamp_f32(sanitize_f32(time_scale, 1.0f32), 0.1f32, 4.0f32)
+    clamp_f32(pitch * ts * (1.0f32 - (0.4f32 * m)), 0.2f32, 4.0f32)
+}
+
+// Applies same-room vs adjacent-room and terrain occlusion attenuation.
+@no_drop_alloc
+pub fn apply_room_occlusion(gain: f32, same_room: bool, terrain_occlusion: f32) -> f32 {
+    let occ = clamp_f32(terrain_occlusion, 0.0f32, 1.0f32)
+    let room_mult = if same_room { 1.0f32 } else { 0.35f32 }
+    clamp_f32(gain * room_mult * (1.0f32 - (0.6f32 * occ)), 0.0f32, 4.0f32)
+}
+
+// Evaluates full acoustic modifiers for a positioned, chunk, or rectangular room sound.
+// Bus gain scaling (SFX/Ambient) is applied authoritatively in MixerControl.set_bus_gain.
+@no_drop_alloc
+pub fn evaluate_positioned(
+    in ctx: AcousticContext,
+    in bus_vols: BusVolumes,
+    base_vol: f32,
+    base_pitch: f32,
+    doppler_fac: f32,
+    min_distance: f32,
+    max_distance: f32,
+    emitter_x: f32,
+    emitter_y: f32,
+    emitter_vx: f32,
+    emitter_vy: f32,
+    same_room: bool,
+    terrain_occlusion: f32,
+    is_ambient: bool,
+) -> SoundModifiers {
+    let _ = is_ambient
+    let dist = distance_2d(emitter_x, emitter_y, ctx.listener_x, ctx.listener_y)
+    let atten = compute_distance_attenuation(dist, min_distance, max_distance, ctx.global_volume, ctx.volume_exponent)
+    let pause_mult = if ctx.paused { clamp_f32(bus_vols.pause_damp, 0.0f32, 1.0f32) } else { 1.0f32 }
+    var gain = clamp_f32(sanitize_f32(base_vol, 0.0f32), 0.0f32, 4.0f32) * atten * pause_mult
+    gain = apply_room_occlusion(gain, same_room, terrain_occlusion)
+
+    let doppler = compute_doppler_pitch(
+        emitter_x,
+        emitter_y,
+        emitter_vx,
+        emitter_vy,
+        ctx.listener_x,
+        ctx.listener_y,
+        ctx.listener_vx,
+        ctx.listener_vy,
+        doppler_fac,
+    )
+    var pitch = clamp_f32(sanitize_f32(base_pitch, 1.0f32), 0.05f32, 4.0f32) * doppler
+    let (ug, up) = apply_underwater_muffle(gain, pitch, ctx.underwater_fac)
+    gain = ug
+    pitch = apply_mushroom_time_scale(up, ctx.mushroom_fac, ctx.time_scale)
+
+    let pan = compute_stereo_pan(emitter_x, ctx.listener_x, ctx.screen_width)
+    SoundModifiers.{
+        gain: gain,
+        pan: pan,
+        pitch: pitch,
+        distance: dist,
+        audible: gain >= AUDIBLE_GAIN_EPSILON,
+    }
+}
+
+// Evaluates acoustic modifiers for a disembodied or UI sound (zero spatialization).
+// Bus gain scaling (SFX/UI) is applied authoritatively in MixerControl.set_bus_gain.
+@no_drop_alloc
+pub fn evaluate_disembodied(
+    in ctx: AcousticContext,
+    in bus_vols: BusVolumes,
+    base_vol: f32,
+    base_pitch: f32,
+    is_ui: bool,
+) -> SoundModifiers {
+    let pause_mult = if is_ui or (!ctx.paused) {
+        1.0f32
+    } else {
+        clamp_f32(bus_vols.pause_damp, 0.0f32, 1.0f32)
+    }
+    var gain = clamp_f32(sanitize_f32(base_vol, 0.0f32), 0.0f32, 4.0f32) * pause_mult
+    var pitch = clamp_f32(sanitize_f32(base_pitch, 1.0f32), 0.05f32, 4.0f32)
+    if !is_ui {
+        let (ug, up) = apply_underwater_muffle(gain, pitch, ctx.underwater_fac)
+        gain = ug
+        pitch = apply_mushroom_time_scale(up, ctx.mushroom_fac, ctx.time_scale)
+    }
+    SoundModifiers.{
+        gain: gain,
+        pan: 0.0f32,
+        pitch: pitch,
+        distance: 0.0f32,
+        audible: gain >= AUDIBLE_GAIN_EPSILON,
+    }
+}
+
+test "acoustic modifiers distance pan doppler underwater mushroom and occlusion" {
+    let ctx = AcousticContext.default()
+    let vols = BusVolumes.default()
+
+    // Distance attenuation is monotonic and hits 0 at max_distance.
+    let a0 = compute_distance_attenuation(0.0f32, 50.0f32, 1000.0f32, 6.0f32, 1.8f32)
+    let a_mid = compute_distance_attenuation(500.0f32, 50.0f32, 1000.0f32, 6.0f32, 1.8f32)
+    let a_far = compute_distance_attenuation(1000.0f32, 50.0f32, 1000.0f32, 6.0f32, 1.8f32)
+    assert((a0 > 0.999f32) and (a_mid > 0.1f32) and (a_mid < 0.8f32) and (a_far == 0.0f32))
+
+    // Screen stereo pan maps left edge -> -1, center -> 0, right edge -> +1.
+    assert(compute_stereo_pan(0.0f32, 683.0f32, 1366.0f32) == -1.0f32)
+    assert(compute_stereo_pan(683.0f32, 683.0f32, 1366.0f32) == 0.0f32)
+    assert(compute_stereo_pan(1366.0f32, 683.0f32, 1366.0f32) == 1.0f32)
+
+    // Doppler pitch rises on approach and drops on recession.
+    let d_app = compute_doppler_pitch(200.0f32, 0.0f32, -25.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let d_rec = compute_doppler_pitch(200.0f32, 0.0f32, 25.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert((d_app > 1.08f32) and (d_rec < 0.93f32))
+
+    // Underwater muffling lowers both gain and pitch.
+    let (ug, up) = apply_underwater_muffle(1.0f32, 1.0f32, 1.0f32)
+    assert((ug < 0.5f32) and (up < 0.7f32))
+
+    // Mushroom slow-motion lowers pitch; adjacent room + occlusion attenuates gain.
+    let mp = apply_mushroom_time_scale(1.0f32, 1.0f32, 0.5f32)
+    assert(mp < 0.35f32)
+    let adj = apply_room_occlusion(1.0f32, false, 0.5f32)
+    assert((adj > 0.2f32) and (adj < 0.3f32))
+
+    // Closest point in rectangle clamps inside bounds.
+    let (cx, cy) = closest_point_in_rect(50.0f32, 400.0f32, 100.0f32, 100.0f32, 300.0f32, 200.0f32)
+    assert((cx == 100.0f32) and (cy == 200.0f32))
+
+    // Disembodied UI ignores pause damping while world disembodied obeys pause damping.
+    var paused_ctx = ctx
+    paused_ctx.paused = true
+    let ui_m = evaluate_disembodied(in paused_ctx, in vols, 1.0f32, 1.0f32, true)
+    let sfx_m = evaluate_disembodied(in paused_ctx, in vols, 1.0f32, 1.0f32, false)
+    assert((ui_m.gain > 0.99f32) and (sfx_m.gain < 0.3f32))
+
+    // Regression (Finding 5): NaN, +/-Inf, and overflowed deltas produce +Inf distance and 0.0 gain (inaudible).
+    let nan = bitcast.[f32](0x7FC0_0000u32)
+    let pinf = cmath.pos_inf_f32()
+    let ninf = bitcast.[f32](0xFF80_0000u32)
+    assert(!is_finite(distance_2d(nan, 0.0f32, 0.0f32, 0.0f32)))
+    assert(!is_finite(distance_2d(pinf, 0.0f32, 0.0f32, 0.0f32)))
+    assert(!is_finite(distance_2d(ninf, 0.0f32, 0.0f32, 0.0f32)))
+    assert(!is_finite(distance_2d(3.0e38f32, 0.0f32, -3.0e38f32, 0.0f32)))
+
+    let m_nan = evaluate_positioned(in ctx, in vols, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 1000.0f32, nan, 0.0f32, 10.0f32, 0.0f32, true, 0.0f32, false)
+    assert((m_nan.gain == 0.0f32) and (!m_nan.audible) and is_finite(m_nan.pitch))
+    let m_inf = evaluate_positioned(in ctx, in vols, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 1000.0f32, pinf, ninf, 10.0f32, 0.0f32, true, 0.0f32, false)
+    assert((m_inf.gain == 0.0f32) and (!m_inf.audible) and is_finite(m_inf.pitch))
+    var ov_ctx = ctx
+    ov_ctx.listener_x = -3.0e38f32
+    let m_ov = evaluate_positioned(in ov_ctx, in vols, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 1000.0f32, 3.0e38f32, 0.0f32, 10.0f32, 0.0f32, true, 0.0f32, false)
+    assert((m_ov.gain == 0.0f32) and (!m_ov.audible) and is_finite(m_ov.pitch))
+}
