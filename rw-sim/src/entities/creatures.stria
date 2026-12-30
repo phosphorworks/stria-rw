@@ -10,6 +10,11 @@ import ai/static_world as sw
 import ai/trackers as trackers_mod
 import entities/items as items_mod
 import entities/player as player_mod
+import entities/tier1/centipede as centi_mod
+import entities/tier1/cicada_fly as cf_mod
+import entities/tier1/leech_dropwig as ld_mod
+import entities/tier1/lizard as lizard_mod
+import entities/tier1/rot as rot_mod
 import math/rw_custom as rwc
 import pack/atlases as pa_cr
 import pack/audio as pau_cr
@@ -100,6 +105,8 @@ pub enum CreatureBehaviorState {
     InDen,
     Stunned,
     Dead,
+    FollowFriend,
+    Ambush,
 }
 
 pub fn behavior_state_to_u8(b: CreatureBehaviorState) -> u8 {
@@ -113,6 +120,8 @@ pub fn behavior_state_to_u8(b: CreatureBehaviorState) -> u8 {
         .InDen => 6u8,
         .Stunned => 7u8,
         .Dead => 8u8,
+        .FollowFriend => 9u8,
+        .Ambush => 10u8,
     }
 }
 
@@ -243,8 +252,12 @@ pub struct AbstractCreature {
     hunger: f32,
     last_attacker_id: u32,
     dead: bool,
-    pad2: u8,
-    pad3: u16,
+    centi_wings_intact: bool,
+    centi_armor_shells: u8,
+    lizard_jump_charges: u8,
+    lizard_friend_player_id: u32,
+    lizard_camo_progress: f32,
+    cicada_stamina: f32,
     social_memory: sw.SocialMemory,
 }
 
@@ -272,6 +285,9 @@ pub struct CreatureSlot {
     transfer_origin_y: f32,
     first_chunk: u32,
     chunk_indices: [u32; 8],
+    tier1_idx: u32,
+    held_by_player_id: u32,
+    gifted_by_player_id: u32,
     grasp_target_type: GraspTargetType,
     pad1: u8,
     pad2: u16,
@@ -307,6 +323,75 @@ fn next_creature_gen(g: u32) -> u32 {
     if n == 0u32 { 1u32 } else { n }
 }
 
+fn free_tier1_pool_entry(
+    kind: sw.CreatureKind,
+    t_idx: u32,
+    inout lizards: lizard_mod.LizardPool,
+    inout centipedes: centi_mod.CentipedePool,
+    inout cicadas: cf_mod.CicadaPool,
+    inout flies: cf_mod.FlyPool,
+    inout leeches: ld_mod.LeechPool,
+    inout dropwigs: ld_mod.DropwigPool,
+    inout rot_pool: rot_mod.RotTentaclePool,
+) {
+    if t_idx == INVALID_CREATURE {
+        return
+    }
+    let kid = sw.creature_kind_to_u8(kind)
+    if sw.creature_kind_is_lizard(kind) {
+        lizard_mod.LizardPool.free(inout lizards, t_idx)
+    } else if sw.creature_kind_is_centipede(kind) {
+        centi_mod.CentipedePool.free(inout centipedes, t_idx)
+    } else if sw.creature_kind_is_cicada(kind) {
+        cf_mod.CicadaPool.free(inout cicadas, t_idx)
+    } else if kid == sw.creature_kind_to_u8(sw.CreatureKind.Fly) {
+        cf_mod.FlyPool.free(inout flies, t_idx)
+    } else if sw.creature_kind_is_leech(kind) {
+        ld_mod.LeechPool.free(inout leeches, t_idx)
+    } else if kid == sw.creature_kind_to_u8(sw.CreatureKind.DropBug) {
+        ld_mod.DropwigPool.free(inout dropwigs, t_idx)
+    } else if sw.creature_kind_is_rot(kind) {
+        rot_mod.RotTentaclePool.free(inout rot_pool, t_idx)
+    }
+}
+
+fn release_tier1_active_attachments(
+    kind: sw.CreatureKind,
+    t_idx: u32,
+    snap_tongue: bool,
+    inout lizards: lizard_mod.LizardPool,
+    inout centipedes: centi_mod.CentipedePool,
+    inout leeches: ld_mod.LeechPool,
+    inout rot_pool: rot_mod.RotTentaclePool,
+) {
+    if t_idx == INVALID_CREATURE {
+        return
+    }
+    let ti = usize.from(t_idx)
+    if sw.creature_kind_is_lizard(kind) and (ti < Vec.len(lizards.states)) {
+        if snap_tongue {
+            lizard_mod.LizardTongue.snap_hidden(inout lizards.states[ti].tongue)
+        } else {
+            lizard_mod.LizardTongue.release(inout lizards.states[ti].tongue)
+        }
+    } else if sw.creature_kind_is_centipede(kind) and (ti < Vec.len(centipedes.states)) {
+        centi_mod.CentipedeState.clear_grasps(inout centipedes.states[ti])
+    } else if sw.creature_kind_is_leech(kind) and (ti < Vec.len(leeches.states)) {
+        ld_mod.LeechState.detach(inout leeches.states[ti])
+    } else if sw.creature_kind_is_rot(kind) and (ti < Vec.len(rot_pool.bodies)) {
+        rot_mod.RotBody.release_all_grabs(inout rot_pool.bodies[ti])
+    }
+}
+
+fn clear_holder_cicada_boost(inout players: player_mod.PlayerStore, held_cid: u32) {
+    for pi in 0usize..Vec.len(players.players) {
+        if players.players[pi].alive and (players.players[pi].held_creature_id == held_cid) {
+            players.players[pi].held_creature_cicada_boost = false
+            players.players[pi].cicada_boost_heavy = false
+        }
+    }
+}
+
 // ---- Room-Sharded SoA CreatureStore ----
 
 pub struct CreatureStore {
@@ -320,6 +405,13 @@ pub struct CreatureStore {
     in_den: Vec[bool],
     slots: Vec[CreatureSlot],
     flow_cache: aimap_mod.FlowFieldCache,
+    lizards: lizard_mod.LizardPool,
+    centipedes: centi_mod.CentipedePool,
+    cicadas: cf_mod.CicadaPool,
+    flies: cf_mod.FlyPool,
+    leeches: ld_mod.LeechPool,
+    dropwigs: ld_mod.DropwigPool,
+    rot_pool: rot_mod.RotTentaclePool,
 }
 
 impl CreatureStore {
@@ -335,6 +427,13 @@ impl CreatureStore {
             in_den: Vec.[bool].new(),
             slots: Vec.[CreatureSlot].new(),
             flow_cache: aimap_mod.FlowFieldCache.empty(),
+            lizards: lizard_mod.LizardPool.new(),
+            centipedes: centi_mod.CentipedePool.new(),
+            cicadas: cf_mod.CicadaPool.new(),
+            flies: cf_mod.FlyPool.new(),
+            leeches: ld_mod.LeechPool.new(),
+            dropwigs: ld_mod.DropwigPool.new(),
+            rot_pool: rot_mod.RotTentaclePool.new(),
         }
     }
 
@@ -454,6 +553,24 @@ impl CreatureStore {
             }
         }
 
+        var tier1_idx: u32 = INVALID_CREATURE
+        let kid = sw.creature_kind_to_u8(kind)
+        if sw.creature_kind_is_lizard(kind) {
+            tier1_idx = lizard_mod.LizardPool.alloc(inout self.lizards, kind, personality_seed, x, y)
+        } else if sw.creature_kind_is_centipede(kind) {
+            tier1_idx = centi_mod.CentipedePool.alloc(inout self.centipedes, kind, personality_seed)
+        } else if sw.creature_kind_is_cicada(kind) {
+            tier1_idx = cf_mod.CicadaPool.alloc(inout self.cicadas, kind, y, personality_seed)
+        } else if kid == sw.creature_kind_to_u8(sw.CreatureKind.Fly) {
+            tier1_idx = cf_mod.FlyPool.alloc(inout self.flies, x, y, personality_seed)
+        } else if sw.creature_kind_is_leech(kind) {
+            tier1_idx = ld_mod.LeechPool.alloc(inout self.leeches, kind, personality_seed)
+        } else if kid == sw.creature_kind_to_u8(sw.CreatureKind.DropBug) {
+            tier1_idx = ld_mod.DropwigPool.alloc(inout self.dropwigs)
+        } else if sw.creature_kind_is_rot(kind) {
+            tier1_idx = rot_mod.RotTentaclePool.alloc(inout self.rot_pool, kind, x, y)
+        }
+
         let slot = CreatureSlot.{
             creature_id: creature_id,
             kind: kind,
@@ -475,6 +592,9 @@ impl CreatureStore {
             transfer_origin_y: y,
             first_chunk: c_indices[0usize],
             chunk_indices: c_indices,
+            tier1_idx: tier1_idx,
+            held_by_player_id: INVALID_CREATURE,
+            gifted_by_player_id: INVALID_CREATURE,
             grasp_target_type: GraspTargetType.None,
             pad1: 0u8,
             pad2: 0u16,
@@ -523,6 +643,25 @@ impl CreatureStore {
         match Self.find_slot_by_id(in self, creature_id) {
             .Some(i) => {
                 let s = self.slots[i]
+                var lz_friend = INVALID_CREATURE
+                var lz_camo: f32 = 0.0f32
+                var lz_jumps: u8 = 0u8
+                var ct_armor: u8 = 0u8
+                var ct_wings = false
+                var cic_stam: f32 = 1.0f32
+                if s.tier1_idx != INVALID_CREATURE {
+                    let ti = usize.from(s.tier1_idx)
+                    if sw.creature_kind_is_lizard(s.kind) and (ti < Vec.len(self.lizards.states)) {
+                        lz_friend = self.lizards.states[ti].friend_player_id
+                        lz_camo = self.lizards.states[ti].camo_progress
+                        lz_jumps = self.lizards.states[ti].jump_charges
+                    } else if sw.creature_kind_is_centipede(s.kind) and (ti < Vec.len(self.centipedes.states)) {
+                        ct_armor = self.centipedes.states[ti].armor_shells
+                        ct_wings = self.centipedes.states[ti].wings_intact
+                    } else if sw.creature_kind_is_cicada(s.kind) and (ti < Vec.len(self.cicadas.states)) {
+                        cic_stam = self.cicadas.states[ti].stamina
+                    }
+                }
                 Option.[AbstractCreature].Some(AbstractCreature.{
                     creature_id: s.creature_id,
                     kind: s.kind,
@@ -537,8 +676,12 @@ impl CreatureStore {
                     hunger: s.hunger,
                     last_attacker_id: s.health_state.last_attacker_id,
                     dead: s.health_state.dead,
-                    pad2: 0u8,
-                    pad3: 0u16,
+                    centi_wings_intact: ct_wings,
+                    centi_armor_shells: ct_armor,
+                    lizard_jump_charges: lz_jumps,
+                    lizard_friend_player_id: lz_friend,
+                    lizard_camo_progress: lz_camo,
+                    cicada_stamina: cic_stam,
                     social_memory: s.social_memory,
                 })
             }
@@ -546,7 +689,7 @@ impl CreatureStore {
         }
     }
 
-    // Spawns a creature arriving from another room, restoring its exact health, hunger, home den, and SocialMemory!
+    // Spawns a creature arriving from another room, restoring its exact health, hunger, home den, Tier 1 state, and SocialMemory!
     pub fn spawn_from_abstract(
         inout self: Self,
         inout chunks: pchunks.BodyChunkTable,
@@ -578,11 +721,67 @@ impl CreatureStore {
         self.slots[i].health_state.dead = ac.dead
         self.slots[i].hunger = ac.hunger
         self.slots[i].social_memory = ac.social_memory
+        if self.slots[i].tier1_idx != INVALID_CREATURE {
+            let ti = usize.from(self.slots[i].tier1_idx)
+            if sw.creature_kind_is_lizard(ac.kind) and (ti < Vec.len(self.lizards.states)) {
+                self.lizards.states[ti].friend_player_id = ac.lizard_friend_player_id
+                self.lizards.states[ti].camo_progress = ac.lizard_camo_progress
+                self.lizards.states[ti].jump_charges = ac.lizard_jump_charges
+            } else if sw.creature_kind_is_centipede(ac.kind) and (ti < Vec.len(self.centipedes.states)) {
+                self.centipedes.states[ti].armor_shells = ac.centi_armor_shells
+                self.centipedes.states[ti].wings_intact = ac.centi_wings_intact
+            } else if sw.creature_kind_is_cicada(ac.kind) and (ti < Vec.len(self.cicadas.states)) {
+                self.cicadas.states[ti].stamina = ac.cicada_stamina
+            }
+        }
         if ac.dead {
             self.slots[i].behavior_state = CreatureBehaviorState.Dead
             self.behavior_state[i] = CreatureBehaviorState.Dead
         }
         h
+    }
+
+    // Feeds a Lizard directly on behalf of feeder_player_id, raising SocialMemory.like & COMM_LIZARDS rep!
+    pub fn feed_lizard(
+        inout self: Self,
+        lizard_slot: usize,
+        feeder_player_id: u32,
+        room_idx: u32,
+        region_idx: u32,
+        pos_x: f32,
+        pos_y: f32,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        if (lizard_slot >= Vec.len(self.alive)) or (!self.alive[lizard_slot]) or self.slots[lizard_slot].health_state.dead {
+            return
+        }
+        if !sw.creature_kind_is_lizard(self.slots[lizard_slot].kind) {
+            return
+        }
+        self.slots[lizard_slot].hunger = math.max_f32(0.0f32, self.slots[lizard_slot].hunger - 0.55f32)
+        sw.SocialMemory.modify_like(inout self.slots[lizard_slot].social_memory, feeder_player_id, 0.55f32, 0.25f32)
+        Vec.push(inout out_cmds, rcmd.RoomCmd.ModifyCommunityRep(rcmd.CommunityRepCmd.{
+            community_id: sw.COMM_LIZARDS,
+            pad0: 0u8,
+            pad1: 0u16,
+            region_idx: region_idx,
+            delta: 0.25f32,
+        }))
+        let ti = self.slots[lizard_slot].tier1_idx
+        if (ti != INVALID_CREATURE) and (usize.from(ti) < Vec.len(self.lizards.states)) {
+            let lti = usize.from(ti)
+            if sw.SocialMemory.like_of(in self.slots[lizard_slot].social_memory, feeder_player_id) >= 0.5f32 {
+                self.lizards.states[lti].friend_player_id = feeder_player_id
+            }
+            let _ = lizard_mod.LizardVoice.trigger(
+                inout self.lizards.states[lti].voice,
+                lizard_mod.LizardVoiceEmotion.TamedHappy,
+                room_idx,
+                pos_x,
+                pos_y,
+                inout out_cmds,
+            )
+        }
     }
 
     pub fn despawn_slot(inout self: Self, inout chunks: pchunks.BodyChunkTable, slot_idx: u32) {
@@ -593,6 +792,26 @@ impl CreatureStore {
         let n_c = usize.from(self.slots[i].chunk_count)
         for ci in 0usize..n_c {
             pchunks.BodyChunkTable.kill_chunk(inout chunks, self.slots[i].chunk_indices[ci])
+        }
+        let t_idx = self.slots[i].tier1_idx
+        if t_idx != INVALID_CREATURE {
+            let k = self.slots[i].kind
+            var lizards = core.replace(inout self.lizards, lizard_mod.LizardPool.new())
+            var centipedes = core.replace(inout self.centipedes, centi_mod.CentipedePool.new())
+            var cicadas = core.replace(inout self.cicadas, cf_mod.CicadaPool.new())
+            var flies = core.replace(inout self.flies, cf_mod.FlyPool.new())
+            var leeches = core.replace(inout self.leeches, ld_mod.LeechPool.new())
+            var dropwigs = core.replace(inout self.dropwigs, ld_mod.DropwigPool.new())
+            var rot_pool = core.replace(inout self.rot_pool, rot_mod.RotTentaclePool.new())
+            free_tier1_pool_entry(k, t_idx, inout lizards, inout centipedes, inout cicadas, inout flies, inout leeches, inout dropwigs, inout rot_pool)
+            self.lizards = move lizards
+            self.centipedes = move centipedes
+            self.cicadas = move cicadas
+            self.flies = move flies
+            self.leeches = move leeches
+            self.dropwigs = move dropwigs
+            self.rot_pool = move rot_pool
+            self.slots[i].tier1_idx = INVALID_CREATURE
         }
         self.alive[i] = false
         self.generations[i] = next_creature_gen(self.generations[i])
@@ -648,7 +867,7 @@ impl CreatureStore {
         water_y: f32,
         in communities: sw.CreatureCommunities,
         inout chunks: pchunks.BodyChunkTable,
-        in items: items_mod.ItemStore,
+        inout items: items_mod.ItemStore,
         inout players: player_mod.PlayerStore,
         inout shortcuts: env_mod.ShortcutHandler,
         in scenario: scen.Scenario,
@@ -663,6 +882,224 @@ impl CreatureStore {
         // Snapshot out_cmds count BEFORE creature stepping so NoiseTracker reads only pre-existing room sounds this tick!
         let sound_cmd_end = Vec.len(out_cmds)
         var fcache = core.replace(inout self.flow_cache, aimap_mod.FlowFieldCache.empty())
+        var lizards = core.replace(inout self.lizards, lizard_mod.LizardPool.new())
+        var centipedes = core.replace(inout self.centipedes, centi_mod.CentipedePool.new())
+        var cicadas = core.replace(inout self.cicadas, cf_mod.CicadaPool.new())
+        var flies = core.replace(inout self.flies, cf_mod.FlyPool.new())
+        var leeches = core.replace(inout self.leeches, ld_mod.LeechPool.new())
+        var dropwigs = core.replace(inout self.dropwigs, ld_mod.DropwigPool.new())
+        var rot_pool = core.replace(inout self.rot_pool, rot_mod.RotTentaclePool.new())
+
+        // 0. Player <-> Creature grasp, carry, Cicada jump boost, Batfly/SmallCentipede eating, and Lizard feeding drops!
+        for pi in 0usize..Vec.len(players.players) {
+            if !players.players[pi].alive {
+                continue
+            }
+            let pid = players.players[pi].player_id
+            // 0a. Release a creature dropped or thrown by this player this tick.
+            if players.players[pi].dropped_creature_id != player_mod.INVALID_HELD_CREATURE {
+                match Self.find_slot_by_id(in self, players.players[pi].dropped_creature_id) {
+                    .Some(di) => {
+                        self.slots[di].held_by_player_id = INVALID_CREATURE
+                        self.slots[di].gifted_by_player_id = pid
+                        let dnc = usize.from(self.slots[di].chunk_count)
+                        let fdir = f32.from(players.players[pi].facing)
+                        for ci in 0usize..dnc {
+                            let cu = usize.from(self.slots[di].chunk_indices[ci])
+                            if cu < Vec.len(chunks.alive) {
+                                chunks.kinematic[cu] = false
+                                chunks.collide_with_terrain[cu] = true
+                                chunks.collide_with_objects[cu] = true
+                                chunks.vel_x[cu] = fdir * 3.5f32
+                                chunks.vel_y[cu] = 2.0f32
+                            }
+                        }
+                        if sw.creature_kind_is_cicada(self.slots[di].kind) and (self.slots[di].tier1_idx != INVALID_CREATURE) {
+                            let cti = usize.from(self.slots[di].tier1_idx)
+                            if cti < Vec.len(cicadas.states) {
+                                cicadas.states[cti].carried_by_player = false
+                            }
+                        }
+                    }
+                    .None => {},
+                }
+            }
+
+            if players.players[pi].dead or players.players[pi].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid) {
+                players.players[pi].held_creature_id = player_mod.INVALID_HELD_CREATURE
+                players.players[pi].held_creature_kind = 0u8
+                players.players[pi].held_creature_cicada_boost = false
+                players.players[pi].cicada_boost_heavy = false
+                players.players[pi].creature_eat_counter = 0i32
+                continue
+            }
+            let p_hi = usize.from(players.players[pi].head_chunk)
+            let p_bi = usize.from(players.players[pi].body_chunk)
+            if (p_hi >= Vec.len(chunks.alive)) or (p_bi >= Vec.len(chunks.alive)) {
+                continue
+            }
+            let p_pos = rwc.Vec2.new(chunks.pos_x[p_bi], chunks.pos_y[p_bi])
+
+            // 0b. Update currently held creature (carry kinematics, Cicada jump boost, and eating Fly/SmallCentipede).
+            if players.players[pi].held_creature_id != player_mod.INVALID_HELD_CREATURE {
+                match Self.find_slot_by_id(in self, players.players[pi].held_creature_id) {
+                    .Some(hi_s) => {
+                        if self.slots[hi_s].in_den or self.slots[hi_s].pending_transfer {
+                            players.players[pi].held_creature_id = player_mod.INVALID_HELD_CREATURE
+                            players.players[pi].held_creature_kind = 0u8
+                            players.players[pi].held_creature_cicada_boost = false
+                            players.players[pi].cicada_boost_heavy = false
+                        } else {
+                            let hx = chunks.pos_x[p_hi] + (f32.from(players.players[pi].facing) * 7.0f32)
+                            let hy = chunks.pos_y[p_hi] - 2.0f32
+                            let hnc = usize.from(self.slots[hi_s].chunk_count)
+                            for ci in 0usize..hnc {
+                                let cidx = self.slots[hi_s].chunk_indices[ci]
+                                let cu = usize.from(cidx)
+                                if cu < Vec.len(chunks.alive) {
+                                    pchunks.BodyChunkTable.set_pos(inout chunks, cidx, hx, hy)
+                                    chunks.kinematic[cu] = true
+                                    chunks.collide_with_terrain[cu] = false
+                                    chunks.collide_with_objects[cu] = false
+                                }
+                            }
+                            let hk = self.slots[hi_s].kind
+                            let h_tpl = sw.StaticWorld.template(hk)
+                            // Live unstunned Cicada grants Slugcat jump boost & slow-fall glide!
+                            if sw.creature_kind_is_cicada(hk) and (!self.slots[hi_s].health_state.dead) and (self.slots[hi_s].health_state.stun_ticks == 0u16) {
+                                let cti = usize.from(self.slots[hi_s].tier1_idx)
+                                if (self.slots[hi_s].tier1_idx != INVALID_CREATURE) and (cti < Vec.len(cicadas.states)) {
+                                    cicadas.states[cti].carried_by_player = true
+                                    players.players[pi].held_creature_cicada_boost = cicadas.states[cti].stamina > 0.05f32
+                                    players.players[pi].cicada_boost_heavy = cicadas.states[cti].is_black
+                                }
+                            } else {
+                                if sw.creature_kind_is_cicada(hk) and (self.slots[hi_s].tier1_idx != INVALID_CREATURE) {
+                                    let cti = usize.from(self.slots[hi_s].tier1_idx)
+                                    if cti < Vec.len(cicadas.states) {
+                                        cicadas.states[cti].carried_by_player = false
+                                    }
+                                }
+                                players.players[pi].held_creature_cicada_boost = false
+                                players.players[pi].cicada_boost_heavy = false
+                            }
+
+                            // Holding pickup while standing still (and not already eating an item!) eats edible creatures (Fly +1, SmallCentipede +2)!
+                            let pinp = players.players[pi].input
+                            let can_eat = h_tpl.edible_by_slugcat and (h_tpl.food_value > 0i32)
+                            if can_eat and pinp.pckp and (pinp.x == 0i8) and (pinp.y == 0i8) and (players.players[pi].eat_counter == 0i32) {
+                                players.players[pi].creature_eat_counter = players.players[pi].creature_eat_counter + 1i32
+                                if players.players[pi].creature_eat_counter >= 12i32 {
+                                    players.players[pi].creature_eat_counter = 0i32
+                                    let max_f = player_mod.slugcat_max_food(players.players[pi].slugcat_class)
+                                    let next_f = players.players[pi].food_in_stomach + h_tpl.food_value
+                                    players.players[pi].food_in_stomach = if next_f > max_f { max_f } else { next_f }
+                                    players.players[pi].held_creature_id = player_mod.INVALID_HELD_CREATURE
+                                    players.players[pi].held_creature_kind = 0u8
+                                    players.players[pi].held_creature_cicada_boost = false
+                                    players.players[pi].cicada_boost_heavy = false
+                                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                                        room_idx: room_idx,
+                                        sound_kind: rcmd.SOUND_HINT_SLUGCAT_EAT,
+                                        pad0: 0u16,
+                                        pos_x: hx,
+                                        pos_y: hy,
+                                        volume: 0.65f32,
+                                    }))
+                                    // Despawn consumed creature chunks & release its Tier 1 pool via shared helper!
+                                    for ci in 0usize..hnc {
+                                        pchunks.BodyChunkTable.kill_chunk(inout chunks, self.slots[hi_s].chunk_indices[ci])
+                                    }
+                                    free_tier1_pool_entry(
+                                        hk,
+                                        self.slots[hi_s].tier1_idx,
+                                        inout lizards,
+                                        inout centipedes,
+                                        inout cicadas,
+                                        inout flies,
+                                        inout leeches,
+                                        inout dropwigs,
+                                        inout rot_pool,
+                                    )
+                                    self.slots[hi_s].tier1_idx = INVALID_CREATURE
+                                    self.slots[hi_s].held_by_player_id = INVALID_CREATURE
+                                    self.alive[hi_s] = false
+                                    self.generations[hi_s] = next_creature_gen(self.generations[hi_s])
+                                    self.first_chunk[hi_s] = pchunks.INVALID_CHUNK
+                                    self.in_den[hi_s] = false
+                                }
+                            } else {
+                                players.players[pi].creature_eat_counter = 0i32
+                            }
+                        }
+                    }
+                    .None => {
+                        players.players[pi].held_creature_id = player_mod.INVALID_HELD_CREATURE
+                        players.players[pi].held_creature_kind = 0u8
+                        players.players[pi].held_creature_cicada_boost = false
+                        players.players[pi].cicada_boost_heavy = false
+                    }
+                }
+            } else {
+                // 0c. Catch nearest Fly, SmallCentipede, Cicada, or small dead prey on pickup press (requires a free hand!).
+                let p_pressed = players.players[pi].input.pckp and (!players.players[pi].prev_input.pckp) and (players.players[pi].input.y >= 0i8)
+                let has_free_hand = (!items_mod.ItemHandle.is_valid(players.players[pi].grasps[0usize])) or (!items_mod.ItemHandle.is_valid(players.players[pi].grasps[1usize]))
+                if p_pressed and has_free_hand and (players.players[pi].stun_ticks == 0i32) {
+                    var best_s: usize = n
+                    var best_d2: f32 = 38.0f32 * 38.0f32
+                    for ci_s in 0usize..n {
+                        if (!self.alive[ci_s]) or self.slots[ci_s].in_den or self.slots[ci_s].pending_transfer or (self.slots[ci_s].held_by_player_id != INVALID_CREATURE) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[ci_s].creature_id) {
+                            continue
+                        }
+                        let ck = self.slots[ci_s].kind
+                        let ckid = sw.creature_kind_to_u8(ck)
+                        let ctpl = sw.StaticWorld.template(ck)
+                        let is_catchable_live = (ckid == sw.creature_kind_to_u8(sw.CreatureKind.Fly)) or
+                            (ckid == sw.creature_kind_to_u8(sw.CreatureKind.SmallCentipede)) or
+                            sw.creature_kind_is_cicada(ck)
+                        let is_carryable_dead = self.slots[ci_s].health_state.dead and (ctpl.body_mass <= 1.2f32)
+                        if (!is_catchable_live) and (!is_carryable_dead) {
+                            continue
+                        }
+                        let chu = usize.from(self.slots[ci_s].chunk_indices[0usize])
+                        if (chu >= Vec.len(chunks.alive)) or (!chunks.alive[chu]) {
+                            continue
+                        }
+                        let d2 = rwc.dist_sq(p_pos, rwc.Vec2.new(chunks.pos_x[chu], chunks.pos_y[chu]))
+                        if d2 < best_d2 {
+                            best_d2 = d2
+                            best_s = ci_s
+                        }
+                    }
+                    if best_s < n {
+                        let catch_cid = self.slots[best_s].creature_id
+                        let catch_k = self.slots[best_s].kind
+                        players.players[pi].held_creature_id = catch_cid
+                        players.players[pi].held_creature_kind = sw.creature_kind_to_u8(catch_k)
+                        self.slots[best_s].held_by_player_id = pid
+                        if sw.creature_kind_is_cicada(catch_k) and (!self.slots[best_s].health_state.dead) and (self.slots[best_s].health_state.stun_ticks == 0u16) {
+                            let cti = usize.from(self.slots[best_s].tier1_idx)
+                            if (self.slots[best_s].tier1_idx != INVALID_CREATURE) and (cti < Vec.len(cicadas.states)) {
+                                cicadas.states[cti].carried_by_player = true
+                                players.players[pi].held_creature_cicada_boost = cicadas.states[cti].stamina > 0.05f32
+                                players.players[pi].cicada_boost_heavy = cicadas.states[cti].is_black
+                            }
+                        } else if sw.creature_kind_is_centipede(catch_k) and (self.slots[best_s].tier1_idx != INVALID_CREATURE) {
+                            let cti = usize.from(self.slots[best_s].tier1_idx)
+                            if cti < Vec.len(centipedes.states) {
+                                centi_mod.CentipedeState.clear_grasps(inout centipedes.states[cti])
+                            }
+                        }
+                        if sw.creature_kind_to_u8(catch_k) == sw.creature_kind_to_u8(sw.CreatureKind.Fly) {
+                            let fti = usize.from(self.slots[best_s].tier1_idx)
+                            if (self.slots[best_s].tier1_idx != INVALID_CREATURE) and (fti < Vec.len(flies.states)) {
+                                flies.states[fti].perched = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // 1. Handle internal shortcut & den-hole arrivals for creatures.
         let arr_n = env_mod.ShortcutHandler.arrival_count(in shortcuts)
@@ -680,6 +1117,15 @@ impl CreatureStore {
                             self.slots[i].behavior_state = CreatureBehaviorState.InDen
                             self.behavior_state[i] = CreatureBehaviorState.InDen
                             self.slots[i].grasp_target_type = GraspTargetType.None
+                            release_tier1_active_attachments(
+                                self.slots[i].kind,
+                                self.slots[i].tier1_idx,
+                                true,
+                                inout lizards,
+                                inout centipedes,
+                                inout leeches,
+                                inout rot_pool,
+                            )
                             let n_c = usize.from(self.slots[i].chunk_count)
                             for ci in 0usize..n_c {
                                 let cu = usize.from(self.slots[i].chunk_indices[ci])
@@ -711,7 +1157,7 @@ impl CreatureStore {
             }
         }
 
-        // 2. Process weapon/projectile hits (Spears & Rocks from ItemStore) against creature body chunks!
+        // 2. Process weapon/projectile hits (Spears & Rocks from ItemStore) with Tier 1 head-shield, armor, wing, and Rot core/tentacle rules!
         let hit_n = items_mod.ItemStore.chunk_hit_count(in items)
         for hi in 0usize..hit_n {
             let hit = items_mod.ItemStore.chunk_hit_at(in items, hi)
@@ -722,12 +1168,80 @@ impl CreatureStore {
             if (si >= n) or (!self.alive[si]) or self.slots[si].health_state.dead or self.slots[si].in_den or self.slots[si].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[si].creature_id) {
                 continue
             }
-            let tpl = sw.StaticWorld.template(self.slots[si].kind)
-            let (raw_dmg, raw_stun) = match hit.item_kind {
+            let kind_s = self.slots[si].kind
+            let tpl = sw.StaticWorld.template(kind_s)
+            let local_ci: u8 = if usize.from(hit.hit_chunk_idx) < Vec.len(chunks.chunk_idx) {
+                chunks.chunk_idx[usize.from(hit.hit_chunk_idx)]
+            } else {
+                0u8
+            }
+            let (base_dmg, base_stun) = match hit.item_kind {
                 .Spear => (1.0f32, 42.0f32),
                 .Rock => (0.08f32, 58.0f32),
                 _ => (0.02f32, 16.0f32),
             }
+            var raw_dmg = base_dmg
+            var raw_stun = base_stun
+            var deflected = false
+
+            // Tier 1 specialized hit handling!
+            let t_idx = self.slots[si].tier1_idx
+            if sw.creature_kind_is_lizard(kind_s) {
+                let ev = lizard_mod.evaluate_lizard_hit(kind_s, hit.item_kind, local_ci, self.slots[si].facing, hit.dir_x)
+                deflected = ev.deflected
+                raw_dmg = ev.damage
+                raw_stun = ev.stun
+                if ev.flip_facing {
+                    self.slots[si].facing = -self.slots[si].facing
+                }
+                if (t_idx != INVALID_CREATURE) and (usize.from(t_idx) < Vec.len(lizards.states)) {
+                    let lti = usize.from(t_idx)
+                    if ev.break_camo {
+                        lizards.states[lti].camo_progress = 0.0f32
+                    }
+                    lizard_mod.LizardTongue.release(inout lizards.states[lti].tongue)
+                    let _ = lizard_mod.LizardVoice.trigger(
+                        inout lizards.states[lti].voice,
+                        lizard_mod.LizardVoiceEmotion.Pain,
+                        room_idx,
+                        hit.hit_x,
+                        hit.hit_y,
+                        inout out_cmds,
+                    )
+                }
+            } else if sw.creature_kind_is_centipede(kind_s) {
+                if (t_idx != INVALID_CREATURE) and (usize.from(t_idx) < Vec.len(centipedes.states)) {
+                    let (cd, cs) = centi_mod.CentipedeState.on_hit(inout centipedes.states[usize.from(t_idx)], raw_dmg, raw_stun)
+                    raw_dmg = cd
+                    raw_stun = cs
+                }
+            } else if sw.creature_kind_is_rot(kind_s) {
+                if (t_idx != INVALID_CREATURE) and (usize.from(t_idx) < Vec.len(rot_pool.bodies)) {
+                    let is_spear = match hit.item_kind { .Spear => true, _ => false }
+                    let rhit = rot_mod.RotBody.evaluate_hit(inout rot_pool.bodies[usize.from(t_idx)], local_ci, hit.hit_x, hit.hit_y, raw_dmg, raw_stun, is_spear)
+                    raw_dmg = rhit.damage
+                    raw_stun = rhit.stun
+                    if rhit.stunned_tentacle {
+                        deflected = true
+                    }
+                }
+            } else if sw.creature_kind_is_leech(kind_s) {
+                if (t_idx != INVALID_CREATURE) and (usize.from(t_idx) < Vec.len(leeches.states)) {
+                    ld_mod.LeechState.detach(inout leeches.states[usize.from(t_idx)])
+                }
+            } else if sw.creature_kind_to_u8(kind_s) == sw.creature_kind_to_u8(sw.CreatureKind.DropBug) {
+                if (t_idx != INVALID_CREATURE) and (usize.from(t_idx) < Vec.len(dropwigs.states)) {
+                    ld_mod.DropwigState.break_ambush_on_hit(inout dropwigs.states[usize.from(t_idx)])
+                }
+            } else if sw.creature_kind_to_u8(kind_s) == sw.creature_kind_to_u8(sw.CreatureKind.Fly) {
+                if (t_idx != INVALID_CREATURE) and (usize.from(t_idx) < Vec.len(flies.states)) {
+                    let fti = usize.from(t_idx)
+                    flies.states[fti].perched = false
+                    flies.states[fti].has_perch_goal = false
+                    flies.states[fti].perch_cooldown = 90u16
+                }
+            }
+
             let killed = HealthState.apply_hit(inout self.slots[si].health_state, in tpl, raw_dmg, raw_stun, hit.thrower_id)
             // Update individual SocialMemory & community reputation!
             sw.SocialMemory.modify_like(inout self.slots[si].social_memory, hit.thrower_id, -0.35f32, -0.25f32)
@@ -742,15 +1256,32 @@ impl CreatureStore {
                     delta: rep_delta,
                 }))
             }
-            // Drop grasp when hit hard!
+            // Drop grasp & release Tier 1 attachments/boosts when killed or stunned!
             self.slots[si].grasp_target_type = GraspTargetType.None
+            if killed or (self.slots[si].health_state.stun_ticks > 0u16) {
+                release_tier1_active_attachments(
+                    kind_s,
+                    t_idx,
+                    killed,
+                    inout lizards,
+                    inout centipedes,
+                    inout leeches,
+                    inout rot_pool,
+                )
+                if sw.creature_kind_is_cicada(kind_s) {
+                    if (t_idx != INVALID_CREATURE) and (usize.from(t_idx) < Vec.len(cicadas.states)) {
+                        cicadas.states[usize.from(t_idx)].carried_by_player = false
+                    }
+                    clear_holder_cicada_boost(inout players, self.slots[si].creature_id)
+                }
+            }
             if killed {
                 self.slots[si].behavior_state = CreatureBehaviorState.Dead
                 self.behavior_state[si] = CreatureBehaviorState.Dead
                 Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
                     room_idx: room_idx,
                     killer_id: hit.thrower_id,
-                    victim_kind: sw.creature_kind_to_u8(self.slots[si].kind),
+                    victim_kind: sw.creature_kind_to_u8(kind_s),
                     pad0: 0u8,
                     pad1: 0u16,
                 }))
@@ -761,6 +1292,15 @@ impl CreatureStore {
                     pos_x: hit.hit_x,
                     pos_y: hit.hit_y,
                     volume: 0.9f32,
+                }))
+            } else if deflected {
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_ITEM_BOUNCE,
+                    pad0: 0u16,
+                    pos_x: hit.hit_x,
+                    pos_y: hit.hit_y,
+                    volume: 0.8f32,
                 }))
             } else {
                 Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
@@ -774,11 +1314,174 @@ impl CreatureStore {
             }
         }
 
+        // 2b. YellowLizard Pack Telepathy: determine pack leader by dominance and relay only fresh direct sightings (no self-sharing/ping-pong)!
+        var pack_count: u32 = 0u32
+        var leader_id: u32 = INVALID_CREATURE
+        var leader_dom: f32 = -1.0f32
+        var shared_valid = false
+        var shared_is_player = false
+        var shared_id: u32 = 0u32
+        var shared_kind = sw.CreatureKind.Slugcat
+        var shared_pos = rwc.Vec2.zero()
+        var shared_rel = sw.CreatureRelationship.ignores()
+        var shared_vis: f32 = 0.0f32
+        for yi in 0usize..n {
+            if (!self.alive[yi]) or self.slots[yi].in_den or self.slots[yi].health_state.dead or self.slots[yi].pending_transfer or (self.slots[yi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[yi].creature_id) {
+                continue
+            }
+            if sw.creature_kind_to_u8(self.slots[yi].kind) != sw.creature_kind_to_u8(sw.CreatureKind.YellowLizard) {
+                continue
+            }
+            pack_count = pack_count + 1u32
+            let dom = self.slots[yi].personality.dominance
+            let ycid = self.slots[yi].creature_id
+            if (dom > leader_dom) or ((dom == leader_dom) and (ycid < leader_id)) {
+                leader_dom = dom
+                leader_id = ycid
+            }
+            for ei in 0usize..trackers_mod.MAX_TRACKED {
+                let te = self.slots[yi].ai_tracker.entries[ei]
+                if te.valid and (te.ticks_since_seen == 0u32) {
+                    let r_id = sw.relationship_type_to_u8(te.relationship.kind)
+                    let is_hostile = (r_id == sw.relationship_type_to_u8(sw.RelationshipType.Eats)) or (r_id == sw.relationship_type_to_u8(sw.RelationshipType.Attacks))
+                    if is_hostile {
+                        let better_vis = te.chance_to_see > shared_vis
+                        let tie_better = (te.chance_to_see == shared_vis) and (
+                            (!shared_valid) or
+                                (te.is_player and (!shared_is_player)) or
+                                ((te.is_player == shared_is_player) and (te.entity_id < shared_id))
+                        )
+                        if better_vis or tie_better {
+                            shared_valid = true
+                            shared_is_player = te.is_player
+                            shared_id = te.entity_id
+                            shared_kind = te.entity_kind
+                            shared_pos = rwc.Vec2.new(te.last_seen_x, te.last_seen_y)
+                            shared_rel = te.relationship
+                            shared_vis = te.chance_to_see
+                        }
+                    }
+                }
+            }
+        }
+        if pack_count > 0u32 {
+            for yi in 0usize..n {
+                if (!self.alive[yi]) or self.slots[yi].in_den or self.slots[yi].health_state.dead or self.slots[yi].pending_transfer or (self.slots[yi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[yi].creature_id) {
+                    continue
+                }
+                if sw.creature_kind_to_u8(self.slots[yi].kind) != sw.creature_kind_to_u8(sw.CreatureKind.YellowLizard) {
+                    continue
+                }
+                let lti_u = self.slots[yi].tier1_idx
+                if (lti_u != INVALID_CREATURE) and (usize.from(lti_u) < Vec.len(lizards.states)) {
+                    let lti = usize.from(lti_u)
+                    lizards.states[lti].pack_leader_id = leader_id
+                    lizards.states[lti].is_pack_leader = self.slots[yi].creature_id == leader_id
+                    if shared_valid and (pack_count > 1u32) {
+                        // Never overwrite a tamed YellowLizard's friendship with pack-shared Eats!
+                        let friend_protected = shared_is_player and (sw.SocialMemory.like_of(in self.slots[yi].social_memory, shared_id) >= 0.5f32)
+                        // Skip packmates that already have a fresh direct or just-relayed sighting (breaks ping-pong!).
+                        var already_fresh = false
+                        for ei in 0usize..trackers_mod.MAX_TRACKED {
+                            let te = self.slots[yi].ai_tracker.entries[ei]
+                            if te.valid and (te.is_player == shared_is_player) and (te.entity_id == shared_id) and (te.ticks_since_seen <= 2u32) {
+                                already_fresh = true
+                                break
+                            }
+                        }
+                        if (!friend_protected) and (!already_fresh) {
+                            trackers_mod.Tracker.observe(
+                                inout self.slots[yi].ai_tracker,
+                                shared_id,
+                                shared_kind,
+                                shared_is_player,
+                                shared_pos,
+                                shared_rel,
+                                math.max_f32(shared_vis * 0.9f32, 0.5f32),
+                            )
+                            // Mark relayed sighting with ticks_since_seen = 1 & visual_contact = false so it never re-broadcasts!
+                            for ei in 0usize..trackers_mod.MAX_TRACKED {
+                                if self.slots[yi].ai_tracker.entries[ei].valid and (self.slots[yi].ai_tracker.entries[ei].is_player == shared_is_player) and (self.slots[yi].ai_tracker.entries[ei].entity_id == shared_id) {
+                                    self.slots[yi].ai_tracker.entries[ei].visual_contact = false
+                                    self.slots[yi].ai_tracker.entries[ei].ticks_since_seen = 1u32
+                                    break
+                                }
+                            }
+                            lizards.states[lti].pack_comm_flicker = 1.0f32
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. Step each alive creature in ascending slot index order (100% deterministic!).
         for i in 0usize..n {
             if !self.alive[i] {
                 continue
             }
+            let cid = self.slots[i].creature_id
+            // 3-pre. Step in-flight RedLizard spit darts independently of owner stun/death/den/shortcut with raycast anti-tunneling!
+            if sw.creature_kind_is_lizard(self.slots[i].kind) and (self.slots[i].tier1_idx != INVALID_CREATURE) {
+                let d_lti = usize.from(self.slots[i].tier1_idx)
+                if (d_lti < Vec.len(lizards.states)) and lizards.states[d_lti].spit_dart.active {
+                    let prev_sp = rwc.Vec2.new(lizards.states[d_lti].spit_dart.pos_x, lizards.states[d_lti].spit_dart.pos_y)
+                    let sx = prev_sp.x + lizards.states[d_lti].spit_dart.vel_x
+                    let sy = prev_sp.y + lizards.states[d_lti].spit_dart.vel_y
+                    let next_sp = rwc.Vec2.new(sx, sy)
+                    lizards.states[d_lti].spit_dart.pos_x = sx
+                    lizards.states[d_lti].spit_dart.pos_y = sy
+                    let ray_ok = rwc.ray_trace_tiles_for_terrain(in scenario, in rm, prev_sp, next_sp)
+                    let stile = rwc.pos_to_tile(next_sp)
+                    let scell = rwc.query_room_tile(in scenario, in rm, stile.x, stile.y)
+                    var hit_something = (!ray_ok) or (scell.terrain == pworld.TERRAIN_SOLID) or (lizards.states[d_lti].spit_dart.life_ticks <= 1u16)
+                    if !hit_something {
+                        for pi in 0usize..Vec.len(players.players) {
+                            let pid_p = players.players[pi].player_id
+                            let is_friend_p = sw.SocialMemory.like_of(in self.slots[i].social_memory, pid_p) >= 0.5f32
+                            if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!is_friend_p) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_p)) {
+                                let pbi = usize.from(players.players[pi].body_chunk)
+                                if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] and rwc.dist_less(next_sp, rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi]), 16.0f32) {
+                                    players.players[pi].stun_ticks = 30i32
+                                    chunks.vel_x[pbi] = chunks.vel_x[pbi] + (lizards.states[d_lti].spit_dart.vel_x * 0.35f32)
+                                    hit_something = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if !hit_something {
+                        for oi in 0usize..n {
+                            if (oi == i) or (!self.alive[oi]) or self.slots[oi].health_state.dead or self.slots[oi].in_den or self.slots[oi].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[oi].creature_id) {
+                                continue
+                            }
+                            let ohc = usize.from(self.slots[oi].chunk_indices[0usize])
+                            if (ohc < Vec.len(chunks.alive)) and chunks.alive[ohc] and rwc.dist_less(next_sp, rwc.Vec2.new(chunks.pos_x[ohc], chunks.pos_y[ohc]), chunks.rad[ohc] + 10.0f32) {
+                                let otpl = sw.StaticWorld.template(self.slots[oi].kind)
+                                let sk = HealthState.apply_hit(inout self.slots[oi].health_state, in otpl, 0.55f32, 35.0f32, cid)
+                                if sk {
+                                    self.slots[oi].behavior_state = CreatureBehaviorState.Dead
+                                    self.behavior_state[oi] = CreatureBehaviorState.Dead
+                                    Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                        room_idx: room_idx,
+                                        killer_id: cid,
+                                        victim_kind: sw.creature_kind_to_u8(self.slots[oi].kind),
+                                        pad0: 0u8,
+                                        pad1: 0u16,
+                                    }))
+                                }
+                                hit_something = true
+                                break
+                            }
+                        }
+                    }
+                    if hit_something {
+                        lizards.states[d_lti].spit_dart.active = false
+                    } else {
+                        lizards.states[d_lti].spit_dart.life_ticks = lizards.states[d_lti].spit_dart.life_ticks - 1u16
+                    }
+                }
+            }
+
             let tpl = sw.StaticWorld.template(self.slots[i].kind)
             let head_c = self.slots[i].chunk_indices[0usize]
             let head_u = usize.from(head_c)
@@ -791,6 +1494,15 @@ impl CreatureStore {
 
             // Handle in-den hibernation/emergence timer.
             if self.slots[i].in_den {
+                release_tier1_active_attachments(
+                    self.slots[i].kind,
+                    self.slots[i].tier1_idx,
+                    true,
+                    inout lizards,
+                    inout centipedes,
+                    inout leeches,
+                    inout rot_pool,
+                )
                 let n_c = usize.from(self.slots[i].chunk_count)
                 for ci in 0usize..n_c {
                     let cu = usize.from(self.slots[i].chunk_indices[ci])
@@ -823,8 +1535,16 @@ impl CreatureStore {
             }
 
             // Traveling inside shortcut pipe or awaiting cross-room transfer commit.
-            let cid = self.slots[i].creature_id
             if env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, cid) or self.slots[i].pending_transfer {
+                release_tier1_active_attachments(
+                    self.slots[i].kind,
+                    self.slots[i].tier1_idx,
+                    true,
+                    inout lizards,
+                    inout centipedes,
+                    inout leeches,
+                    inout rot_pool,
+                )
                 let n_c = usize.from(self.slots[i].chunk_count)
                 for ci in 0usize..n_c {
                     let cu = usize.from(self.slots[i].chunk_indices[ci])
@@ -837,6 +1557,74 @@ impl CreatureStore {
                     }
                 }
                 continue
+            }
+
+            // Held in Slugcat's hand: verify holder still exists/alive/in-room (otherwise release orphan!), tick health, and flutter live unstunned Cicada!
+            if self.slots[i].held_by_player_id != INVALID_CREATURE {
+                let h_pid = self.slots[i].held_by_player_id
+                var holder_valid = false
+                for pi in 0usize..Vec.len(players.players) {
+                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (players.players[pi].player_id == h_pid) and (players.players[pi].held_creature_id == cid) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, h_pid)) {
+                        holder_valid = true
+                        break
+                    }
+                }
+                if !holder_valid {
+                    // Holder removed/transferred/dead/in-shortcut -> restore creature to free physics!
+                    self.slots[i].held_by_player_id = INVALID_CREATURE
+                    let hnc = usize.from(self.slots[i].chunk_count)
+                    for ci in 0usize..hnc {
+                        let cu = usize.from(self.slots[i].chunk_indices[ci])
+                        if cu < Vec.len(chunks.alive) {
+                            chunks.kinematic[cu] = false
+                            chunks.collide_with_terrain[cu] = true
+                            chunks.collide_with_objects[cu] = true
+                        }
+                    }
+                    if sw.creature_kind_is_cicada(self.slots[i].kind) and (self.slots[i].tier1_idx != INVALID_CREATURE) {
+                        let cti = usize.from(self.slots[i].tier1_idx)
+                        if cti < Vec.len(cicadas.states) {
+                            cicadas.states[cti].carried_by_player = false
+                        }
+                    }
+                } else {
+                    let bled_held = HealthState.step_40hz(inout self.slots[i].health_state)
+                    if bled_held {
+                        self.slots[i].behavior_state = CreatureBehaviorState.Dead
+                        self.behavior_state[i] = CreatureBehaviorState.Dead
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                            room_idx: room_idx,
+                            killer_id: self.slots[i].health_state.last_attacker_id,
+                            victim_kind: sw.creature_kind_to_u8(self.slots[i].kind),
+                            pad0: 0u8,
+                            pad1: 0u16,
+                        }))
+                    }
+                    if sw.creature_kind_is_cicada(self.slots[i].kind) and (self.slots[i].tier1_idx != INVALID_CREATURE) {
+                        let cti = usize.from(self.slots[i].tier1_idx)
+                        if cti < Vec.len(cicadas.states) {
+                            if (!self.slots[i].health_state.dead) and (self.slots[i].health_state.stun_ticks == 0u16) {
+                                let _ = cf_mod.CicadaState.step(
+                                    inout cicadas.states[cti],
+                                    room_idx,
+                                    head_c,
+                                    water_y,
+                                    false,
+                                    pchunks.INVALID_CHUNK,
+                                    false,
+                                    inout chunks,
+                                    in scenario,
+                                    in rm,
+                                    inout out_cmds,
+                                )
+                            } else {
+                                cicadas.states[cti].carried_by_player = false
+                                clear_holder_cicada_boost(inout players, cid)
+                            }
+                        }
+                    }
+                    continue
+                }
             }
 
             // Enforce multi-chunk spine spring constraints!
@@ -863,6 +1651,15 @@ impl CreatureStore {
                 self.slots[i].behavior_state = CreatureBehaviorState.Dead
                 self.behavior_state[i] = CreatureBehaviorState.Dead
                 self.slots[i].grasp_target_type = GraspTargetType.None
+                release_tier1_active_attachments(
+                    self.slots[i].kind,
+                    self.slots[i].tier1_idx,
+                    true,
+                    inout lizards,
+                    inout centipedes,
+                    inout leeches,
+                    inout rot_pool,
+                )
                 Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
                     room_idx: room_idx,
                     killer_id: self.slots[i].health_state.last_attacker_id,
@@ -875,12 +1672,37 @@ impl CreatureStore {
             if self.slots[i].health_state.dead {
                 self.slots[i].behavior_state = CreatureBehaviorState.Dead
                 self.behavior_state[i] = CreatureBehaviorState.Dead
+                release_tier1_active_attachments(
+                    self.slots[i].kind,
+                    self.slots[i].tier1_idx,
+                    true,
+                    inout lizards,
+                    inout centipedes,
+                    inout leeches,
+                    inout rot_pool,
+                )
                 continue
             }
             if self.slots[i].health_state.stun_ticks > 0u16 {
                 self.slots[i].behavior_state = CreatureBehaviorState.Stunned
                 self.behavior_state[i] = CreatureBehaviorState.Stunned
                 self.slots[i].grasp_target_type = GraspTargetType.None
+                release_tier1_active_attachments(
+                    self.slots[i].kind,
+                    self.slots[i].tier1_idx,
+                    false,
+                    inout lizards,
+                    inout centipedes,
+                    inout leeches,
+                    inout rot_pool,
+                )
+                // Let retracting Lizard tongues finish retracting cleanly while stunned instead of freezing mid-air!
+                if sw.creature_kind_is_lizard(self.slots[i].kind) and (self.slots[i].tier1_idx != INVALID_CREATURE) {
+                    let s_lti = usize.from(self.slots[i].tier1_idx)
+                    if (s_lti < Vec.len(lizards.states)) and (lizard_mod.tongue_state_to_u8(lizards.states[s_lti].tongue.state) != lizard_mod.tongue_state_to_u8(lizard_mod.TongueState.Hidden)) {
+                        lizard_mod.LizardTongue.step(inout lizards.states[s_lti].tongue, head_c, inout chunks, in scenario, in rm)
+                    }
+                }
                 continue
             }
 
@@ -904,6 +1726,7 @@ impl CreatureStore {
             trackers_mod.NoiseTracker.step_40hz(inout self.slots[i].noise_tracker)
 
             // 3b. Sensory vision pass (every 4 ticks staggered by slot index for speed & determinism!).
+            let is_black_lizard = sw.creature_kind_to_u8(self.slots[i].kind) == sw.creature_kind_to_u8(sw.CreatureKind.BlackLizard)
             if ((tick +% u32.trunc(i)) & 3u32) == 0u32 {
                 // Observe players in this room.
                 for pi in 0usize..Vec.len(players.players) {
@@ -916,7 +1739,7 @@ impl CreatureStore {
                     }
                     let p_pos = rwc.Vec2.new(chunks.pos_x[p_bi], chunks.pos_y[p_bi])
                     let crouching = player_mod.body_mode_to_u8(players.players[pi].body_mode) == player_mod.body_mode_to_u8(player_mod.BodyModeIndex.Crawl)
-                    let vis = trackers_mod.CreatureLooker.compute_visibility(
+                    var vis = trackers_mod.CreatureLooker.compute_visibility(
                         in scenario,
                         in rm,
                         water_y,
@@ -926,6 +1749,10 @@ impl CreatureStore {
                         crouching,
                         0.0f32,
                     )
+                    // BlackLizard whisker proximity tactile sensing even with visual_radius == 0!
+                    if is_black_lizard and rwc.dist_less(head_pos, p_pos, 52.0f32) {
+                        vis = math.max_f32(vis, 0.85f32)
+                    }
                     var rel = sw.StaticWorld.relationship(self.slots[i].kind, sw.CreatureKind.Slugcat)
                     // Modulate relationship with CreatureCommunities & personal SocialMemory!
                     let comm_like = sw.CreatureCommunities.like_of_player(in communities, tpl.community_id, rm.region_idx)
@@ -937,8 +1764,8 @@ impl CreatureStore {
                         } else if total_like > 0.35f32 {
                             rel = sw.CreatureRelationship.new(sw.RelationshipType.Pack, total_like)
                         }
-                    } else if tpl.tameable and (total_like > 0.55f32) {
-                        rel = sw.CreatureRelationship.new(sw.RelationshipType.Pack, total_like)
+                    } else if tpl.tameable and ((pers_like >= 0.5f32) or (total_like > 0.55f32)) {
+                        rel = sw.CreatureRelationship.new(sw.RelationshipType.Pack, math.max_f32(pers_like, total_like))
                     }
                     trackers_mod.Tracker.observe(
                         inout self.slots[i].ai_tracker,
@@ -951,7 +1778,7 @@ impl CreatureStore {
                     )
                 }
 
-                // Observe other alive creatures in this room.
+                // Observe other alive creatures in this room (applying WhiteLizard camo stealth!).
                 for j in 0usize..n {
                     if (j == i) or (!self.alive[j]) or self.slots[j].in_den or self.slots[j].health_state.dead or self.slots[j].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[j].creature_id) {
                         continue
@@ -961,7 +1788,7 @@ impl CreatureStore {
                         continue
                     }
                     let o_pos = rwc.Vec2.new(chunks.pos_x[o_head], chunks.pos_y[o_head])
-                    let vis = trackers_mod.CreatureLooker.compute_visibility(
+                    var vis = trackers_mod.CreatureLooker.compute_visibility(
                         in scenario,
                         in rm,
                         water_y,
@@ -971,6 +1798,15 @@ impl CreatureStore {
                         false,
                         0.0f32,
                     )
+                    if (sw.creature_kind_to_u8(self.slots[j].kind) == sw.creature_kind_to_u8(sw.CreatureKind.WhiteLizard)) and (self.slots[j].tier1_idx != INVALID_CREATURE) {
+                        let wti = usize.from(self.slots[j].tier1_idx)
+                        if wti < Vec.len(lizards.states) {
+                            vis = vis * lizard_mod.LizardState.effective_visibility_mult(in lizards.states[wti])
+                        }
+                    }
+                    if is_black_lizard and rwc.dist_less(head_pos, o_pos, 52.0f32) {
+                        vis = math.max_f32(vis, 0.85f32)
+                    }
                     let other_cid = self.slots[j].creature_id
                     let other_kind = self.slots[j].kind
                     let rel = sw.StaticWorld.relationship(self.slots[i].kind, other_kind)
@@ -986,6 +1822,94 @@ impl CreatureStore {
                 }
             }
             trackers_mod.Tracker.step_40hz(inout self.slots[i].ai_tracker)
+
+            // 3b2. Lizard taming check: accept nearby dead prey gifted/killed by a player!
+            var tamed_friend_id = INVALID_CREATURE
+            var tamed_friend_pos = head_pos
+            if sw.creature_kind_is_lizard(self.slots[i].kind) {
+                for di in 0usize..n {
+                    if (di == i) or (!self.alive[di]) or (!self.slots[di].health_state.dead) or self.slots[di].in_den {
+                        continue
+                    }
+                    let feeder = if self.slots[di].gifted_by_player_id != INVALID_CREATURE {
+                        self.slots[di].gifted_by_player_id
+                    } else {
+                        self.slots[di].health_state.last_attacker_id
+                    }
+                    if feeder == INVALID_CREATURE {
+                        continue
+                    }
+                    // Verify feeder is an alive player in this room and dead prey is edible to this Lizard!
+                    let drel = sw.StaticWorld.relationship(self.slots[i].kind, self.slots[di].kind)
+                    if sw.relationship_type_to_u8(drel.kind) != sw.relationship_type_to_u8(sw.RelationshipType.Eats) {
+                        continue
+                    }
+                    let dhc = usize.from(self.slots[di].chunk_indices[0usize])
+                    if (dhc < Vec.len(chunks.alive)) and chunks.alive[dhc] and rwc.dist_less(head_pos, rwc.Vec2.new(chunks.pos_x[dhc], chunks.pos_y[dhc]), 48.0f32) {
+                        var is_room_player = false
+                        for pi in 0usize..Vec.len(players.players) {
+                            if players.players[pi].alive and (players.players[pi].player_id == feeder) {
+                                is_room_player = true
+                                break
+                            }
+                        }
+                        if is_room_player {
+                            self.slots[i].hunger = math.max_f32(0.0f32, self.slots[i].hunger - 0.55f32)
+                            sw.SocialMemory.modify_like(inout self.slots[i].social_memory, feeder, 0.55f32, 0.25f32)
+                            Vec.push(inout out_cmds, rcmd.RoomCmd.ModifyCommunityRep(rcmd.CommunityRepCmd.{
+                                community_id: sw.COMM_LIZARDS,
+                                pad0: 0u8,
+                                pad1: 0u16,
+                                region_idx: rm.region_idx,
+                                delta: 0.25f32,
+                            }))
+                            self.slots[di].gifted_by_player_id = INVALID_CREATURE
+                            self.slots[di].health_state.last_attacker_id = INVALID_CREATURE
+                            let lti_u = self.slots[i].tier1_idx
+                            if (lti_u != INVALID_CREATURE) and (usize.from(lti_u) < Vec.len(lizards.states)) {
+                                let _ = lizard_mod.LizardVoice.trigger(
+                                    inout lizards.states[usize.from(lti_u)].voice,
+                                    lizard_mod.LizardVoiceEmotion.TamedHappy,
+                                    room_idx,
+                                    head_pos.x,
+                                    head_pos.y,
+                                    inout out_cmds,
+                                )
+                            }
+                            break
+                        }
+                    }
+                }
+                // Check if any alive player in this room is a tamed friend (like >= 0.5)!
+                for pi in 0usize..Vec.len(players.players) {
+                    let pid = players.players[pi].player_id
+                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid)) {
+                        let plike = sw.SocialMemory.like_of(in self.slots[i].social_memory, pid)
+                        if plike >= 0.5f32 {
+                            tamed_friend_id = pid
+                            let pbi = usize.from(players.players[pi].body_chunk)
+                            if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                                tamed_friend_pos = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+                            }
+                            let lti_u = self.slots[i].tier1_idx
+                            if (lti_u != INVALID_CREATURE) and (usize.from(lti_u) < Vec.len(lizards.states)) {
+                                lizards.states[usize.from(lti_u)].friend_player_id = pid
+                            }
+                            break
+                        }
+                    }
+                }
+                // Clear stale friend_player_id if relationship dropped below 0.5!
+                if (tamed_friend_id == INVALID_CREATURE) and (self.slots[i].tier1_idx != INVALID_CREATURE) {
+                    let lti_u = usize.from(self.slots[i].tier1_idx)
+                    if lti_u < Vec.len(lizards.states) {
+                        let cur_fid = lizards.states[lti_u].friend_player_id
+                        if (cur_fid != lizard_mod.INVALID_ENTITY_ID) and (sw.SocialMemory.like_of(in self.slots[i].social_memory, cur_fid) < 0.5f32) {
+                            lizards.states[lti_u].friend_player_id = lizard_mod.INVALID_ENTITY_ID
+                        }
+                    }
+                }
+            }
 
             // 3c. Update PreyTracker, ThreatTracker, and StuckTracker.
             let check_conn = ((tick +% u32.trunc(i)) & 7u32) == 0u32
@@ -1013,16 +1937,23 @@ impl CreatureStore {
             )
 
             let rain_u = trackers_mod.RainTracker.utility(in self.slots[i].rain_tracker)
-            let flee_u = trackers_mod.ThreatTracker.utility(in self.slots[i].threat_tracker)
+            let is_red_lizard = sw.creature_kind_to_u8(self.slots[i].kind) == sw.creature_kind_to_u8(sw.CreatureKind.RedLizard)
+            let flee_u = if is_red_lizard {
+                trackers_mod.ThreatTracker.utility(in self.slots[i].threat_tracker) * 0.25f32
+            } else {
+                trackers_mod.ThreatTracker.utility(in self.slots[i].threat_tracker)
+            }
             let hunt_u = trackers_mod.PreyTracker.utility(in self.slots[i].prey_tracker) * (0.7f32 + (self.slots[i].personality.aggression * 0.5f32))
-            let noise_u = trackers_mod.NoiseTracker.utility(in self.slots[i].noise_tracker) * 0.7f32
+            let noise_u = trackers_mod.NoiseTracker.utility(in self.slots[i].noise_tracker) * (if is_black_lizard or sw.creature_kind_is_rot(self.slots[i].kind) { 1.15f32 } else { 0.7f32 })
 
-            // 3d. Select behavior state by utility arbitration.
+            // 3d. Select behavior state by utility arbitration (including FollowFriend for tamed Lizards!).
             var next_beh = CreatureBehaviorState.Idle
             if rain_u >= 0.72f32 {
                 next_beh = CreatureBehaviorState.ReturnToDen
             } else if (flee_u >= 0.35f32) and (flee_u >= hunt_u) {
                 next_beh = CreatureBehaviorState.Flee
+            } else if tamed_friend_id != INVALID_CREATURE {
+                next_beh = CreatureBehaviorState.FollowFriend
             } else if hunt_u >= 0.22f32 {
                 next_beh = CreatureBehaviorState.Hunt
             } else if noise_u >= 0.25f32 {
@@ -1036,10 +1967,19 @@ impl CreatureStore {
             // 3e. Update destination on StandardPather based on behavior.
             let rw_i = i32.trunc(rm.width)
             let rh_i = i32.trunc(rm.height)
-            let wants_move = behavior_state_to_u8(next_beh) != behavior_state_to_u8(CreatureBehaviorState.Idle)
+            let wants_move = (behavior_state_to_u8(next_beh) != behavior_state_to_u8(CreatureBehaviorState.Idle)) and
+                (behavior_state_to_u8(next_beh) != behavior_state_to_u8(CreatureBehaviorState.Ambush))
             trackers_mod.StuckTracker.update(inout self.slots[i].stuck_tracker, head_pos, wants_move)
 
             match next_beh {
+                .FollowFriend => {
+                    if !rwc.dist_less(head_pos, tamed_friend_pos, 65.0f32) {
+                        let ft = rwc.pos_to_tile(tamed_friend_pos)
+                        aimap_mod.StandardPather.set_destination(inout self.slots[i].pather, room_idx, ft.x, ft.y)
+                    } else {
+                        aimap_mod.StandardPather.clear_destination(inout self.slots[i].pather)
+                    }
+                }
                 .ReturnToDen => {
                     if self.slots[i].home_den_room == room_idx {
                         match aimap_mod.AbstractWorldNavigator.find_den_tile(in scenario, in rm, i32.trunc(self.slots[i].home_den_node)) {
@@ -1146,6 +2086,15 @@ impl CreatureStore {
                     self.slots[i].transfer_origin_x = head_pos.x
                     self.slots[i].transfer_origin_y = head_pos.y
                     self.slots[i].grasp_target_type = GraspTargetType.None
+                    release_tier1_active_attachments(
+                        self.slots[i].kind,
+                        self.slots[i].tier1_idx,
+                        true,
+                        inout lizards,
+                        inout centipedes,
+                        inout leeches,
+                        inout rot_pool,
+                    )
                     for ci in 0usize..n_c {
                         let cu = usize.from(self.slots[i].chunk_indices[ci])
                         if cu < Vec.len(chunks.alive) {
@@ -1165,6 +2114,15 @@ impl CreatureStore {
                     self.slots[i].behavior_state = CreatureBehaviorState.InDen
                     self.behavior_state[i] = CreatureBehaviorState.InDen
                     self.slots[i].grasp_target_type = GraspTargetType.None
+                    release_tier1_active_attachments(
+                        self.slots[i].kind,
+                        self.slots[i].tier1_idx,
+                        true,
+                        inout lizards,
+                        inout centipedes,
+                        inout leeches,
+                        inout rot_pool,
+                    )
                     for ci in 0usize..n_c {
                         let cu = usize.from(self.slots[i].chunk_indices[ci])
                         if cu < Vec.len(chunks.alive) {
@@ -1179,6 +2137,15 @@ impl CreatureStore {
                 }
             }
 
+            // Respect wing-disabled Centiwing losing flight capability!
+            var can_fly_now = tpl.can_fly
+            if (sw.creature_kind_to_u8(self.slots[i].kind) == sw.creature_kind_to_u8(sw.CreatureKind.Centiwing)) and (self.slots[i].tier1_idx != INVALID_CREATURE) {
+                let cw_ti = usize.from(self.slots[i].tier1_idx)
+                if (cw_ti < Vec.len(centipedes.states)) and (!centipedes.states[cw_ti].wings_intact) {
+                    can_fly_now = false
+                }
+            }
+
             if wants_move and step.valid {
                 let spd = tpl.tile_costs.move_speed * (0.85f32 + (self.slots[i].personality.energy * 0.3f32))
                 let fx = f32.from(step.dx)
@@ -1186,7 +2153,7 @@ impl CreatureStore {
                 if step.dx != 0i8 {
                     self.slots[i].facing = step.dx
                 }
-                if (step.move_kind == aimap_mod.MOVE_KIND_FLY) or tpl.can_fly {
+                if can_fly_now and ((step.move_kind == aimap_mod.MOVE_KIND_FLY) or tpl.can_fly) {
                     chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd, 0.25f32)
                     chunks.vel_y[head_u] = rwc.lerp(chunks.vel_y[head_u], (fy * spd) + 0.9f32, 0.25f32)
                 } else if (step.move_kind == aimap_mod.MOVE_KIND_SWIM) and (chunks.submersion[head_u] > 0.2f32) {
@@ -1212,10 +2179,646 @@ impl CreatureStore {
                 }
             }
 
-            // 3g. Combat bite / grasp / carry against hunted prey!
-            if (behavior_state_to_u8(next_beh) == behavior_state_to_u8(CreatureBehaviorState.Hunt)) and (self.slots[i].bite_cooldown == 0u16) and self.slots[i].prey_tracker.has_prey {
-                let bite_reach = tpl.body_chunk_radius + 16.0f32
+            // 3f2. Tier 1 Species-Specific Mechanics Dispatch!
+            let cur_kind = self.slots[i].kind
+            let cur_kid = sw.creature_kind_to_u8(cur_kind)
+            let cur_t1 = self.slots[i].tier1_idx
+            let is_hunting = behavior_state_to_u8(next_beh) == behavior_state_to_u8(CreatureBehaviorState.Hunt)
+            let is_fleeing = behavior_state_to_u8(next_beh) == behavior_state_to_u8(CreatureBehaviorState.Flee)
+            let is_following_friend = behavior_state_to_u8(next_beh) == behavior_state_to_u8(CreatureBehaviorState.FollowFriend)
+
+            // Resolve hunted prey chunk & mass when prey_tracker has a target (respecting vessel/den/transfer immunity!).
+            var prey_chunk = pchunks.INVALID_CHUNK
+            var prey_pos_live = rwc.Vec2.new(self.slots[i].prey_tracker.prey_x, self.slots[i].prey_tracker.prey_y)
+            var prey_mass: f32 = 0.7f32
+            if self.slots[i].prey_tracker.has_prey {
                 if self.slots[i].prey_tracker.prey_is_player {
+                    for pi in 0usize..Vec.len(players.players) {
+                        let p_id_chk = players.players[pi].player_id
+                        if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (p_id_chk == self.slots[i].prey_tracker.prey_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, p_id_chk)) {
+                            prey_chunk = players.players[pi].body_chunk
+                            let pbi = usize.from(prey_chunk)
+                            if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                                prey_pos_live = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+                            }
+                            prey_mass = sw.StaticWorld.template(sw.CreatureKind.Slugcat).body_mass
+                            break
+                        }
+                    }
+                } else {
+                    match Self.find_slot_by_id(in self, self.slots[i].prey_tracker.prey_id) {
+                        .Some(pti) => {
+                            if (!self.slots[pti].health_state.dead) and (!self.slots[pti].in_den) and (!self.slots[pti].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[pti].creature_id)) {
+                                prey_chunk = self.slots[pti].chunk_indices[0usize]
+                                let phu = usize.from(prey_chunk)
+                                if (phu < Vec.len(chunks.alive)) and chunks.alive[phu] {
+                                    prey_pos_live = rwc.Vec2.new(chunks.pos_x[phu], chunks.pos_y[phu])
+                                }
+                                prey_mass = sw.StaticWorld.template(self.slots[pti].kind).body_mass
+                            }
+                        }
+                        .None => {},
+                    }
+                }
+            }
+
+            if sw.creature_kind_is_lizard(cur_kind) and (cur_t1 != INVALID_CREATURE) and (usize.from(cur_t1) < Vec.len(lizards.states)) {
+                let lti = usize.from(cur_t1)
+                let c_arr = self.slots[i].chunk_indices
+                let c_cnt = self.slots[i].chunk_count
+                let c_face = self.slots[i].facing
+                // Procedural 4-Limb stepping via Limb.find_grip!
+                lizard_mod.LizardState.step_limbs(
+                    inout lizards.states[lti],
+                    in tpl,
+                    c_arr,
+                    c_cnt,
+                    c_face,
+                    in chunks,
+                    in scenario,
+                    in rm,
+                )
+                // Blue/White LizardTongue target validation + shoot & reel!
+                if lizard_mod.LizardTongue.has_tongue_for_kind(cur_kind) {
+                    let tg_st = lizard_mod.tongue_state_to_u8(lizards.states[lti].tongue.state)
+                    if (tg_st == lizard_mod.tongue_state_to_u8(lizard_mod.TongueState.ShootingOut)) or (tg_st == lizard_mod.tongue_state_to_u8(lizard_mod.TongueState.AttachedToTarget)) {
+                        let tg_is_p = lizards.states[lti].tongue.target_is_player
+                        let tg_id = lizards.states[lti].tongue.target_id
+                        let tg_c = lizards.states[lti].tongue.target_chunk
+                        var tg_ok = false
+                        if tg_is_p {
+                            if (tg_id != tamed_friend_id) and (sw.SocialMemory.like_of(in self.slots[i].social_memory, tg_id) < 0.5f32) {
+                                for pi in 0usize..Vec.len(players.players) {
+                                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (players.players[pi].player_id == tg_id) and (players.players[pi].body_chunk == tg_c) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, tg_id)) {
+                                        tg_ok = true
+                                        break
+                                    }
+                                }
+                            }
+                        } else {
+                            match Self.find_slot_by_id(in self, tg_id) {
+                                .Some(tsi) => {
+                                    if (!self.slots[tsi].health_state.dead) and (!self.slots[tsi].in_den) and (!self.slots[tsi].pending_transfer) and (self.slots[tsi].chunk_indices[0usize] == tg_c) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, tg_id)) {
+                                        tg_ok = true
+                                    }
+                                }
+                                .None => {},
+                            }
+                        }
+                        if !tg_ok {
+                            lizard_mod.LizardTongue.release(inout lizards.states[lti].tongue)
+                        }
+                    }
+                    if is_hunting and (prey_chunk != pchunks.INVALID_CHUNK) and (!(self.slots[i].prey_tracker.prey_is_player and (self.slots[i].prey_tracker.prey_id == tamed_friend_id))) {
+                        let _ = lizard_mod.LizardTongue.try_shoot(
+                            inout lizards.states[lti].tongue,
+                            head_pos,
+                            prey_pos_live,
+                            self.slots[i].prey_tracker.prey_is_player,
+                            self.slots[i].prey_tracker.prey_id,
+                            prey_chunk,
+                            in scenario,
+                            in rm,
+                        )
+                    }
+                    lizard_mod.LizardTongue.step(inout lizards.states[lti].tongue, head_c, inout chunks, in scenario, in rm)
+                }
+                let tgt_pos = if is_following_friend { tamed_friend_pos } else { prey_pos_live }
+                let has_tgt = is_following_friend or (is_hunting and (prey_chunk != pchunks.INVALID_CHUNK))
+                lizard_mod.LizardState.step_species_physics(
+                    inout lizards.states[lti],
+                    in tpl,
+                    c_arr,
+                    c_cnt,
+                    c_face,
+                    is_hunting,
+                    is_fleeing,
+                    is_following_friend,
+                    tgt_pos,
+                    has_tgt,
+                    room_idx,
+                    water_y,
+                    inout chunks,
+                    in scenario,
+                    in rm,
+                    inout out_cmds,
+                )
+                // WhiteLizard Ambush state while camouflaged!
+                if (cur_kid == sw.creature_kind_to_u8(sw.CreatureKind.WhiteLizard)) and (lizards.states[lti].camo_progress >= 0.6f32) and (!is_fleeing) and (!is_following_friend) {
+                    self.slots[i].behavior_state = CreatureBehaviorState.Ambush
+                    self.behavior_state[i] = CreatureBehaviorState.Ambush
+                }
+            } else if sw.creature_kind_is_centipede(cur_kind) and (cur_t1 != INVALID_CREATURE) and (usize.from(cur_t1) < Vec.len(centipedes.states)) {
+                let cti = usize.from(cur_t1)
+                let c_arr = self.slots[i].chunk_indices
+                let c_cnt = self.slots[i].chunk_count
+                let has_goal = self.slots[i].pather.has_dest or (is_hunting and (prey_chunk != pchunks.INVALID_CHUNK))
+                let goal_p = if is_hunting and (prey_chunk != pchunks.INVALID_CHUNK) {
+                    prey_pos_live
+                } else {
+                    rwc.tile_center(self.slots[i].pather.dest_x, self.slots[i].pather.dest_y)
+                }
+                centi_mod.CentipedeState.step_locomotion(
+                    inout centipedes.states[cti],
+                    in tpl,
+                    c_arr,
+                    c_cnt,
+                    has_goal,
+                    goal_p,
+                    inout chunks,
+                    in scenario,
+                    in rm,
+                )
+                if is_hunting and (prey_chunk != pchunks.INVALID_CHUNK) {
+                    let t_type = if self.slots[i].prey_tracker.prey_is_player { centi_mod.GRAB_PLAYER } else { centi_mod.GRAB_CREATURE }
+                    let sres = centi_mod.CentipedeState.step_shock_against_target(
+                        inout centipedes.states[cti],
+                        room_idx,
+                        in tpl,
+                        c_arr,
+                        c_cnt,
+                        t_type,
+                        self.slots[i].prey_tracker.prey_id,
+                        prey_chunk,
+                        prey_mass,
+                        inout chunks,
+                        inout out_cmds,
+                    )
+                    if sres.fired {
+                        if sres.target_type == centi_mod.GRAB_PLAYER {
+                            for pi in 0usize..Vec.len(players.players) {
+                                let pid_s = players.players[pi].player_id
+                                if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (pid_s == sres.target_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_s)) {
+                                    if sres.lethal {
+                                        players.players[pi].dead = true
+                                        players.players[pi].body_mode = player_mod.BodyModeIndex.Dead
+                                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                            room_idx: room_idx,
+                                            killer_id: cid,
+                                            victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                                            pad0: 0u8,
+                                            pad1: 0u16,
+                                        }))
+                                    } else {
+                                        players.players[pi].stun_ticks = i32.from(sres.stun_ticks)
+                                    }
+                                    break
+                                }
+                            }
+                        } else if sres.target_type == centi_mod.GRAB_CREATURE {
+                            match Self.find_slot_by_id(in self, sres.target_id) {
+                                .Some(sti) => {
+                                    if (!self.slots[sti].health_state.dead) and (!self.slots[sti].in_den) and (!self.slots[sti].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[sti].creature_id)) {
+                                        let stpl = sw.StaticWorld.template(self.slots[sti].kind)
+                                        let sk = HealthState.apply_hit(inout self.slots[sti].health_state, in stpl, sres.damage, f32.from(sres.stun_ticks), cid)
+                                        if sk {
+                                            self.slots[sti].behavior_state = CreatureBehaviorState.Dead
+                                            self.behavior_state[sti] = CreatureBehaviorState.Dead
+                                            Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                                room_idx: room_idx,
+                                                killer_id: cid,
+                                                victim_kind: sw.creature_kind_to_u8(self.slots[sti].kind),
+                                                pad0: 0u8,
+                                                pad1: 0u16,
+                                            }))
+                                        }
+                                    }
+                                }
+                                .None => {},
+                            }
+                        }
+                    }
+                } else {
+                    centi_mod.CentipedeState.clear_grasps(inout centipedes.states[cti])
+                }
+            } else if sw.creature_kind_is_cicada(cur_kind) and (cur_t1 != INVALID_CREATURE) and (usize.from(cur_t1) < Vec.len(cicadas.states)) {
+                let cti = usize.from(cur_t1)
+                var rival_c = pchunks.INVALID_CHUNK
+                var rival_pi: usize = Vec.len(players.players)
+                var best_rd2: f32 = 160.0f32 * 160.0f32
+                for pi in 0usize..Vec.len(players.players) {
+                    let pid_r = players.players[pi].player_id
+                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_r)) {
+                        let pbi = usize.from(players.players[pi].body_chunk)
+                        if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                            let d2 = rwc.dist_sq(head_pos, rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi]))
+                            if d2 < best_rd2 {
+                                best_rd2 = d2
+                                rival_c = players.players[pi].body_chunk
+                                rival_pi = pi
+                            }
+                        }
+                    }
+                }
+                let rammed = cf_mod.CicadaState.step(
+                    inout cicadas.states[cti],
+                    room_idx,
+                    head_c,
+                    water_y,
+                    rival_c != pchunks.INVALID_CHUNK,
+                    rival_c,
+                    is_fleeing,
+                    inout chunks,
+                    in scenario,
+                    in rm,
+                    inout out_cmds,
+                )
+                if rammed and (rival_pi < Vec.len(players.players)) {
+                    players.players[rival_pi].stun_ticks = 12i32
+                }
+            } else if (cur_kid == sw.creature_kind_to_u8(sw.CreatureKind.Fly)) and (cur_t1 != INVALID_CREATURE) and (usize.from(cur_t1) < Vec.len(flies.states)) {
+                let fti = usize.from(cur_t1)
+                // Deterministic slot-order boid flocking (separation + alignment + cohesion) across same-room Flies!
+                var sep_sum = rwc.Vec2.zero()
+                var sep_cnt: u32 = 0u32
+                var align_sum = rwc.Vec2.zero()
+                var coh_sum = rwc.Vec2.zero()
+                var nb_cnt: u32 = 0u32
+                for fi in 0usize..n {
+                    if (fi == i) or (!self.alive[fi]) or self.slots[fi].in_den or self.slots[fi].health_state.dead or self.slots[fi].pending_transfer or (self.slots[fi].held_by_player_id != INVALID_CREATURE) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[fi].creature_id) {
+                        continue
+                    }
+                    if sw.creature_kind_to_u8(self.slots[fi].kind) != sw.creature_kind_to_u8(sw.CreatureKind.Fly) {
+                        continue
+                    }
+                    let fhu = usize.from(self.slots[fi].chunk_indices[0usize])
+                    if (fhu >= Vec.len(chunks.alive)) or (!chunks.alive[fhu]) {
+                        continue
+                    }
+                    let fpos = rwc.Vec2.new(chunks.pos_x[fhu], chunks.pos_y[fhu])
+                    let d = rwc.dist(head_pos, fpos)
+                    if (d > 1.0e-3f32) and (d < 130.0f32) {
+                        if d < 28.0f32 {
+                            let away = rwc.Vec2.normalized(rwc.Vec2.sub(head_pos, fpos))
+                            sep_sum = rwc.Vec2.add(sep_sum, away)
+                            sep_cnt = sep_cnt + 1u32
+                        }
+                        align_sum = rwc.Vec2.add(align_sum, rwc.Vec2.new(chunks.vel_x[fhu], chunks.vel_y[fhu]))
+                        coh_sum = rwc.Vec2.add(coh_sum, fpos)
+                        nb_cnt = nb_cnt + 1u32
+                    }
+                }
+                let boid = cf_mod.compute_boid_force(
+                    head_pos,
+                    rwc.Vec2.new(chunks.vel_x[head_u], chunks.vel_y[head_u]),
+                    sep_sum,
+                    sep_cnt,
+                    align_sum,
+                    coh_sum,
+                    nb_cnt,
+                )
+                var has_th = self.slots[i].threat_tracker.has_threat
+                var th_pos = trackers_mod.ThreatTracker.most_threatening_pos(in self.slots[i].threat_tracker)
+                if !has_th {
+                    // Direct proximity check for nearby players/predators (skipping vessel/transferring players)!
+                    for pi in 0usize..Vec.len(players.players) {
+                        let pid_f = players.players[pi].player_id
+                        if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_f)) {
+                            let pbi = usize.from(players.players[pi].body_chunk)
+                            if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                                let pp = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+                                if rwc.dist_less(head_pos, pp, 140.0f32) {
+                                    has_th = true
+                                    th_pos = pp
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                cf_mod.FlyState.step_fly(
+                    inout flies.states[fti],
+                    head_c,
+                    water_y,
+                    boid,
+                    has_th,
+                    th_pos,
+                    tick,
+                    room_idx,
+                    cid,
+                    inout chunks,
+                    in scenario,
+                    in rm,
+                )
+            } else if sw.creature_kind_is_leech(cur_kind) and (cur_t1 != INVALID_CREATURE) and (usize.from(cur_t1) < Vec.len(leeches.states)) {
+                let lti = usize.from(cur_t1)
+                var lt_type = ld_mod.LATCH_NONE
+                var lt_id: u32 = 0u32
+                var lt_chunk = pchunks.INVALID_CHUNK
+                var best_ld2: f32 = 340.0f32 * 340.0f32
+
+                // Prefer currently latched target; else find nearest submerged player/creature (respecting vessel/transfer/den immunity)!
+                if leeches.states[lti].latched_target_type == ld_mod.LATCH_PLAYER {
+                    for pi in 0usize..Vec.len(players.players) {
+                        let pid_l = players.players[pi].player_id
+                        if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (pid_l == leeches.states[lti].latched_target_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_l)) {
+                            lt_type = ld_mod.LATCH_PLAYER
+                            lt_id = pid_l
+                            lt_chunk = players.players[pi].body_chunk
+                            break
+                        }
+                    }
+                } else if leeches.states[lti].latched_target_type == ld_mod.LATCH_CREATURE {
+                    match Self.find_slot_by_id(in self, leeches.states[lti].latched_target_id) {
+                        .Some(ti) => {
+                            if (!self.slots[ti].health_state.dead) and (!self.slots[ti].in_den) and (!self.slots[ti].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[ti].creature_id)) {
+                                lt_type = ld_mod.LATCH_CREATURE
+                                lt_id = self.slots[ti].creature_id
+                                lt_chunk = self.slots[ti].chunk_indices[0usize]
+                            }
+                        }
+                        .None => {},
+                    }
+                } else {
+                    for pi in 0usize..Vec.len(players.players) {
+                        let pid_l = players.players[pi].player_id
+                        if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_l)) {
+                            let pbi = usize.from(players.players[pi].body_chunk)
+                            if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] and (chunks.submersion[pbi] > 0.2f32) {
+                                let d2 = rwc.dist_sq(head_pos, rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi]))
+                                if d2 < best_ld2 {
+                                    best_ld2 = d2
+                                    lt_type = ld_mod.LATCH_PLAYER
+                                    lt_id = pid_l
+                                    lt_chunk = players.players[pi].body_chunk
+                                }
+                            }
+                        }
+                    }
+                    for oi in 0usize..n {
+                        if (oi == i) or (!self.alive[oi]) or self.slots[oi].health_state.dead or self.slots[oi].in_den or self.slots[oi].pending_transfer or (self.slots[oi].held_by_player_id != INVALID_CREATURE) or sw.creature_kind_is_leech(self.slots[oi].kind) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[oi].creature_id) {
+                            continue
+                        }
+                        let ohc = usize.from(self.slots[oi].chunk_indices[0usize])
+                        if (ohc < Vec.len(chunks.alive)) and chunks.alive[ohc] and (chunks.submersion[ohc] > 0.2f32) {
+                            let d2 = rwc.dist_sq(head_pos, rwc.Vec2.new(chunks.pos_x[ohc], chunks.pos_y[ohc]))
+                            if d2 < best_ld2 {
+                                best_ld2 = d2
+                                lt_type = ld_mod.LATCH_CREATURE
+                                lt_id = self.slots[oi].creature_id
+                                lt_chunk = self.slots[oi].chunk_indices[0usize]
+                            }
+                        }
+                    }
+                }
+
+                let dried = ld_mod.LeechState.step_aquatic(
+                    inout leeches.states[lti],
+                    head_c,
+                    lt_type != ld_mod.LATCH_NONE,
+                    lt_type,
+                    lt_id,
+                    lt_chunk,
+                    tick,
+                    room_idx,
+                    cid,
+                    inout chunks,
+                )
+                if dried {
+                    self.slots[i].health_state.stun_ticks = 60u16
+                }
+            } else if (cur_kid == sw.creature_kind_to_u8(sw.CreatureKind.DropBug)) and (cur_t1 != INVALID_CREATURE) and (usize.from(cur_t1) < Vec.len(dropwigs.states)) {
+                let dti = usize.from(cur_t1)
+                var has_dw_prey = is_hunting and (prey_chunk != pchunks.INVALID_CHUNK)
+                var dw_prey_pos = prey_pos_live
+                var dw_prey_is_player = self.slots[i].prey_tracker.prey_is_player
+                var dw_prey_id = self.slots[i].prey_tracker.prey_id
+                if !has_dw_prey {
+                    for pi in 0usize..Vec.len(players.players) {
+                        let pid_d = players.players[pi].player_id
+                        if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_d)) {
+                            let pbi = usize.from(players.players[pi].body_chunk)
+                            if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                                has_dw_prey = true
+                                dw_prey_pos = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+                                dw_prey_is_player = true
+                                dw_prey_id = pid_d
+                                break
+                            }
+                        }
+                    }
+                }
+                let ambush_hit = ld_mod.DropwigState.step_ambush(
+                    inout dropwigs.states[dti],
+                    room_idx,
+                    self.slots[i].chunk_indices,
+                    self.slots[i].chunk_count,
+                    has_dw_prey,
+                    dw_prey_pos,
+                    inout chunks,
+                    inout items,
+                    in scenario,
+                    in rm,
+                    inout out_cmds,
+                )
+                if ld_mod.dropwig_state_to_u8(dropwigs.states[dti].ambush_state) == ld_mod.dropwig_state_to_u8(ld_mod.DropwigAmbushState.Waiting) {
+                    self.slots[i].behavior_state = CreatureBehaviorState.Ambush
+                    self.behavior_state[i] = CreatureBehaviorState.Ambush
+                }
+                if ambush_hit {
+                    self.slots[i].bite_cooldown = 35u16
+                    if dw_prey_is_player {
+                        for pi in 0usize..Vec.len(players.players) {
+                            let pid_d = players.players[pi].player_id
+                            if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (pid_d == dw_prey_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_d)) {
+                                players.players[pi].dead = true
+                                players.players[pi].body_mode = player_mod.BodyModeIndex.Dead
+                                self.slots[i].grasp_target_type = GraspTargetType.Player
+                                self.slots[i].grasp_target_id = dw_prey_id
+                                Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                    room_idx: room_idx,
+                                    killer_id: cid,
+                                    victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                                    pad0: 0u8,
+                                    pad1: 0u16,
+                                }))
+                                break
+                            }
+                        }
+                    } else {
+                        match Self.find_slot_by_id(in self, dw_prey_id) {
+                            .Some(pti) => {
+                                if (!self.slots[pti].health_state.dead) and (!self.slots[pti].in_den) and (!self.slots[pti].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[pti].creature_id)) {
+                                    let ptpl = sw.StaticWorld.template(self.slots[pti].kind)
+                                    let killed = HealthState.apply_hit(inout self.slots[pti].health_state, in ptpl, 2.2f32, 55.0f32, cid)
+                                    self.slots[i].grasp_target_type = GraspTargetType.Creature
+                                    self.slots[i].grasp_target_id = dw_prey_id
+                                    if killed {
+                                        self.slots[pti].behavior_state = CreatureBehaviorState.Dead
+                                        self.behavior_state[pti] = CreatureBehaviorState.Dead
+                                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                            room_idx: room_idx,
+                                            killer_id: cid,
+                                            victim_kind: sw.creature_kind_to_u8(self.slots[pti].kind),
+                                            pad0: 0u8,
+                                            pad1: 0u16,
+                                        }))
+                                    }
+                                }
+                            }
+                            .None => {},
+                        }
+                    }
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_CREATURE_BITE,
+                        pad0: 0u16,
+                        pos_x: head_pos.x,
+                        pos_y: head_pos.y,
+                        volume: 0.9f32,
+                    }))
+                }
+            } else if sw.creature_kind_is_rot(cur_kind) and (cur_t1 != INVALID_CREATURE) and (usize.from(cur_t1) < Vec.len(rot_pool.bodies)) {
+                let rti = usize.from(cur_t1)
+                // Pre-validate every ReelPrey tentacle against target death/den/vessel/transfer/chunk-slot-reuse!
+                let r_nt = if usize.from(rot_pool.bodies[rti].tentacle_count) > rot_mod.MAX_ROT_TENTACLES {
+                    rot_mod.MAX_ROT_TENTACLES
+                } else {
+                    usize.from(rot_pool.bodies[rti].tentacle_count)
+                }
+                for ti in 0usize..r_nt {
+                    if rot_mod.rot_task_to_u8(rot_pool.bodies[rti].tentacles[ti].task) == rot_mod.rot_task_to_u8(rot_mod.RotTentacleTask.ReelPrey) {
+                        let gt = rot_pool.bodies[rti].tentacles[ti].grab_target_type
+                        let gid = rot_pool.bodies[rti].tentacles[ti].grab_target_id
+                        let gc = rot_pool.bodies[rti].tentacles[ti].tentacle.grab_chunk
+                        var g_ok = false
+                        if gt == rot_mod.ROT_GRAB_PLAYER {
+                            for pi in 0usize..Vec.len(players.players) {
+                                if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (players.players[pi].player_id == gid) and (players.players[pi].body_chunk == gc) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, gid)) {
+                                    g_ok = true
+                                    break
+                                }
+                            }
+                        } else if gt == rot_mod.ROT_GRAB_CREATURE {
+                            match Self.find_slot_by_id(in self, gid) {
+                                .Some(gsi) => {
+                                    if (!self.slots[gsi].health_state.dead) and (!self.slots[gsi].in_den) and (!self.slots[gsi].pending_transfer) and (self.slots[gsi].chunk_indices[0usize] == gc) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, gid)) {
+                                        g_ok = true
+                                    }
+                                }
+                                .None => {},
+                            }
+                        }
+                        if !g_ok {
+                            rot_mod.RotBody.release_tentacle(inout rot_pool.bodies[rti], ti)
+                        }
+                    }
+                }
+                if rot_pool.bodies[rti].consuming_target_type != rot_mod.ROT_GRAB_NONE {
+                    let ct = rot_pool.bodies[rti].consuming_target_type
+                    let cid_c = rot_pool.bodies[rti].consuming_target_id
+                    var still_holding = false
+                    for ti in 0usize..r_nt {
+                        if (rot_pool.bodies[rti].tentacles[ti].grab_target_type == ct) and (rot_pool.bodies[rti].tentacles[ti].grab_target_id == cid_c) {
+                            still_holding = true
+                            break
+                        }
+                    }
+                    if !still_holding {
+                        rot_pool.bodies[rti].consume_timer = 0u16
+                        rot_pool.bodies[rti].consuming_target_type = rot_mod.ROT_GRAB_NONE
+                        rot_pool.bodies[rti].consuming_target_id = 0u32
+                    }
+                }
+
+                let has_snd = self.slots[i].noise_tracker.has_interest
+                let snd_pos = trackers_mod.NoiseTracker.most_interesting_pos(in self.slots[i].noise_tracker)
+                // Find nearest tactile prey candidate within tentacle reach (hearing + tactile contact only!).
+                var rp_type = rot_mod.ROT_GRAB_NONE
+                var rp_id: u32 = 0u32
+                var rp_chunk = pchunks.INVALID_CHUNK
+                var best_r2: f32 = 250.0f32 * 250.0f32
+                for pi in 0usize..Vec.len(players.players) {
+                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, players.players[pi].player_id)) {
+                        let pbi = usize.from(players.players[pi].body_chunk)
+                        if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                            let d2 = rwc.dist_sq(head_pos, rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi]))
+                            if d2 < best_r2 {
+                                best_r2 = d2
+                                rp_type = rot_mod.ROT_GRAB_PLAYER
+                                rp_id = players.players[pi].player_id
+                                rp_chunk = players.players[pi].body_chunk
+                            }
+                        }
+                    }
+                }
+                for oi in 0usize..n {
+                    if (oi == i) or (!self.alive[oi]) or self.slots[oi].health_state.dead or self.slots[oi].in_den or self.slots[oi].pending_transfer or (self.slots[oi].held_by_player_id != INVALID_CREATURE) or sw.creature_kind_is_rot(self.slots[oi].kind) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[oi].creature_id) {
+                        continue
+                    }
+                    let ohc = usize.from(self.slots[oi].chunk_indices[0usize])
+                    if (ohc < Vec.len(chunks.alive)) and chunks.alive[ohc] {
+                        let d2 = rwc.dist_sq(head_pos, rwc.Vec2.new(chunks.pos_x[ohc], chunks.pos_y[ohc]))
+                        if d2 < best_r2 {
+                            best_r2 = d2
+                            rp_type = rot_mod.ROT_GRAB_CREATURE
+                            rp_id = self.slots[oi].creature_id
+                            rp_chunk = self.slots[oi].chunk_indices[0usize]
+                        }
+                    }
+                }
+                let cev = rot_mod.RotBody.step_tentacles(
+                    inout rot_pool.bodies[rti],
+                    room_idx,
+                    tick,
+                    cid,
+                    head_c,
+                    has_snd,
+                    snd_pos,
+                    rp_type != rot_mod.ROT_GRAB_NONE,
+                    rp_type,
+                    rp_id,
+                    rp_chunk,
+                    inout chunks,
+                    in scenario,
+                    in rm,
+                    inout out_cmds,
+                )
+                if cev.consumed {
+                    if cev.target_type == rot_mod.ROT_GRAB_PLAYER {
+                        for pi in 0usize..Vec.len(players.players) {
+                            let pid_c = players.players[pi].player_id
+                            if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (pid_c == cev.target_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_c)) {
+                                players.players[pi].dead = true
+                                players.players[pi].body_mode = player_mod.BodyModeIndex.Dead
+                                Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                    room_idx: room_idx,
+                                    killer_id: cid,
+                                    victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                                    pad0: 0u8,
+                                    pad1: 0u16,
+                                }))
+                                break
+                            }
+                        }
+                    } else if cev.target_type == rot_mod.ROT_GRAB_CREATURE {
+                        match Self.find_slot_by_id(in self, cev.target_id) {
+                            .Some(cti) => {
+                                if (!self.slots[cti].health_state.dead) and (!self.slots[cti].in_den) and (!self.slots[cti].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[cti].creature_id)) {
+                                    self.slots[cti].health_state.health = 0.0f32
+                                    self.slots[cti].health_state.alive = false
+                                    self.slots[cti].health_state.dead = true
+                                    self.slots[cti].behavior_state = CreatureBehaviorState.Dead
+                                    self.behavior_state[cti] = CreatureBehaviorState.Dead
+                                    Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                        room_idx: room_idx,
+                                        killer_id: cid,
+                                        victim_kind: sw.creature_kind_to_u8(self.slots[cti].kind),
+                                        pad0: 0u8,
+                                        pad1: 0u16,
+                                    }))
+                                }
+                            }
+                            .None => {},
+                        }
+                    }
+                }
+            }
+
+            // 3g. Combat bite / grasp / carry against hunted prey (tamed Lizards never bite their friend; Rot/Centipede/Leech use specialized mechanics)!
+            if (behavior_state_to_u8(next_beh) == behavior_state_to_u8(CreatureBehaviorState.Hunt)) and (self.slots[i].bite_cooldown == 0u16) and self.slots[i].prey_tracker.has_prey and (!sw.creature_kind_is_rot(cur_kind)) and (!sw.creature_kind_is_centipede(cur_kind)) and (!sw.creature_kind_is_leech(cur_kind)) {
+                let bite_reach = tpl.body_chunk_radius + 16.0f32
+                if self.slots[i].prey_tracker.prey_is_player and (self.slots[i].prey_tracker.prey_id != tamed_friend_id) {
                     for pi in 0usize..Vec.len(players.players) {
                         if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (players.players[pi].player_id == self.slots[i].prey_tracker.prey_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, players.players[pi].player_id)) {
                             let p_bi = usize.from(players.players[pi].body_chunk)
@@ -1264,8 +2867,10 @@ impl CreatureStore {
                                         self.slots[i].grasp_target_type = GraspTargetType.Creature
                                         self.slots[i].grasp_target_id = self.slots[ti].creature_id
                                         let t_tpl = sw.StaticWorld.template(self.slots[ti].kind)
-                                        let bite_dmg = math.max_f32(tpl.danger_rating * 1.8f32, 0.35f32)
-                                        let killed = HealthState.apply_hit(inout self.slots[ti].health_state, in t_tpl, bite_dmg, 40.0f32, cid)
+                                        let bite_scale = lizard_mod.lizard_bite_damage_scale_against(cur_kind, self.slots[ti].kind)
+                                        let bite_dmg = math.max_f32(tpl.danger_rating * 1.8f32, 0.35f32) * bite_scale
+                                        let bite_stun = 40.0f32 * bite_scale
+                                        let killed = HealthState.apply_hit(inout self.slots[ti].health_state, in t_tpl, bite_dmg, bite_stun, cid)
                                         if killed {
                                             self.slots[ti].behavior_state = CreatureBehaviorState.Dead
                                             self.behavior_state[ti] = CreatureBehaviorState.Dead
@@ -1340,6 +2945,13 @@ impl CreatureStore {
             }
         }
         self.flow_cache = move fcache
+        self.lizards = move lizards
+        self.centipedes = move centipedes
+        self.cicadas = move cicadas
+        self.flies = move flies
+        self.leeches = move leeches
+        self.dropwigs = move dropwigs
+        self.rot_pool = move rot_pool
     }
 
     pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
@@ -1365,6 +2977,9 @@ impl CreatureStore {
                 rwc.StateHasher.write_u32(inout h, u32.from(s.den_timer))
                 rwc.StateHasher.write_u32(inout h, u32.from(s.roam_timer))
                 rwc.StateHasher.write_u32(inout h, u32.from(s.bite_cooldown))
+                rwc.StateHasher.write_u32(inout h, s.tier1_idx)
+                rwc.StateHasher.write_u32(inout h, s.held_by_player_id)
+                rwc.StateHasher.write_u32(inout h, s.gifted_by_player_id)
                 rwc.StateHasher.write_u8(inout h, behavior_state_to_u8(s.behavior_state))
                 rwc.StateHasher.write_u8(inout h, grasp_target_type_to_u8(s.grasp_target_type))
                 rwc.StateHasher.write_u32(inout h, s.grasp_target_id)
@@ -1378,6 +2993,13 @@ impl CreatureStore {
                 aimap_mod.StandardPather.hash_into(in s.pather, inout h)
             }
         }
+        lizard_mod.LizardPool.hash_into(in self.lizards, inout h)
+        centi_mod.CentipedePool.hash_into(in self.centipedes, inout h)
+        cf_mod.CicadaPool.hash_into(in self.cicadas, inout h)
+        cf_mod.FlyPool.hash_into(in self.flies, inout h)
+        ld_mod.LeechPool.hash_into(in self.leeches, inout h)
+        ld_mod.DropwigPool.hash_into(in self.dropwigs, inout h)
+        rot_mod.RotTentaclePool.hash_into(in self.rot_pool, inout h)
     }
 }
 
@@ -1636,7 +3258,7 @@ test "den spawner combat spear kill community rep and generational creature hand
         items_mod.ItemStore.step(inout items, 0u32, inout chunks, in sc, in rm, inout cmds)
         CreatureStore.step(
             inout store, 0u32, t, 1u64, in gr, in rr, -1000.0f32, in comm,
-            inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+            inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds,
         )
         pchunks.step_chunk_terrain(inout chunks, spear_ci, in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
         for ci in 0usize..Vec.len(cmds) {
@@ -1665,7 +3287,7 @@ test "den spawner combat spear kill community rep and generational creature hand
         items_mod.ItemStore.step(inout items, 0u32, inout chunks, in sc, in rm, inout cmds)
         CreatureStore.step(
             inout store, 0u32, t, 1u64, in gr, in rr, -1000.0f32, in comm,
-            inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+            inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds,
         )
         pchunks.step_chunk_terrain(inout chunks, rock_ci, in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
         for ci in 0usize..Vec.len(cmds) {
@@ -1813,7 +3435,7 @@ test "creature regressions oob den alive flag and projectile hit guards" {
     let comm = sw.CreatureCommunities.new()
     CreatureStore.step(
         inout store, 0u32, 1u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
-        inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+        inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds,
     )
     var kill_ev: u32 = 0u32
     var rep_ev: u32 = 0u32
@@ -1840,7 +3462,7 @@ test "creature regressions oob den alive flag and projectile hit guards" {
     items.chunk_hit_len = 1usize
     CreatureStore.step(
         inout store, 0u32, 2u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
-        inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+        inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds,
     )
     assert(Vec.len(cmds) == 0usize)
     scen.Scenario.close(inout sc)
@@ -1855,7 +3477,7 @@ test "creature regressions direct den entry clears grasp and disables chunks" {
     }
     var chunks = pchunks.BodyChunkTable.new()
     var store = CreatureStore.new()
-    let items = items_mod.ItemStore.new()
+    var items = items_mod.ItemStore.new()
     var players = player_mod.PlayerStore.new()
     var shortcuts = env_mod.ShortcutHandler.new()
     var cmds = Vec.[rcmd.RoomCmd].new()
@@ -1874,7 +3496,7 @@ test "creature regressions direct den entry clears grasp and disables chunks" {
     rr_storm.intensity = 1.0f32
     CreatureStore.step(
         inout store, 0u32, 2u32, 1u64, in gr_storm, in rr_storm, -1000.0f32, in comm,
-        inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+        inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds,
     )
     assert(store.slots[0usize].in_den)
     assert(grasp_target_type_to_u8(store.slots[0usize].grasp_target_type) == grasp_target_type_to_u8(GraspTargetType.None))
@@ -1894,7 +3516,7 @@ test "creature regressions shortcut vessel immunity and hash facing origin" {
     }
     var chunks = pchunks.BodyChunkTable.new()
     var store = CreatureStore.new()
-    let items = items_mod.ItemStore.new()
+    var items = items_mod.ItemStore.new()
     var players = player_mod.PlayerStore.new()
     var shortcuts = env_mod.ShortcutHandler.new()
     var cmds = Vec.[rcmd.RoomCmd].new()
@@ -1923,7 +3545,7 @@ test "creature regressions shortcut vessel immunity and hash facing origin" {
     trackers_mod.Tracker.observe(inout store.slots[hunter_i].ai_tracker, 0u32, sw.CreatureKind.Slugcat, true, pipe_pos, rel_p, 1.0f32)
     CreatureStore.step(
         inout store, 0u32, 3u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
-        inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+        inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds,
     )
     assert(!players.players[0usize].dead)
     assert(grasp_target_type_to_u8(store.slots[hunter_i].grasp_target_type) == grasp_target_type_to_u8(GraspTargetType.None))
@@ -1932,7 +3554,7 @@ test "creature regressions shortcut vessel immunity and hash facing origin" {
     trackers_mod.Tracker.observe(inout store.slots[hunter_i].ai_tracker, 20u32, sw.CreatureKind.Fly, false, pipe_pos, rel_f, 1.0f32)
     CreatureStore.step(
         inout store, 0u32, 4u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
-        inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+        inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds,
     )
     let fly_i = match CreatureStore.find_slot_by_id(in store, 20u32) {
         .Some(idx) => idx,
@@ -1958,7 +3580,7 @@ test "creature regressions shortcut vessel immunity and hash facing origin" {
     // Vision pass runs when ((tick + hunter_i) & 3) == 0 -> hunter_i == 1, tick == 7!
     CreatureStore.step(
         inout store, 0u32, 7u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
-        inout chunks, in items, inout players, inout empty_shortcuts, in sc, in rm, inout cmds,
+        inout chunks, inout items, inout players, inout empty_shortcuts, in sc, in rm, inout cmds,
     )
     assert(store.slots[hunter_i].ai_tracker.count == 0u8)
     assert(!players.players[0usize].dead)
@@ -1967,7 +3589,7 @@ test "creature regressions shortcut vessel immunity and hash facing origin" {
     trackers_mod.Tracker.observe(inout store.slots[hunter_i].ai_tracker, 0u32, sw.CreatureKind.Slugcat, true, pipe_pos, rel_p, 1.0f32)
     CreatureStore.step(
         inout store, 0u32, 8u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
-        inout chunks, in items, inout players, inout empty_shortcuts, in sc, in rm, inout cmds,
+        inout chunks, inout items, inout players, inout empty_shortcuts, in sc, in rm, inout cmds,
     )
     assert(!players.players[0usize].dead)
     assert(grasp_target_type_to_u8(store.slots[hunter_i].grasp_target_type) == grasp_target_type_to_u8(GraspTargetType.None))
@@ -1987,6 +3609,858 @@ test "creature regressions shortcut vessel immunity and hash facing origin" {
     CreatureStore.hash_into(in store, inout h3)
     let hv3 = rwc.StateHasher.finish(in h3)
     assert(hv1 != hv3)
+
+    scen.Scenario.close(inout sc)
+}
+
+test "tier1 integration lizard pack telepathy blind black taming head shield cicada boost and edible fly centipede" {
+    var sc = make_cr_reg_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    let gr = env_mod.GlobalRain.new(2000i32)
+    let rr = env_mod.RoomRain.new(pworld.DANGER_RAIN, false, 1.0f32)
+    let comm = sw.CreatureCommunities.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+
+    // 1. YellowLizard Pack Telepathy + Dominance Leader Selection!
+    var chunks = pchunks.BodyChunkTable.new()
+    var store = CreatureStore.new()
+    var items = items_mod.ItemStore.new()
+    var players = player_mod.PlayerStore.new()
+    var shortcuts = env_mod.ShortcutHandler.new()
+    let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.YellowLizard, 100u32, 60.0f32, 30.0f32, 0u32, 0u32, 1u32)
+    let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.YellowLizard, 101u32, 200.0f32, 30.0f32, 0u32, 0u32, 1u32)
+    store.slots[0usize].personality.dominance = 0.25f32
+    store.slots[1usize].personality.dominance = 0.92f32
+    let rel_slug = sw.StaticWorld.relationship(sw.CreatureKind.YellowLizard, sw.CreatureKind.Slugcat)
+    trackers_mod.Tracker.observe(inout store.slots[0usize].ai_tracker, 0u32, sw.CreatureKind.Slugcat, true, rwc.Vec2.new(80.0f32, 30.0f32), rel_slug, 0.9f32)
+    CreatureStore.step(
+        inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm,
+        inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+    )
+    let y0_ti = usize.from(store.slots[0usize].tier1_idx)
+    let y1_ti = usize.from(store.slots[1usize].tier1_idx)
+    assert((!store.lizards.states[y0_ti].is_pack_leader) and store.lizards.states[y1_ti].is_pack_leader)
+    assert(store.lizards.states[y0_ti].pack_leader_id == 101u32)
+    assert(store.slots[1usize].ai_tracker.count >= 1u8)
+    assert(store.lizards.states[y1_ti].pack_comm_flicker > 0.5f32)
+
+    // 2. BlackLizard blind echolocation: visual_radius == 0, investigates NoiseTracker + detects prey via whisker proximity!
+    var chunks_b = pchunks.BodyChunkTable.new()
+    var store_b = CreatureStore.new()
+    var items_b = items_mod.ItemStore.new()
+    var players_b = player_mod.PlayerStore.new()
+    var shortcuts_b = env_mod.ShortcutHandler.new()
+    let _ = DenSpawner.spawn_creature(inout store_b, inout chunks_b, sw.CreatureKind.BlackLizard, 102u32, 120.0f32, 30.0f32, 0u32, 0u32, 1u32)
+    Vec.clear(inout cmds)
+    Vec.push(inout cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+        room_idx: 0u32, sound_kind: rcmd.SOUND_HINT_ROCK_HIT_WALL, pad0: 0u16, pos_x: 210.0f32, pos_y: 30.0f32, volume: 1.0f32,
+    }))
+    CreatureStore.step(
+        inout store_b, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm,
+        inout chunks_b, inout items_b, inout players_b, inout shortcuts_b, in sc, in rm, inout cmds,
+    )
+    assert(store_b.slots[0usize].noise_tracker.has_interest)
+    assert(behavior_state_to_u8(store_b.slots[0usize].behavior_state) == behavior_state_to_u8(CreatureBehaviorState.InvestigateNoise))
+    // Whisker proximity senses a silent player within 40px despite visual_radius == 0!
+    let _ = player_mod.PlayerStore.spawn(inout players_b, inout chunks_b, 0u32, player_mod.SlugcatClass.Survivor, 150.0f32, 30.0f32, 0i32)
+    Vec.clear(inout cmds)
+    CreatureStore.step(
+        inout store_b, 0u32, 4u32, 1u64, in gr, in rr, -1000.0f32, in comm,
+        inout chunks_b, inout items_b, inout players_b, inout shortcuts_b, in sc, in rm, inout cmds,
+    )
+    assert(store_b.slots[0usize].ai_tracker.count >= 1u8)
+
+    // 3. Lizard Taming & Head-Shield Spear Deflection + AbstractCreature Tier 1 Transfer!
+    var chunks_t = pchunks.BodyChunkTable.new()
+    var store_t = CreatureStore.new()
+    var items_t = items_mod.ItemStore.new()
+    var players_t = player_mod.PlayerStore.new()
+    var shortcuts_t = env_mod.ShortcutHandler.new()
+    let pi = player_mod.PlayerStore.spawn(inout players_t, inout chunks_t, 0u32, player_mod.SlugcatClass.Survivor, 100.0f32, 30.0f32, 0i32)
+    let _ = DenSpawner.spawn_creature(inout store_t, inout chunks_t, sw.CreatureKind.PinkLizard, 103u32, 110.0f32, 30.0f32, 0u32, 0u32, 1u32)
+    // Frontal spear hit on head chunk 0 deflects with 0 health loss!
+    let hp_before = store_t.slots[0usize].health_state.health
+    let head_ci = store_t.slots[0usize].chunk_indices[0usize]
+    store_t.slots[0usize].facing = 1i8
+    Vec.push(inout items_t.chunk_hits, items_mod.ItemChunkHit.{
+        item_idx: 0u32, item_kind: items_mod.ItemKind.Spear, owner_kind: pchunks.OWNER_CREATURE, pad0: 0u16,
+        thrower_id: 99u32, hit_chunk_idx: head_ci, owner_idx: 0u32, hit_x: 110.0f32, hit_y: 30.0f32, dir_x: -1.0f32, dir_y: 0.0f32,
+    })
+    items_t.chunk_hit_len = 1usize
+    Vec.clear(inout cmds)
+    CreatureStore.step(
+        inout store_t, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm,
+        inout chunks_t, inout items_t, inout players_t, inout shortcuts_t, in sc, in rm, inout cmds,
+    )
+    assert(math.approx_eq_f32(store_t.slots[0usize].health_state.health, hp_before, 1.0e-4f32))
+    assert(store_t.slots[0usize].health_state.stun_ticks > 0u16)
+
+    // Clear stun & feed dead LanternMouse gifted by player 0 -> tames Lizard into FollowFriend & raises COMM_LIZARDS rep!
+    store_t.slots[0usize].health_state.stun_ticks = 0u16
+    items_t.chunk_hit_len = 0usize
+    let _ = DenSpawner.spawn_creature(inout store_t, inout chunks_t, sw.CreatureKind.LanternMouse, 104u32, 115.0f32, 30.0f32, 0u32, 0u32, 1u32)
+    store_t.slots[1usize].health_state.dead = true
+    store_t.slots[1usize].health_state.alive = false
+    store_t.slots[1usize].gifted_by_player_id = 0u32
+    Vec.clear(inout cmds)
+    CreatureStore.step(
+        inout store_t, 0u32, 2u32, 1u64, in gr, in rr, -1000.0f32, in comm,
+        inout chunks_t, inout items_t, inout players_t, inout shortcuts_t, in sc, in rm, inout cmds,
+    )
+    assert(sw.SocialMemory.like_of(in store_t.slots[0usize].social_memory, 0u32) >= 0.5f32)
+    assert(behavior_state_to_u8(store_t.slots[0usize].behavior_state) == behavior_state_to_u8(CreatureBehaviorState.FollowFriend))
+    assert(!players_t.players[pi].dead)
+    var saw_pos_rep = false
+    for ci in 0usize..Vec.len(cmds) {
+        match cmds[ci] {
+            .ModifyCommunityRep(cr) => {
+                if (cr.community_id == sw.COMM_LIZARDS) and (cr.delta > 0.0f32) { saw_pos_rep = true }
+            }
+            _ => {},
+        }
+    }
+    assert(saw_pos_rep)
+
+    // 4. AbstractCreature cross-room transfer preserves Tier 1 state (lizard_friend_player_id)!
+    match CreatureStore.snapshot_abstract(in store_t, 103u32) {
+        .Some(ac) => {
+            assert(ac.lizard_friend_player_id == 0u32)
+            let h_rest = CreatureStore.spawn_from_abstract(inout store_t, inout chunks_t, in ac, 120.0f32, 30.0f32, 0u32)
+            let rti = usize.from(store_t.slots[usize.from(h_rest.index)].tier1_idx)
+            assert(store_t.lizards.states[rti].friend_player_id == 0u32)
+        }
+        .None => assert(false),
+    }
+
+    // 5. Slugcat catches & eats Fly (+1 food) and SmallCentipede (+2 food), and gets jump boost from live CicadaB!
+    var chunks2 = pchunks.BodyChunkTable.new()
+    var store2 = CreatureStore.new()
+    var items2 = items_mod.ItemStore.new()
+    var players2 = player_mod.PlayerStore.new()
+    var sc2 = env_mod.ShortcutHandler.new()
+    let p2 = player_mod.PlayerStore.spawn(inout players2, inout chunks2, 0u32, player_mod.SlugcatClass.Survivor, 120.0f32, 30.0f32, 0i32)
+    let _ = DenSpawner.spawn_creature(inout store2, inout chunks2, sw.CreatureKind.Fly, 200u32, 122.0f32, 32.0f32, 0u32, 0u32, 1u32)
+    for t in 0u32..18u32 {
+        var inp = player_mod.PlayerInput.neutral()
+        inp.pckp = true
+        player_mod.PlayerStore.step(inout players2, 0u32, t, in inp, inout chunks2, inout items2, inout sc2, in sc, in rm, inout cmds)
+        CreatureStore.step(inout store2, 0u32, t, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks2, inout items2, inout players2, inout sc2, in sc, in rm, inout cmds)
+    }
+    assert(players2.players[p2].food_in_stomach == 1i32)
+
+    let _ = DenSpawner.spawn_creature(inout store2, inout chunks2, sw.CreatureKind.SmallCentipede, 201u32, 122.0f32, 32.0f32, 0u32, 0u32, 1u32)
+    player_mod.PlayerStore.step(inout players2, 0u32, 19u32, in player_mod.PlayerInput.neutral(), inout chunks2, inout items2, inout sc2, in sc, in rm, inout cmds)
+    for t in 20u32..38u32 {
+        var inp = player_mod.PlayerInput.neutral()
+        inp.pckp = true
+        player_mod.PlayerStore.step(inout players2, 0u32, t, in inp, inout chunks2, inout items2, inout sc2, in sc, in rm, inout cmds)
+        CreatureStore.step(inout store2, 0u32, t, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks2, inout items2, inout players2, inout sc2, in sc, in rm, inout cmds)
+    }
+    assert(players2.players[p2].food_in_stomach == 3i32)
+
+    // Catch live CicadaB -> boosts Slugcat's jump impulse & slows fall descent!
+    let _ = DenSpawner.spawn_creature(inout store2, inout chunks2, sw.CreatureKind.CicadaB, 202u32, 122.0f32, 32.0f32, 0u32, 0u32, 1u32)
+    player_mod.PlayerStore.step(inout players2, 0u32, 39u32, in player_mod.PlayerInput.neutral(), inout chunks2, inout items2, inout sc2, in sc, in rm, inout cmds)
+    var catch_inp = player_mod.PlayerInput.neutral()
+    catch_inp.pckp = true
+    player_mod.PlayerStore.step(inout players2, 0u32, 40u32, in catch_inp, inout chunks2, inout items2, inout sc2, in sc, in rm, inout cmds)
+    CreatureStore.step(inout store2, 0u32, 40u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks2, inout items2, inout players2, inout sc2, in sc, in rm, inout cmds)
+    assert(players2.players[p2].held_creature_cicada_boost)
+    let p2_hi = usize.from(players2.players[p2].head_chunk)
+    let p2_bi = usize.from(players2.players[p2].body_chunk)
+    chunks2.contact_y[p2_bi] = -1i8
+    players2.players[p2].can_jump = 5i32
+    var jmp_inp = player_mod.PlayerInput.neutral()
+    jmp_inp.jmp = true
+    player_mod.PlayerStore.step(inout players2, 0u32, 41u32, in jmp_inp, inout chunks2, inout items2, inout sc2, in sc, in rm, inout cmds)
+    assert(chunks2.vel_y[p2_hi] > 11.5f32)
+
+    scen.Scenario.close(inout sc)
+}
+
+fn make_wall_scenario() -> scen.Scenario needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 14u32
+    let h: u32 = 8u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var cell = pworld.TileCell.air()
+            if (sy == 0i32) or (py == 0u32) or (x == 0u32) or (x == (w - 1u32)) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            if (x == 5u32) and (sy >= 1i32) and (sy <= 6i32) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "WALL_CR", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32, flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_cr(), empty_audio_cr(), empty_images_cr(), empty_screens_cr(),
+    ) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+test "tier1 r1 regressions lizard pack telepathy tongue invalidation spit anti-tunnel and friend clearing" {
+    var sc = make_cr_reg_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    let gr = env_mod.GlobalRain.new(2000i32)
+    let rr = env_mod.RoomRain.new(pworld.DANGER_RAIN, false, 1.0f32)
+    let comm = sw.CreatureCommunities.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+
+    // Finding 1a: YellowLizard pack telepathy forgets after 400 ticks when target disappears (no infinite ping-pong)!
+    {
+        var chunks = pchunks.BodyChunkTable.new()
+        var store = CreatureStore.new()
+        var items = items_mod.ItemStore.new()
+        var players = player_mod.PlayerStore.new()
+        var shortcuts = env_mod.ShortcutHandler.new()
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.YellowLizard, 10u32, 60.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.YellowLizard, 11u32, 180.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        let rel_s = sw.StaticWorld.relationship(sw.CreatureKind.YellowLizard, sw.CreatureKind.Slugcat)
+        trackers_mod.Tracker.observe(inout store.slots[0usize].ai_tracker, 0u32, sw.CreatureKind.Slugcat, true, rwc.Vec2.new(90.0f32, 30.0f32), rel_s, 1.0f32)
+        for t in 1u32..402u32 {
+            Vec.clear(inout cmds)
+            CreatureStore.step(inout store, 0u32, t, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        }
+        let y0_ti = usize.from(store.slots[0usize].tier1_idx)
+        let y1_ti = usize.from(store.slots[1usize].tier1_idx)
+        var y0_has_slug = false
+        var y1_has_slug = false
+        for ei in 0usize..trackers_mod.MAX_TRACKED {
+            if store.slots[0usize].ai_tracker.entries[ei].valid and store.slots[0usize].ai_tracker.entries[ei].is_player {
+                y0_has_slug = true
+            }
+            if store.slots[1usize].ai_tracker.entries[ei].valid and store.slots[1usize].ai_tracker.entries[ei].is_player {
+                y1_has_slug = true
+            }
+        }
+        assert(!y0_has_slug)
+        assert(!y1_has_slug)
+        assert(store.lizards.states[y0_ti].pack_comm_flicker == 0.0f32)
+        assert(store.lizards.states[y1_ti].pack_comm_flicker == 0.0f32)
+    }
+
+    // Finding 1b: Equal-visibility tie-break invariant under swapped slots + tamed YellowLizard rejects shared Eats on friend!
+    {
+        var c_a = pchunks.BodyChunkTable.new()
+        var s_a = CreatureStore.new()
+        var it_a = items_mod.ItemStore.new()
+        var pl_a = player_mod.PlayerStore.new()
+        var sh_a = env_mod.ShortcutHandler.new()
+        let _ = DenSpawner.spawn_creature(inout s_a, inout c_a, sw.CreatureKind.YellowLizard, 20u32, 60.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        let _ = DenSpawner.spawn_creature(inout s_a, inout c_a, sw.CreatureKind.YellowLizard, 21u32, 160.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        let _ = DenSpawner.spawn_creature(inout s_a, inout c_a, sw.CreatureKind.YellowLizard, 22u32, 220.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        let rel_f = sw.StaticWorld.relationship(sw.CreatureKind.YellowLizard, sw.CreatureKind.Fly)
+        let rel_p = sw.StaticWorld.relationship(sw.CreatureKind.YellowLizard, sw.CreatureKind.Slugcat)
+        trackers_mod.Tracker.observe(inout s_a.slots[0usize].ai_tracker, 50u32, sw.CreatureKind.Fly, false, rwc.Vec2.new(80.0f32, 30.0f32), rel_f, 0.8f32)
+        trackers_mod.Tracker.observe(inout s_a.slots[1usize].ai_tracker, 0u32, sw.CreatureKind.Slugcat, true, rwc.Vec2.new(120.0f32, 30.0f32), rel_p, 0.8f32)
+        // Tame Y2 (slot 2) to player 0 -> must reject pack-shared Eats on player 0!
+        sw.SocialMemory.modify_like(inout s_a.slots[2usize].social_memory, 0u32, 0.85f32, 0.0f32)
+        CreatureStore.step(inout s_a, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout c_a, inout it_a, inout pl_a, inout sh_a, in sc, in rm, inout cmds)
+        // Player wins equal-visibility tie-break over non-player Fly -> slot 0 learns player 0!
+        var y0_has_player = false
+        for ei in 0usize..trackers_mod.MAX_TRACKED {
+            if s_a.slots[0usize].ai_tracker.entries[ei].valid and s_a.slots[0usize].ai_tracker.entries[ei].is_player {
+                y0_has_player = true
+            }
+        }
+        assert(y0_has_player)
+        // Tamed Y2 rejected pack-shared Eats on its friend player 0!
+        assert(s_a.slots[2usize].ai_tracker.count == 0u8)
+
+        // Swapped order: slot 0 sees player, slot 1 sees Fly -> same deterministic winner (player)!
+        var c_b = pchunks.BodyChunkTable.new()
+        var s_b = CreatureStore.new()
+        var it_b = items_mod.ItemStore.new()
+        var pl_b = player_mod.PlayerStore.new()
+        var sh_b = env_mod.ShortcutHandler.new()
+        let _ = DenSpawner.spawn_creature(inout s_b, inout c_b, sw.CreatureKind.YellowLizard, 21u32, 160.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        let _ = DenSpawner.spawn_creature(inout s_b, inout c_b, sw.CreatureKind.YellowLizard, 20u32, 60.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        trackers_mod.Tracker.observe(inout s_b.slots[0usize].ai_tracker, 0u32, sw.CreatureKind.Slugcat, true, rwc.Vec2.new(120.0f32, 30.0f32), rel_p, 0.8f32)
+        trackers_mod.Tracker.observe(inout s_b.slots[1usize].ai_tracker, 50u32, sw.CreatureKind.Fly, false, rwc.Vec2.new(80.0f32, 30.0f32), rel_f, 0.8f32)
+        CreatureStore.step(inout s_b, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout c_b, inout it_b, inout pl_b, inout sh_b, in sc, in rm, inout cmds)
+        var y1_has_player = false
+        for ei in 0usize..trackers_mod.MAX_TRACKED {
+            if s_b.slots[1usize].ai_tracker.entries[ei].valid and s_b.slots[1usize].ai_tracker.entries[ei].is_player {
+                y1_has_player = true
+            }
+        }
+        assert(y1_has_player)
+    }
+
+    // Finding 2: BlueLizard tongue invalidates on target death, shortcut/den, chunk-slot reuse, stun, and taming!
+    {
+        var chunks = pchunks.BodyChunkTable.new()
+        var store = CreatureStore.new()
+        var items = items_mod.ItemStore.new()
+        var players = player_mod.PlayerStore.new()
+        var shortcuts = env_mod.ShortcutHandler.new()
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.BlueLizard, 30u32, 80.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.LanternMouse, 31u32, 140.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        let lti = usize.from(store.slots[0usize].tier1_idx)
+        let prey_c = store.slots[1usize].chunk_indices[0usize]
+
+        // (a) Target killed -> tongue releases to Retracting!
+        store.lizards.states[lti].tongue.state = lizard_mod.TongueState.AttachedToTarget
+        store.lizards.states[lti].tongue.target_is_player = false
+        store.lizards.states[lti].tongue.target_id = 31u32
+        store.lizards.states[lti].tongue.target_chunk = prey_c
+        store.lizards.states[lti].tongue.tip_x = 140.0f32
+        store.lizards.states[lti].tongue.tip_y = 30.0f32
+        store.slots[1usize].health_state.dead = true
+        CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(lizard_mod.tongue_state_to_u8(store.lizards.states[lti].tongue.state) != lizard_mod.tongue_state_to_u8(lizard_mod.TongueState.AttachedToTarget))
+
+        // (b) Target enters den -> releases!
+        store.slots[1usize].health_state.dead = false
+        store.slots[1usize].in_den = true
+        store.in_den[1usize] = true
+        store.slots[1usize].den_timer = 100u16
+        store.lizards.states[lti].tongue.state = lizard_mod.TongueState.AttachedToTarget
+        store.lizards.states[lti].tongue.target_id = 31u32
+        store.lizards.states[lti].tongue.target_chunk = prey_c
+        CreatureStore.step(inout store, 0u32, 2u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(lizard_mod.tongue_state_to_u8(store.lizards.states[lti].tongue.state) != lizard_mod.tongue_state_to_u8(lizard_mod.TongueState.AttachedToTarget))
+
+        // (c) Target despawned and Rock reuses chunk slot -> releases instead of reeling Rock!
+        CreatureStore.despawn_slot(inout store, inout chunks, 1u32)
+        let _ = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.Rock, 140.0f32, 30.0f32)
+        store.lizards.states[lti].tongue.state = lizard_mod.TongueState.AttachedToTarget
+        store.lizards.states[lti].tongue.target_id = 31u32
+        store.lizards.states[lti].tongue.target_chunk = prey_c
+        CreatureStore.step(inout store, 0u32, 3u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(lizard_mod.tongue_state_to_u8(store.lizards.states[lti].tongue.state) != lizard_mod.tongue_state_to_u8(lizard_mod.TongueState.AttachedToTarget))
+
+        // (d) Non-weapon stun while tongue extended -> releases and retracts cleanly to Hidden during stun (never freezes mid-air)!
+        let _ = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, 140.0f32, 30.0f32, 0i32)
+        store.lizards.states[lti].tongue.state = lizard_mod.TongueState.AttachedToTarget
+        store.lizards.states[lti].tongue.target_is_player = true
+        store.lizards.states[lti].tongue.target_id = 0u32
+        store.lizards.states[lti].tongue.target_chunk = players.players[0usize].body_chunk
+        store.lizards.states[lti].tongue.tip_x = 140.0f32
+        store.lizards.states[lti].tongue.tip_y = 30.0f32
+        store.slots[0usize].health_state.stun_ticks = 30u16
+        for t in 4u32..16u32 {
+            CreatureStore.step(inout store, 0u32, t, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        }
+        assert(lizard_mod.tongue_state_to_u8(store.lizards.states[lti].tongue.state) == lizard_mod.tongue_state_to_u8(lizard_mod.TongueState.Hidden))
+
+        // (e) Tamed mid-tongue -> releases friend immediately!
+        store.slots[0usize].health_state.stun_ticks = 0u16
+        store.lizards.states[lti].tongue.state = lizard_mod.TongueState.AttachedToTarget
+        store.lizards.states[lti].tongue.target_is_player = true
+        store.lizards.states[lti].tongue.target_id = 0u32
+        store.lizards.states[lti].tongue.target_chunk = players.players[0usize].body_chunk
+        store.lizards.states[lti].tongue.tip_x = 140.0f32
+        store.lizards.states[lti].tongue.tip_y = 30.0f32
+        sw.SocialMemory.modify_like(inout store.slots[0usize].social_memory, 0u32, 0.8f32, 0.0f32)
+        CreatureStore.step(inout store, 0u32, 17u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(lizard_mod.tongue_state_to_u8(store.lizards.states[lti].tongue.state) != lizard_mod.tongue_state_to_u8(lizard_mod.TongueState.AttachedToTarget))
+
+        // Finding 5: Tamed Lizard whose like drops below 0.5 clears friend_player_id!
+        assert(store.lizards.states[lti].friend_player_id == 0u32)
+        sw.SocialMemory.modify_like(inout store.slots[0usize].social_memory, 0u32, -0.7f32, 0.0f32)
+        CreatureStore.step(inout store, 0u32, 18u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(store.lizards.states[lti].friend_player_id == lizard_mod.INVALID_ENTITY_ID)
+    }
+
+    // Finding 3: RedLizard spit dart hits 1-tile wall (no tunneling!) AND continues flying when owner is stunned/killed!
+    {
+        var wsc = make_wall_scenario()
+        let wrm = scen.Scenario.room(in wsc, 0u32) catch |_| {
+            assert(false)
+            scen.Scenario.close(inout wsc)
+            scen.Scenario.close(inout sc)
+            return
+        }
+        var chunks = pchunks.BodyChunkTable.new()
+        var store = CreatureStore.new()
+        var items = items_mod.ItemStore.new()
+        var players = player_mod.PlayerStore.new()
+        var shortcuts = env_mod.ShortcutHandler.new()
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.RedLizard, 40u32, 60.0f32, 30.0f32, 0u32, 0u32, 0u32)
+        let _ = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, 122.0f32, 30.0f32, 0i32)
+        let lti = usize.from(store.slots[0usize].tier1_idx)
+        // Dart at x=98 heading +24/tick across 1-tile solid wall [100, 120) -> stops on wall, player unharmed!
+        store.lizards.states[lti].spit_dart.active = true
+        store.lizards.states[lti].spit_dart.pos_x = 98.0f32
+        store.lizards.states[lti].spit_dart.pos_y = 30.0f32
+        store.lizards.states[lti].spit_dart.vel_x = 24.0f32
+        store.lizards.states[lti].spit_dart.vel_y = 0.0f32
+        store.lizards.states[lti].spit_dart.life_ticks = 30u16
+        CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in wsc, in wrm, inout cmds)
+        assert(!store.lizards.states[lti].spit_dart.active)
+        assert(players.players[0usize].stun_ticks == 0i32)
+
+        // Stunned/dead RedLizard's already-fired dart in open air keeps advancing!
+        store.lizards.states[lti].spit_dart.active = true
+        store.lizards.states[lti].spit_dart.pos_x = 40.0f32
+        store.lizards.states[lti].spit_dart.pos_y = 30.0f32
+        store.lizards.states[lti].spit_dart.vel_x = 12.0f32
+        store.lizards.states[lti].spit_dart.vel_y = 0.0f32
+        store.lizards.states[lti].spit_dart.life_ticks = 20u16
+        store.slots[0usize].health_state.stun_ticks = 50u16
+        store.slots[0usize].health_state.dead = true
+        CreatureStore.step(inout store, 0u32, 2u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in wsc, in wrm, inout cmds)
+        assert(store.lizards.states[lti].spit_dart.active)
+        assert(store.lizards.states[lti].spit_dart.pos_x > 50.0f32)
+        scen.Scenario.close(inout wsc)
+    }
+
+    scen.Scenario.close(inout sc)
+}
+
+test "tier1 r1 regressions centiwing fall centipede charge clear rot reel invalidation and leech detach" {
+    var sc = make_cr_reg_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    let gr = env_mod.GlobalRain.new(2000i32)
+    let rr = env_mod.RoomRain.new(pworld.DANGER_RAIN, false, 1.0f32)
+    let comm = sw.CreatureCommunities.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+
+    // Finding 6: Wing-disabled Centiwing falls under gravity instead of flying upward (real mid-air terrain_prox == 3)!
+    {
+        var wb_air = pworld.WorldPackBuilder.new()
+        let aw: u32 = 14u32
+        let ah: u32 = 12u32
+        for x in 0u32..aw {
+            for py in 0u32..ah {
+                let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), ah)
+                var cell = pworld.TileCell.air()
+                let is_border = (sy == 0i32) or (py == 0u32) or (x == 0u32) or (x == (aw - 1u32))
+                if is_border {
+                    cell.terrain = pworld.TERRAIN_SOLID
+                }
+                let near_border = (sy <= 1i32) or (py <= 1u32) or (x <= 1u32) or (x >= (aw - 2u32))
+                Vec.push(inout wb_air.tiles, cell)
+                Vec.push(inout wb_air.terrain_prox, if is_border { 0u8 } else if near_border { 1u8 } else { 3u8 })
+                Vec.push(inout wb_air.aimap, 0u8)
+            }
+        }
+        let _ = pworld.WorldPackBuilder.add_room(inout wb_air, "AIR_CR", pworld.RoomEntry.{
+            name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+            width: aw, height: ah, water_level: -1i32, default_water: -1i32, flags: pworld.ROOM_FLAG_BORDER_SOLID,
+            camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: aw * ah,
+            exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+            node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+            effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+            spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+            settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+        }) catch |_| 0u32
+        var asc = scen.Scenario.from_buffers(
+            pworld.WorldPackBuilder.build(in wb_air) catch |_| Vec.[u8].new(),
+            empty_atlas_cr(), empty_audio_cr(), empty_images_cr(), empty_screens_cr(),
+        ) catch |_| {
+            assert(false)
+            scen.Scenario.close(inout sc)
+            return
+        }
+        let arm = scen.Scenario.room(in asc, 0u32) catch |_| {
+            assert(false)
+            scen.Scenario.close(inout asc)
+            scen.Scenario.close(inout sc)
+            return
+        }
+        var chunks = pchunks.BodyChunkTable.new()
+        var store = CreatureStore.new()
+        var items = items_mod.ItemStore.new()
+        var players = player_mod.PlayerStore.new()
+        var shortcuts = env_mod.ShortcutHandler.new()
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.Centiwing, 50u32, 140.0f32, 150.0f32, 0u32, 0u32, 0u32)
+        let cti = usize.from(store.slots[0usize].tier1_idx)
+        store.centipedes.states[cti].wings_intact = false
+        let head_u = usize.from(store.slots[0usize].chunk_indices[0usize])
+        let y0 = chunks.pos_y[head_u]
+        for t in 1u32..21u32 {
+            Vec.clear(inout cmds)
+            CreatureStore.step(inout store, 0u32, t, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in asc, in arm, inout cmds)
+            for ci in 0usize..usize.from(store.slots[0usize].chunk_count) {
+                pchunks.step_chunk_terrain(inout chunks, usize.from(store.slots[0usize].chunk_indices[ci]), in asc, in arm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+            }
+        }
+        assert(chunks.pos_y[head_u] < (y0 - 20.0f32))
+        scen.Scenario.close(inout asc)
+    }
+
+    // Finding 7: Centipede shock_charge clears cleanly when target enters shortcut vessel or dies (zero RecordKill for vessel)!
+    {
+        var chunks = pchunks.BodyChunkTable.new()
+        var store = CreatureStore.new()
+        var items = items_mod.ItemStore.new()
+        var players = player_mod.PlayerStore.new()
+        var shortcuts = env_mod.ShortcutHandler.new()
+        let pipe_pos = rwc.tile_center(3i32, 1i32)
+        let _ = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, pipe_pos.x, pipe_pos.y, 0i32)
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.Centipede, 60u32, pipe_pos.x, pipe_pos.y, 0u32, 0u32, 1u32)
+        let cti = usize.from(store.slots[0usize].tier1_idx)
+        store.centipedes.states[cti].head_a_grab_type = centi_mod.GRAB_PLAYER
+        store.centipedes.states[cti].head_b_grab_type = centi_mod.GRAB_PLAYER
+        store.centipedes.states[cti].head_a_grab_id = 0u32
+        store.centipedes.states[cti].head_b_grab_id = 0u32
+        store.centipedes.states[cti].shock_charge = 0.95f32
+        let (entered, _) = env_mod.ShortcutHandler.try_enter_at_tile_full(inout shortcuts, in sc, in rm, env_mod.VESSEL_ENTITY_PLAYER, 0u32, 0u8, 0u8, 3i32, 1i32)
+        assert(entered)
+        Vec.clear(inout cmds)
+        CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(store.centipedes.states[cti].head_a_grab_type == centi_mod.GRAB_NONE)
+        assert(store.centipedes.states[cti].head_b_grab_type == centi_mod.GRAB_NONE)
+        assert(store.centipedes.states[cti].shock_charge == 0.0f32)
+        assert(!players.players[0usize].dead)
+        var kills: u32 = 0u32
+        for ci in 0usize..Vec.len(cmds) {
+            match cmds[ci] { .RecordKill(_) => { kills = kills + 1u32 } _ => {}, }
+        }
+        assert(kills == 0u32)
+    }
+
+    // Finding 9: Rot ReelPrey releases immediately on target death, shortcut vessel, den, and despawn + item chunk reuse!
+    {
+        var chunks = pchunks.BodyChunkTable.new()
+        var store = CreatureStore.new()
+        var items = items_mod.ItemStore.new()
+        var players = player_mod.PlayerStore.new()
+        var shortcuts = env_mod.ShortcutHandler.new()
+        let pipe_pos = rwc.tile_center(3i32, 1i32)
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.DaddyLongLegs, 70u32, pipe_pos.x, pipe_pos.y, 0u32, 0u32, 1u32)
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.LanternMouse, 71u32, pipe_pos.x, pipe_pos.y, 0u32, 0u32, 1u32)
+        let rti = usize.from(store.slots[0usize].tier1_idx)
+        let prey_c = store.slots[1usize].chunk_indices[0usize]
+
+        // External death -> releases with grab_target_id == 0, consume_timer == 0, 0 RecordKill!
+        store.rot_pool.bodies[rti].tentacles[0usize].task = rot_mod.RotTentacleTask.ReelPrey
+        store.rot_pool.bodies[rti].tentacles[0usize].grab_target_type = rot_mod.ROT_GRAB_CREATURE
+        store.rot_pool.bodies[rti].tentacles[0usize].grab_target_id = 71u32
+        store.rot_pool.bodies[rti].tentacles[0usize].tentacle.grab_chunk = prey_c
+        store.rot_pool.bodies[rti].consume_timer = 15u16
+        store.rot_pool.bodies[rti].consuming_target_type = rot_mod.ROT_GRAB_CREATURE
+        store.rot_pool.bodies[rti].consuming_target_id = 71u32
+        store.slots[1usize].health_state.dead = true
+        Vec.clear(inout cmds)
+        CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(store.rot_pool.bodies[rti].tentacles[0usize].grab_target_type == rot_mod.ROT_GRAB_NONE)
+        assert(store.rot_pool.bodies[rti].tentacles[0usize].grab_target_id == 0u32)
+        assert(store.rot_pool.bodies[rti].consume_timer == 0u16)
+
+        // Shortcut vessel -> releases immediately!
+        store.slots[1usize].health_state.dead = false
+        let (ent_c, _) = env_mod.ShortcutHandler.try_enter_at_tile_full(inout shortcuts, in sc, in rm, env_mod.VESSEL_ENTITY_CREATURE, 71u32, sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse), 0u8, 3i32, 1i32)
+        assert(ent_c)
+        store.rot_pool.bodies[rti].tentacles[0usize].task = rot_mod.RotTentacleTask.ReelPrey
+        store.rot_pool.bodies[rti].tentacles[0usize].grab_target_type = rot_mod.ROT_GRAB_CREATURE
+        store.rot_pool.bodies[rti].tentacles[0usize].grab_target_id = 71u32
+        store.rot_pool.bodies[rti].tentacles[0usize].tentacle.grab_chunk = prey_c
+        store.rot_pool.bodies[rti].consume_timer = 15u16
+        store.rot_pool.bodies[rti].consuming_target_type = rot_mod.ROT_GRAB_CREATURE
+        store.rot_pool.bodies[rti].consuming_target_id = 71u32
+        Vec.clear(inout cmds)
+        CreatureStore.step(inout store, 0u32, 2u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(store.rot_pool.bodies[rti].tentacles[0usize].grab_target_id == 0u32)
+        assert(store.rot_pool.bodies[rti].consume_timer == 0u16)
+
+        // Despawn prey + Rock reuses chunk slot -> releases immediately!
+        CreatureStore.despawn_slot(inout store, inout chunks, 1u32)
+        let _ = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.Rock, pipe_pos.x, pipe_pos.y)
+        store.rot_pool.bodies[rti].tentacles[0usize].task = rot_mod.RotTentacleTask.ReelPrey
+        store.rot_pool.bodies[rti].tentacles[0usize].grab_target_type = rot_mod.ROT_GRAB_CREATURE
+        store.rot_pool.bodies[rti].tentacles[0usize].grab_target_id = 71u32
+        store.rot_pool.bodies[rti].tentacles[0usize].tentacle.grab_chunk = prey_c
+        store.rot_pool.bodies[rti].consume_timer = 15u16
+        store.rot_pool.bodies[rti].consuming_target_type = rot_mod.ROT_GRAB_CREATURE
+        store.rot_pool.bodies[rti].consuming_target_id = 71u32
+        CreatureStore.step(inout store, 0u32, 3u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(store.rot_pool.bodies[rti].tentacles[0usize].grab_target_id == 0u32)
+        assert(store.rot_pool.bodies[rti].consume_timer == 0u16)
+    }
+
+    // Finding 12: Leech detaches on non-projectile stun/death/den AND does not run generic 3g stun-bite!
+    {
+        var chunks = pchunks.BodyChunkTable.new()
+        var store = CreatureStore.new()
+        var items = items_mod.ItemStore.new()
+        var players = player_mod.PlayerStore.new()
+        var shortcuts = env_mod.ShortcutHandler.new()
+        let _ = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, 100.0f32, 30.0f32, 0i32)
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.Leech, 80u32, 102.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        let p_bi = usize.from(players.players[0usize].body_chunk)
+        let l_hc = usize.from(store.slots[0usize].chunk_indices[0usize])
+        chunks.submersion[p_bi] = 1.0f32
+        chunks.submersion[l_hc] = 1.0f32
+        let rel_lp = sw.StaticWorld.relationship(sw.CreatureKind.Leech, sw.CreatureKind.Slugcat)
+        trackers_mod.Tracker.observe(inout store.slots[0usize].ai_tracker, 0u32, sw.CreatureKind.Slugcat, true, rwc.Vec2.new(100.0f32, 30.0f32), rel_lp, 1.0f32)
+        CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, 100.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        let lti = usize.from(store.slots[0usize].tier1_idx)
+        assert(store.leeches.states[lti].latched_target_type == ld_mod.LATCH_PLAYER)
+        // No generic 3g stun-bite!
+        assert(players.players[0usize].stun_ticks == 0i32)
+        assert(grasp_target_type_to_u8(store.slots[0usize].grasp_target_type) == grasp_target_type_to_u8(GraspTargetType.None))
+        // Non-projectile stun detaches Leech!
+        store.slots[0usize].health_state.stun_ticks = 25u16
+        CreatureStore.step(inout store, 0u32, 2u32, 1u64, in gr, in rr, 100.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(store.leeches.states[lti].latched_target_type == ld_mod.LATCH_NONE)
+    }
+
+    scen.Scenario.close(inout sc)
+}
+
+test "tier1 r1 regressions shortcut immunity held cicada stun-death dropwig-fly stun and dual-hand eat" {
+    var sc = make_cr_reg_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    let gr = env_mod.GlobalRain.new(2000i32)
+    let rr = env_mod.RoomRain.new(pworld.DANGER_RAIN, false, 1.0f32)
+    let comm = sw.CreatureCommunities.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+
+    // Finding 11: Shortcut vessel player is immune to DropBug lunge, CicadaB charge (resets charge_counter), Leech latch, Fly scatter, RedLizard spit!
+    {
+        let pipe_pos = rwc.tile_center(3i32, 1i32)
+
+        // (a) Waiting DropBug above vessel player does not lunge or kill!
+        {
+            var chunks = pchunks.BodyChunkTable.new()
+            var store = CreatureStore.new()
+            var items = items_mod.ItemStore.new()
+            var players = player_mod.PlayerStore.new()
+            var shortcuts = env_mod.ShortcutHandler.new()
+            let _ = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, pipe_pos.x, pipe_pos.y, 0i32)
+            let (p_ent, _) = env_mod.ShortcutHandler.try_enter_at_tile_full(inout shortcuts, in sc, in rm, env_mod.VESSEL_ENTITY_PLAYER, 0u32, 0u8, 0u8, 3i32, 1i32)
+            assert(p_ent)
+            let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.DropBug, 90u32, pipe_pos.x, 125.0f32, 0u32, 0u32, 1u32)
+            let dti = usize.from(store.slots[0usize].tier1_idx)
+            store.dropwigs.states[dti].ambush_state = ld_mod.DropwigAmbushState.Waiting
+            store.dropwigs.states[dti].has_perch = true
+            store.dropwigs.states[dti].perch_tile_x = 3i32
+            store.dropwigs.states[dti].perch_tile_y = 6i32
+            store.dropwigs.states[dti].floor_tile_y = 1i32
+            CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+            assert(!players.players[0usize].dead)
+            assert(ld_mod.dropwig_state_to_u8(store.dropwigs.states[dti].ambush_state) == ld_mod.dropwig_state_to_u8(ld_mod.DropwigAmbushState.Waiting))
+        }
+
+        // (b) Charging CicadaB near vessel player resets charge_counter to 0 and does not stun!
+        {
+            var chunks = pchunks.BodyChunkTable.new()
+            var store = CreatureStore.new()
+            var items = items_mod.ItemStore.new()
+            var players = player_mod.PlayerStore.new()
+            var shortcuts = env_mod.ShortcutHandler.new()
+            let _ = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, pipe_pos.x, pipe_pos.y, 0i32)
+            let (p_ent, _) = env_mod.ShortcutHandler.try_enter_at_tile_full(inout shortcuts, in sc, in rm, env_mod.VESSEL_ENTITY_PLAYER, 0u32, 0u8, 0u8, 3i32, 1i32)
+            assert(p_ent)
+            let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.CicadaB, 91u32, pipe_pos.x + 20.0f32, pipe_pos.y, 0u32, 0u32, 1u32)
+            let cti = usize.from(store.slots[0usize].tier1_idx)
+            store.cicadas.states[cti].charge_counter = 10u16
+            CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+            assert(store.cicadas.states[cti].charge_counter == 0u16)
+            assert(players.players[0usize].stun_ticks == 0i32)
+        }
+
+        // (c) Submerged Leech near vessel player does not latch!
+        {
+            var chunks = pchunks.BodyChunkTable.new()
+            var store = CreatureStore.new()
+            var items = items_mod.ItemStore.new()
+            var players = player_mod.PlayerStore.new()
+            var shortcuts = env_mod.ShortcutHandler.new()
+            let _ = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, pipe_pos.x, pipe_pos.y, 0i32)
+            chunks.submersion[usize.from(players.players[0usize].body_chunk)] = 1.0f32
+            let (p_ent, _) = env_mod.ShortcutHandler.try_enter_at_tile_full(inout shortcuts, in sc, in rm, env_mod.VESSEL_ENTITY_PLAYER, 0u32, 0u8, 0u8, 3i32, 1i32)
+            assert(p_ent)
+            let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.Leech, 92u32, pipe_pos.x, pipe_pos.y, 0u32, 0u32, 1u32)
+            chunks.submersion[usize.from(store.slots[0usize].chunk_indices[0usize])] = 1.0f32
+            CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, 100.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+            assert(store.leeches.states[usize.from(store.slots[0usize].tier1_idx)].latched_target_type == ld_mod.LATCH_NONE)
+        }
+
+        // (d) Perched Fly near vessel player stays perched (no scatter)!
+        {
+            var chunks = pchunks.BodyChunkTable.new()
+            var store = CreatureStore.new()
+            var items = items_mod.ItemStore.new()
+            var players = player_mod.PlayerStore.new()
+            var shortcuts = env_mod.ShortcutHandler.new()
+            let _ = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, pipe_pos.x, pipe_pos.y, 0i32)
+            let (p_ent, _) = env_mod.ShortcutHandler.try_enter_at_tile_full(inout shortcuts, in sc, in rm, env_mod.VESSEL_ENTITY_PLAYER, 0u32, 0u8, 0u8, 3i32, 1i32)
+            assert(p_ent)
+            let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.Fly, 93u32, pipe_pos.x, 120.0f32, 0u32, 0u32, 1u32)
+            let fti = usize.from(store.slots[0usize].tier1_idx)
+            store.flies.states[fti].perched = true
+            store.flies.states[fti].has_perch_goal = true
+            store.flies.states[fti].perch_x = pipe_pos.x
+            store.flies.states[fti].perch_y = 120.0f32
+            CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+            assert(store.flies.states[fti].perched)
+        }
+
+        // (e) RedLizard spit dart passing through vessel player does not stun!
+        {
+            var chunks = pchunks.BodyChunkTable.new()
+            var store = CreatureStore.new()
+            var items = items_mod.ItemStore.new()
+            var players = player_mod.PlayerStore.new()
+            var shortcuts = env_mod.ShortcutHandler.new()
+            let _ = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, pipe_pos.x, pipe_pos.y, 0i32)
+            let (p_ent, _) = env_mod.ShortcutHandler.try_enter_at_tile_full(inout shortcuts, in sc, in rm, env_mod.VESSEL_ENTITY_PLAYER, 0u32, 0u8, 0u8, 3i32, 1i32)
+            assert(p_ent)
+            let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.RedLizard, 94u32, pipe_pos.x - 40.0f32, pipe_pos.y, 0u32, 0u32, 1u32)
+            let rlti = usize.from(store.slots[0usize].tier1_idx)
+            store.lizards.states[rlti].spit_dart.active = true
+            store.lizards.states[rlti].spit_dart.pos_x = pipe_pos.x - 2.0f32
+            store.lizards.states[rlti].spit_dart.pos_y = pipe_pos.y
+            store.lizards.states[rlti].spit_dart.vel_x = 2.0f32
+            store.lizards.states[rlti].spit_dart.vel_y = 0.0f32
+            store.lizards.states[rlti].spit_dart.life_ticks = 20u16
+            CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+            assert(players.players[0usize].stun_ticks == 0i32)
+        }
+    }
+
+    // Finding 13: Orphaned held Cicada released on player removal; stunned/dead Cicada clears boost immediately & zero wing-phase change while dead!
+    {
+        var chunks = pchunks.BodyChunkTable.new()
+        var store = CreatureStore.new()
+        var items = items_mod.ItemStore.new()
+        var players = player_mod.PlayerStore.new()
+        var shortcuts = env_mod.ShortcutHandler.new()
+        let p0 = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, 100.0f32, 30.0f32, 0i32)
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.CicadaB, 110u32, 102.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        // Catch stunned Cicada -> held_creature_cicada_boost must stay false!
+        store.slots[0usize].health_state.stun_ticks = 20u16
+        var inp = player_mod.PlayerInput.neutral()
+        inp.pckp = true
+        player_mod.PlayerStore.step(inout players, 0u32, 1u32, in inp, inout chunks, inout items, inout shortcuts, in sc, in rm, inout cmds)
+        CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(players.players[p0].held_creature_id == 110u32)
+        assert(!players.players[p0].held_creature_cicada_boost)
+
+        // Unstun -> boost activates; then kill held Cicada -> boost clears immediately & wing_phase/stamina freeze!
+        store.slots[0usize].health_state.stun_ticks = 0u16
+        CreatureStore.step(inout store, 0u32, 2u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(players.players[p0].held_creature_cicada_boost)
+        let cti = usize.from(store.slots[0usize].tier1_idx)
+        store.slots[0usize].health_state.dead = true
+        store.slots[0usize].health_state.alive = false
+        let wp_before = store.cicadas.states[cti].wing_phase
+        let st_before = store.cicadas.states[cti].stamina
+        CreatureStore.step(inout store, 0u32, 3u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(!players.players[p0].held_creature_cicada_boost)
+        assert(!store.cicadas.states[cti].carried_by_player)
+        assert(store.cicadas.states[cti].wing_phase == wp_before)
+        assert(store.cicadas.states[cti].stamina == st_before)
+
+        // Remove player -> orphaned held Cicada is released (kinematic == false, held_by_player_id == INVALID_CREATURE)!
+        player_mod.PlayerStore.remove_player(inout players, inout chunks, 0u32)
+        CreatureStore.step(inout store, 0u32, 4u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(store.slots[0usize].held_by_player_id == INVALID_CREATURE)
+        assert(!chunks.kinematic[usize.from(store.slots[0usize].chunk_indices[0usize])])
+    }
+
+    // Finding 15: Rock hit on Waiting DropBug & perched Fly breaks perch so neither snaps back to ceiling after stun expires!
+    {
+        var chunks = pchunks.BodyChunkTable.new()
+        var store = CreatureStore.new()
+        var items = items_mod.ItemStore.new()
+        var players = player_mod.PlayerStore.new()
+        var shortcuts = env_mod.ShortcutHandler.new()
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.DropBug, 120u32, 100.0f32, 118.0f32, 0u32, 0u32, 1u32)
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.Fly, 121u32, 160.0f32, 118.0f32, 0u32, 0u32, 1u32)
+        let dti = usize.from(store.slots[0usize].tier1_idx)
+        store.dropwigs.states[dti].ambush_state = ld_mod.DropwigAmbushState.Waiting
+        store.dropwigs.states[dti].has_perch = true
+        store.dropwigs.states[dti].perch_tile_x = 5i32
+        store.dropwigs.states[dti].perch_tile_y = 6i32
+        store.dropwigs.states[dti].floor_tile_y = 1i32
+        let fti = usize.from(store.slots[1usize].tier1_idx)
+        store.flies.states[fti].perched = true
+        store.flies.states[fti].has_perch_goal = true
+        store.flies.states[fti].perch_x = 160.0f32
+        store.flies.states[fti].perch_y = 118.0f32
+
+        Vec.push(inout items.chunk_hits, items_mod.ItemChunkHit.{
+            item_idx: 0u32, item_kind: items_mod.ItemKind.Rock, owner_kind: pchunks.OWNER_CREATURE, pad0: 0u16,
+            thrower_id: 0u32, hit_chunk_idx: store.slots[0usize].chunk_indices[0usize], owner_idx: 0u32,
+            hit_x: 100.0f32, hit_y: 118.0f32, dir_x: 1.0f32, dir_y: 0.0f32,
+        })
+        Vec.push(inout items.chunk_hits, items_mod.ItemChunkHit.{
+            item_idx: 1u32, item_kind: items_mod.ItemKind.Rock, owner_kind: pchunks.OWNER_CREATURE, pad0: 0u16,
+            thrower_id: 0u32, hit_chunk_idx: store.slots[1usize].chunk_indices[0usize], owner_idx: 1u32,
+            hit_x: 160.0f32, hit_y: 118.0f32, dir_x: 1.0f32, dir_y: 0.0f32,
+        })
+        items.chunk_hit_len = 2usize
+        CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        items.chunk_hit_len = 0usize
+        assert(ld_mod.dropwig_state_to_u8(store.dropwigs.states[dti].ambush_state) == ld_mod.dropwig_state_to_u8(ld_mod.DropwigAmbushState.Chasing))
+        assert(!store.dropwigs.states[dti].has_perch)
+        assert(!store.flies.states[fti].perched)
+        assert(store.flies.states[fti].perch_cooldown > 0u16)
+    }
+
+    // Finding 16: Dual-hand grasp blocks third creature pickup; holding DangleFruit + Fly does not eat both in one hold!
+    {
+        var chunks = pchunks.BodyChunkTable.new()
+        var store = CreatureStore.new()
+        var items = items_mod.ItemStore.new()
+        var players = player_mod.PlayerStore.new()
+        var shortcuts = env_mod.ShortcutHandler.new()
+        let p0 = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, 100.0f32, 30.0f32, 0i32)
+        let r0 = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.Rock, 100.0f32, 30.0f32)
+        let r1 = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.Rock, 100.0f32, 30.0f32)
+        items_mod.ItemStore.set_carried(inout items, inout chunks, r0)
+        items_mod.ItemStore.set_carried(inout items, inout chunks, r1)
+        players.players[p0].grasps[0usize] = items_mod.ItemStore.handle_of(in items, r0)
+        players.players[p0].grasps[1usize] = items_mod.ItemStore.handle_of(in items, r1)
+        let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.Fly, 130u32, 102.0f32, 30.0f32, 0u32, 0u32, 1u32)
+        var inp = player_mod.PlayerInput.neutral()
+        inp.pckp = true
+        player_mod.PlayerStore.step(inout players, 0u32, 1u32, in inp, inout chunks, inout items, inout shortcuts, in sc, in rm, inout cmds)
+        CreatureStore.step(inout store, 0u32, 1u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(players.players[p0].held_creature_id == player_mod.INVALID_HELD_CREATURE)
+
+        // Holding DangleFruit in hand 0 and Fly as held_creature: eating fruit pauses creature_eat_counter!
+        let f0 = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.DangleFruit, 100.0f32, 30.0f32)
+        items_mod.ItemStore.set_carried(inout items, inout chunks, f0)
+        players.players[p0].grasps[0usize] = items_mod.ItemStore.handle_of(in items, f0)
+        players.players[p0].grasps[1usize] = items_mod.ItemHandle.invalid()
+        players.players[p0].held_creature_id = 130u32
+        players.players[p0].held_creature_kind = sw.creature_kind_to_u8(sw.CreatureKind.Fly)
+        store.slots[0usize].held_by_player_id = 0u32
+        players.players[p0].eat_counter = 10i32
+        CreatureStore.step(inout store, 0u32, 2u32, 1u64, in gr, in rr, -1000.0f32, in comm, inout chunks, inout items, inout players, inout shortcuts, in sc, in rm, inout cmds)
+        assert(players.players[p0].creature_eat_counter == 0i32)
+        assert(CreatureStore.alive_count(in store) == 1u32)
+    }
 
     scen.Scenario.close(inout sc)
 }

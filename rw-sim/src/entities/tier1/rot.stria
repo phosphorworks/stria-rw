@@ -1,0 +1,838 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Daddy Long Legs (DaddyLongLegs, 6 tentacles) and Brother Long Legs (BrotherLongLegs, 4 tentacles):
+// Hearing-only Rot AI, flat RotTentaclePool with PullAtTentacle raycast memoization, grab/reel/consume, and core vs tentacle vulnerability.
+
+module entities/tier1/rot
+
+import ai/static_world as sw
+import math/rw_custom as rwc
+import pack/atlases as pa_rt
+import pack/audio as pau_rt
+import pack/images as pi_rt
+import pack/screens as ps_rt
+import pack/world as pworld
+import physics/body_parts as bp
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/room_cmd as rcmd
+
+pub const MAX_ROT_TENTACLES: usize = 6usize
+pub const INVALID_ROT_IDX: u32 = 0xFFFF_FFFFu32
+pub const ROT_GRAB_NONE: u8 = 0u8
+pub const ROT_GRAB_PLAYER: u8 = 1u8
+pub const ROT_GRAB_CREATURE: u8 = 2u8
+
+@flat
+pub enum RotTentacleTask {
+    Climb,
+    ReachForPrey,
+    ReelPrey,
+    Stunned,
+}
+
+@no_drop_alloc
+pub fn rot_task_to_u8(t: RotTentacleTask) -> u8 {
+    match t {
+        .Climb => 0u8,
+        .ReachForPrey => 1u8,
+        .ReelPrey => 2u8,
+        .Stunned => 3u8,
+    }
+}
+
+@flat
+pub struct RotTentacleEntry {
+    tentacle: bp.Tentacle,
+    task: RotTentacleTask,
+    grab_target_type: u8,
+    has_anchor: bool,
+    pad0: u8,
+    grab_target_id: u32,
+    anchor_x: f32,
+    anchor_y: f32,
+    stun_ticks: u16,
+    reach_timer: u16,
+}
+
+impl RotTentacleEntry {
+    pub fn new(x: f32, y: f32, segs: u8, ideal_len: f32) -> Self {
+        Self.{
+            tentacle: bp.Tentacle.new(x, y, segs, ideal_len),
+            task: RotTentacleTask.Climb,
+            grab_target_type: ROT_GRAB_NONE,
+            has_anchor: false,
+            pad0: 0u8,
+            grab_target_id: 0u32,
+            anchor_x: x,
+            anchor_y: y,
+            stun_ticks: 0u16,
+            reach_timer: 0u16,
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        bp.Tentacle.hash_into(in self.tentacle, inout h)
+        rwc.StateHasher.write_u8(inout h, rot_task_to_u8(self.task))
+        rwc.StateHasher.write_u8(inout h, self.grab_target_type)
+        rwc.StateHasher.write_bool(inout h, self.has_anchor)
+        rwc.StateHasher.write_u32(inout h, self.grab_target_id)
+        rwc.StateHasher.write_f32(inout h, self.anchor_x)
+        rwc.StateHasher.write_f32(inout h, self.anchor_y)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.stun_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.reach_timer))
+    }
+}
+
+@flat
+pub struct RotHitResult {
+    hit_core: bool,
+    stunned_tentacle: bool,
+    pad0: u16,
+    damage: f32,
+    stun: f32,
+}
+
+@flat
+pub struct RotConsumeEvent {
+    consumed: bool,
+    target_type: u8,
+    pad0: u16,
+    target_id: u32,
+}
+
+impl RotConsumeEvent {
+    @no_drop_alloc
+    pub fn none() -> Self {
+        Self.{
+            consumed: false,
+            target_type: ROT_GRAB_NONE,
+            pad0: 0u16,
+            target_id: 0u32,
+        }
+    }
+}
+
+@flat
+pub struct RotBody {
+    alive: bool,
+    is_daddy: bool,
+    tentacle_count: u8,
+    consuming_target_type: u8,
+    move_sound_cooldown: u16,
+    consume_timer: u16,
+    patrol_timer: u16,
+    pad0: u16,
+    consuming_target_id: u32,
+    patrol_x: f32,
+    patrol_y: f32,
+    tentacles: [RotTentacleEntry; 6],
+}
+
+impl RotBody {
+    pub fn new(kind: sw.CreatureKind, x: f32, y: f32) -> Self {
+        let daddy = sw.creature_kind_to_u8(kind) == sw.creature_kind_to_u8(sw.CreatureKind.DaddyLongLegs)
+        let n_t: u8 = if daddy { 6u8 } else { 4u8 }
+        let segs: u8 = if daddy { 16u8 } else { 12u8 }
+        let ideal_len: f32 = if daddy { 220.0f32 } else { 160.0f32 }
+        let e = RotTentacleEntry.new(x, y, segs, ideal_len)
+        Self.{
+            alive: true,
+            is_daddy: daddy,
+            tentacle_count: n_t,
+            consuming_target_type: ROT_GRAB_NONE,
+            move_sound_cooldown: 0u16,
+            consume_timer: 0u16,
+            patrol_timer: 0u16,
+            pad0: 0u16,
+            consuming_target_id: 0u32,
+            patrol_x: x,
+            patrol_y: y,
+            tentacles: [e, e, e, e, e, e],
+        }
+    }
+
+    // Releases a single tentacle grab and resets it cleanly to Climb.
+    pub fn release_tentacle(inout self: Self, ti: usize) {
+        if ti < MAX_ROT_TENTACLES {
+            if rot_task_to_u8(self.tentacles[ti].task) == rot_task_to_u8(RotTentacleTask.ReelPrey) {
+                self.tentacles[ti].task = RotTentacleTask.Climb
+            }
+            self.tentacles[ti].grab_target_type = ROT_GRAB_NONE
+            self.tentacles[ti].grab_target_id = 0u32
+            self.tentacles[ti].tentacle.retract_fac = 0.0f32
+            bp.Tentacle.clear_grab(inout self.tentacles[ti].tentacle)
+        }
+    }
+
+    // Releases all active tentacle grabs and resets consume state (called on Rot stun, death, den/shortcut entry).
+    pub fn release_all_grabs(inout self: Self) {
+        let nt = if usize.from(self.tentacle_count) > MAX_ROT_TENTACLES { MAX_ROT_TENTACLES } else { usize.from(self.tentacle_count) }
+        for ti in 0usize..nt {
+            Self.release_tentacle(inout self, ti)
+        }
+        self.consume_timer = 0u16
+        self.consuming_target_type = ROT_GRAB_NONE
+        self.consuming_target_id = 0u32
+    }
+
+    // Core chunk (chunk 0) takes bonus Spear damage; outer chunks/tentacles are immune to kills and release grabs!
+    pub fn evaluate_hit(
+        inout self: Self,
+        hit_chunk_local_idx: u8,
+        hit_x: f32,
+        hit_y: f32,
+        raw_damage: f32,
+        raw_stun: f32,
+        is_spear: bool,
+    ) -> RotHitResult {
+        let safe_dmg = if math.is_finite_f32(raw_damage) and (raw_damage > 0.0f32) { raw_damage } else { 0.0f32 }
+        let safe_stun = if math.is_finite_f32(raw_stun) and (raw_stun > 0.0f32) { raw_stun } else { 0.0f32 }
+        if hit_chunk_local_idx == 0u8 {
+            let dmg = if is_spear { safe_dmg * 2.2f32 } else { safe_dmg }
+            return RotHitResult.{
+                hit_core: true,
+                stunned_tentacle: false,
+                pad0: 0u16,
+                damage: dmg,
+                stun: safe_stun * 0.5f32,
+            }
+        }
+        // Hit struck outer body/tentacle -> prefer active/non-stunned tentacle (strongly prioritizing ReelPrey), release prey, 0 lethal damage!
+        let nt = if usize.from(self.tentacle_count) > MAX_ROT_TENTACLES { MAX_ROT_TENTACLES } else { usize.from(self.tentacle_count) }
+        var best_ti: usize = nt
+        var best_d2: f32 = 1.0e18f32
+        let has_hit_pos = math.is_finite_f32(hit_x) and math.is_finite_f32(hit_y)
+        let hit_p = if has_hit_pos { rwc.Vec2.new(hit_x, hit_y) } else { rwc.Vec2.zero() }
+        // First pass: skip already-Stunned tentacles!
+        for ti in 0usize..nt {
+            if rot_task_to_u8(self.tentacles[ti].task) == rot_task_to_u8(RotTentacleTask.Stunned) {
+                continue
+            }
+            let tip = rwc.Vec2.new(self.tentacles[ti].tentacle.tip_x, self.tentacles[ti].tentacle.tip_y)
+            var d2 = if has_hit_pos and math.is_finite_f32(tip.x) and math.is_finite_f32(tip.y) {
+                rwc.dist_sq(hit_p, tip)
+            } else {
+                100.0f32 + f32.from(u32.trunc(ti))
+            }
+            if rot_task_to_u8(self.tentacles[ti].task) == rot_task_to_u8(RotTentacleTask.ReelPrey) {
+                d2 = d2 * 0.1f32
+            }
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_ti = ti
+            }
+        }
+        // Fallback only if all tentacles are already Stunned.
+        if (best_ti >= nt) and (nt > 0usize) {
+            best_ti = 0usize
+        }
+        if best_ti < nt {
+            let prev_type = self.tentacles[best_ti].grab_target_type
+            let prev_id = self.tentacles[best_ti].grab_target_id
+            self.tentacles[best_ti].task = RotTentacleTask.Stunned
+            self.tentacles[best_ti].stun_ticks = 70u16
+            self.tentacles[best_ti].tentacle.limp = true
+            self.tentacles[best_ti].tentacle.retract_fac = 0.0f32
+            self.tentacles[best_ti].grab_target_type = ROT_GRAB_NONE
+            self.tentacles[best_ti].grab_target_id = 0u32
+            bp.Tentacle.clear_grab(inout self.tentacles[best_ti].tentacle)
+            // Clear consume_timer if no remaining tentacle still holds that target!
+            if (prev_type != ROT_GRAB_NONE) and (self.consuming_target_type == prev_type) and (self.consuming_target_id == prev_id) {
+                var still_held = false
+                for oi in 0usize..nt {
+                    if (self.tentacles[oi].grab_target_type == prev_type) and (self.tentacles[oi].grab_target_id == prev_id) {
+                        still_held = true
+                        break
+                    }
+                }
+                if !still_held {
+                    self.consume_timer = 0u16
+                    self.consuming_target_type = ROT_GRAB_NONE
+                    self.consuming_target_id = 0u32
+                }
+            }
+        }
+        RotHitResult.{
+            hit_core: false,
+            stunned_tentacle: true,
+            pad0: 0u16,
+            damage: 0.0f32,
+            stun: 0.0f32,
+        }
+    }
+
+    // Finds a nearby solid/pole/wall anchor using TerrainProximity biased toward goal_pos.
+    fn find_climb_anchor(
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        core_pos: rwc.Vec2,
+        goal_pos: rwc.Vec2,
+        reach: f32,
+        angle_offset: f32,
+    ) -> (bool, f32, f32) {
+        let dir0 = rwc.Vec2.normalized(rwc.Vec2.sub(goal_pos, core_pos))
+        let base_dir = if (dir0.x == 0.0f32) and (dir0.y == 0.0f32) {
+            rwc.Vec2.new(math.cos_f32(angle_offset), math.sin_f32(angle_offset))
+        } else {
+            let ca = math.cos_f32(angle_offset)
+            let sa = math.sin_f32(angle_offset)
+            rwc.Vec2.new((dir0.x * ca) - (dir0.y * sa), (dir0.x * sa) + (dir0.y * ca))
+        }
+        let ideal_pt = rwc.Vec2.new(core_pos.x + (base_dir.x * reach * 0.72f32), core_pos.y + (base_dir.y * reach * 0.72f32))
+        let ct = rwc.pos_to_tile(ideal_pt)
+        let rw = i32.trunc(rm.width)
+        let rh = i32.trunc(rm.height)
+
+        var found = false
+        var best_score: f32 = 1.0e12f32
+        var best_x: f32 = ideal_pt.x
+        var best_y: f32 = ideal_pt.y
+
+        var dy = -4i32
+        loop {
+            if dy > 4i32 { break }
+            var dx = -4i32
+            loop {
+                if dx > 4i32 { break }
+                let tx = ct.x + dx
+                let ty = ct.y + dy
+                if (tx >= 1i32) and (ty >= 1i32) and (tx < (rw - 1i32)) and (ty < (rh - 1i32)) {
+                    let cell = rwc.query_room_tile(in scenario, in rm, tx, ty)
+                    if cell.terrain != pworld.TERRAIN_SOLID {
+                        let prox = rwc.query_room_terrain_prox(in scenario, in rm, tx, ty)
+                        let has_grip = (prox == 1u8) or
+                            ((cell.flags & (pworld.TILE_FLAG_VERTICAL_BEAM | pworld.TILE_FLAG_HORIZONTAL_BEAM | pworld.TILE_FLAG_WALL_BEHIND)) != 0u8)
+                        if has_grip {
+                            let tc = rwc.tile_center(tx, ty)
+                            let d_core = rwc.dist(core_pos, tc)
+                            if (d_core >= 28.0f32) and (d_core <= reach) {
+                                let score = rwc.dist_sq(tc, ideal_pt)
+                                if score < best_score {
+                                    best_score = score
+                                    best_x = tc.x
+                                    best_y = tc.y
+                                    found = true
+                                }
+                            }
+                        }
+                    }
+                }
+                dx = dx + 1i32
+            }
+            dy = dy + 1i32
+        }
+        (found, best_x, best_y)
+    }
+
+    // Steps all Rot tentacles (4 for BLL, 6 for DLL) using PullAtTentacle raycast memoization,
+    // grabbing contacted prey, reeling prey to core, and consuming prey inside core radius!
+    pub fn step_tentacles(
+        inout self: Self,
+        room_idx: u32,
+        tick: u32,
+        cid: u32,
+        core_chunk: u32,
+        has_sound_goal: bool,
+        sound_pos: rwc.Vec2,
+        has_prey_cand: bool,
+        prey_type: u8,
+        prey_id: u32,
+        prey_chunk: u32,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> RotConsumeEvent needs Alloc {
+        if self.move_sound_cooldown > 0u16 {
+            self.move_sound_cooldown = self.move_sound_cooldown - 1u16
+        }
+        let cu = usize.from(core_chunk)
+        if (cu >= Vec.len(chunks.alive)) or (!chunks.alive[cu]) {
+            return RotConsumeEvent.none()
+        }
+        let core_pos = rwc.Vec2.new(chunks.pos_x[cu], chunks.pos_y[cu])
+        if !math.is_finite_f32(core_pos.x) or !math.is_finite_f32(core_pos.y) {
+            return RotConsumeEvent.none()
+        }
+        let core_rad = chunks.rad[cu]
+        let safe_sound_goal = has_sound_goal and math.is_finite_f32(sound_pos.x) and math.is_finite_f32(sound_pos.y)
+
+        // Choose movement goal: heard NoiseTracker sound OR deterministic room patrol point!
+        var goal_pos = if math.is_finite_f32(self.patrol_x) and math.is_finite_f32(self.patrol_y) {
+            rwc.Vec2.new(self.patrol_x, self.patrol_y)
+        } else {
+            core_pos
+        }
+        if safe_sound_goal {
+            goal_pos = sound_pos
+            self.patrol_x = sound_pos.x
+            self.patrol_y = sound_pos.y
+            self.patrol_timer = 120u16
+        } else {
+            if (self.patrol_timer == 0u16) or rwc.dist_less(core_pos, goal_pos, 40.0f32) {
+                let rw = i32.trunc(rm.width)
+                let rh = i32.trunc(rm.height)
+                if (rw > 3i32) and (rh > 3i32) {
+                    let rx = rwc.rng_range_i32(tick, room_idx, cid, 61u32, 1i32, rw - 1i32)
+                    let ry = rwc.rng_range_i32(tick, room_idx, cid, 62u32, 1i32, rh - 1i32)
+                    let pt = rwc.tile_center(rx, ry)
+                    self.patrol_x = pt.x
+                    self.patrol_y = pt.y
+                    goal_pos = pt
+                }
+                self.patrol_timer = 150u16
+            } else {
+                self.patrol_timer = self.patrol_timer - 1u16
+            }
+        }
+
+        // Buoyant anti-gravity core lift so Rot climbs smoothly along walls/ceilings via tentacle pull!
+        chunks.vel_y[cu] = chunks.vel_y[cu] + 0.78f32
+
+        let nt = if usize.from(self.tentacle_count) > MAX_ROT_TENTACLES { MAX_ROT_TENTACLES } else { usize.from(self.tentacle_count) }
+        var total_pull_x: f32 = 0.0f32
+        var total_pull_y: f32 = 0.0f32
+        var any_pull = false
+        var active_reel_type = ROT_GRAB_NONE
+        var active_reel_id: u32 = 0u32
+        var reeled_in_core = false
+
+        let prey_valid = has_prey_cand and (prey_chunk != pchunks.INVALID_CHUNK) and (usize.from(prey_chunk) < Vec.len(chunks.alive)) and chunks.alive[usize.from(prey_chunk)] and (!chunks.kinematic[usize.from(prey_chunk)]) and math.is_finite_f32(chunks.pos_x[usize.from(prey_chunk)]) and math.is_finite_f32(chunks.pos_y[usize.from(prey_chunk)])
+        let prey_pos = if prey_valid {
+            rwc.Vec2.new(chunks.pos_x[usize.from(prey_chunk)], chunks.pos_y[usize.from(prey_chunk)])
+        } else {
+            goal_pos
+        }
+
+        for ti in 0usize..nt {
+            // 1. Handle stunned tentacle cooldown.
+            if rot_task_to_u8(self.tentacles[ti].task) == rot_task_to_u8(RotTentacleTask.Stunned) {
+                if self.tentacles[ti].stun_ticks > 0u16 {
+                    self.tentacles[ti].stun_ticks = self.tentacles[ti].stun_ticks - 1u16
+                    self.tentacles[ti].tentacle.limp = true
+                    bp.Tentacle.step(inout self.tentacles[ti].tentacle, in scenario, in rm, tick, core_pos.x, core_pos.y, 0.5f32)
+                    continue
+                }
+                self.tentacles[ti].tentacle.limp = false
+                self.tentacles[ti].task = RotTentacleTask.Climb
+            }
+
+            // 2. Assign role: half of tentacles ReachForPrey when hearing sound or near tactile prey, others Climb!
+            let reach_slot = (ti & 1usize) == 1usize
+            if rot_task_to_u8(self.tentacles[ti].task) != rot_task_to_u8(RotTentacleTask.ReelPrey) {
+                let reach_rad = self.tentacles[ti].tentacle.ideal_length * 1.1f32
+                let want_reach = reach_slot and ((safe_sound_goal and rwc.dist_less(core_pos, sound_pos, reach_rad)) or (prey_valid and rwc.dist_less(core_pos, prey_pos, reach_rad)))
+                if want_reach {
+                    self.tentacles[ti].task = RotTentacleTask.ReachForPrey
+                    self.tentacles[ti].tentacle.retract_fac = 0.0f32
+                    let r_tgt = if prey_valid and rwc.dist_less(core_pos, prey_pos, reach_rad) { prey_pos } else { sound_pos }
+                    bp.Tentacle.set_grab_target(inout self.tentacles[ti].tentacle, r_tgt.x, r_tgt.y)
+                } else {
+                    self.tentacles[ti].task = RotTentacleTask.Climb
+                    self.tentacles[ti].tentacle.retract_fac = 0.0f32
+                    let need_anchor = (!self.tentacles[ti].has_anchor) or
+                        (!rwc.dist_less(core_pos, rwc.Vec2.new(self.tentacles[ti].anchor_x, self.tentacles[ti].anchor_y), self.tentacles[ti].tentacle.ideal_length * 1.05f32)) or
+                        (((tick +% u32.trunc(ti * 13usize)) % 52u32) == 0u32)
+                    if need_anchor {
+                        let spread = (f32.from(u32.trunc(ti)) - (f32.from(u32.trunc(nt)) * 0.5f32)) * 0.65f32
+                        let (ok_a, ax, ay) = Self.find_climb_anchor(
+                            in scenario,
+                            in rm,
+                            core_pos,
+                            goal_pos,
+                            self.tentacles[ti].tentacle.ideal_length,
+                            spread,
+                        )
+                        if ok_a {
+                            self.tentacles[ti].has_anchor = true
+                            self.tentacles[ti].anchor_x = ax
+                            self.tentacles[ti].anchor_y = ay
+                            bp.Tentacle.set_grab_target(inout self.tentacles[ti].tentacle, ax, ay)
+                        } else {
+                            self.tentacles[ti].has_anchor = false
+                            bp.Tentacle.clear_grab(inout self.tentacles[ti].tentacle)
+                        }
+                    } else {
+                        let cur_ax = self.tentacles[ti].anchor_x
+                        let cur_ay = self.tentacles[ti].anchor_y
+                        bp.Tentacle.set_grab_target(inout self.tentacles[ti].tentacle, cur_ax, cur_ay)
+                    }
+                }
+            }
+
+            // 3. Step Verlet tentacle & warm PullAtTentacle raycast memoization!
+            bp.Tentacle.step(inout self.tentacles[ti].tentacle, in scenario, in rm, tick, core_pos.x, core_pos.y, 0.25f32)
+
+            let tip = rwc.Vec2.new(self.tentacles[ti].tentacle.tip_x, self.tentacles[ti].tentacle.tip_y)
+
+            // 4. Execute task-specific force / grab / reel logic.
+            match self.tentacles[ti].task {
+                .Climb => {
+                    if self.tentacles[ti].has_anchor and ((self.tentacles[ti].tentacle.stuck_chunks > 0u8) or rwc.dist_less(tip, rwc.Vec2.new(self.tentacles[ti].anchor_x, self.tentacles[ti].anchor_y), 30.0f32)) {
+                        let pull_str = if self.is_daddy { 0.85f32 } else { 0.68f32 }
+                        let pf = bp.Tentacle.apply_pull_force(
+                            inout self.tentacles[ti].tentacle,
+                            in scenario,
+                            in rm,
+                            tick,
+                            core_pos.x,
+                            core_pos.y,
+                            pull_str,
+                        )
+                        total_pull_x = total_pull_x + pf.x
+                        total_pull_y = total_pull_y + pf.y
+                        any_pull = true
+                    }
+                }
+                .ReachForPrey => {
+                    // Check tactile contact along outer tentacle tip with prey chunk!
+                    if prey_valid and rwc.dist_less(tip, prey_pos, chunks.rad[usize.from(prey_chunk)] + 18.0f32) {
+                        self.tentacles[ti].task = RotTentacleTask.ReelPrey
+                        self.tentacles[ti].grab_target_type = prey_type
+                        self.tentacles[ti].grab_target_id = prey_id
+                        self.tentacles[ti].tentacle.grab_chunk = prey_chunk
+                    }
+                }
+                .ReelPrey => {
+                    let gc = self.tentacles[ti].tentacle.grab_chunk
+                    let gcu = usize.from(gc)
+                    if (gc == pchunks.INVALID_CHUNK) or (gcu >= Vec.len(chunks.alive)) or (!chunks.alive[gcu]) or chunks.kinematic[gcu] or (!math.is_finite_f32(chunks.pos_x[gcu])) or (!math.is_finite_f32(chunks.pos_y[gcu])) {
+                        self.tentacles[ti].task = RotTentacleTask.Climb
+                        self.tentacles[ti].grab_target_type = ROT_GRAB_NONE
+                        self.tentacles[ti].grab_target_id = 0u32
+                        self.tentacles[ti].tentacle.retract_fac = 0.0f32
+                        bp.Tentacle.clear_grab(inout self.tentacles[ti].tentacle)
+                    } else {
+                        // Steadily retract tentacle and reel prey toward central Rot core!
+                        self.tentacles[ti].tentacle.retract_fac = math.min_f32(0.85f32, self.tentacles[ti].tentacle.retract_fac + 0.025f32)
+                        let gpos = rwc.Vec2.new(chunks.pos_x[gcu], chunks.pos_y[gcu])
+                        let to_core = rwc.Vec2.sub(core_pos, gpos)
+                        let d_core = rwc.Vec2.len(to_core)
+                        let reel_spd = if self.is_daddy { 4.2f32 } else { 3.4f32 }
+                        if math.is_finite_f32(d_core) and (d_core > 4.0f32) {
+                            let rdir = rwc.Vec2.normalized(to_core)
+                            chunks.vel_x[gcu] = rwc.lerp(chunks.vel_x[gcu], rdir.x * reel_spd, 0.45f32)
+                            chunks.vel_y[gcu] = rwc.lerp(chunks.vel_y[gcu], rdir.y * reel_spd + 0.55f32, 0.45f32)
+                        }
+                        bp.Tentacle.set_grab_target(inout self.tentacles[ti].tentacle, gpos.x, gpos.y)
+                        if math.is_finite_f32(d_core) and (d_core <= (core_rad + chunks.rad[gcu] + 18.0f32)) {
+                            reeled_in_core = true
+                            active_reel_type = self.tentacles[ti].grab_target_type
+                            active_reel_id = self.tentacles[ti].grab_target_id
+                        }
+                    }
+                }
+                .Stunned => {},
+            }
+        }
+
+        // Apply aggregated PullAtTentacle climb force to Rot core!
+        if any_pull {
+            chunks.vel_x[cu] = math.clamp_f32(chunks.vel_x[cu] + total_pull_x, -5.5f32, 5.5f32)
+            chunks.vel_y[cu] = math.clamp_f32(chunks.vel_y[cu] + total_pull_y, -5.5f32, 5.5f32)
+            if self.move_sound_cooldown == 0u16 {
+                self.move_sound_cooldown = 55u16
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_ROT_MOVE,
+                    pad0: 0u16,
+                    pos_x: core_pos.x,
+                    pos_y: core_pos.y,
+                    volume: 0.7f32,
+                }))
+            }
+        }
+
+        // Digest/consume prey held inside core radius!
+        if reeled_in_core and (active_reel_type != ROT_GRAB_NONE) {
+            if (self.consuming_target_type == active_reel_type) and (self.consuming_target_id == active_reel_id) {
+                self.consume_timer = self.consume_timer + 1u16
+            } else {
+                self.consuming_target_type = active_reel_type
+                self.consuming_target_id = active_reel_id
+                self.consume_timer = 1u16
+            }
+            let consume_needed: u16 = if self.is_daddy { 20u16 } else { 28u16 }
+            if self.consume_timer >= consume_needed {
+                let ev = RotConsumeEvent.{
+                    consumed: true,
+                    target_type: active_reel_type,
+                    pad0: 0u16,
+                    target_id: active_reel_id,
+                }
+                self.consume_timer = 0u16
+                self.consuming_target_type = ROT_GRAB_NONE
+                self.consuming_target_id = 0u32
+                for ti in 0usize..nt {
+                    if (self.tentacles[ti].grab_target_type == active_reel_type) and (self.tentacles[ti].grab_target_id == active_reel_id) {
+                        self.tentacles[ti].task = RotTentacleTask.Climb
+                        self.tentacles[ti].grab_target_type = ROT_GRAB_NONE
+                        self.tentacles[ti].grab_target_id = 0u32
+                        self.tentacles[ti].tentacle.retract_fac = 0.0f32
+                        bp.Tentacle.clear_grab(inout self.tentacles[ti].tentacle)
+                    }
+                }
+                return ev
+            }
+        } else {
+            self.consume_timer = 0u16
+            self.consuming_target_type = ROT_GRAB_NONE
+            self.consuming_target_id = 0u32
+        }
+
+        RotConsumeEvent.none()
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.is_daddy)
+        rwc.StateHasher.write_u8(inout h, self.tentacle_count)
+        rwc.StateHasher.write_u8(inout h, self.consuming_target_type)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.move_sound_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.consume_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.patrol_timer))
+        rwc.StateHasher.write_u32(inout h, self.consuming_target_id)
+        rwc.StateHasher.write_f32(inout h, self.patrol_x)
+        rwc.StateHasher.write_f32(inout h, self.patrol_y)
+        let nt = if usize.from(self.tentacle_count) > MAX_ROT_TENTACLES { MAX_ROT_TENTACLES } else { usize.from(self.tentacle_count) }
+        for ti in 0usize..nt {
+            RotTentacleEntry.hash_into(in self.tentacles[ti], inout h)
+        }
+    }
+}
+
+// ---- Flat Fixed-Capacity Per-Room RotTentaclePool (zero per-tick heap allocations) ----
+
+pub struct RotTentaclePool {
+    bodies: Vec[RotBody],
+}
+
+impl RotTentaclePool {
+    pub fn new() -> Self {
+        Self.{ bodies: Vec.[RotBody].new() }
+    }
+
+    pub fn alloc(inout self: Self, kind: sw.CreatureKind, x: f32, y: f32) -> u32 needs Alloc {
+        let body = RotBody.new(kind, x, y)
+        let n = Vec.len(self.bodies)
+        for i in 0usize..n {
+            if !self.bodies[i].alive {
+                self.bodies[i] = body
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.bodies, body)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.bodies) {
+            self.bodies[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.bodies)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            RotBody.hash_into(in self.bodies[i], inout h)
+        }
+    }
+}
+
+// ---- Unit Tests ----
+
+fn empty_atlas_rt() -> Vec[u8] needs Alloc {
+    let b = pa_rt.AtlasPackBuilder.new()
+    pa_rt.AtlasPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_audio_rt() -> Vec[u8] needs Alloc {
+    let b = pau_rt.AudioPackBuilder.new()
+    pau_rt.AudioPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_images_rt() -> Vec[u8] needs Alloc {
+    let b = pi_rt.ImagePackBuilder.new()
+    pi_rt.ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_screens_rt() -> Vec[u8] needs Alloc {
+    let b = ps_rt.ScreenPackBuilder.new()
+    ps_rt.ScreenPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn make_rot_scenario() -> scen.Scenario needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 20u32
+    let h: u32 = 14u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var cell = pworld.TileCell.air()
+            if (sy == 0i32) or (py == 0u32) or (x == 0u32) or (x == (w - 1u32)) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            } else if (x == 6u32) or (x == 13u32) {
+                cell.flags = pworld.TILE_FLAG_VERTICAL_BEAM
+            }
+            Vec.push(inout wb.tiles, cell)
+            let is_solid = cell.terrain == pworld.TERRAIN_SOLID
+            let near = (sy <= 1i32) or (py <= 1u32) or (x <= 1u32) or (x >= (w - 2u32))
+            Vec.push(inout wb.terrain_prox, if is_solid { 0u8 } else if near { 1u8 } else { 2u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "ROT_TEST", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32, flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_rt(), empty_audio_rt(), empty_images_rt(), empty_screens_rt(),
+    ) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+test "rot dll 6 tentacles bll 4 tentacles PullAtTentacle climb reel consume and core vs tentacle spear hit" {
+    var sc = make_rot_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    var chunks = pchunks.BodyChunkTable.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+
+    // 1. BrotherLongLegs has 4 tentacles, DaddyLongLegs has 6 tentacles, both have visual_radius == 0.
+    let bll = RotBody.new(sw.CreatureKind.BrotherLongLegs, 140.0f32, 120.0f32)
+    assert(bll.tentacle_count == 4u8)
+    assert(sw.StaticWorld.template(sw.CreatureKind.BrotherLongLegs).visual_radius == 0.0f32)
+    assert(sw.StaticWorld.template(sw.CreatureKind.DaddyLongLegs).visual_radius == 0.0f32)
+
+    let core_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 140.0f32, 120.0f32, 16.0f32, 4.0f32, pchunks.OWNER_CREATURE, 0u32, 0u8)
+    let prey_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 210.0f32, 120.0f32, 8.0f32, 0.7f32, pchunks.OWNER_PLAYER, 0u32, 1u8)
+    var dll = RotBody.new(sw.CreatureKind.DaddyLongLegs, 140.0f32, 120.0f32)
+    assert(dll.tentacle_count == 6u8)
+
+    // 2. Step DLL hearing a sound near prey: tentacles climb using PullAtTentacle memoization, reach, grab, reel, and consume!
+    var consumed = false
+    var total_memo_hits: u32 = 0u32
+    var saw_rot_move = false
+    for t in 0u32..140u32 {
+        let ev = RotBody.step_tentacles(
+            inout dll, 0u32, t, 1u32, core_c,
+            true, rwc.Vec2.new(210.0f32, 120.0f32),
+            true, ROT_GRAB_PLAYER, 0u32, prey_c,
+            inout chunks, in sc, in rm, inout cmds,
+        )
+        pchunks.step_chunk_terrain(inout chunks, usize.from(core_c), in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        pchunks.step_chunk_terrain(inout chunks, usize.from(prey_c), in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        if ev.consumed {
+            assert((ev.target_type == ROT_GRAB_PLAYER) and (ev.target_id == 0u32))
+            consumed = true
+            break
+        }
+    }
+    for ti in 0usize..6usize {
+        total_memo_hits = total_memo_hits + dll.tentacles[ti].tentacle.memo_hits
+    }
+    for ci in 0usize..Vec.len(cmds) {
+        match cmds[ci] {
+            .EmitSoundHint(sh) => {
+                if sh.sound_kind == rcmd.SOUND_HINT_ROT_MOVE { saw_rot_move = true }
+            }
+            _ => {},
+        }
+    }
+    assert(consumed)
+    assert(total_memo_hits > 0u32)
+    assert(saw_rot_move)
+
+    // 3. Core spear hit deals bonus damage (2.2x); outer tentacle hit deals 0 lethal damage and releases grab!
+    let core_hit = RotBody.evaluate_hit(inout dll, 0u8, 140.0f32, 120.0f32, 1.0f32, 40.0f32, true)
+    assert(core_hit.hit_core and (core_hit.damage > 2.0f32))
+
+    dll.tentacles[1usize].task = RotTentacleTask.ReelPrey
+    dll.tentacles[1usize].grab_target_type = ROT_GRAB_PLAYER
+    dll.tentacles[1usize].grab_target_id = 0u32
+    let tip_x1 = dll.tentacles[1usize].tentacle.tip_x
+    let tip_y1 = dll.tentacles[1usize].tentacle.tip_y
+    let tent_hit = RotBody.evaluate_hit(inout dll, 2u8, tip_x1, tip_y1, 1.0f32, 40.0f32, true)
+    assert((!tent_hit.hit_core) and tent_hit.stunned_tentacle and (tent_hit.damage == 0.0f32))
+    assert(rot_task_to_u8(dll.tentacles[1usize].task) == rot_task_to_u8(RotTentacleTask.Stunned))
+    assert(dll.tentacles[1usize].grab_target_type == ROT_GRAB_NONE)
+
+    scen.Scenario.close(inout sc)
+}
+
+test "rot regressions skip stunned tentacle retract_fac reset release_all_grabs and non-finite guards" {
+    var sc = make_rot_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    var chunks = pchunks.BodyChunkTable.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    let core_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 140.0f32, 120.0f32, 16.0f32, 4.0f32, pchunks.OWNER_CREATURE, 0u32, 0u8)
+    var dll = RotBody.new(sw.CreatureKind.DaddyLongLegs, 140.0f32, 120.0f32)
+
+    // Finding 10: Tentacle 0 Stunned right at hit pos + Tentacle 1 ReelPrey -> outer hit skips Stunned T0 and stuns T1 with retract_fac == 0!
+    dll.tentacles[0usize].task = RotTentacleTask.Stunned
+    dll.tentacles[0usize].stun_ticks = 40u16
+    dll.tentacles[0usize].tentacle.tip_x = 150.0f32
+    dll.tentacles[0usize].tentacle.tip_y = 120.0f32
+    dll.tentacles[1usize].task = RotTentacleTask.ReelPrey
+    dll.tentacles[1usize].grab_target_type = ROT_GRAB_PLAYER
+    dll.tentacles[1usize].grab_target_id = 5u32
+    dll.tentacles[1usize].tentacle.retract_fac = 0.65f32
+    dll.tentacles[1usize].tentacle.tip_x = 200.0f32
+    dll.tentacles[1usize].tentacle.tip_y = 120.0f32
+    dll.consuming_target_type = ROT_GRAB_PLAYER
+    dll.consuming_target_id = 5u32
+    dll.consume_timer = 10u16
+
+    let res = RotBody.evaluate_hit(inout dll, 2u8, 150.0f32, 120.0f32, 1.0f32, 40.0f32, true)
+    assert(res.stunned_tentacle and (res.damage == 0.0f32))
+    assert(rot_task_to_u8(dll.tentacles[1usize].task) == rot_task_to_u8(RotTentacleTask.Stunned))
+    assert((dll.tentacles[1usize].tentacle.retract_fac == 0.0f32) and (dll.tentacles[1usize].grab_target_id == 0u32))
+    assert((dll.consume_timer == 0u16) and (dll.consuming_target_type == ROT_GRAB_NONE))
+
+    // Non-finite hit & sound coords stay finite; release_all_grabs clears grabs & consume state!
+    let zero_f = 0.0f32
+    let nan_f = zero_f / zero_f
+    let _ = RotBody.evaluate_hit(inout dll, 2u8, nan_f, nan_f, nan_f, nan_f, true)
+    let _ = RotBody.step_tentacles(
+        inout dll, 0u32, 1u32, 1u32, core_c,
+        true, rwc.Vec2.new(nan_f, nan_f),
+        false, ROT_GRAB_NONE, 0u32, pchunks.INVALID_CHUNK,
+        inout chunks, in sc, in rm, inout cmds,
+    )
+    assert(math.is_finite_f32(chunks.vel_x[usize.from(core_c)]) and math.is_finite_f32(chunks.vel_y[usize.from(core_c)]))
+
+    dll.tentacles[2usize].task = RotTentacleTask.ReelPrey
+    dll.tentacles[2usize].grab_target_type = ROT_GRAB_CREATURE
+    dll.tentacles[2usize].grab_target_id = 77u32
+    dll.tentacles[2usize].tentacle.retract_fac = 0.5f32
+    dll.consume_timer = 15u16
+    RotBody.release_all_grabs(inout dll)
+    assert((dll.tentacles[2usize].grab_target_type == ROT_GRAB_NONE) and (dll.tentacles[2usize].grab_target_id == 0u32))
+    assert((dll.tentacles[2usize].tentacle.retract_fac == 0.0f32) and (dll.consume_timer == 0u16))
+
+    scen.Scenario.close(inout sc)
+}
