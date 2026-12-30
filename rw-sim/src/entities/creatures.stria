@@ -1,0 +1,1992 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Room-sharded SoA CreatureStore, generational CreatureHandle, AbstractCreature, HealthState, combat/grasp/shortcut lifecycle, and DenSpawner.
+
+module entities/creatures
+
+import ai/aimap as aimap_mod
+import ai/static_world as sw
+import ai/trackers as trackers_mod
+import entities/items as items_mod
+import entities/player as player_mod
+import math/rw_custom as rwc
+import pack/atlases as pa_cr
+import pack/audio as pau_cr
+import pack/images as pi_cr
+import pack/screens as ps_cr
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/core as core
+import std/math as math
+import world/environment as env_mod
+import world/room_cmd as rcmd
+
+pub const INVALID_CREATURE: u32 = 0xFFFF_FFFFu32
+pub const MAX_CREATURE_CHUNKS: usize = 8usize
+
+// ---- Generational CreatureHandle (matching ItemHandle discipline) ----
+
+@flat
+pub struct CreatureHandle {
+    index: u32,
+    generation: u32,
+}
+
+impl CreatureHandle {
+    pub fn invalid() -> Self {
+        Self.{ index: INVALID_CREATURE, generation: 0u32 }
+    }
+
+    pub fn is_valid(h: Self) -> bool {
+        (h.index != INVALID_CREATURE) and (h.generation != 0u32)
+    }
+
+    pub fn eq(a: Self, b: Self) -> bool {
+        (a.index == b.index) and (a.generation == b.generation)
+    }
+}
+
+// ---- Rain World Deterministic Procedural Personality ----
+
+@flat
+pub struct Personality {
+    sympathy: f32,
+    energy: f32,
+    bravery: f32,
+    nervous: f32,
+    aggression: f32,
+    dominance: f32,
+}
+
+fn seed_unit_f32(seed: u32, salt: u32) -> f32 {
+    let h = rwc.lowbias32(seed ^ (salt *% 0x9E37_79B9u32)) >> 8u32
+    f32.from(h) * (1.0f32 / 16777216.0f32)
+}
+
+impl Personality {
+    pub fn from_seed(seed: u32) -> Self {
+        Self.{
+            sympathy: seed_unit_f32(seed, 1u32),
+            energy: seed_unit_f32(seed, 2u32),
+            bravery: seed_unit_f32(seed, 3u32),
+            nervous: seed_unit_f32(seed, 4u32),
+            aggression: seed_unit_f32(seed, 5u32),
+            dominance: seed_unit_f32(seed, 6u32),
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_f32(inout h, self.sympathy)
+        rwc.StateHasher.write_f32(inout h, self.energy)
+        rwc.StateHasher.write_f32(inout h, self.bravery)
+        rwc.StateHasher.write_f32(inout h, self.nervous)
+        rwc.StateHasher.write_f32(inout h, self.aggression)
+        rwc.StateHasher.write_f32(inout h, self.dominance)
+    }
+}
+
+// ---- Behavior & Grasp Enums ----
+
+@flat
+pub enum CreatureBehaviorState {
+    Idle,
+    Roam,
+    Hunt,
+    Flee,
+    InvestigateNoise,
+    ReturnToDen,
+    InDen,
+    Stunned,
+    Dead,
+}
+
+pub fn behavior_state_to_u8(b: CreatureBehaviorState) -> u8 {
+    match b {
+        .Idle => 0u8,
+        .Roam => 1u8,
+        .Hunt => 2u8,
+        .Flee => 3u8,
+        .InvestigateNoise => 4u8,
+        .ReturnToDen => 5u8,
+        .InDen => 6u8,
+        .Stunned => 7u8,
+        .Dead => 8u8,
+    }
+}
+
+@flat
+pub enum GraspTargetType {
+    None,
+    Player,
+    Creature,
+    Item,
+}
+
+pub fn grasp_target_type_to_u8(g: GraspTargetType) -> u8 {
+    match g {
+        .None => 0u8,
+        .Player => 1u8,
+        .Creature => 2u8,
+        .Item => 3u8,
+    }
+}
+
+// ---- HealthState & AbstractCreature ----
+
+@flat
+pub struct HealthState {
+    alive: bool,
+    dead: bool,
+    pad0: u16,
+    stun_ticks: u16,
+    pad1: u16,
+    health: f32,
+    max_health: f32,
+    bleed_rate: f32,
+    last_attacker_id: u32,
+}
+
+impl HealthState {
+    pub fn new(in tpl: sw.CreatureTemplate) -> Self {
+        let mh = math.max_f32(tpl.base_damage_resistance, 0.2f32)
+        Self.{
+            alive: true,
+            dead: false,
+            pad0: 0u16,
+            stun_ticks: 0u16,
+            pad1: 0u16,
+            health: mh,
+            max_health: mh,
+            bleed_rate: 0.0f32,
+            last_attacker_id: 0xFFFF_FFFFu32,
+        }
+    }
+
+    // Applies damage & stun respecting template resistances and instant_death_damage_limit; returns true if newly killed.
+    pub fn apply_hit(
+        inout self: Self,
+        in tpl: sw.CreatureTemplate,
+        raw_damage: f32,
+        raw_stun: f32,
+        attacker_id: u32,
+    ) -> bool {
+        if self.dead {
+            return false
+        }
+        self.last_attacker_id = attacker_id
+        let stun_res = math.max_f32(tpl.base_stun_resistance, 0.25f32)
+        let add_stun = f32.to_i32_sat(math.round_f32(raw_stun / stun_res))
+        if add_stun > 0i32 {
+            let next_s = u32.from(self.stun_ticks) + u32.trunc(add_stun)
+            self.stun_ticks = if next_s > 600u32 { 600u16 } else { u16.trunc(next_s) }
+        }
+        if raw_damage > 0.0f32 {
+            self.health = self.health - raw_damage
+            if (raw_damage >= tpl.instant_death_damage_limit) or (self.health <= 0.0f32) {
+                self.health = 0.0f32
+                self.alive = false
+                self.dead = true
+                self.bleed_rate = 0.0f32
+                return true
+            }
+            // Wounded creatures below 45% health bleed out slowly unless healed.
+            if self.health < (self.max_health * 0.45f32) {
+                self.bleed_rate = math.max_f32(self.bleed_rate, 0.0012f32)
+            }
+        }
+        false
+    }
+
+    // Steps stun decay and bleed-out at 40 Hz; returns true if bleed-out caused death this tick.
+    pub fn step_40hz(inout self: Self) -> bool {
+        if self.stun_ticks > 0u16 {
+            self.stun_ticks = self.stun_ticks - 1u16
+        }
+        if (!self.dead) and (self.bleed_rate > 0.0f32) {
+            self.health = self.health - self.bleed_rate
+            if self.health <= 0.0f32 {
+                self.health = 0.0f32
+                self.alive = false
+                self.dead = true
+                self.bleed_rate = 0.0f32
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        rwc.StateHasher.write_bool(inout h, self.dead)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.stun_ticks))
+        rwc.StateHasher.write_f32(inout h, self.health)
+        rwc.StateHasher.write_f32(inout h, self.max_health)
+        rwc.StateHasher.write_f32(inout h, self.bleed_rate)
+        rwc.StateHasher.write_u32(inout h, self.last_attacker_id)
+    }
+}
+
+@flat
+pub struct AbstractCreature {
+    creature_id: u32,
+    kind: sw.CreatureKind,
+    pad0: u8,
+    pad1: u16,
+    personality_seed: u32,
+    home_den_room: u32,
+    home_den_node: u32,
+    health: f32,
+    max_health: f32,
+    bleed_rate: f32,
+    hunger: f32,
+    last_attacker_id: u32,
+    dead: bool,
+    pad2: u8,
+    pad3: u16,
+    social_memory: sw.SocialMemory,
+}
+
+// ---- Flat Per-Creature Slot (zero inner heap allocations) ----
+
+@flat
+pub struct CreatureSlot {
+    creature_id: u32,
+    kind: sw.CreatureKind,
+    chunk_count: u8,
+    facing: i8,
+    pad0: u8,
+    personality_seed: u32,
+    personality: Personality,
+    home_den_room: u32,
+    home_den_node: u32,
+    health_state: HealthState,
+    hunger: f32,
+    in_den: bool,
+    pending_transfer: bool,
+    den_timer: u16,
+    roam_timer: u16,
+    bite_cooldown: u16,
+    transfer_origin_x: f32,
+    transfer_origin_y: f32,
+    first_chunk: u32,
+    chunk_indices: [u32; 8],
+    grasp_target_type: GraspTargetType,
+    pad1: u8,
+    pad2: u16,
+    grasp_target_id: u32,
+    behavior_state: CreatureBehaviorState,
+    pad3: u8,
+    pad4: u16,
+    ai_tracker: trackers_mod.Tracker,
+    prey_tracker: trackers_mod.PreyTracker,
+    threat_tracker: trackers_mod.ThreatTracker,
+    noise_tracker: trackers_mod.NoiseTracker,
+    stuck_tracker: trackers_mod.StuckTracker,
+    rain_tracker: trackers_mod.RainTracker,
+    social_memory: sw.SocialMemory,
+    pather: aimap_mod.StandardPather,
+}
+
+fn empty_chunk_indices() -> [u32; 8] {
+    [
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+    ]
+}
+
+fn next_creature_gen(g: u32) -> u32 {
+    let n = g +% 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+// ---- Room-Sharded SoA CreatureStore ----
+
+pub struct CreatureStore {
+    alive: Vec[bool],
+    generations: Vec[u32],
+    creature_id: Vec[u32],
+    kind: Vec[sw.CreatureKind],
+    first_chunk: Vec[u32],
+    chunk_count: Vec[u8],
+    behavior_state: Vec[CreatureBehaviorState],
+    in_den: Vec[bool],
+    slots: Vec[CreatureSlot],
+    flow_cache: aimap_mod.FlowFieldCache,
+}
+
+impl CreatureStore {
+    pub fn new() -> Self {
+        Self.{
+            alive: Vec.[bool].new(),
+            generations: Vec.[u32].new(),
+            creature_id: Vec.[u32].new(),
+            kind: Vec.[sw.CreatureKind].new(),
+            first_chunk: Vec.[u32].new(),
+            chunk_count: Vec.[u8].new(),
+            behavior_state: Vec.[CreatureBehaviorState].new(),
+            in_den: Vec.[bool].new(),
+            slots: Vec.[CreatureSlot].new(),
+            flow_cache: aimap_mod.FlowFieldCache.empty(),
+        }
+    }
+
+    pub fn prewarm(inout self: Self, room_w: u32, room_h: u32) needs Alloc {
+        aimap_mod.FlowFieldCache.prewarm(inout self.flow_cache, room_w, room_h)
+        if Vec.len(self.alive) == 0usize {
+            let init_cap: usize = 8usize
+            self.alive = Vec.[bool].with_capacity(init_cap)
+            self.generations = Vec.[u32].with_capacity(init_cap)
+            self.creature_id = Vec.[u32].with_capacity(init_cap)
+            self.kind = Vec.[sw.CreatureKind].with_capacity(init_cap)
+            self.first_chunk = Vec.[u32].with_capacity(init_cap)
+            self.chunk_count = Vec.[u8].with_capacity(init_cap)
+            self.behavior_state = Vec.[CreatureBehaviorState].with_capacity(init_cap)
+            self.in_den = Vec.[bool].with_capacity(init_cap)
+            self.slots = Vec.[CreatureSlot].with_capacity(init_cap)
+        }
+    }
+
+    pub fn alive_count(in self: Self) -> u32 {
+        var c: u32 = 0u32
+        for i in 0usize..Vec.len(self.alive) {
+            if self.alive[i] {
+                c = c + 1u32
+            }
+        }
+        c
+    }
+
+    pub fn handle_of(in self: Self, idx: u32) -> CreatureHandle {
+        let i = usize.from(idx)
+        if (i >= Vec.len(self.alive)) or (!self.alive[i]) {
+            return CreatureHandle.invalid()
+        }
+        CreatureHandle.{ index: idx, generation: self.generations[i] }
+    }
+
+    pub fn is_handle_valid(in self: Self, h: CreatureHandle) -> bool {
+        if !CreatureHandle.is_valid(h) {
+            return false
+        }
+        let i = usize.from(h.index)
+        if i >= Vec.len(self.alive) {
+            return false
+        }
+        self.alive[i] and (self.generations[i] == h.generation)
+    }
+
+    pub fn find_slot_by_id(in self: Self, cid: u32) -> Option[usize] {
+        for i in 0usize..Vec.len(self.alive) {
+            if self.alive[i] and (self.creature_id[i] == cid) {
+                return Option.[usize].Some(i)
+            }
+        }
+        Option.[usize].None
+    }
+
+    // Spawns a creature into this room's SoA store and allocates its multi-chunk physics spine.
+    pub fn spawn(
+        inout self: Self,
+        inout chunks: pchunks.BodyChunkTable,
+        creature_id: u32,
+        kind: sw.CreatureKind,
+        personality_seed: u32,
+        x: f32,
+        y: f32,
+        room_idx: u32,
+        home_den_room: u32,
+        home_den_node: u32,
+        in_den: bool,
+        den_timer: u16,
+    ) -> CreatureHandle needs Alloc {
+        let tpl = sw.StaticWorld.template(kind)
+        let n_chunks = if tpl.body_chunk_count == 0u8 {
+            1u8
+        } else if usize.from(tpl.body_chunk_count) > MAX_CREATURE_CHUNKS {
+            u8.trunc(MAX_CREATURE_CHUNKS)
+        } else {
+            tpl.body_chunk_count
+        }
+        let per_chunk_mass = math.max_f32(tpl.body_mass / f32.from(n_chunks), 0.05f32)
+        let rad = tpl.body_chunk_radius
+
+        // Reuse dead slot if available so steady-state transfers do not grow Vecs.
+        var slot_i = Vec.len(self.alive)
+        var reused = false
+        for i in 0usize..Vec.len(self.alive) {
+            if !self.alive[i] {
+                slot_i = i
+                reused = true
+                break
+            }
+        }
+        let slot_u32 = u32.trunc(slot_i)
+
+        var c_indices = empty_chunk_indices()
+        let spacing = math.max_f32(rad * 1.4f32, 8.0f32)
+        for ci in 0usize..usize.from(n_chunks) {
+            let cx = x - (f32.from(u32.trunc(ci)) * spacing * 0.5f32)
+            let cy = y
+            let cidx = pchunks.BodyChunkTable.add_chunk(
+                inout chunks,
+                cx,
+                cy,
+                rad,
+                per_chunk_mass,
+                pchunks.OWNER_CREATURE,
+                slot_u32,
+                u8.trunc(ci),
+            )
+            c_indices[ci] = cidx
+            if in_den {
+                let cu = usize.from(cidx)
+                chunks.collide_with_terrain[cu] = false
+                chunks.collide_with_objects[cu] = false
+                chunks.kinematic[cu] = true
+            }
+        }
+
+        let slot = CreatureSlot.{
+            creature_id: creature_id,
+            kind: kind,
+            chunk_count: n_chunks,
+            facing: 1i8,
+            pad0: 0u8,
+            personality_seed: personality_seed,
+            personality: Personality.from_seed(personality_seed),
+            home_den_room: home_den_room,
+            home_den_node: home_den_node,
+            health_state: HealthState.new(in tpl),
+            hunger: 0.65f32,
+            in_den: in_den,
+            pending_transfer: false,
+            den_timer: den_timer,
+            roam_timer: 0u16,
+            bite_cooldown: 0u16,
+            transfer_origin_x: x,
+            transfer_origin_y: y,
+            first_chunk: c_indices[0usize],
+            chunk_indices: c_indices,
+            grasp_target_type: GraspTargetType.None,
+            pad1: 0u8,
+            pad2: 0u16,
+            grasp_target_id: 0u32,
+            behavior_state: if in_den { CreatureBehaviorState.InDen } else { CreatureBehaviorState.Idle },
+            pad3: 0u8,
+            pad4: 0u16,
+            ai_tracker: trackers_mod.Tracker.new(),
+            prey_tracker: trackers_mod.PreyTracker.new(),
+            threat_tracker: trackers_mod.ThreatTracker.new(),
+            noise_tracker: trackers_mod.NoiseTracker.new(),
+            stuck_tracker: trackers_mod.StuckTracker.new(x, y),
+            rain_tracker: trackers_mod.RainTracker.new(),
+            social_memory: sw.SocialMemory.new(),
+            pather: aimap_mod.StandardPather.new(room_idx),
+        }
+
+        if reused {
+            let gen = next_creature_gen(self.generations[slot_i])
+            self.alive[slot_i] = true
+            self.generations[slot_i] = gen
+            self.creature_id[slot_i] = creature_id
+            self.kind[slot_i] = kind
+            self.first_chunk[slot_i] = c_indices[0usize]
+            self.chunk_count[slot_i] = n_chunks
+            self.behavior_state[slot_i] = slot.behavior_state
+            self.in_den[slot_i] = in_den
+            self.slots[slot_i] = slot
+            return CreatureHandle.{ index: slot_u32, generation: gen }
+        }
+
+        Vec.push(inout self.alive, true)
+        Vec.push(inout self.generations, 1u32)
+        Vec.push(inout self.creature_id, creature_id)
+        Vec.push(inout self.kind, kind)
+        Vec.push(inout self.first_chunk, c_indices[0usize])
+        Vec.push(inout self.chunk_count, n_chunks)
+        Vec.push(inout self.behavior_state, slot.behavior_state)
+        Vec.push(inout self.in_den, in_den)
+        Vec.push(inout self.slots, slot)
+        CreatureHandle.{ index: slot_u32, generation: 1u32 }
+    }
+
+    // Captures an AbstractCreature snapshot before a cross-room transfer.
+    pub fn snapshot_abstract(in self: Self, creature_id: u32) -> Option[AbstractCreature] {
+        match Self.find_slot_by_id(in self, creature_id) {
+            .Some(i) => {
+                let s = self.slots[i]
+                Option.[AbstractCreature].Some(AbstractCreature.{
+                    creature_id: s.creature_id,
+                    kind: s.kind,
+                    pad0: 0u8,
+                    pad1: 0u16,
+                    personality_seed: s.personality_seed,
+                    home_den_room: s.home_den_room,
+                    home_den_node: s.home_den_node,
+                    health: s.health_state.health,
+                    max_health: s.health_state.max_health,
+                    bleed_rate: s.health_state.bleed_rate,
+                    hunger: s.hunger,
+                    last_attacker_id: s.health_state.last_attacker_id,
+                    dead: s.health_state.dead,
+                    pad2: 0u8,
+                    pad3: 0u16,
+                    social_memory: s.social_memory,
+                })
+            }
+            .None => Option.[AbstractCreature].None,
+        }
+    }
+
+    // Spawns a creature arriving from another room, restoring its exact health, hunger, home den, and SocialMemory!
+    pub fn spawn_from_abstract(
+        inout self: Self,
+        inout chunks: pchunks.BodyChunkTable,
+        in ac: AbstractCreature,
+        x: f32,
+        y: f32,
+        room_idx: u32,
+    ) -> CreatureHandle needs Alloc {
+        let h = Self.spawn(
+            inout self,
+            inout chunks,
+            ac.creature_id,
+            ac.kind,
+            ac.personality_seed,
+            x,
+            y,
+            room_idx,
+            ac.home_den_room,
+            ac.home_den_node,
+            false,
+            0u16,
+        )
+        let i = usize.from(h.index)
+        self.slots[i].health_state.health = ac.health
+        self.slots[i].health_state.max_health = ac.max_health
+        self.slots[i].health_state.bleed_rate = ac.bleed_rate
+        self.slots[i].health_state.last_attacker_id = ac.last_attacker_id
+        self.slots[i].health_state.alive = !ac.dead
+        self.slots[i].health_state.dead = ac.dead
+        self.slots[i].hunger = ac.hunger
+        self.slots[i].social_memory = ac.social_memory
+        if ac.dead {
+            self.slots[i].behavior_state = CreatureBehaviorState.Dead
+            self.behavior_state[i] = CreatureBehaviorState.Dead
+        }
+        h
+    }
+
+    pub fn despawn_slot(inout self: Self, inout chunks: pchunks.BodyChunkTable, slot_idx: u32) {
+        let i = usize.from(slot_idx)
+        if (i >= Vec.len(self.alive)) or (!self.alive[i]) {
+            return
+        }
+        let n_c = usize.from(self.slots[i].chunk_count)
+        for ci in 0usize..n_c {
+            pchunks.BodyChunkTable.kill_chunk(inout chunks, self.slots[i].chunk_indices[ci])
+        }
+        self.alive[i] = false
+        self.generations[i] = next_creature_gen(self.generations[i])
+        self.first_chunk[i] = pchunks.INVALID_CHUNK
+        self.in_den[i] = false
+    }
+
+    pub fn despawn_by_id(inout self: Self, inout chunks: pchunks.BodyChunkTable, creature_id: u32) {
+        match Self.find_slot_by_id(in self, creature_id) {
+            .Some(i) => Self.despawn_slot(inout self, inout chunks, u32.trunc(i)),
+            .None => {},
+        }
+    }
+
+    // Restores a creature safely at its shortcut entrance if destination room is unloaded.
+    pub fn restore_after_cancelled_transfer(
+        inout self: Self,
+        inout chunks: pchunks.BodyChunkTable,
+        creature_id: u32,
+    ) {
+        match Self.find_slot_by_id(in self, creature_id) {
+            .Some(i) => {
+                self.slots[i].pending_transfer = false
+                let ox = self.slots[i].transfer_origin_x
+                let oy = self.slots[i].transfer_origin_y
+                let n_c = usize.from(self.slots[i].chunk_count)
+                for ci in 0usize..n_c {
+                    let cidx = self.slots[i].chunk_indices[ci]
+                    let cu = usize.from(cidx)
+                    if cu < Vec.len(chunks.alive) {
+                        pchunks.BodyChunkTable.set_pos(inout chunks, cidx, ox, oy)
+                        chunks.collide_with_terrain[cu] = true
+                        chunks.collide_with_objects[cu] = true
+                        chunks.kinematic[cu] = false
+                    }
+                }
+                self.slots[i].behavior_state = CreatureBehaviorState.Roam
+                self.behavior_state[i] = CreatureBehaviorState.Roam
+                aimap_mod.StandardPather.clear_destination(inout self.slots[i].pather)
+            }
+            .None => {},
+        }
+    }
+
+    // Steps all creatures in a room deterministically with zero steady-state heap allocations.
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        tick: u32,
+        slugcat_mask: u64,
+        in global_rain: env_mod.GlobalRain,
+        in room_rain: env_mod.RoomRain,
+        water_y: f32,
+        in communities: sw.CreatureCommunities,
+        inout chunks: pchunks.BodyChunkTable,
+        in items: items_mod.ItemStore,
+        inout players: player_mod.PlayerStore,
+        inout shortcuts: env_mod.ShortcutHandler,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        let n = Vec.len(self.alive)
+        if n == 0usize {
+            return
+        }
+
+        // Snapshot out_cmds count BEFORE creature stepping so NoiseTracker reads only pre-existing room sounds this tick!
+        let sound_cmd_end = Vec.len(out_cmds)
+        var fcache = core.replace(inout self.flow_cache, aimap_mod.FlowFieldCache.empty())
+
+        // 1. Handle internal shortcut & den-hole arrivals for creatures.
+        let arr_n = env_mod.ShortcutHandler.arrival_count(in shortcuts)
+        for ai in 0usize..arr_n {
+            let arr = env_mod.ShortcutHandler.arrival_at(in shortcuts, ai)
+            if arr.entity_kind == env_mod.VESSEL_ENTITY_CREATURE {
+                match Self.find_slot_by_id(in self, arr.entity_idx) {
+                    .Some(i) => {
+                        self.slots[i].pending_transfer = false
+                        let returning = behavior_state_to_u8(self.slots[i].behavior_state) == behavior_state_to_u8(CreatureBehaviorState.ReturnToDen)
+                        if (arr.shortcut_type == pworld.SHORTCUT_CREATURE_HOLE) and returning {
+                            self.slots[i].in_den = true
+                            self.in_den[i] = true
+                            self.slots[i].den_timer = 240u16
+                            self.slots[i].behavior_state = CreatureBehaviorState.InDen
+                            self.behavior_state[i] = CreatureBehaviorState.InDen
+                            self.slots[i].grasp_target_type = GraspTargetType.None
+                            let n_c = usize.from(self.slots[i].chunk_count)
+                            for ci in 0usize..n_c {
+                                let cu = usize.from(self.slots[i].chunk_indices[ci])
+                                if cu < Vec.len(chunks.alive) {
+                                    chunks.collide_with_terrain[cu] = false
+                                    chunks.collide_with_objects[cu] = false
+                                    chunks.kinematic[cu] = true
+                                    chunks.vel_x[cu] = 0.0f32
+                                    chunks.vel_y[cu] = 0.0f32
+                                }
+                            }
+                        } else {
+                            let dest = rwc.tile_center(arr.tile_x, arr.tile_y)
+                            let n_c = usize.from(self.slots[i].chunk_count)
+                            for ci in 0usize..n_c {
+                                let cidx = self.slots[i].chunk_indices[ci]
+                                let cu = usize.from(cidx)
+                                if cu < Vec.len(chunks.alive) {
+                                    pchunks.BodyChunkTable.set_pos(inout chunks, cidx, dest.x, dest.y)
+                                    chunks.collide_with_terrain[cu] = true
+                                    chunks.collide_with_objects[cu] = true
+                                    chunks.kinematic[cu] = false
+                                }
+                            }
+                        }
+                    }
+                    .None => {},
+                }
+            }
+        }
+
+        // 2. Process weapon/projectile hits (Spears & Rocks from ItemStore) against creature body chunks!
+        let hit_n = items_mod.ItemStore.chunk_hit_count(in items)
+        for hi in 0usize..hit_n {
+            let hit = items_mod.ItemStore.chunk_hit_at(in items, hi)
+            if hit.owner_kind != pchunks.OWNER_CREATURE {
+                continue
+            }
+            let si = usize.from(hit.owner_idx)
+            if (si >= n) or (!self.alive[si]) or self.slots[si].health_state.dead or self.slots[si].in_den or self.slots[si].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[si].creature_id) {
+                continue
+            }
+            let tpl = sw.StaticWorld.template(self.slots[si].kind)
+            let (raw_dmg, raw_stun) = match hit.item_kind {
+                .Spear => (1.0f32, 42.0f32),
+                .Rock => (0.08f32, 58.0f32),
+                _ => (0.02f32, 16.0f32),
+            }
+            let killed = HealthState.apply_hit(inout self.slots[si].health_state, in tpl, raw_dmg, raw_stun, hit.thrower_id)
+            // Update individual SocialMemory & community reputation!
+            sw.SocialMemory.modify_like(inout self.slots[si].social_memory, hit.thrower_id, -0.35f32, -0.25f32)
+            sw.SocialMemory.modify_fear(inout self.slots[si].social_memory, hit.thrower_id, if raw_dmg >= 0.5f32 { 0.45f32 } else { 0.2f32 })
+            if tpl.community_id != sw.COMM_NONE {
+                let rep_delta = if killed { -0.35f32 } else { -0.12f32 }
+                Vec.push(inout out_cmds, rcmd.RoomCmd.ModifyCommunityRep(rcmd.CommunityRepCmd.{
+                    community_id: tpl.community_id,
+                    pad0: 0u8,
+                    pad1: 0u16,
+                    region_idx: rm.region_idx,
+                    delta: rep_delta,
+                }))
+            }
+            // Drop grasp when hit hard!
+            self.slots[si].grasp_target_type = GraspTargetType.None
+            if killed {
+                self.slots[si].behavior_state = CreatureBehaviorState.Dead
+                self.behavior_state[si] = CreatureBehaviorState.Dead
+                Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                    room_idx: room_idx,
+                    killer_id: hit.thrower_id,
+                    victim_kind: sw.creature_kind_to_u8(self.slots[si].kind),
+                    pad0: 0u8,
+                    pad1: 0u16,
+                }))
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_CREATURE_DEATH,
+                    pad0: 0u16,
+                    pos_x: hit.hit_x,
+                    pos_y: hit.hit_y,
+                    volume: 0.9f32,
+                }))
+            } else {
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_CREATURE_HIT,
+                    pad0: 0u16,
+                    pos_x: hit.hit_x,
+                    pos_y: hit.hit_y,
+                    volume: 0.75f32,
+                }))
+            }
+        }
+
+        // 3. Step each alive creature in ascending slot index order (100% deterministic!).
+        for i in 0usize..n {
+            if !self.alive[i] {
+                continue
+            }
+            let tpl = sw.StaticWorld.template(self.slots[i].kind)
+            let head_c = self.slots[i].chunk_indices[0usize]
+            let head_u = usize.from(head_c)
+            if (head_u >= Vec.len(chunks.alive)) or (!chunks.alive[head_u]) {
+                continue
+            }
+
+            // Rain tracker always runs (even inside dens, so creatures stay in dens during storms!).
+            trackers_mod.RainTracker.update(inout self.slots[i].rain_tracker, in global_rain, in room_rain)
+
+            // Handle in-den hibernation/emergence timer.
+            if self.slots[i].in_den {
+                let n_c = usize.from(self.slots[i].chunk_count)
+                for ci in 0usize..n_c {
+                    let cu = usize.from(self.slots[i].chunk_indices[ci])
+                    if cu < Vec.len(chunks.alive) {
+                        chunks.kinematic[cu] = true
+                        chunks.collide_with_terrain[cu] = false
+                        chunks.collide_with_objects[cu] = false
+                        chunks.vel_x[cu] = 0.0f32
+                        chunks.vel_y[cu] = 0.0f32
+                    }
+                }
+                if self.slots[i].den_timer > 0u16 {
+                    self.slots[i].den_timer = self.slots[i].den_timer - 1u16
+                } else if trackers_mod.RainTracker.utility(in self.slots[i].rain_tracker) < 0.6f32 {
+                    // Emerge from den!
+                    self.slots[i].in_den = false
+                    self.in_den[i] = false
+                    self.slots[i].behavior_state = CreatureBehaviorState.Roam
+                    self.behavior_state[i] = CreatureBehaviorState.Roam
+                    for ci in 0usize..n_c {
+                        let cu = usize.from(self.slots[i].chunk_indices[ci])
+                        if cu < Vec.len(chunks.alive) {
+                            chunks.kinematic[cu] = false
+                            chunks.collide_with_terrain[cu] = true
+                            chunks.collide_with_objects[cu] = true
+                        }
+                    }
+                }
+                continue
+            }
+
+            // Traveling inside shortcut pipe or awaiting cross-room transfer commit.
+            let cid = self.slots[i].creature_id
+            if env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, cid) or self.slots[i].pending_transfer {
+                let n_c = usize.from(self.slots[i].chunk_count)
+                for ci in 0usize..n_c {
+                    let cu = usize.from(self.slots[i].chunk_indices[ci])
+                    if cu < Vec.len(chunks.alive) {
+                        chunks.kinematic[cu] = true
+                        chunks.collide_with_terrain[cu] = false
+                        chunks.collide_with_objects[cu] = false
+                        chunks.vel_x[cu] = 0.0f32
+                        chunks.vel_y[cu] = 0.0f32
+                    }
+                }
+                continue
+            }
+
+            // Enforce multi-chunk spine spring constraints!
+            let n_c = usize.from(self.slots[i].chunk_count)
+            let spacing = math.max_f32(tpl.body_chunk_radius * 1.45f32, 8.0f32)
+            for ci in 1usize..n_c {
+                pchunks.connect_chunks(
+                    inout chunks,
+                    self.slots[i].chunk_indices[ci - 1usize],
+                    self.slots[i].chunk_indices[ci],
+                    spacing,
+                    0.82f32,
+                    0.5f32,
+                )
+            }
+
+            // Decay SocialMemory & tick health/bleed/stun/bite cooldowns.
+            sw.SocialMemory.step_decay_40hz(inout self.slots[i].social_memory)
+            if self.slots[i].bite_cooldown > 0u16 {
+                self.slots[i].bite_cooldown = self.slots[i].bite_cooldown - 1u16
+            }
+            let bled_out = HealthState.step_40hz(inout self.slots[i].health_state)
+            if bled_out {
+                self.slots[i].behavior_state = CreatureBehaviorState.Dead
+                self.behavior_state[i] = CreatureBehaviorState.Dead
+                self.slots[i].grasp_target_type = GraspTargetType.None
+                Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                    room_idx: room_idx,
+                    killer_id: self.slots[i].health_state.last_attacker_id,
+                    victim_kind: sw.creature_kind_to_u8(self.slots[i].kind),
+                    pad0: 0u8,
+                    pad1: 0u16,
+                }))
+                continue
+            }
+            if self.slots[i].health_state.dead {
+                self.slots[i].behavior_state = CreatureBehaviorState.Dead
+                self.behavior_state[i] = CreatureBehaviorState.Dead
+                continue
+            }
+            if self.slots[i].health_state.stun_ticks > 0u16 {
+                self.slots[i].behavior_state = CreatureBehaviorState.Stunned
+                self.behavior_state[i] = CreatureBehaviorState.Stunned
+                self.slots[i].grasp_target_type = GraspTargetType.None
+                continue
+            }
+
+            let head_pos = rwc.Vec2.new(chunks.pos_x[head_u], chunks.pos_y[head_u])
+            let head_tile = rwc.pos_to_tile(head_pos)
+
+            // 3a. Feed room SoundHintCmds into NoiseTracker (only pre-existing sounds from 0..sound_cmd_end!).
+            for si_cmd in 0usize..sound_cmd_end {
+                match out_cmds[si_cmd] {
+                    .EmitSoundHint(sh) => {
+                        trackers_mod.NoiseTracker.hear_sound_hint(
+                            inout self.slots[i].noise_tracker,
+                            in sh,
+                            head_pos,
+                            tpl.tile_costs.hearing_sensitivity,
+                        )
+                    }
+                    _ => {},
+                }
+            }
+            trackers_mod.NoiseTracker.step_40hz(inout self.slots[i].noise_tracker)
+
+            // 3b. Sensory vision pass (every 4 ticks staggered by slot index for speed & determinism!).
+            if ((tick +% u32.trunc(i)) & 3u32) == 0u32 {
+                // Observe players in this room.
+                for pi in 0usize..Vec.len(players.players) {
+                    if !players.players[pi].alive or players.players[pi].dead or players.players[pi].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, players.players[pi].player_id) {
+                        continue
+                    }
+                    let p_bi = usize.from(players.players[pi].body_chunk)
+                    if (p_bi >= Vec.len(chunks.alive)) or (!chunks.alive[p_bi]) {
+                        continue
+                    }
+                    let p_pos = rwc.Vec2.new(chunks.pos_x[p_bi], chunks.pos_y[p_bi])
+                    let crouching = player_mod.body_mode_to_u8(players.players[pi].body_mode) == player_mod.body_mode_to_u8(player_mod.BodyModeIndex.Crawl)
+                    let vis = trackers_mod.CreatureLooker.compute_visibility(
+                        in scenario,
+                        in rm,
+                        water_y,
+                        in tpl,
+                        head_pos,
+                        p_pos,
+                        crouching,
+                        0.0f32,
+                    )
+                    var rel = sw.StaticWorld.relationship(self.slots[i].kind, sw.CreatureKind.Slugcat)
+                    // Modulate relationship with CreatureCommunities & personal SocialMemory!
+                    let comm_like = sw.CreatureCommunities.like_of_player(in communities, tpl.community_id, rm.region_idx)
+                    let pers_like = sw.SocialMemory.like_of(in self.slots[i].social_memory, players.players[pi].player_id)
+                    let total_like = math.clamp_f32((comm_like * 0.6f32) + (pers_like * 0.7f32), -1.0f32, 1.0f32)
+                    if sw.relationship_type_to_u8(rel.kind) == sw.relationship_type_to_u8(sw.RelationshipType.SocialDependent) {
+                        if total_like < -0.35f32 {
+                            rel = sw.CreatureRelationship.new(sw.RelationshipType.Attacks, math.clamp_f32(-total_like, 0.35f32, 1.0f32))
+                        } else if total_like > 0.35f32 {
+                            rel = sw.CreatureRelationship.new(sw.RelationshipType.Pack, total_like)
+                        }
+                    } else if tpl.tameable and (total_like > 0.55f32) {
+                        rel = sw.CreatureRelationship.new(sw.RelationshipType.Pack, total_like)
+                    }
+                    trackers_mod.Tracker.observe(
+                        inout self.slots[i].ai_tracker,
+                        players.players[pi].player_id,
+                        sw.CreatureKind.Slugcat,
+                        true,
+                        p_pos,
+                        rel,
+                        vis,
+                    )
+                }
+
+                // Observe other alive creatures in this room.
+                for j in 0usize..n {
+                    if (j == i) or (!self.alive[j]) or self.slots[j].in_den or self.slots[j].health_state.dead or self.slots[j].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[j].creature_id) {
+                        continue
+                    }
+                    let o_head = usize.from(self.slots[j].chunk_indices[0usize])
+                    if (o_head >= Vec.len(chunks.alive)) or (!chunks.alive[o_head]) {
+                        continue
+                    }
+                    let o_pos = rwc.Vec2.new(chunks.pos_x[o_head], chunks.pos_y[o_head])
+                    let vis = trackers_mod.CreatureLooker.compute_visibility(
+                        in scenario,
+                        in rm,
+                        water_y,
+                        in tpl,
+                        head_pos,
+                        o_pos,
+                        false,
+                        0.0f32,
+                    )
+                    let other_cid = self.slots[j].creature_id
+                    let other_kind = self.slots[j].kind
+                    let rel = sw.StaticWorld.relationship(self.slots[i].kind, other_kind)
+                    trackers_mod.Tracker.observe(
+                        inout self.slots[i].ai_tracker,
+                        other_cid,
+                        other_kind,
+                        false,
+                        o_pos,
+                        rel,
+                        vis,
+                    )
+                }
+            }
+            trackers_mod.Tracker.step_40hz(inout self.slots[i].ai_tracker)
+
+            // 3c. Update PreyTracker, ThreatTracker, and StuckTracker.
+            let check_conn = ((tick +% u32.trunc(i)) & 7u32) == 0u32
+            let tracker_snap = self.slots[i].ai_tracker
+            let social_snap = self.slots[i].social_memory
+            let cur_hunger = self.slots[i].hunger
+            let cur_bravery = self.slots[i].personality.bravery
+            trackers_mod.PreyTracker.update(
+                inout self.slots[i].prey_tracker,
+                in tracker_snap,
+                in scenario,
+                in rm,
+                water_y,
+                in tpl,
+                head_pos,
+                cur_hunger,
+                check_conn,
+            )
+            trackers_mod.ThreatTracker.update(
+                inout self.slots[i].threat_tracker,
+                in tracker_snap,
+                in social_snap,
+                head_pos,
+                cur_bravery,
+            )
+
+            let rain_u = trackers_mod.RainTracker.utility(in self.slots[i].rain_tracker)
+            let flee_u = trackers_mod.ThreatTracker.utility(in self.slots[i].threat_tracker)
+            let hunt_u = trackers_mod.PreyTracker.utility(in self.slots[i].prey_tracker) * (0.7f32 + (self.slots[i].personality.aggression * 0.5f32))
+            let noise_u = trackers_mod.NoiseTracker.utility(in self.slots[i].noise_tracker) * 0.7f32
+
+            // 3d. Select behavior state by utility arbitration.
+            var next_beh = CreatureBehaviorState.Idle
+            if rain_u >= 0.72f32 {
+                next_beh = CreatureBehaviorState.ReturnToDen
+            } else if (flee_u >= 0.35f32) and (flee_u >= hunt_u) {
+                next_beh = CreatureBehaviorState.Flee
+            } else if hunt_u >= 0.22f32 {
+                next_beh = CreatureBehaviorState.Hunt
+            } else if noise_u >= 0.25f32 {
+                next_beh = CreatureBehaviorState.InvestigateNoise
+            } else if tpl.roam_in_room_chance > 0.05f32 {
+                next_beh = CreatureBehaviorState.Roam
+            }
+            self.slots[i].behavior_state = next_beh
+            self.behavior_state[i] = next_beh
+
+            // 3e. Update destination on StandardPather based on behavior.
+            let rw_i = i32.trunc(rm.width)
+            let rh_i = i32.trunc(rm.height)
+            let wants_move = behavior_state_to_u8(next_beh) != behavior_state_to_u8(CreatureBehaviorState.Idle)
+            trackers_mod.StuckTracker.update(inout self.slots[i].stuck_tracker, head_pos, wants_move)
+
+            match next_beh {
+                .ReturnToDen => {
+                    if self.slots[i].home_den_room == room_idx {
+                        match aimap_mod.AbstractWorldNavigator.find_den_tile(in scenario, in rm, i32.trunc(self.slots[i].home_den_node)) {
+                            .Some(dt) => aimap_mod.StandardPather.set_destination(inout self.slots[i].pather, room_idx, dt.x, dt.y),
+                            .None => aimap_mod.StandardPather.clear_destination(inout self.slots[i].pather),
+                        }
+                    } else if self.slots[i].home_den_room != 0xFFFF_FFFFu32 {
+                        let hdr = self.slots[i].home_den_room
+                        aimap_mod.StandardPather.set_destination(inout self.slots[i].pather, hdr, 1i32, 1i32)
+                    }
+                }
+                .Flee => {
+                    let fx = head_tile.x + f32.to_i32_sat(math.round_f32(self.slots[i].threat_tracker.flee_dir_x * 6.0f32))
+                    let fy = head_tile.y + f32.to_i32_sat(math.round_f32(self.slots[i].threat_tracker.flee_dir_y * 4.0f32))
+                    let cx = if fx < 1i32 { 1i32 } else if fx >= (rw_i - 1i32) { rw_i - 2i32 } else { fx }
+                    let cy = if fy < 1i32 { 1i32 } else if fy >= (rh_i - 1i32) { rh_i - 2i32 } else { fy }
+                    aimap_mod.StandardPather.set_destination(inout self.slots[i].pather, room_idx, cx, cy)
+                }
+                .Hunt => {
+                    let ptx = self.slots[i].prey_tracker.prey_tile_x
+                    let pty = self.slots[i].prey_tracker.prey_tile_y
+                    aimap_mod.StandardPather.set_destination(
+                        inout self.slots[i].pather,
+                        room_idx,
+                        ptx,
+                        pty,
+                    )
+                }
+                .InvestigateNoise => {
+                    let np = trackers_mod.NoiseTracker.most_interesting_pos(in self.slots[i].noise_tracker)
+                    let nt = rwc.pos_to_tile(np)
+                    aimap_mod.StandardPather.set_destination(inout self.slots[i].pather, room_idx, nt.x, nt.y)
+                }
+                .Roam => {
+                    let reached_roam = (!self.slots[i].pather.has_dest) or
+                        ((self.slots[i].pather.dest_room == room_idx) and (self.slots[i].pather.dest_x == head_tile.x) and (self.slots[i].pather.dest_y == head_tile.y))
+                    if (self.slots[i].roam_timer == 0u16) or reached_roam or trackers_mod.StuckTracker.is_stuck(in self.slots[i].stuck_tracker) {
+                        self.slots[i].roam_timer = 140u16
+                        let roll = rwc.rng_f32(tick, room_idx, cid, 31u32)
+                        if tpl.can_use_shortcuts and (roll < (tpl.roam_between_rooms_chance * 0.25f32)) {
+                            match aimap_mod.AbstractWorldNavigator.pick_roam_exit(in scenario, in rm, slugcat_mask, tick ^ cid) {
+                                .Some(route) => {
+                                    aimap_mod.StandardPather.set_destination(inout self.slots[i].pather, route.next_room_idx, 1i32, 1i32)
+                                }
+                                .None => {},
+                            }
+                        } else if (rw_i > 2i32) and (rh_i > 2i32) {
+                            let rx = rwc.rng_range_i32(tick, room_idx, cid, 32u32, 1i32, rw_i - 1i32)
+                            let ry = rwc.rng_range_i32(tick, room_idx, cid, 33u32, 1i32, rh_i - 1i32)
+                            aimap_mod.StandardPather.set_destination(inout self.slots[i].pather, room_idx, rx, ry)
+                        }
+                    } else {
+                        self.slots[i].roam_timer = self.slots[i].roam_timer - 1u16
+                    }
+                }
+                _ => {},
+            }
+
+            // 3f. Follow path & apply locomotion forces (staggered flow lookup every 4 ticks, reuse last step between ticks!).
+            var step = aimap_mod.PathStep.{
+                valid: (self.slots[i].pather.last_move_dx != 0i8) or (self.slots[i].pather.last_move_dy != 0i8),
+                dx: self.slots[i].pather.last_move_dx,
+                dy: self.slots[i].pather.last_move_dy,
+                move_kind: self.slots[i].pather.last_move_kind,
+                enter_shortcut: false,
+                pad0: 0u8,
+                pad1: 0u16,
+            }
+            if wants_move and (((tick +% u32.trunc(i)) & 3u32) == 0u32) {
+                step = aimap_mod.StandardPather.follow_path(
+                    inout self.slots[i].pather,
+                    inout fcache,
+                    in scenario,
+                    in rm,
+                    room_idx,
+                    water_y,
+                    slugcat_mask,
+                    in tpl,
+                    head_tile.x,
+                    head_tile.y,
+                    tick,
+                )
+            }
+
+            // Enter shortcut if pathfinder wants room exit OR returning to den at a creature hole.
+            let at_den_hole = (behavior_state_to_u8(next_beh) == behavior_state_to_u8(CreatureBehaviorState.ReturnToDen)) and
+                (self.slots[i].pather.dest_room == room_idx) and
+                (self.slots[i].pather.dest_x == head_tile.x) and
+                (self.slots[i].pather.dest_y == head_tile.y)
+            if (step.enter_shortcut or at_den_hole) and tpl.can_use_shortcuts {
+                let (entered, is_exit) = env_mod.ShortcutHandler.try_enter_at_tile_full(
+                    inout shortcuts,
+                    in scenario,
+                    in rm,
+                    env_mod.VESSEL_ENTITY_CREATURE,
+                    cid,
+                    sw.creature_kind_to_u8(self.slots[i].kind),
+                    0u8,
+                    head_tile.x,
+                    head_tile.y,
+                )
+                if entered {
+                    self.slots[i].pending_transfer = is_exit
+                    self.slots[i].transfer_origin_x = head_pos.x
+                    self.slots[i].transfer_origin_y = head_pos.y
+                    self.slots[i].grasp_target_type = GraspTargetType.None
+                    for ci in 0usize..n_c {
+                        let cu = usize.from(self.slots[i].chunk_indices[ci])
+                        if cu < Vec.len(chunks.alive) {
+                            chunks.kinematic[cu] = true
+                            chunks.collide_with_terrain[cu] = false
+                            chunks.collide_with_objects[cu] = false
+                            chunks.vel_x[cu] = 0.0f32
+                            chunks.vel_y[cu] = 0.0f32
+                        }
+                    }
+                    continue
+                } else if at_den_hole {
+                    // Direct den entry at NODE_DEN without explicit shortcut path.
+                    self.slots[i].in_den = true
+                    self.in_den[i] = true
+                    self.slots[i].den_timer = 240u16
+                    self.slots[i].behavior_state = CreatureBehaviorState.InDen
+                    self.behavior_state[i] = CreatureBehaviorState.InDen
+                    self.slots[i].grasp_target_type = GraspTargetType.None
+                    for ci in 0usize..n_c {
+                        let cu = usize.from(self.slots[i].chunk_indices[ci])
+                        if cu < Vec.len(chunks.alive) {
+                            chunks.kinematic[cu] = true
+                            chunks.collide_with_terrain[cu] = false
+                            chunks.collide_with_objects[cu] = false
+                            chunks.vel_x[cu] = 0.0f32
+                            chunks.vel_y[cu] = 0.0f32
+                        }
+                    }
+                    continue
+                }
+            }
+
+            if wants_move and step.valid {
+                let spd = tpl.tile_costs.move_speed * (0.85f32 + (self.slots[i].personality.energy * 0.3f32))
+                let fx = f32.from(step.dx)
+                let fy = f32.from(step.dy)
+                if step.dx != 0i8 {
+                    self.slots[i].facing = step.dx
+                }
+                if (step.move_kind == aimap_mod.MOVE_KIND_FLY) or tpl.can_fly {
+                    chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd, 0.25f32)
+                    chunks.vel_y[head_u] = rwc.lerp(chunks.vel_y[head_u], (fy * spd) + 0.9f32, 0.25f32)
+                } else if (step.move_kind == aimap_mod.MOVE_KIND_SWIM) and (chunks.submersion[head_u] > 0.2f32) {
+                    chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd, 0.28f32)
+                    chunks.vel_y[head_u] = rwc.lerp(chunks.vel_y[head_u], (fy * spd) + 0.25f32, 0.28f32)
+                } else if step.move_kind == aimap_mod.MOVE_KIND_CLIMB {
+                    chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd * 0.75f32, 0.35f32)
+                    chunks.vel_y[head_u] = rwc.lerp(chunks.vel_y[head_u], (fy * spd * 0.75f32) + 0.9f32, 0.35f32)
+                } else if step.move_kind == aimap_mod.MOVE_KIND_JUMP {
+                    chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd * 1.15f32, 0.35f32)
+                    if chunks.contact_y[head_u] == -1i8 {
+                        chunks.vel_y[head_u] = 6.5f32
+                    }
+                } else {
+                    chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd, 0.28f32)
+                }
+            } else if wants_move and trackers_mod.StuckTracker.is_stuck(in self.slots[i].stuck_tracker) {
+                // Deterministic unstuck hop!
+                let jdir: f32 = if (rwc.rng_u32(tick, room_idx, cid, 77u32) & 1u32) == 0u32 { 1.0f32 } else { -1.0f32 }
+                chunks.vel_x[head_u] = chunks.vel_x[head_u] + (jdir * 2.5f32)
+                if chunks.contact_y[head_u] == -1i8 {
+                    chunks.vel_y[head_u] = chunks.vel_y[head_u] + 5.0f32
+                }
+            }
+
+            // 3g. Combat bite / grasp / carry against hunted prey!
+            if (behavior_state_to_u8(next_beh) == behavior_state_to_u8(CreatureBehaviorState.Hunt)) and (self.slots[i].bite_cooldown == 0u16) and self.slots[i].prey_tracker.has_prey {
+                let bite_reach = tpl.body_chunk_radius + 16.0f32
+                if self.slots[i].prey_tracker.prey_is_player {
+                    for pi in 0usize..Vec.len(players.players) {
+                        if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (players.players[pi].player_id == self.slots[i].prey_tracker.prey_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, players.players[pi].player_id)) {
+                            let p_bi = usize.from(players.players[pi].body_chunk)
+                            if (p_bi < Vec.len(chunks.alive)) and chunks.alive[p_bi] {
+                                let d = rwc.dist(head_pos, rwc.Vec2.new(chunks.pos_x[p_bi], chunks.pos_y[p_bi]))
+                                if d <= bite_reach {
+                                    self.slots[i].bite_cooldown = 35u16
+                                    self.slots[i].grasp_target_type = GraspTargetType.Player
+                                    self.slots[i].grasp_target_id = players.players[pi].player_id
+                                    let lethal = tpl.danger_rating >= 0.45f32
+                                    if lethal {
+                                        players.players[pi].dead = true
+                                        players.players[pi].body_mode = player_mod.BodyModeIndex.Dead
+                                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                            room_idx: room_idx,
+                                            killer_id: cid,
+                                            victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                                            pad0: 0u8,
+                                            pad1: 0u16,
+                                        }))
+                                    } else {
+                                        players.players[pi].stun_ticks = 30i32
+                                    }
+                                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                                        room_idx: room_idx,
+                                        sound_kind: rcmd.SOUND_HINT_CREATURE_BITE,
+                                        pad0: 0u16,
+                                        pos_x: head_pos.x,
+                                        pos_y: head_pos.y,
+                                        volume: 0.9f32,
+                                    }))
+                                    break
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    match Self.find_slot_by_id(in self, self.slots[i].prey_tracker.prey_id) {
+                        .Some(ti) => {
+                            if (ti != i) and (!self.slots[ti].in_den) and (!self.slots[ti].health_state.dead) and (!self.slots[ti].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[ti].creature_id)) {
+                                let t_hc = usize.from(self.slots[ti].chunk_indices[0usize])
+                                if (t_hc < Vec.len(chunks.alive)) and chunks.alive[t_hc] {
+                                    let d = rwc.dist(head_pos, rwc.Vec2.new(chunks.pos_x[t_hc], chunks.pos_y[t_hc]))
+                                    if d <= bite_reach {
+                                        self.slots[i].bite_cooldown = 35u16
+                                        self.slots[i].grasp_target_type = GraspTargetType.Creature
+                                        self.slots[i].grasp_target_id = self.slots[ti].creature_id
+                                        let t_tpl = sw.StaticWorld.template(self.slots[ti].kind)
+                                        let bite_dmg = math.max_f32(tpl.danger_rating * 1.8f32, 0.35f32)
+                                        let killed = HealthState.apply_hit(inout self.slots[ti].health_state, in t_tpl, bite_dmg, 40.0f32, cid)
+                                        if killed {
+                                            self.slots[ti].behavior_state = CreatureBehaviorState.Dead
+                                            self.behavior_state[ti] = CreatureBehaviorState.Dead
+                                            self.slots[i].hunger = math.max_f32(0.0f32, self.slots[i].hunger - 0.5f32)
+                                            Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                                room_idx: room_idx,
+                                                killer_id: cid,
+                                                victim_kind: sw.creature_kind_to_u8(self.slots[ti].kind),
+                                                pad0: 0u8,
+                                                pad1: 0u16,
+                                            }))
+                                        }
+                                        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                                            room_idx: room_idx,
+                                            sound_kind: rcmd.SOUND_HINT_CREATURE_BITE,
+                                            pad0: 0u16,
+                                            pos_x: head_pos.x,
+                                            pos_y: head_pos.y,
+                                            volume: 0.85f32,
+                                        }))
+                                    }
+                                }
+                            }
+                        }
+                        .None => {},
+                    }
+                }
+            }
+
+            // Carry grasped prey along with head chunk.
+            match self.slots[i].grasp_target_type {
+                .Player => {
+                    var kept_player = false
+                    for pi in 0usize..Vec.len(players.players) {
+                        if players.players[pi].alive and (!players.players[pi].pending_transfer) and (players.players[pi].player_id == self.slots[i].grasp_target_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, players.players[pi].player_id)) {
+                            let p_bi = usize.from(players.players[pi].body_chunk)
+                            if (p_bi < Vec.len(chunks.alive)) and chunks.alive[p_bi] {
+                                let pull_x = (head_pos.x - chunks.pos_x[p_bi]) * 0.35f32
+                                let pull_y = (head_pos.y - chunks.pos_y[p_bi]) * 0.35f32
+                                chunks.vel_x[p_bi] = chunks.vel_x[p_bi] + pull_x
+                                chunks.vel_y[p_bi] = chunks.vel_y[p_bi] + pull_y
+                                kept_player = true
+                            }
+                            break
+                        }
+                    }
+                    if !kept_player {
+                        self.slots[i].grasp_target_type = GraspTargetType.None
+                    }
+                }
+                .Creature => {
+                    match Self.find_slot_by_id(in self, self.slots[i].grasp_target_id) {
+                        .Some(ti) => {
+                            if self.slots[ti].in_den or self.slots[ti].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, self.slots[ti].creature_id) {
+                                self.slots[i].grasp_target_type = GraspTargetType.None
+                            } else {
+                                let t_hc = usize.from(self.slots[ti].chunk_indices[0usize])
+                                if (t_hc < Vec.len(chunks.alive)) and chunks.alive[t_hc] {
+                                    let pull_x = (head_pos.x - chunks.pos_x[t_hc]) * 0.35f32
+                                    let pull_y = (head_pos.y - chunks.pos_y[t_hc]) * 0.35f32
+                                    chunks.vel_x[t_hc] = chunks.vel_x[t_hc] + pull_x
+                                    chunks.vel_y[t_hc] = chunks.vel_y[t_hc] + pull_y
+                                }
+                            }
+                        }
+                        .None => {
+                            self.slots[i].grasp_target_type = GraspTargetType.None
+                        }
+                    }
+                }
+                _ => {},
+            }
+        }
+        self.flow_cache = move fcache
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.alive)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            rwc.StateHasher.write_bool(inout h, self.alive[i])
+            rwc.StateHasher.write_u32(inout h, self.generations[i])
+            if self.alive[i] {
+                let s = self.slots[i]
+                rwc.StateHasher.write_u32(inout h, s.creature_id)
+                rwc.StateHasher.write_u8(inout h, sw.creature_kind_to_u8(s.kind))
+                rwc.StateHasher.write_u8(inout h, bitcast.[u8](s.facing))
+                rwc.StateHasher.write_u32(inout h, s.personality_seed)
+                rwc.StateHasher.write_u32(inout h, s.home_den_room)
+                rwc.StateHasher.write_u32(inout h, s.home_den_node)
+                HealthState.hash_into(in s.health_state, inout h)
+                rwc.StateHasher.write_f32(inout h, s.hunger)
+                rwc.StateHasher.write_bool(inout h, s.in_den)
+                rwc.StateHasher.write_bool(inout h, s.pending_transfer)
+                rwc.StateHasher.write_f32(inout h, s.transfer_origin_x)
+                rwc.StateHasher.write_f32(inout h, s.transfer_origin_y)
+                rwc.StateHasher.write_u32(inout h, u32.from(s.den_timer))
+                rwc.StateHasher.write_u32(inout h, u32.from(s.roam_timer))
+                rwc.StateHasher.write_u32(inout h, u32.from(s.bite_cooldown))
+                rwc.StateHasher.write_u8(inout h, behavior_state_to_u8(s.behavior_state))
+                rwc.StateHasher.write_u8(inout h, grasp_target_type_to_u8(s.grasp_target_type))
+                rwc.StateHasher.write_u32(inout h, s.grasp_target_id)
+                trackers_mod.Tracker.hash_into(in s.ai_tracker, inout h)
+                trackers_mod.PreyTracker.hash_into(in s.prey_tracker, inout h)
+                trackers_mod.ThreatTracker.hash_into(in s.threat_tracker, inout h)
+                trackers_mod.NoiseTracker.hash_into(in s.noise_tracker, inout h)
+                trackers_mod.StuckTracker.hash_into(in s.stuck_tracker, inout h)
+                trackers_mod.RainTracker.hash_into(in s.rain_tracker, inout h)
+                sw.SocialMemory.hash_into(in s.social_memory, inout h)
+                aimap_mod.StandardPather.hash_into(in s.pather, inout h)
+            }
+        }
+    }
+}
+
+// ---- DenSpawner (reads world.rwbin SEC_SPAWNS + synthetic programmatic spawn helper) ----
+
+pub struct DenSpawner {}
+
+fn find_safe_creature_tile(in scenario: scen.Scenario, in rm: pworld.RoomEntry, seed: u32) -> rwc.IntVec2 {
+    let rw = i32.trunc(rm.width)
+    let rh = i32.trunc(rm.height)
+    if (rw <= 2i32) or (rh <= 2i32) {
+        return rwc.IntVec2.new(1i32, 1i32)
+    }
+    let start_x = 1i32 + i32.trunc(rwc.lowbias32(seed) % u32.trunc(rw - 2i32))
+    for dx in 0i32..(rw - 2i32) {
+        let tx = 1i32 + ((start_x - 1i32 + dx) % (rw - 2i32))
+        for sy in 1i32..(rh - 1i32) {
+            let below = rwc.query_room_tile(in scenario, in rm, tx, sy - 1i32)
+            let cur = rwc.query_room_tile(in scenario, in rm, tx, sy)
+            if ((below.terrain == pworld.TERRAIN_SOLID) or (below.terrain == pworld.TERRAIN_FLOOR)) and (cur.terrain != pworld.TERRAIN_SOLID) {
+                return rwc.IntVec2.new(tx, sy)
+            }
+        }
+    }
+    rwc.IntVec2.new(rw / 2i32, rh / 2i32)
+}
+
+impl DenSpawner {
+    // Programmatic synthetic creature spawner for unit tests and scripted scenarios.
+    pub fn spawn_creature(
+        inout store: CreatureStore,
+        inout chunks: pchunks.BodyChunkTable,
+        kind: sw.CreatureKind,
+        creature_id: u32,
+        pos_x: f32,
+        pos_y: f32,
+        room_idx: u32,
+        home_den_room: u32,
+        home_den_node: u32,
+    ) -> CreatureHandle needs Alloc {
+        let pseed = rwc.lowbias32(creature_id ^ (room_idx *% 0x85EB_CA6Bu32) ^ 0x517C_C1B7u32)
+        CreatureStore.spawn(
+            inout store,
+            inout chunks,
+            creature_id,
+            kind,
+            pseed,
+            pos_x,
+            pos_y,
+            room_idx,
+            home_den_room,
+            home_den_node,
+            false,
+            0u16,
+        )
+    }
+
+    // Populates all valid creatures for room_idx from world.rwbin SEC_SPAWNS (filtered by slugcat_mask & lineage!).
+    pub fn spawn_room_creatures(
+        inout store: CreatureStore,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        room_idx: u32,
+        slugcat_mask: u64,
+        world_seed: u32,
+        inout next_creature_id: u32,
+    ) -> u32 needs Alloc {
+        if (rm.spawn_count == 0u32) or (rm.width == 0u32) or (rm.height == 0u32) {
+            return 0u32
+        }
+        let spawns = scen.Scenario.room_spawns(in scenario, room_idx) catch |_| {
+            return 0u32
+        }
+        var spawned: u32 = 0u32
+        for si in 0usize..Vec.len(spawns) {
+            let sp = spawns[si]
+            // Filter by SlugcatClass campaign bitmask!
+            if (sp.slugcat_mask != 0u64) and ((sp.slugcat_mask & slugcat_mask) == 0u64) {
+                continue
+            }
+            // Lineage spawners start at step 0 on a fresh cycle (later cycles advance via SaveState.lineage_steps).
+            if (sp.is_lineage != 0u8) and (sp.lineage_step != 0u32) {
+                continue
+            }
+            let cname = scen.Scenario.world_string(in scenario, sp.creature_type_off, sp.creature_type_len) catch |_| {
+                continue
+            }
+            let kind = match sw.CreatureKind.from_rw_name(String.as_str(cname)) {
+                .Some(k) => k,
+                .None => { continue }
+            }
+
+            let den_tile = match aimap_mod.AbstractWorldNavigator.find_den_tile(in scenario, in rm, sp.den_idx) {
+                .Some(dt) => dt,
+                .None => find_safe_creature_tile(in scenario, in rm, world_seed ^ room_idx ^ u32.trunc(si)),
+            }
+            let spawn_pos = rwc.tile_center(den_tile.x, den_tile.y)
+            let cnt = if sp.count == 0u32 { 1u32 } else if sp.count > 12u32 { 12u32 } else { sp.count }
+            let home_node = if sp.den_idx < 0i32 { 0u32 } else { u32.trunc(sp.den_idx) }
+
+            if spawned == 0u32 {
+                CreatureStore.prewarm(inout store, rm.width, rm.height)
+            }
+
+            for k in 0u32..cnt {
+                let cid = next_creature_id
+                next_creature_id = next_creature_id + 1u32
+                let pseed = rwc.lowbias32(world_seed ^ (cid *% 0xC2B2_AE35u32) ^ (room_idx *% 0x27D4_EB2Fu32) ^ k)
+                // Stagger emergence slightly when multiple creatures share one den so they emerge cleanly.
+                let stagger_in_den = k >= 2u32
+                let den_delay = if stagger_in_den { u16.trunc(k * 20u32) } else { 0u16 }
+                let jitter_x = (f32.from(k % 3u32) - 1.0f32) * 4.0f32
+                let _ = CreatureStore.spawn(
+                    inout store,
+                    inout chunks,
+                    cid,
+                    kind,
+                    pseed,
+                    spawn_pos.x + jitter_x,
+                    spawn_pos.y,
+                    room_idx,
+                    room_idx,
+                    home_node,
+                    stagger_in_den,
+                    den_delay,
+                )
+                spawned = spawned + 1u32
+            }
+        }
+        spawned
+    }
+}
+
+fn empty_atlas_cr() -> Vec[u8] needs Alloc {
+    let b = pa_cr.AtlasPackBuilder.new()
+    pa_cr.AtlasPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_audio_cr() -> Vec[u8] needs Alloc {
+    let b = pau_cr.AudioPackBuilder.new()
+    pau_cr.AudioPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_images_cr() -> Vec[u8] needs Alloc {
+    let b = pi_cr.ImagePackBuilder.new()
+    pi_cr.ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_screens_cr() -> Vec[u8] needs Alloc {
+    let b = ps_cr.ScreenPackBuilder.new()
+    ps_cr.ScreenPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+test "den spawner combat spear kill community rep and generational creature handles" {
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 16u32
+    let h: u32 = 10u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var cell = pworld.TileCell.air()
+            if (sy == 0i32) or (py == 0u32) or (x == 0u32) or (x == (w - 1u32)) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    Vec.push(inout wb.nodes, pworld.AbstractNode.{
+        node_type: pworld.NODE_DEN, pad0: 0u8, pad1: 0u16, tile_x: 11i32, tile_y: 8i32, entrance_width: 1i32, connection_idx: 0i32,
+    })
+    let rn = pworld.WorldPackBuilder.intern(inout wb, "SYN_CR") catch |_| {
+        assert(false)
+        return
+    }
+    let ct_pink = pworld.WorldPackBuilder.intern(inout wb, "Pink") catch |_| {
+        assert(false)
+        return
+    }
+    let ct_fly = pworld.WorldPackBuilder.intern(inout wb, "Fly") catch |_| {
+        assert(false)
+        return
+    }
+    Vec.push(inout wb.spawns, pworld.CreatureSpawnEntry.{
+        room_idx: 0u32, room_name_off: rn.off, room_name_len: rn.len, den_idx: 0i32,
+        creature_type_off: ct_pink.off, creature_type_len: ct_pink.len, count: 1u32,
+        flags_off: 0u32, flags_len: 0u32, slugcat_filter_off: 0u32, slugcat_filter_len: 0u32,
+        slugcat_mask: 0u64, is_lineage: 0u8, pad0: 0u8, pad1: 0u16,
+        lineage_chance: 0.0f32, lineage_step: 0u32, lineage_group_id: 0u32,
+    })
+    Vec.push(inout wb.spawns, pworld.CreatureSpawnEntry.{
+        room_idx: 0u32, room_name_off: rn.off, room_name_len: rn.len, den_idx: 0i32,
+        creature_type_off: ct_fly.off, creature_type_len: ct_fly.len, count: 2u32,
+        flags_off: 0u32, flags_len: 0u32, slugcat_filter_off: 0u32, slugcat_filter_len: 0u32,
+        slugcat_mask: 1u64, is_lineage: 0u8, pad0: 0u8, pad1: 0u16,
+        lineage_chance: 0.0f32, lineage_step: 0u32, lineage_group_id: 0u32,
+    })
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SYN_CR", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 1u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 2u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+
+    var sc = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_cr(), empty_audio_cr(), empty_images_cr(), empty_screens_cr(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+
+    var chunks = pchunks.BodyChunkTable.new()
+    var store = CreatureStore.new()
+    var items = items_mod.ItemStore.new()
+    var players = player_mod.PlayerStore.new()
+    var shortcuts = env_mod.ShortcutHandler.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    var next_id: u32 = 1u32
+    let count = DenSpawner.spawn_room_creatures(inout store, inout chunks, in sc, in rm, 0u32, 1u64, 42u32, inout next_id)
+    assert(count == 3u32)
+    assert(CreatureStore.alive_count(in store) == 3u32)
+
+    // Generational CreatureHandle invalidation on despawn & reuse.
+    let h_fly = CreatureStore.handle_of(in store, 1u32)
+    assert(CreatureStore.is_handle_valid(in store, h_fly))
+    CreatureStore.despawn_slot(inout store, inout chunks, 1u32)
+    assert(!CreatureStore.is_handle_valid(in store, h_fly))
+    let h_new = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.LanternMouse, 99u32, 140.0f32, 30.0f32, 0u32, 0u32, 0u32)
+    assert((h_new.index == 1u32) and (h_new.generation != h_fly.generation))
+    assert(!CreatureStore.is_handle_valid(in store, h_fly))
+    assert(CreatureStore.is_handle_valid(in store, h_new))
+
+    // Throw a Spear into the LanternMouse (0.7 damage resistance) -> kills it, emits RecordKill!
+    let spear = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.Spear, 80.0f32, 30.0f32)
+    items_mod.ItemStore.throw_item(inout items, inout chunks, spear, 0u32, 80.0f32, 30.0f32, 1.0f32, 0.0f32, 1.0f32)
+    let spear_ci = usize.from(items.chunk_idx[usize.from(spear)])
+    let gr = env_mod.GlobalRain.new(1200i32)
+    let rr = env_mod.RoomRain.new(pworld.DANGER_RAIN, false, 1.0f32)
+    let comm = sw.CreatureCommunities.new()
+    var saw_kill = false
+    for t in 0u32..10u32 {
+        Vec.clear(inout cmds)
+        items_mod.ItemStore.step(inout items, 0u32, inout chunks, in sc, in rm, inout cmds)
+        CreatureStore.step(
+            inout store, 0u32, t, 1u64, in gr, in rr, -1000.0f32, in comm,
+            inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+        )
+        pchunks.step_chunk_terrain(inout chunks, spear_ci, in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        for ci in 0usize..Vec.len(cmds) {
+            match cmds[ci] {
+                .RecordKill(rk) => {
+                    if rk.victim_kind == sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse) {
+                        saw_kill = true
+                    }
+                }
+                _ => {},
+            }
+        }
+    }
+    assert(saw_kill)
+    assert(store.slots[1usize].health_state.dead)
+
+    // Throw a Rock into the PinkLizard (slot 0) -> stuns it and emits ModifyCommunityRep!
+    let rock = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.Rock, 170.0f32, 30.0f32)
+    let lz_head = store.slots[0usize].chunk_indices[0usize]
+    pchunks.BodyChunkTable.set_pos(inout chunks, lz_head, 210.0f32, 30.0f32)
+    items_mod.ItemStore.throw_item(inout items, inout chunks, rock, 0u32, 170.0f32, 30.0f32, 1.0f32, 0.0f32, 1.0f32)
+    let rock_ci = usize.from(items.chunk_idx[usize.from(rock)])
+    var saw_rep = false
+    for t in 10u32..20u32 {
+        Vec.clear(inout cmds)
+        items_mod.ItemStore.step(inout items, 0u32, inout chunks, in sc, in rm, inout cmds)
+        CreatureStore.step(
+            inout store, 0u32, t, 1u64, in gr, in rr, -1000.0f32, in comm,
+            inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+        )
+        pchunks.step_chunk_terrain(inout chunks, rock_ci, in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        for ci in 0usize..Vec.len(cmds) {
+            match cmds[ci] {
+                .ModifyCommunityRep(cr) => {
+                    if (cr.community_id == sw.COMM_LIZARDS) and (cr.delta < 0.0f32) {
+                        saw_rep = true
+                    }
+                }
+                _ => {},
+            }
+        }
+    }
+    assert(saw_rep)
+    assert(store.slots[0usize].health_state.stun_ticks > 0u16)
+    scen.Scenario.close(inout sc)
+}
+
+fn make_cr_reg_scenario() -> scen.Scenario needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 14u32
+    let h: u32 = 8u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var cell = pworld.TileCell.air()
+            if (sy == 0i32) or (py == 0u32) or (x == 0u32) or (x == (w - 1u32)) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            if ((x == 3u32) or (x == 10u32)) and (sy == 1i32) {
+                cell.terrain = pworld.TERRAIN_SHORTCUT_ENTRANCE
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    for px in 3i16..11i16 {
+        Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: px, y: 6i16 })
+    }
+    Vec.push(inout wb.shortcuts, pworld.ShortcutPath.{
+        start_x: 3i32, start_y: 6i32, dest_x: 10i32, dest_y: 6i32,
+        shortcut_type: pworld.SHORTCUT_NORMAL, pad0: 0u8, pad1: 0u16,
+        path_first: 0u32, path_len: 8u32, dest_node_idx: -1i32,
+    })
+    Vec.push(inout wb.nodes, pworld.AbstractNode.{
+        node_type: pworld.NODE_DEN, pad0: 0u8, pad1: 0u16, tile_x: 999i32, tile_y: -5i32, entrance_width: 1i32, connection_idx: 0i32,
+    })
+    Vec.push(inout wb.nodes, pworld.AbstractNode.{
+        node_type: pworld.NODE_DEN, pad0: 0u8, pad1: 0u16, tile_x: 6i32, tile_y: 6i32, entrance_width: 1i32, connection_idx: 1i32,
+    })
+    let rn = pworld.WorldPackBuilder.intern(inout wb, "CR_REG") catch |_| {
+        assert(false)
+        loop {}
+    }
+    let ct_pink = pworld.WorldPackBuilder.intern(inout wb, "Pink") catch |_| rn
+    Vec.push(inout wb.spawns, pworld.CreatureSpawnEntry.{
+        room_idx: 0u32, room_name_off: rn.off, room_name_len: rn.len, den_idx: 0i32,
+        creature_type_off: ct_pink.off, creature_type_len: ct_pink.len, count: 1u32,
+        flags_off: 0u32, flags_len: 0u32, slugcat_filter_off: 0u32, slugcat_filter_len: 0u32,
+        slugcat_mask: 0u64, is_lineage: 0u8, pad0: 0u8, pad1: 0u16,
+        lineage_chance: 0.0f32, lineage_step: 0u32, lineage_group_id: 0u32,
+    })
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "CR_REG", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32, flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 1u32,
+        node_first: 0u32, node_count: 2u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 1u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_cr(), empty_audio_cr(), empty_images_cr(), empty_screens_cr(),
+    ) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+test "creature regressions oob den alive flag and projectile hit guards" {
+    var sc = make_cr_reg_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+
+    var chunks = pchunks.BodyChunkTable.new()
+    var store = CreatureStore.new()
+    var items = items_mod.ItemStore.new()
+    var players = player_mod.PlayerStore.new()
+    var shortcuts = env_mod.ShortcutHandler.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    var next_id: u32 = 1u32
+
+    // Finding 28: out-of-bounds NODE_DEN (999, -5) spawns safely inside room bounds!
+    let sp_cnt = DenSpawner.spawn_room_creatures(inout store, inout chunks, in sc, in rm, 0u32, 1u64, 7u32, inout next_id)
+    assert(sp_cnt == 1u32)
+    let hc0 = usize.from(store.slots[0usize].chunk_indices[0usize])
+    assert((chunks.pos_x[hc0] >= 20.0f32) and (chunks.pos_x[hc0] <= 260.0f32))
+    assert((chunks.pos_y[hc0] >= 20.0f32) and (chunks.pos_y[hc0] <= 140.0f32))
+
+    // Finding 27: HealthState.alive becomes false on kill and bleed-out!
+    let lm_tpl = sw.StaticWorld.template(sw.CreatureKind.LanternMouse)
+    var hs_k = HealthState.new(in lm_tpl)
+    assert(HealthState.apply_hit(inout hs_k, in lm_tpl, 2.0f32, 10.0f32, 0u32))
+    assert(hs_k.dead and (!hs_k.alive))
+    var hs_b = HealthState.new(in lm_tpl)
+    hs_b.health = 0.0005f32
+    hs_b.bleed_rate = 0.01f32
+    assert(HealthState.step_40hz(inout hs_b))
+    assert(hs_b.dead and (!hs_b.alive))
+
+    // Finding 21: Dead corpse, in_den, pending_transfer, and double-hit lethal on same tick emit 0 extra rep/kill/hit!
+    let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.PinkLizard, 10u32, 100.0f32, 30.0f32, 0u32, 0u32, 1u32)
+    let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.PinkLizard, 11u32, 100.0f32, 30.0f32, 0u32, 0u32, 1u32)
+    let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.PinkLizard, 12u32, 100.0f32, 30.0f32, 0u32, 0u32, 1u32)
+    store.slots[1usize].health_state.health = 0.5f32
+    store.slots[2usize].in_den = true
+    store.in_den[2usize] = true
+    store.slots[2usize].den_timer = 500u16
+    store.slots[3usize].pending_transfer = true
+    Vec.push(inout items.chunk_hits, items_mod.ItemChunkHit.{
+        item_idx: 0u32, item_kind: items_mod.ItemKind.Spear, owner_kind: pchunks.OWNER_CREATURE, pad0: 0u16,
+        thrower_id: 0u32, hit_chunk_idx: 0u32, owner_idx: 1u32, hit_x: 100.0f32, hit_y: 30.0f32, dir_x: 1.0f32, dir_y: 0.0f32,
+    })
+    Vec.push(inout items.chunk_hits, items_mod.ItemChunkHit.{
+        item_idx: 1u32, item_kind: items_mod.ItemKind.Spear, owner_kind: pchunks.OWNER_CREATURE, pad0: 0u16,
+        thrower_id: 0u32, hit_chunk_idx: 0u32, owner_idx: 1u32, hit_x: 100.0f32, hit_y: 30.0f32, dir_x: 1.0f32, dir_y: 0.0f32,
+    })
+    Vec.push(inout items.chunk_hits, items_mod.ItemChunkHit.{
+        item_idx: 2u32, item_kind: items_mod.ItemKind.Spear, owner_kind: pchunks.OWNER_CREATURE, pad0: 0u16,
+        thrower_id: 0u32, hit_chunk_idx: 0u32, owner_idx: 2u32, hit_x: 100.0f32, hit_y: 30.0f32, dir_x: 1.0f32, dir_y: 0.0f32,
+    })
+    Vec.push(inout items.chunk_hits, items_mod.ItemChunkHit.{
+        item_idx: 3u32, item_kind: items_mod.ItemKind.Spear, owner_kind: pchunks.OWNER_CREATURE, pad0: 0u16,
+        thrower_id: 0u32, hit_chunk_idx: 0u32, owner_idx: 3u32, hit_x: 100.0f32, hit_y: 30.0f32, dir_x: 1.0f32, dir_y: 0.0f32,
+    })
+    items.chunk_hit_len = 4usize
+    let gr_calm = env_mod.GlobalRain.new(2000i32)
+    let rr_calm = env_mod.RoomRain.new(pworld.DANGER_RAIN, false, 1.0f32)
+    let comm = sw.CreatureCommunities.new()
+    CreatureStore.step(
+        inout store, 0u32, 1u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
+        inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+    )
+    var kill_ev: u32 = 0u32
+    var rep_ev: u32 = 0u32
+    var hit_ev: u32 = 0u32
+    for ci in 0usize..Vec.len(cmds) {
+        match cmds[ci] {
+            .RecordKill(_) => { kill_ev = kill_ev + 1u32 }
+            .ModifyCommunityRep(_) => { rep_ev = rep_ev + 1u32 }
+            .EmitSoundHint(sh) => {
+                if sh.sound_kind == rcmd.SOUND_HINT_CREATURE_HIT {
+                    hit_ev = hit_ev + 1u32
+                }
+            }
+            _ => {},
+        }
+    }
+    assert((kill_ev == 1u32) and (rep_ev == 1u32) and (hit_ev == 0u32))
+    assert(store.slots[1usize].health_state.dead and (!store.slots[1usize].health_state.alive))
+    assert(!store.slots[2usize].health_state.dead)
+    assert(!store.slots[3usize].health_state.dead)
+
+    // Subsequent hit on the dead corpse emits 0 rep/kill/hit events!
+    Vec.clear(inout cmds)
+    items.chunk_hit_len = 1usize
+    CreatureStore.step(
+        inout store, 0u32, 2u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
+        inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+    )
+    assert(Vec.len(cmds) == 0usize)
+    scen.Scenario.close(inout sc)
+}
+
+test "creature regressions direct den entry clears grasp and disables chunks" {
+    var sc = make_cr_reg_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    var chunks = pchunks.BodyChunkTable.new()
+    var store = CreatureStore.new()
+    let items = items_mod.ItemStore.new()
+    var players = player_mod.PlayerStore.new()
+    var shortcuts = env_mod.ShortcutHandler.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    let comm = sw.CreatureCommunities.new()
+
+    let den_pos = rwc.tile_center(6i32, 1i32)
+    let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.PinkLizard, 1u32, den_pos.x, den_pos.y, 0u32, 0u32, 1u32)
+    for ci in 0usize..usize.from(store.slots[0usize].chunk_count) {
+        pchunks.BodyChunkTable.set_pos(inout chunks, store.slots[0usize].chunk_indices[ci], den_pos.x, den_pos.y)
+    }
+    store.slots[0usize].grasp_target_type = GraspTargetType.Creature
+    store.slots[0usize].grasp_target_id = 10u32
+    var gr_storm = env_mod.GlobalRain.new(100i32)
+    gr_storm.intensity = 1.0f32
+    var rr_storm = env_mod.RoomRain.new(pworld.DANGER_RAIN, false, 1.0f32)
+    rr_storm.intensity = 1.0f32
+    CreatureStore.step(
+        inout store, 0u32, 2u32, 1u64, in gr_storm, in rr_storm, -1000.0f32, in comm,
+        inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+    )
+    assert(store.slots[0usize].in_den)
+    assert(grasp_target_type_to_u8(store.slots[0usize].grasp_target_type) == grasp_target_type_to_u8(GraspTargetType.None))
+    for ci in 0usize..usize.from(store.slots[0usize].chunk_count) {
+        let cu = usize.from(store.slots[0usize].chunk_indices[ci])
+        assert(chunks.kinematic[cu] and (!chunks.collide_with_terrain[cu]) and (!chunks.collide_with_objects[cu]))
+    }
+    scen.Scenario.close(inout sc)
+}
+
+test "creature regressions shortcut vessel immunity and hash facing origin" {
+    var sc = make_cr_reg_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    var chunks = pchunks.BodyChunkTable.new()
+    var store = CreatureStore.new()
+    let items = items_mod.ItemStore.new()
+    var players = player_mod.PlayerStore.new()
+    var shortcuts = env_mod.ShortcutHandler.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    let gr_calm = env_mod.GlobalRain.new(2000i32)
+    let rr_calm = env_mod.RoomRain.new(pworld.DANGER_RAIN, false, 1.0f32)
+    let comm = sw.CreatureCommunities.new()
+
+    // Finding 23: hunting PinkLizard on top of shortcut-traveling player and prey bites/kills/grasps NEITHER!
+    let pipe_pos = rwc.tile_center(3i32, 1i32)
+    let _ = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Survivor, pipe_pos.x, pipe_pos.y, 2i32)
+    let (p_ent, _) = env_mod.ShortcutHandler.try_enter_at_tile_full(inout shortcuts, in sc, in rm, env_mod.VESSEL_ENTITY_PLAYER, 0u32, 0u8, 0u8, 3i32, 1i32)
+    assert(p_ent)
+    let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.Fly, 20u32, pipe_pos.x, pipe_pos.y, 0u32, 0u32, 1u32)
+    let (f_ent, _) = env_mod.ShortcutHandler.try_enter_at_tile_full(inout shortcuts, in sc, in rm, env_mod.VESSEL_ENTITY_CREATURE, 20u32, sw.creature_kind_to_u8(sw.CreatureKind.Fly), 0u8, 3i32, 1i32)
+    assert(f_ent)
+    let _ = DenSpawner.spawn_creature(inout store, inout chunks, sw.CreatureKind.PinkLizard, 21u32, pipe_pos.x, pipe_pos.y, 0u32, 0u32, 1u32)
+    let hunter_i = match CreatureStore.find_slot_by_id(in store, 21u32) {
+        .Some(idx) => idx,
+        .None => {
+            assert(false)
+            scen.Scenario.close(inout sc)
+            return
+        }
+    }
+    let rel_p = sw.StaticWorld.relationship(sw.CreatureKind.PinkLizard, sw.CreatureKind.Slugcat)
+    trackers_mod.Tracker.observe(inout store.slots[hunter_i].ai_tracker, 0u32, sw.CreatureKind.Slugcat, true, pipe_pos, rel_p, 1.0f32)
+    CreatureStore.step(
+        inout store, 0u32, 3u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
+        inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+    )
+    assert(!players.players[0usize].dead)
+    assert(grasp_target_type_to_u8(store.slots[hunter_i].grasp_target_type) == grasp_target_type_to_u8(GraspTargetType.None))
+    let rel_f = sw.StaticWorld.relationship(sw.CreatureKind.PinkLizard, sw.CreatureKind.Fly)
+    store.slots[hunter_i].ai_tracker = trackers_mod.Tracker.new()
+    trackers_mod.Tracker.observe(inout store.slots[hunter_i].ai_tracker, 20u32, sw.CreatureKind.Fly, false, pipe_pos, rel_f, 1.0f32)
+    CreatureStore.step(
+        inout store, 0u32, 4u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
+        inout chunks, in items, inout players, inout shortcuts, in sc, in rm, inout cmds,
+    )
+    let fly_i = match CreatureStore.find_slot_by_id(in store, 20u32) {
+        .Some(idx) => idx,
+        .None => {
+            assert(false)
+            scen.Scenario.close(inout sc)
+            return
+        }
+    }
+    assert(!store.slots[fly_i].health_state.dead)
+    assert(grasp_target_type_to_u8(store.slots[hunter_i].grasp_target_type) == grasp_target_type_to_u8(GraspTargetType.None))
+
+    // Round-2 regression: player with pending_transfer = true and a fresh empty ShortcutHandler
+    // is neither observed, bitten/killed, nor held in grasp!
+    var empty_shortcuts = env_mod.ShortcutHandler.new()
+    players.players[0usize].pending_transfer = true
+    store.slots[fly_i].in_den = true
+    store.in_den[fly_i] = true
+    store.slots[fly_i].den_timer = 500u16
+    store.slots[hunter_i].ai_tracker = trackers_mod.Tracker.new()
+    store.slots[hunter_i].grasp_target_type = GraspTargetType.Player
+    store.slots[hunter_i].grasp_target_id = 0u32
+    // Vision pass runs when ((tick + hunter_i) & 3) == 0 -> hunter_i == 1, tick == 7!
+    CreatureStore.step(
+        inout store, 0u32, 7u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
+        inout chunks, in items, inout players, inout empty_shortcuts, in sc, in rm, inout cmds,
+    )
+    assert(store.slots[hunter_i].ai_tracker.count == 0u8)
+    assert(!players.players[0usize].dead)
+    assert(grasp_target_type_to_u8(store.slots[hunter_i].grasp_target_type) == grasp_target_type_to_u8(GraspTargetType.None))
+    // Even with pre-seeded memory, hunting PinkLizard neither bites/kills nor grasps a pending_transfer player!
+    trackers_mod.Tracker.observe(inout store.slots[hunter_i].ai_tracker, 0u32, sw.CreatureKind.Slugcat, true, pipe_pos, rel_p, 1.0f32)
+    CreatureStore.step(
+        inout store, 0u32, 8u32, 1u64, in gr_calm, in rr_calm, -1000.0f32, in comm,
+        inout chunks, in items, inout players, inout empty_shortcuts, in sc, in rm, inout cmds,
+    )
+    assert(!players.players[0usize].dead)
+    assert(grasp_target_type_to_u8(store.slots[hunter_i].grasp_target_type) == grasp_target_type_to_u8(GraspTargetType.None))
+
+    // Finding 29: CreatureStore.hash_into changes when facing or transfer_origin_x mutates!
+    var h1 = rwc.StateHasher.new()
+    CreatureStore.hash_into(in store, inout h1)
+    let hv1 = rwc.StateHasher.finish(in h1)
+    store.slots[hunter_i].facing = -store.slots[hunter_i].facing
+    var h2 = rwc.StateHasher.new()
+    CreatureStore.hash_into(in store, inout h2)
+    let hv2 = rwc.StateHasher.finish(in h2)
+    assert(hv1 != hv2)
+    store.slots[hunter_i].facing = -store.slots[hunter_i].facing
+    store.slots[hunter_i].transfer_origin_x = store.slots[hunter_i].transfer_origin_x + 12.0f32
+    var h3 = rwc.StateHasher.new()
+    CreatureStore.hash_into(in store, inout h3)
+    let hv3 = rwc.StateHasher.finish(in h3)
+    assert(hv1 != hv3)
+
+    scen.Scenario.close(inout sc)
+}

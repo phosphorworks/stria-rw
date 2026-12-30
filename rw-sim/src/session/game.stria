@@ -5,6 +5,8 @@
 
 module session/game
 
+import ai/static_world as sw
+import entities/creatures as creatures_mod
 import entities/items as items_mod
 import entities/player as player_mod
 import math/rw_custom as rwc
@@ -84,6 +86,7 @@ pub struct TickContext {
     player_room_idx: u32,
     player_karma: i32,
     slugcat_mask: u64,
+    communities: sw.CreatureCommunities,
 }
 
 // Sharded room simulation state: 100% independent of all other RoomSims during parallel stepping.
@@ -91,6 +94,7 @@ pub struct RoomSim {
     room_idx: u32,
     rm: pworld.RoomEntry,
     active: bool,
+    prewarmed: bool,
     gravity: f32,
     water_friction: f32,
     chunks: pchunks.BodyChunkTable,
@@ -101,6 +105,7 @@ pub struct RoomSim {
     gate: Option[doors_mod.RegionGate],
     items: items_mod.ItemStore,
     players: player_mod.PlayerStore,
+    creatures: creatures_mod.CreatureStore,
     scratch: scratch_mod.RoomScratch,
     out_cmds: Vec[rcmd.RoomCmd],
 }
@@ -183,6 +188,7 @@ impl RoomSim {
             room_idx: room_idx,
             rm: rm,
             active: true,
+            prewarmed: false,
             gravity: if constants.gravity > 0.0f32 { constants.gravity } else { 0.9f32 },
             water_friction: if constants.water_friction > 0.0f32 { constants.water_friction } else { 0.86f32 },
             chunks: pchunks.BodyChunkTable.new(),
@@ -193,18 +199,118 @@ impl RoomSim {
             gate: gate,
             items: items_mod.ItemStore.new(),
             players: player_mod.PlayerStore.new(),
+            creatures: creatures_mod.CreatureStore.new(),
             scratch: scratch_mod.RoomScratch.empty(),
             out_cmds: Vec.[rcmd.RoomCmd].new(),
         }
     }
 
     pub fn prewarm_buffers(inout self: Self) needs Alloc {
+        if self.prewarmed {
+            return
+        }
+        self.prewarmed = true
         if scratch_mod.RoomScratch.active_chunk_capacity(in self.scratch) == 0usize {
-            self.scratch = scratch_mod.RoomScratch.with_capacity(32usize, 32usize, 256usize)
+            self.scratch = scratch_mod.RoomScratch.with_capacity(64usize, 32usize, 256usize)
         }
         if Vec.len(self.out_cmds) == 0usize {
-            self.out_cmds = Vec.[rcmd.RoomCmd].with_capacity(32usize)
+            self.out_cmds = Vec.[rcmd.RoomCmd].with_capacity(64usize)
         }
+        pchunks.BodyChunkTable.prewarm(inout self.chunks, 32usize)
+        env_mod.ShortcutHandler.prewarm(inout self.shortcuts)
+        items_mod.ItemStore.prewarm(inout self.items)
+    }
+
+    pub fn spawn_creature(
+        inout self: Self,
+        kind: sw.CreatureKind,
+        creature_id: u32,
+        x: f32,
+        y: f32,
+        home_den_room: u32,
+        home_den_node: u32,
+    ) -> creatures_mod.CreatureHandle needs Alloc {
+        Self.prewarm_buffers(inout self)
+        var chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
+        var creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
+        creatures_mod.CreatureStore.prewarm(inout creatures, self.rm.width, self.rm.height)
+        let h = creatures_mod.DenSpawner.spawn_creature(
+            inout creatures,
+            inout chunks,
+            kind,
+            creature_id,
+            x,
+            y,
+            self.room_idx,
+            home_den_room,
+            home_den_node,
+        )
+        self.chunks = move chunks
+        self.creatures = move creatures
+        h
+    }
+
+    pub fn spawn_creatures_from_dens(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        slugcat_mask: u64,
+        world_seed: u32,
+        inout next_creature_id: u32,
+    ) -> u32 needs Alloc {
+        if self.rm.spawn_count == 0u32 {
+            return 0u32
+        }
+        let ridx = self.room_idx
+        let rm = self.rm
+        var chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
+        var creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
+        let cnt = creatures_mod.DenSpawner.spawn_room_creatures(
+            inout creatures,
+            inout chunks,
+            in scenario,
+            in rm,
+            ridx,
+            slugcat_mask,
+            world_seed,
+            inout next_creature_id,
+        )
+        self.chunks = move chunks
+        self.creatures = move creatures
+        if cnt > 0u32 {
+            Self.prewarm_buffers(inout self)
+        }
+        cnt
+    }
+
+    fn spawn_creature_from_abstract(
+        inout self: Self,
+        in ac: creatures_mod.AbstractCreature,
+        x: f32,
+        y: f32,
+    ) needs Alloc {
+        Self.prewarm_buffers(inout self)
+        var chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
+        var creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
+        creatures_mod.CreatureStore.prewarm(inout creatures, self.rm.width, self.rm.height)
+        let _ = creatures_mod.CreatureStore.spawn_from_abstract(inout creatures, inout chunks, in ac, x, y, self.room_idx)
+        self.chunks = move chunks
+        self.creatures = move creatures
+    }
+
+    fn despawn_creature_by_id(inout self: Self, creature_id: u32) {
+        var chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
+        var creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
+        creatures_mod.CreatureStore.despawn_by_id(inout creatures, inout chunks, creature_id)
+        self.chunks = move chunks
+        self.creatures = move creatures
+    }
+
+    fn restore_cancelled_creature(inout self: Self, creature_id: u32) {
+        var chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
+        var creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
+        creatures_mod.CreatureStore.restore_after_cancelled_transfer(inout creatures, inout chunks, creature_id)
+        self.chunks = move chunks
+        self.creatures = move creatures
     }
 
     pub fn spawn_player(
@@ -387,9 +493,10 @@ impl RoomSim {
         let has_cooldowns = Vec.len(self.shortcuts.cooldowns) > 0usize
         let has_players = Vec.len(self.players.players) > 0usize
         let has_items = Vec.len(self.items.alive) > 0usize
+        let has_creatures = Vec.len(self.creatures.alive) > 0usize
         let has_shelter = match self.shelter { .Some(_) => true, .None => false }
         let has_gate = match self.gate { .Some(_) => true, .None => false }
-        if (!has_chunks) and (!has_vessels) and (!has_cooldowns) and (!has_players) and (!has_items) and (!has_shelter) and (!has_gate) {
+        if (!has_chunks) and (!has_vessels) and (!has_cooldowns) and (!has_players) and (!has_items) and (!has_creatures) and (!has_shelter) and (!has_gate) {
             return
         }
 
@@ -398,6 +505,7 @@ impl RoomSim {
         var shortcuts = core.replace(inout self.shortcuts, env_mod.ShortcutHandler.new())
         var items = core.replace(inout self.items, items_mod.ItemStore.new())
         var players = core.replace(inout self.players, player_mod.PlayerStore.new())
+        var creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
         var sc_buf = core.replace(inout self.scratch, scratch_mod.RoomScratch.empty())
         var out_cmds = core.replace(inout self.out_cmds, Vec.[rcmd.RoomCmd].new())
         let rain_val = self.rain
@@ -445,6 +553,27 @@ impl RoomSim {
                 inout items,
                 ridx,
                 inout chunks,
+                in scenario,
+                in rm,
+                inout out_cmds,
+            )
+        }
+
+        if has_creatures {
+            let water_y = if water.enabled { water.current_level } else { -10000.0f32 }
+            creatures_mod.CreatureStore.step(
+                inout creatures,
+                ridx,
+                ctx.tick,
+                ctx.slugcat_mask,
+                in ctx.global_rain,
+                in rain_val,
+                water_y,
+                in ctx.communities,
+                inout chunks,
+                in items,
+                inout players,
+                inout shortcuts,
                 in scenario,
                 in rm,
                 inout out_cmds,
@@ -526,6 +655,7 @@ impl RoomSim {
         self.shortcuts = move shortcuts
         self.items = move items
         self.players = move players
+        self.creatures = move creatures
         self.scratch = move sc_buf
         self.out_cmds = move out_cmds
     }
@@ -553,6 +683,7 @@ impl RoomSim {
         }
         items_mod.ItemStore.hash_into(in self.items, inout h)
         player_mod.PlayerStore.hash_into(in self.players, inout h)
+        creatures_mod.CreatureStore.hash_into(in self.creatures, inout h)
     }
 }
 
@@ -570,6 +701,7 @@ pub struct WorldMeta {
     slugcat_class: player_mod.SlugcatClass,
     kill_count: u32,
     sound_hint_count: u64,
+    next_creature_id: u32,
     hibernation_pending: bool,
     gate_transition_pending: bool,
     pending_target_region: u32,
@@ -591,6 +723,7 @@ impl WorldMeta {
         rwc.StateHasher.write_u8(inout h, player_mod.slugcat_class_to_u8(self.slugcat_class))
         rwc.StateHasher.write_u32(inout h, self.kill_count)
         rwc.StateHasher.write_u64(inout h, self.sound_hint_count)
+        rwc.StateHasher.write_u32(inout h, self.next_creature_id)
         rwc.StateHasher.write_bool(inout h, self.hibernation_pending)
         rwc.StateHasher.write_bool(inout h, self.gate_transition_pending)
         rwc.StateHasher.write_u32(inout h, self.pending_target_region)
@@ -795,6 +928,13 @@ impl SimWorld {
                 save_mod.RegionState.mark_room_visited(inout save.regions[ri], start_room_idx)
             }
         }
+        // Populate real world.rwbin SEC_SPAWNS creatures deterministically in ascending room order!
+        var next_cid: u32 = 1u32
+        let smask = player_mod.slugcat_conditional_mask(cls)
+        let world_seed = 0x5257_4D35u32 ^ u32.from(player_mod.slugcat_class_to_u8(cls))
+        for si in 0usize..Vec.len(rms) {
+            let _ = RoomSim.spawn_creatures_from_dens(inout rms[si], in scenario, smask, world_seed, inout next_cid)
+        }
         Self.{
             meta: WorldMeta.{
                 mode: mode,
@@ -808,6 +948,7 @@ impl SimWorld {
                 slugcat_class: cls,
                 kill_count: 0u32,
                 sound_hint_count: 0u64,
+                next_creature_id: next_cid,
                 hibernation_pending: false,
                 gate_transition_pending: false,
                 pending_target_region: INVALID_REGION,
@@ -817,7 +958,7 @@ impl SimWorld {
             },
             rooms: move rms,
             room_to_slot: move room_to_slot,
-            sound_hints: Vec.[rcmd.SoundHintCmd].with_capacity(64usize),
+            sound_hints: Vec.[rcmd.SoundHintCmd].with_capacity(256usize),
         }
     }
 
@@ -860,6 +1001,33 @@ impl SimWorld {
             }
             .None => Option.[u32].None,
         }
+    }
+
+    pub fn spawn_creature_in_room(
+        inout self: Self,
+        room_idx: u32,
+        kind: sw.CreatureKind,
+        x: f32,
+        y: f32,
+        home_den_node: u32,
+    ) -> Option[creatures_mod.CreatureHandle] needs Alloc {
+        match Self.room_slot(in self, room_idx) {
+            .Some(sidx) => {
+                let cid = self.meta.next_creature_id
+                self.meta.next_creature_id = cid + 1u32
+                let h = RoomSim.spawn_creature(inout self.rooms[sidx], kind, cid, x, y, room_idx, home_den_node)
+                Option.[creatures_mod.CreatureHandle].Some(h)
+            }
+            .None => Option.[creatures_mod.CreatureHandle].None,
+        }
+    }
+
+    pub fn total_alive_creatures(in self: Self) -> u32 {
+        var total: u32 = 0u32
+        for i in 0usize..Vec.len(self.rooms) {
+            total = total + creatures_mod.CreatureStore.alive_count(in self.rooms[i].creatures)
+        }
+        total
     }
 
     pub fn complete_hibernation(inout self: Self) {
@@ -986,9 +1154,11 @@ impl SimWorld {
                         self.meta.pending_target_region = c.target_region_idx
                         self.meta.pending_gate_from_left = c.from_left
                     }
-                    .RecordKill(_) => {
-                        self.meta.kill_count = self.meta.kill_count + 1u32
-                        self.meta.save.passages[save_mod.PASSAGE_OUTLAW] = self.meta.save.passages[save_mod.PASSAGE_OUTLAW] + 1i32
+                    .RecordKill(c) => {
+                        if (c.killer_id == self.meta.player_id) and (c.victim_kind != sw.creature_kind_to_u8(sw.CreatureKind.Slugcat)) {
+                            self.meta.kill_count = self.meta.kill_count + 1u32
+                            self.meta.save.passages[save_mod.PASSAGE_OUTLAW] = self.meta.save.passages[save_mod.PASSAGE_OUTLAW] + 1i32
+                        }
                     }
                     .AddKarma(delta) => {
                         save_mod.SaveState.add_karma(inout self.meta.save, delta)
@@ -1003,9 +1173,46 @@ impl SimWorld {
                         self.meta.sound_hint_count = self.meta.sound_hint_count + 1u64
                         Vec.push(inout self.sound_hints, c)
                     }
+                    .TransferCreatureToRoom(c) => {
+                        Self.apply_creature_transfer(inout self, c.creature_id, c.from_room, c.to_room, c.dest_tile_x, c.dest_tile_y)
+                    }
+                    .ModifyCommunityRep(c) => {
+                        sw.CreatureCommunities.influence_like_of_player(inout self.meta.save.communities, c.community_id, c.region_idx, c.delta)
+                    }
                 }
             }
             Vec.clear(inout self.rooms[sidx].out_cmds)
+        }
+    }
+
+    fn apply_creature_transfer(
+        inout self: Self,
+        creature_id: u32,
+        from_room: u32,
+        to_room: u32,
+        dest_tile_x: i32,
+        dest_tile_y: i32,
+    ) needs Alloc {
+        let from_slot = match Self.room_slot(in self, from_room) {
+            .Some(s) => s,
+            .None => { return }
+        }
+        let to_slot = match Self.room_slot(in self, to_room) {
+            .Some(s) => s,
+            .None => {
+                RoomSim.restore_cancelled_creature(inout self.rooms[from_slot], creature_id)
+                env_mod.ShortcutHandler.set_cooldown(inout self.rooms[from_slot].shortcuts, env_mod.VESSEL_ENTITY_CREATURE, creature_id, 30u16)
+                return
+            }
+        }
+        match creatures_mod.CreatureStore.snapshot_abstract(in self.rooms[from_slot].creatures, creature_id) {
+            .Some(ac) => {
+                RoomSim.despawn_creature_by_id(inout self.rooms[from_slot], creature_id)
+                let dest = rwc.tile_center(dest_tile_x, dest_tile_y)
+                RoomSim.spawn_creature_from_abstract(inout self.rooms[to_slot], in ac, dest.x, dest.y)
+                env_mod.ShortcutHandler.set_cooldown(inout self.rooms[to_slot].shortcuts, env_mod.VESSEL_ENTITY_CREATURE, creature_id, 30u16)
+            }
+            .None => {},
         }
     }
 
@@ -1065,6 +1272,7 @@ impl SimWorld {
             player_room_idx: self.meta.player_room_idx,
             player_karma: self.meta.save.karma,
             slugcat_mask: player_mod.slugcat_conditional_mask(self.meta.slugcat_class),
+            communities: self.meta.save.communities,
         }
         let n = Vec.len(self.rooms)
         for i in 0usize..n {
@@ -1090,6 +1298,7 @@ impl SimWorld {
             player_room_idx: self.meta.player_room_idx,
             player_karma: self.meta.save.karma,
             slugcat_mask: player_mod.slugcat_conditional_mask(self.meta.slugcat_class),
+            communities: self.meta.save.communities,
         }
         if num_threads <= 1u32 {
             let n = Vec.len(self.rooms)
@@ -1811,6 +2020,71 @@ test "sound_hints drain clears per tick and preserves ascending room_idx order" 
         }
         .None => assert(false),
     }
+
+    scen.Scenario.close(inout sc)
+}
+
+test "game regressions record kill attribution and cross-room creature transfer prewarm and bleed-out" {
+    var sc = make_two_region_scenario()
+    var w = SimWorld.load_region(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32)
+    assert(SimWorld.loaded_room_count(in w) >= 2usize)
+
+    // Finding 24: predator kills Slugcat & Fly -> 0 player kills; player kills PinkLizard -> kill_count==1 & PASSAGE_OUTLAW==1!
+    Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+        room_idx: 0u32, killer_id: 99u32, victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat), pad0: 0u8, pad1: 0u16,
+    }))
+    Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+        room_idx: 0u32, killer_id: 99u32, victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Fly), pad0: 0u8, pad1: 0u16,
+    }))
+    Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+        room_idx: 0u32, killer_id: w.meta.player_id, victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.PinkLizard), pad0: 0u8, pad1: 0u16,
+    }))
+    SimWorld.commit_all_room_cmds(inout w, in sc)
+    assert(w.meta.kill_count == 1u32)
+    assert(w.meta.save.passages[save_mod.PASSAGE_OUTLAW] == 1i32)
+
+    // Finding 24 + 26: spawn wounded creature in room 0 (bleeding out, last_attacker_id = player_id),
+    // transfer it to unloaded room 999 -> restores cleanly in room 0, then transfer it to empty loaded room 1 ->
+    // prewarms flow_cache, preserves last_attacker_id, and credits player on bleed-out!
+    let r0_idx = w.rooms[0usize].room_idx
+    let r1_idx = w.rooms[1usize].room_idx
+    var chunks0 = core.replace(inout w.rooms[0usize].chunks, pchunks.BodyChunkTable.new())
+    var cr0 = core.replace(inout w.rooms[0usize].creatures, creatures_mod.CreatureStore.new())
+    let _ = creatures_mod.DenSpawner.spawn_creature(inout cr0, inout chunks0, sw.CreatureKind.LanternMouse, 777u32, 80.0f32, 30.0f32, r0_idx, r0_idx, 0u32)
+    cr0.slots[0usize].health_state.health = 0.002f32
+    cr0.slots[0usize].health_state.bleed_rate = 0.005f32
+    cr0.slots[0usize].health_state.last_attacker_id = w.meta.player_id
+    cr0.slots[0usize].pending_transfer = true
+    w.rooms[0usize].chunks = move chunks0
+    w.rooms[0usize].creatures = move cr0
+
+    // Transfer into unloaded room 999 -> cancels & restores in room 0!
+    Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.TransferCreatureToRoom(rcmd.TransferCreatureCmd.{
+        creature_id: 777u32, creature_kind: sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse), pad0: 0u8, pad1: 0u16,
+        from_room: r0_idx, to_room: 999u32, dest_exit_idx: 0u32, dest_tile_x: 4i32, dest_tile_y: 1i32,
+    }))
+    SimWorld.commit_all_room_cmds(inout w, in sc)
+    assert(creatures_mod.CreatureStore.alive_count(in w.rooms[0usize].creatures) == 1u32)
+    assert(!w.rooms[0usize].creatures.slots[0usize].pending_transfer)
+
+    // Transfer into empty loaded room 1 -> prewarms flow_cache & retains last_attacker_id!
+    assert(w.rooms[1usize].creatures.flow_cache.width == 0u32)
+    Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.TransferCreatureToRoom(rcmd.TransferCreatureCmd.{
+        creature_id: 777u32, creature_kind: sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse), pad0: 0u8, pad1: 0u16,
+        from_room: r0_idx, to_room: r1_idx, dest_exit_idx: 0u32, dest_tile_x: 4i32, dest_tile_y: 1i32,
+    }))
+    SimWorld.commit_all_room_cmds(inout w, in sc)
+    assert(creatures_mod.CreatureStore.alive_count(in w.rooms[0usize].creatures) == 0u32)
+    assert(creatures_mod.CreatureStore.alive_count(in w.rooms[1usize].creatures) == 1u32)
+    assert(w.rooms[1usize].creatures.flow_cache.width == w.rooms[1usize].rm.width)
+    assert(w.rooms[1usize].creatures.slots[0usize].health_state.last_attacker_id == w.meta.player_id)
+
+    // Step 1 tick -> bleeds out in room 1 and credits player kill_count == 2 & PASSAGE_OUTLAW == 2!
+    SimWorld.step_sequential(inout w, in sc, in player_mod.PlayerInput.neutral())
+    assert(w.rooms[1usize].creatures.slots[0usize].health_state.dead)
+    assert(!w.rooms[1usize].creatures.slots[0usize].health_state.alive)
+    assert(w.meta.kill_count == 2u32)
+    assert(w.meta.save.passages[save_mod.PASSAGE_OUTLAW] == 2i32)
 
     scen.Scenario.close(inout sc)
 }
