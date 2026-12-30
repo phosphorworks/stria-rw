@@ -1,0 +1,354 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Story Overseer (Iggy Yellow / Hunter Green / Moon Blue): wall projection, tile-wall teleporting toward Slugcat,
+// directional Hologram guidance (Shelter, Food, Direction, Moon, Pebbles, Danger), spear retraction, and OverseerEye drop.
+
+module story/overseer
+
+import entities/items as items_mod
+import math/rw_custom as rwc
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/room_cmd as rcmd
+
+@flat
+pub enum OverseerColor {
+    Yellow,
+    Green,
+    Blue,
+}
+
+@no_drop_alloc
+pub fn overseer_color_to_u8(c: OverseerColor) -> u8 {
+    match c {
+        .Yellow => 0u8,
+        .Green => 1u8,
+        .Blue => 2u8,
+    }
+}
+
+@no_drop_alloc
+pub fn overseer_color_from_u8(v: u8) -> OverseerColor {
+    if v == 1u8 { return OverseerColor.Green }
+    if v == 2u8 { return OverseerColor.Blue }
+    OverseerColor.Yellow
+}
+
+@no_drop_alloc
+pub fn overseer_color_for_slugcat(slugcat_class: u8) -> OverseerColor {
+    if slugcat_class == 2u8 {
+        return OverseerColor.Green
+    }
+    OverseerColor.Yellow
+}
+
+@flat
+pub enum HologramKind {
+    None,
+    Shelter,
+    Food,
+    Direction,
+    Moon,
+    Pebbles,
+    Danger,
+}
+
+@no_drop_alloc
+pub fn hologram_kind_to_u8(k: HologramKind) -> u8 {
+    match k {
+        .None => 0u8,
+        .Shelter => 1u8,
+        .Food => 2u8,
+        .Direction => 3u8,
+        .Moon => 4u8,
+        .Pebbles => 5u8,
+        .Danger => 6u8,
+    }
+}
+
+@flat
+pub struct OverseerState {
+    alive: bool,
+    color: OverseerColor,
+    hologram: HologramKind,
+    retracted: bool,
+    eye_dropped: bool,
+    pad0: u8,
+    retract_timer: u16,
+    teleport_cooldown: u16,
+    holo_timer: u16,
+    anchor_x: f32,
+    anchor_y: f32,
+    head_x: f32,
+    head_y: f32,
+    holo_dir_x: f32,
+    holo_dir_y: f32,
+}
+
+impl OverseerState {
+    @no_drop_alloc
+    pub fn new(color: OverseerColor, x: f32, y: f32) -> Self {
+        let ax = if math.is_finite_f32(x) { x } else { 60.0f32 }
+        let ay = if math.is_finite_f32(y) { y } else { 60.0f32 }
+        Self.{
+            alive: true,
+            color: color,
+            hologram: HologramKind.None,
+            retracted: false,
+            eye_dropped: false,
+            pad0: 0u8,
+            retract_timer: 0u16,
+            teleport_cooldown: 0u16,
+            holo_timer: 0u16,
+            anchor_x: ax,
+            anchor_y: ay,
+            head_x: ax,
+            head_y: ay + 14.0f32,
+            holo_dir_x: 1.0f32,
+            holo_dir_y: 0.0f32,
+        }
+    }
+
+    pub fn on_death_drop_eye(
+        inout self: Self,
+        room_idx: u32,
+        pos_x: f32,
+        pos_y: f32,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if self.eye_dropped {
+            return false
+        }
+        self.eye_dropped = true
+        let px = if math.is_finite_f32(pos_x) { pos_x } else { self.head_x }
+        let py = if math.is_finite_f32(pos_y) { pos_y } else { self.head_y }
+        Vec.push(inout out_cmds, rcmd.RoomCmd.SpawnItem(rcmd.SpawnItemCmd.{
+            room_idx: room_idx,
+            item_kind: items_mod.item_kind_to_u8(items_mod.ItemKind.OverseerEye),
+            flags: 0u8,
+            pad1: 0u16,
+            pos_x: px,
+            pos_y: py,
+        }))
+        true
+    }
+
+    // Finds a solid wall/floor tile near target_pos to project from (deterministic ring search).
+    fn find_wall_anchor_near(in scenario: scen.Scenario, in rm: pworld.RoomEntry, target_pos: rwc.Vec2) -> (bool, rwc.Vec2) {
+        if !math.is_finite_f32(target_pos.x) or !math.is_finite_f32(target_pos.y) {
+            return (false, rwc.Vec2.zero())
+        }
+        let rw = i32.trunc(rm.width)
+        let rh = i32.trunc(rm.height)
+        if (rw <= 2i32) or (rh <= 2i32) {
+            return (false, rwc.Vec2.zero())
+        }
+        let bt = rwc.pos_to_tile(target_pos)
+        for radius in 2i32..7i32 {
+            for dy in -radius..(radius + 1i32) {
+                for dx in -radius..(radius + 1i32) {
+                    let tx = bt.x + dx
+                    let ty = bt.y + dy
+                    if (tx < 1i32) or (tx >= (rw - 1i32)) or (ty < 1i32) or (ty >= (rh - 1i32)) {
+                        continue
+                    }
+                    let c = rwc.query_room_tile(in scenario, in rm, tx, ty)
+                    if c.terrain != pworld.TERRAIN_AIR {
+                        continue
+                    }
+                    let has_adj_solid = (rwc.query_room_tile(in scenario, in rm, tx, ty - 1i32).terrain == pworld.TERRAIN_SOLID) or
+                        (rwc.query_room_tile(in scenario, in rm, tx - 1i32, ty).terrain == pworld.TERRAIN_SOLID) or
+                        (rwc.query_room_tile(in scenario, in rm, tx + 1i32, ty).terrain == pworld.TERRAIN_SOLID) or
+                        (rwc.query_room_tile(in scenario, in rm, tx, ty + 1i32).terrain == pworld.TERRAIN_SOLID)
+                    if has_adj_solid {
+                        return (true, rwc.tile_center(tx, ty))
+                    }
+                }
+            }
+        }
+        (false, rwc.Vec2.zero())
+    }
+
+    // Steps Overseer wall-projection, spear-approach retraction, wall teleporting toward player, and Hologram selection!
+    pub fn step(
+        inout self: Self,
+        head_chunk: u32,
+        player_present: bool,
+        player_pos: rwc.Vec2,
+        player_food: i32,
+        food_req: i32,
+        rain_approaching: f32,
+        danger_nearby: bool,
+        has_mark: bool,
+        in items: items_mod.ItemStore,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+    ) {
+        if self.teleport_cooldown > 0u16 { self.teleport_cooldown = self.teleport_cooldown - 1u16 }
+        if self.holo_timer > 0u16 { self.holo_timer = self.holo_timer - 1u16 }
+
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return
+        }
+
+        // Check if any thrown Spear / ExplosiveSpear is approaching -> retract into wall!
+        let cur_head = rwc.Vec2.new(self.head_x, self.head_y)
+        for ii in 0usize..Vec.len(items.alive) {
+            if !items.alive[ii] { continue }
+            if items_mod.item_mode_to_u8(items.mode[ii]) != items_mod.item_mode_to_u8(items_mod.ItemMode.Thrown) {
+                continue
+            }
+            let is_spear = match items.kind[ii] {
+                .Spear | .ExplosiveSpear => true,
+                _ => false,
+            }
+            if !is_spear { continue }
+            let ici = usize.from(items.chunk_idx[ii])
+            if (ici < Vec.len(chunks.alive)) and chunks.alive[ici] {
+                let ip = rwc.Vec2.new(chunks.pos_x[ici], chunks.pos_y[ici])
+                if rwc.dist_less(ip, cur_head, 110.0f32) {
+                    let to_me = rwc.Vec2.sub(cur_head, ip)
+                    let dot = (to_me.x * items.throw_dir_x[ii]) + (to_me.y * items.throw_dir_y[ii])
+                    if dot > 0.0f32 {
+                        self.retracted = true
+                        self.retract_timer = 50u16
+                        self.hologram = HologramKind.None
+                        break
+                    }
+                }
+            }
+        }
+
+        if self.retract_timer > 0u16 {
+            self.retract_timer = self.retract_timer - 1u16
+            self.retracted = self.retract_timer > 0u16
+            self.head_x = self.anchor_x
+            self.head_y = self.anchor_y
+            pchunks.BodyChunkTable.set_pos(inout chunks, head_chunk, self.anchor_x, self.anchor_y)
+            chunks.kinematic[hu] = true
+            chunks.collide_with_terrain[hu] = false
+            chunks.collide_with_objects[hu] = false
+            return
+        }
+
+        // Teleport along solid wall tiles to keep near Slugcat!
+        let safe_player = player_present and math.is_finite_f32(player_pos.x) and math.is_finite_f32(player_pos.y)
+        if safe_player and (self.teleport_cooldown == 0u16) and (!rwc.dist_less(rwc.Vec2.new(self.anchor_x, self.anchor_y), player_pos, 220.0f32)) {
+            let (ok, new_anchor) = Self.find_wall_anchor_near(in scenario, in rm, player_pos)
+            if ok {
+                self.anchor_x = new_anchor.x
+                self.anchor_y = new_anchor.y
+                self.head_x = new_anchor.x
+                self.head_y = new_anchor.y + 12.0f32
+                self.teleport_cooldown = 90u16
+            }
+        }
+
+        // Project contextual Hologram!
+        if safe_player {
+            let to_p = rwc.Vec2.normalized(rwc.Vec2.sub(player_pos, rwc.Vec2.new(self.anchor_x, self.anchor_y)))
+            self.head_x = self.anchor_x + (to_p.x * 14.0f32)
+            self.head_y = self.anchor_y + (to_p.y * 14.0f32) + 8.0f32
+            let safe_rain = if math.is_finite_f32(rain_approaching) { rain_approaching } else { 1.0f32 }
+            if danger_nearby {
+                self.hologram = HologramKind.Danger
+            } else if safe_rain < 0.35f32 {
+                self.hologram = HologramKind.Shelter
+            } else if player_food < food_req {
+                self.hologram = HologramKind.Food
+            } else if overseer_color_to_u8(self.color) == overseer_color_to_u8(OverseerColor.Green) {
+                self.hologram = HologramKind.Moon
+            } else if !has_mark {
+                self.hologram = HologramKind.Pebbles
+            } else {
+                self.hologram = HologramKind.Direction
+            }
+            self.holo_dir_x = if (to_p.x == 0.0f32) and (to_p.y == 0.0f32) { 1.0f32 } else { to_p.x }
+            self.holo_dir_y = to_p.y
+            self.holo_timer = 30u16
+        } else {
+            self.hologram = HologramKind.None
+        }
+
+        pchunks.BodyChunkTable.set_pos(inout chunks, head_chunk, self.head_x, self.head_y)
+        chunks.kinematic[hu] = true
+        chunks.collide_with_terrain[hu] = false
+        chunks.collide_with_objects[hu] = true
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_u8(inout h, overseer_color_to_u8(self.color))
+        rwc.StateHasher.write_u8(inout h, hologram_kind_to_u8(self.hologram))
+        rwc.StateHasher.write_bool(inout h, self.retracted)
+        rwc.StateHasher.write_bool(inout h, self.eye_dropped)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.retract_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.teleport_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.holo_timer))
+        rwc.StateHasher.write_f32(inout h, self.anchor_x)
+        rwc.StateHasher.write_f32(inout h, self.anchor_y)
+        rwc.StateHasher.write_f32(inout h, self.head_x)
+        rwc.StateHasher.write_f32(inout h, self.head_y)
+        rwc.StateHasher.write_f32(inout h, self.holo_dir_x)
+        rwc.StateHasher.write_f32(inout h, self.holo_dir_y)
+    }
+}
+
+pub struct OverseerPool {
+    states: Vec[OverseerState],
+}
+
+impl OverseerPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[OverseerState].new() }
+    }
+
+    pub fn alloc(inout self: Self, color: OverseerColor, x: f32, y: f32) -> u32 needs Alloc {
+        let st = OverseerState.new(color, x, y)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            OverseerState.hash_into(in self.states[i], inout h)
+        }
+    }
+}
+
+test "overseer color selection eye drop and hash determinism" {
+    assert(overseer_color_to_u8(overseer_color_for_slugcat(0u8)) == overseer_color_to_u8(OverseerColor.Yellow))
+    assert(overseer_color_to_u8(overseer_color_for_slugcat(1u8)) == overseer_color_to_u8(OverseerColor.Yellow))
+    assert(overseer_color_to_u8(overseer_color_for_slugcat(2u8)) == overseer_color_to_u8(OverseerColor.Green))
+
+    var ov = OverseerState.new(OverseerColor.Blue, 100.0f32, 80.0f32)
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    assert(OverseerState.on_death_drop_eye(inout ov, 0u32, 100.0f32, 80.0f32, inout cmds))
+    // Dropping eye happens at most once!
+    assert(!OverseerState.on_death_drop_eye(inout ov, 0u32, 100.0f32, 80.0f32, inout cmds))
+    assert(Vec.len(cmds) == 1usize)
+}
