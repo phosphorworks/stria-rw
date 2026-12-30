@@ -3,7 +3,7 @@
 
 # stria-rw
 
-Pure-Stria Rain World offline asset compiler (`rwassets`), binary pack format (`rw-pack`), and zero-copy `Scenario` loader (`rw-scenario`).
+Pure-Stria Rain World engine with offline asset compiler (`rwassets`), binary packs (`rw-pack`), frozen `Scenario` loader (`rw-scenario`), and deterministic simulation (`rw-sim`, `rwsim`).
 This repository contains clean-room code only and ships no copyrighted game assets.
 
 ## Features
@@ -12,6 +12,7 @@ This repository contains clean-room code only and ships no copyrighted game asse
 - Extracts Unity `resources.assets` atlases, AssetBundle audio clips, PNG images, and planar M77 room screens.
 - Precomputes shortcut BFS paths, terrain proximity fields, and `AImap` tile accessibility bitmasks at pack time.
 - Memory-maps frozen `Scenario` packs via `mmap` with O(1) name hash tables and CRC32 verification.
+- Simulates active regions and whole worlds deterministically across threads in `rw-sim`, with headless benchmarking in `rwsim`.
 
 ## Install
 
@@ -26,7 +27,9 @@ Set `STRIA_STD_DIR` to the Stria standard library directory and run the `stria` 
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria check .
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria test .
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native tools/rwassets -o /tmp/rwassets
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native tools/rwsim -o /tmp/rwsim
 /tmp/rwassets --help
+/tmp/rwsim --help
 ```
 
 ## Contributing

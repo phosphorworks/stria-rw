@@ -1,0 +1,905 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Local XDG SaveState and RegionState versioned binary persistence with CRC32, bounded decoding, and atomic rename.
+
+module session/save
+
+import math/rw_custom as rwc
+import std/env as env
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/hash/crc32 as crc32
+import std/math as math
+import std/mem as mem
+import std/strconv as strconv
+import std/time/instant as instant
+
+pub const SAVE_MAGIC: u32 = 0x5653_5752u32 // "RWSV" LE
+pub const SAVE_VERSION: u32 = 1u32
+pub const SAVE_HEADER_SIZE: usize = 20usize
+
+pub const MAX_SAVE_BYTES: usize = 8388608usize
+pub const MAX_STRING_LEN: usize = 1024usize
+pub const MAX_ITEMS_COUNT: usize = 4096usize
+pub const MAX_REGIONS_COUNT: usize = 256usize
+pub const MAX_REGION_ENTRIES: usize = 16384usize
+
+// Minimum encoded byte size per record type for preallocation bounds checking.
+const WIRE_STORED_ITEM: usize = 4usize
+const WIRE_REGION_MIN: usize = 20usize
+const WIRE_CONSUMED_ITEM: usize = 12usize
+const WIRE_LINEAGE_PROGRESS: usize = 8usize
+const WIRE_VISITED_ROOM: usize = 4usize
+const WIRE_SHELTER_ENTRY: usize = 12usize
+
+// Passage indices (Rain World's 10 classic passages).
+pub const PASSAGE_SURVIVOR: usize = 0usize
+pub const PASSAGE_HUNTER: usize = 1usize
+pub const PASSAGE_SAINT: usize = 2usize
+pub const PASSAGE_TRAVELLER: usize = 3usize
+pub const PASSAGE_CHIEFTAIN: usize = 4usize
+pub const PASSAGE_MONK: usize = 5usize
+pub const PASSAGE_OUTLAW: usize = 6usize
+pub const PASSAGE_DRAGON_SLAYER: usize = 7usize
+pub const PASSAGE_SCHOLAR: usize = 8usize
+pub const PASSAGE_FRIEND: usize = 9usize
+pub const PASSAGE_COUNT: usize = 10usize
+
+pub enum SaveError {
+    InvalidMagic,
+    UnsupportedVersion,
+    UnexpectedEof,
+    ChecksumMismatch,
+    LimitExceeded,
+    InvalidData,
+    IoError,
+}
+
+impl SaveError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        save_error_code(in a) == save_error_code(in b)
+    }
+}
+
+fn save_error_code(in e: SaveError) -> u8 {
+    match e {
+        .InvalidMagic => 1u8,
+        .UnsupportedVersion => 2u8,
+        .UnexpectedEof => 3u8,
+        .ChecksumMismatch => 4u8,
+        .LimitExceeded => 5u8,
+        .InvalidData => 6u8,
+        .IoError => 7u8,
+    }
+}
+
+@flat
+pub struct StoredItem {
+    item_kind: u8,
+    pad0: u8,
+    count: u16,
+}
+
+@flat
+pub struct ConsumedItem {
+    room_idx: u32,
+    obj_idx: u32,
+    wait_cycles: u16,
+    pad0: u16,
+}
+
+@flat
+pub struct LineageProgress {
+    lineage_group_id: u32,
+    step: u32,
+}
+
+@flat
+pub struct ShelterSaveEntry {
+    room_idx: u32,
+    broken: bool,
+    pad0: u8,
+    pad1: u16,
+    closed_fac: f32,
+}
+
+pub struct RegionState {
+    region_code: String,
+    consumed_items: Vec[ConsumedItem],
+    lineage_steps: Vec[LineageProgress],
+    visited_rooms: Vec[u32],
+    shelter_states: Vec[ShelterSaveEntry],
+}
+
+impl RegionState {
+    pub fn new(code: Str) -> Self needs Alloc {
+        Self.{
+            region_code: String.from_str(code),
+            consumed_items: Vec.[ConsumedItem].new(),
+            lineage_steps: Vec.[LineageProgress].new(),
+            visited_rooms: Vec.[u32].new(),
+            shelter_states: Vec.[ShelterSaveEntry].new(),
+        }
+    }
+
+    pub fn mark_room_visited(inout self: Self, room_idx: u32) needs Alloc {
+        let n = Vec.len(self.visited_rooms)
+        for i in 0usize..n {
+            if self.visited_rooms[i] == room_idx {
+                return
+            }
+        }
+        Vec.push(inout self.visited_rooms, room_idx)
+    }
+
+    pub fn set_shelter_state(inout self: Self, room_idx: u32, broken: bool, closed_fac: f32) needs Alloc {
+        let clamped_fac = math.clamp_f32(if math.is_finite_f32(closed_fac) { closed_fac } else { 0.0f32 }, 0.0f32, 1.0f32)
+        let n = Vec.len(self.shelter_states)
+        for i in 0usize..n {
+            if self.shelter_states[i].room_idx == room_idx {
+                self.shelter_states[i].broken = broken
+                self.shelter_states[i].closed_fac = clamped_fac
+                return
+            }
+        }
+        Vec.push(inout self.shelter_states, ShelterSaveEntry.{
+            room_idx: room_idx,
+            broken: broken,
+            pad0: 0u8,
+            pad1: 0u16,
+            closed_fac: clamped_fac,
+        })
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let s = String.as_str(self.region_code)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Slice.len(s)))
+        for i in 0usize..Slice.len(s) {
+            rwc.StateHasher.write_u8(inout h, s[i])
+        }
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.consumed_items)))
+        for i in 0usize..Vec.len(self.consumed_items) {
+            rwc.StateHasher.write_u32(inout h, self.consumed_items[i].room_idx)
+            rwc.StateHasher.write_u32(inout h, self.consumed_items[i].obj_idx)
+            rwc.StateHasher.write_u32(inout h, u32.from(self.consumed_items[i].wait_cycles))
+        }
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.lineage_steps)))
+        for i in 0usize..Vec.len(self.lineage_steps) {
+            rwc.StateHasher.write_u32(inout h, self.lineage_steps[i].lineage_group_id)
+            rwc.StateHasher.write_u32(inout h, self.lineage_steps[i].step)
+        }
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.visited_rooms)))
+        for i in 0usize..Vec.len(self.visited_rooms) {
+            rwc.StateHasher.write_u32(inout h, self.visited_rooms[i])
+        }
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.shelter_states)))
+        for i in 0usize..Vec.len(self.shelter_states) {
+            rwc.StateHasher.write_u32(inout h, self.shelter_states[i].room_idx)
+            rwc.StateHasher.write_bool(inout h, self.shelter_states[i].broken)
+            rwc.StateHasher.write_f32(inout h, self.shelter_states[i].closed_fac)
+        }
+    }
+}
+
+pub struct SaveState {
+    cycle_number: u32,
+    karma: i32,
+    karma_cap: i32,
+    karma_reinforced: bool,
+    flower_room_name: String,
+    flower_pos_x: f32,
+    flower_pos_y: f32,
+    food: i32,
+    slugcat_class: u8,
+    den_room_name: String,
+    shelter_items: Vec[StoredItem],
+    passages: [i32; 10],
+    regions: Vec[RegionState],
+}
+
+fn check_vec_count(
+    total: usize,
+    cur: usize,
+    count: usize,
+    elem_wire_bytes: usize,
+    max_count: usize,
+) fails SaveError {
+    if count > max_count {
+        fail SaveError.LimitExceeded
+    }
+    if cur > total {
+        fail SaveError.UnexpectedEof
+    }
+    let rem = total - cur
+    if count > (rem / elem_wire_bytes) {
+        fail SaveError.UnexpectedEof
+    }
+}
+
+fn validate_save_path(path: Str) fails SaveError {
+    let n = Slice.len(path)
+    if n == 0usize {
+        fail SaveError.InvalidData
+    }
+    if path[n - 1usize] == 47u8 {
+        fail SaveError.InvalidData
+    }
+    for i in 0usize..n {
+        if path[i] == 0u8 {
+            fail SaveError.InvalidData
+        }
+    }
+}
+
+impl SaveState {
+    pub fn new(slugcat_class: u8, den_room: Str) -> Self needs Alloc {
+        Self.{
+            cycle_number: 0u32,
+            karma: 0i32,
+            karma_cap: 4i32,
+            karma_reinforced: false,
+            flower_room_name: String.new(),
+            flower_pos_x: 0.0f32,
+            flower_pos_y: 0.0f32,
+            food: 0i32,
+            slugcat_class: slugcat_class,
+            den_room_name: String.from_str(den_room),
+            shelter_items: Vec.[StoredItem].new(),
+            passages: [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32],
+            regions: Vec.[RegionState].new(),
+        }
+    }
+
+    pub fn add_karma(inout self: Self, delta: i32) {
+        let next = self.karma + delta
+        if next < 0i32 {
+            self.karma = 0i32
+        } else if next > self.karma_cap {
+            self.karma = self.karma_cap
+        } else {
+            self.karma = next
+        }
+    }
+
+    pub fn on_death(inout self: Self) {
+        if self.karma_reinforced {
+            self.karma_reinforced = false
+        } else if self.karma > 0i32 {
+            self.karma = self.karma - 1i32
+        }
+    }
+
+    pub fn on_hibernate(inout self: Self, den_room: Str, remaining_food: i32) needs Alloc {
+        self.cycle_number = self.cycle_number + 1u32
+        Self.add_karma(inout self, 1i32)
+        self.food = if remaining_food < 0i32 { 0i32 } else { remaining_food }
+        self.den_room_name = String.from_str(den_room)
+        if self.karma >= self.karma_cap {
+            self.passages[PASSAGE_SURVIVOR] = self.passages[PASSAGE_SURVIVOR] + 1i32
+        }
+    }
+
+    pub fn add_shelter_item(inout self: Self, item_kind: u8, count: u16) needs Alloc {
+        let n = Vec.len(self.shelter_items)
+        for i in 0usize..n {
+            if self.shelter_items[i].item_kind == item_kind {
+                let sum = u32.from(self.shelter_items[i].count) + u32.from(count)
+                self.shelter_items[i].count = if sum > 65535u32 { 65535u16 } else { u16.trunc(sum) }
+                return
+            }
+        }
+        Vec.push(inout self.shelter_items, StoredItem.{ item_kind: item_kind, pad0: 0u8, count: count })
+    }
+
+    pub fn find_or_add_region(inout self: Self, code: Str) -> usize needs Alloc {
+        let n = Vec.len(self.regions)
+        for i in 0usize..n {
+            if String.as_str(self.regions[i].region_code) == code {
+                return i
+            }
+        }
+        Vec.push(inout self.regions, RegionState.new(code))
+        n
+    }
+
+    pub fn validate_for_encode(in self: Self) fails SaveError {
+        if (self.karma < 0i32) or (self.karma > 9i32) or (self.karma_cap < 0i32) or (self.karma_cap > 9i32) or (self.karma > self.karma_cap) {
+            fail SaveError.InvalidData
+        }
+        if (self.slugcat_class > 2u8) or (self.food < 0i32) or (self.food > 64i32) {
+            fail SaveError.InvalidData
+        }
+        if !math.is_finite_f32(self.flower_pos_x) or !math.is_finite_f32(self.flower_pos_y) {
+            fail SaveError.InvalidData
+        }
+        if (String.len(self.flower_room_name) > MAX_STRING_LEN) or (String.len(self.den_room_name) > MAX_STRING_LEN) {
+            fail SaveError.LimitExceeded
+        }
+        if (Vec.len(self.shelter_items) > MAX_ITEMS_COUNT) or (Vec.len(self.regions) > MAX_REGIONS_COUNT) {
+            fail SaveError.LimitExceeded
+        }
+        for ri in 0usize..Vec.len(self.regions) {
+            if String.len(self.regions[ri].region_code) > MAX_STRING_LEN {
+                fail SaveError.LimitExceeded
+            }
+            if (Vec.len(self.regions[ri].consumed_items) > MAX_REGION_ENTRIES) or
+                (Vec.len(self.regions[ri].lineage_steps) > MAX_REGION_ENTRIES) or
+                (Vec.len(self.regions[ri].visited_rooms) > MAX_REGION_ENTRIES) or
+                (Vec.len(self.regions[ri].shelter_states) > MAX_REGION_ENTRIES) {
+                fail SaveError.LimitExceeded
+            }
+            for si in 0usize..Vec.len(self.regions[ri].shelter_states) {
+                let cf = self.regions[ri].shelter_states[si].closed_fac
+                if !math.is_finite_f32(cf) or (cf < 0.0f32) or (cf > 1.0f32) {
+                    fail SaveError.InvalidData
+                }
+            }
+        }
+    }
+
+    pub fn encode(in self: Self) -> Vec[u8] needs Alloc {
+        var out = Vec.[u8].with_capacity(256usize)
+        for _ in 0usize..SAVE_HEADER_SIZE {
+            Vec.push(inout out, 0u8)
+        }
+        push_u32(inout out, self.cycle_number)
+        push_i32(inout out, self.karma)
+        push_i32(inout out, self.karma_cap)
+        Vec.push(inout out, if self.karma_reinforced { 1u8 } else { 0u8 })
+        Vec.push(inout out, self.slugcat_class)
+        push_u16(inout out, 0u16)
+        push_f32(inout out, self.flower_pos_x)
+        push_f32(inout out, self.flower_pos_y)
+        push_i32(inout out, self.food)
+        push_str(inout out, String.as_str(self.flower_room_name))
+        push_str(inout out, String.as_str(self.den_room_name))
+
+        for i in 0usize..PASSAGE_COUNT {
+            push_i32(inout out, self.passages[i])
+        }
+
+        push_u32(inout out, u32.trunc(Vec.len(self.shelter_items)))
+        for i in 0usize..Vec.len(self.shelter_items) {
+            Vec.push(inout out, self.shelter_items[i].item_kind)
+            Vec.push(inout out, 0u8)
+            push_u16(inout out, self.shelter_items[i].count)
+        }
+
+        push_u32(inout out, u32.trunc(Vec.len(self.regions)))
+        for ri in 0usize..Vec.len(self.regions) {
+            push_str(inout out, String.as_str(self.regions[ri].region_code))
+
+            push_u32(inout out, u32.trunc(Vec.len(self.regions[ri].consumed_items)))
+            for j in 0usize..Vec.len(self.regions[ri].consumed_items) {
+                push_u32(inout out, self.regions[ri].consumed_items[j].room_idx)
+                push_u32(inout out, self.regions[ri].consumed_items[j].obj_idx)
+                push_u16(inout out, self.regions[ri].consumed_items[j].wait_cycles)
+                push_u16(inout out, 0u16)
+            }
+
+            push_u32(inout out, u32.trunc(Vec.len(self.regions[ri].lineage_steps)))
+            for j in 0usize..Vec.len(self.regions[ri].lineage_steps) {
+                push_u32(inout out, self.regions[ri].lineage_steps[j].lineage_group_id)
+                push_u32(inout out, self.regions[ri].lineage_steps[j].step)
+            }
+
+            push_u32(inout out, u32.trunc(Vec.len(self.regions[ri].visited_rooms)))
+            for j in 0usize..Vec.len(self.regions[ri].visited_rooms) {
+                push_u32(inout out, self.regions[ri].visited_rooms[j])
+            }
+
+            push_u32(inout out, u32.trunc(Vec.len(self.regions[ri].shelter_states)))
+            for j in 0usize..Vec.len(self.regions[ri].shelter_states) {
+                push_u32(inout out, self.regions[ri].shelter_states[j].room_idx)
+                Vec.push(inout out, if self.regions[ri].shelter_states[j].broken { 1u8 } else { 0u8 })
+                Vec.push(inout out, 0u8)
+                push_u16(inout out, 0u16)
+                push_f32(inout out, self.regions[ri].shelter_states[j].closed_fac)
+            }
+        }
+
+        let total = Vec.len(out)
+        let body_crc = crc32.ieee(Slice.sub(Vec.as_slice(out), SAVE_HEADER_SIZE, total))
+        patch_u32(inout out, 0usize, SAVE_MAGIC)
+        patch_u32(inout out, 4usize, SAVE_VERSION)
+        patch_u32(inout out, 8usize, u32.trunc(total))
+        patch_u32(inout out, 12usize, body_crc)
+        patch_u32(inout out, 16usize, 0u32)
+        move out
+    }
+
+    pub fn encode_checked(in self: Self) -> Vec[u8] needs Alloc fails SaveError {
+        Self.validate_for_encode(in self)?
+        let out = Self.encode(in self)
+        if Vec.len(out) > MAX_SAVE_BYTES {
+            fail SaveError.LimitExceeded
+        }
+        move out
+    }
+
+    pub fn decode(data: view [u8]) -> Self needs Alloc fails SaveError {
+        let total = Slice.len(data)
+        if total < SAVE_HEADER_SIZE {
+            fail SaveError.UnexpectedEof
+        }
+        if total > MAX_SAVE_BYTES {
+            fail SaveError.LimitExceeded
+        }
+        var cur: usize = 0usize
+        let magic = read_u32(data, inout cur)?
+        if magic != SAVE_MAGIC {
+            fail SaveError.InvalidMagic
+        }
+        let ver = read_u32(data, inout cur)?
+        if ver != SAVE_VERSION {
+            fail SaveError.UnsupportedVersion
+        }
+        let declared_len = read_u32(data, inout cur)?
+        if usize.from(declared_len) != total {
+            fail SaveError.InvalidData
+        }
+        let expected_crc = read_u32(data, inout cur)?
+        let _reserved = read_u32(data, inout cur)?
+        let actual_crc = crc32.ieee(Slice.sub(data, SAVE_HEADER_SIZE, total))
+        if actual_crc != expected_crc {
+            fail SaveError.ChecksumMismatch
+        }
+
+        let cycle_number = read_u32(data, inout cur)?
+        let karma = read_i32(data, inout cur)?
+        let karma_cap = read_i32(data, inout cur)?
+        if (karma < 0i32) or (karma > 9i32) or (karma_cap < 0i32) or (karma_cap > 9i32) or (karma > karma_cap) {
+            fail SaveError.InvalidData
+        }
+        let reinf_b = read_u8(data, inout cur)?
+        if reinf_b > 1u8 {
+            fail SaveError.InvalidData
+        }
+        let slug_cls = read_u8(data, inout cur)?
+        if slug_cls > 2u8 {
+            fail SaveError.InvalidData
+        }
+        let _pad = read_u16(data, inout cur)?
+        let flower_x = read_f32(data, inout cur)?
+        let flower_y = read_f32(data, inout cur)?
+        if !math.is_finite_f32(flower_x) or !math.is_finite_f32(flower_y) {
+            fail SaveError.InvalidData
+        }
+        let food = read_i32(data, inout cur)?
+        if (food < 0i32) or (food > 64i32) {
+            fail SaveError.InvalidData
+        }
+        let flower_room = read_str(data, inout cur)?
+        let den_room = read_str(data, inout cur)?
+
+        var passages: [i32; 10] = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+        for i in 0usize..PASSAGE_COUNT {
+            passages[i] = read_i32(data, inout cur)?
+        }
+
+        let item_cnt = usize.from(read_u32(data, inout cur)?)
+        check_vec_count(total, cur, item_cnt, WIRE_STORED_ITEM, MAX_ITEMS_COUNT)?
+        var shelter_items = Vec.[StoredItem].with_capacity(item_cnt)
+        for _ in 0usize..item_cnt {
+            let ik = read_u8(data, inout cur)?
+            let _p0 = read_u8(data, inout cur)?
+            let cnt = read_u16(data, inout cur)?
+            Vec.push(inout shelter_items, StoredItem.{ item_kind: ik, pad0: 0u8, count: cnt })
+        }
+
+        let reg_cnt = usize.from(read_u32(data, inout cur)?)
+        check_vec_count(total, cur, reg_cnt, WIRE_REGION_MIN, MAX_REGIONS_COUNT)?
+        var regions = Vec.[RegionState].with_capacity(reg_cnt)
+        for _ in 0usize..reg_cnt {
+            let rcode = read_str(data, inout cur)?
+
+            let c_cnt = usize.from(read_u32(data, inout cur)?)
+            check_vec_count(total, cur, c_cnt, WIRE_CONSUMED_ITEM, MAX_REGION_ENTRIES)?
+            var consumed = Vec.[ConsumedItem].with_capacity(c_cnt)
+            for _ in 0usize..c_cnt {
+                let ridx = read_u32(data, inout cur)?
+                let oidx = read_u32(data, inout cur)?
+                let wc = read_u16(data, inout cur)?
+                let _p = read_u16(data, inout cur)?
+                Vec.push(inout consumed, ConsumedItem.{ room_idx: ridx, obj_idx: oidx, wait_cycles: wc, pad0: 0u16 })
+            }
+
+            let l_cnt = usize.from(read_u32(data, inout cur)?)
+            check_vec_count(total, cur, l_cnt, WIRE_LINEAGE_PROGRESS, MAX_REGION_ENTRIES)?
+            var lin = Vec.[LineageProgress].with_capacity(l_cnt)
+            for _ in 0usize..l_cnt {
+                let gid = read_u32(data, inout cur)?
+                let st = read_u32(data, inout cur)?
+                Vec.push(inout lin, LineageProgress.{ lineage_group_id: gid, step: st })
+            }
+
+            let v_cnt = usize.from(read_u32(data, inout cur)?)
+            check_vec_count(total, cur, v_cnt, WIRE_VISITED_ROOM, MAX_REGION_ENTRIES)?
+            var vis = Vec.[u32].with_capacity(v_cnt)
+            for _ in 0usize..v_cnt {
+                Vec.push(inout vis, read_u32(data, inout cur)?)
+            }
+
+            let s_cnt = usize.from(read_u32(data, inout cur)?)
+            check_vec_count(total, cur, s_cnt, WIRE_SHELTER_ENTRY, MAX_REGION_ENTRIES)?
+            var shs = Vec.[ShelterSaveEntry].with_capacity(s_cnt)
+            for _ in 0usize..s_cnt {
+                let ridx = read_u32(data, inout cur)?
+                let brk_b = read_u8(data, inout cur)?
+                if brk_b > 1u8 {
+                    fail SaveError.InvalidData
+                }
+                let _p0 = read_u8(data, inout cur)?
+                let _p1 = read_u16(data, inout cur)?
+                let cfac = read_f32(data, inout cur)?
+                if !math.is_finite_f32(cfac) or (cfac < 0.0f32) or (cfac > 1.0f32) {
+                    fail SaveError.InvalidData
+                }
+                Vec.push(inout shs, ShelterSaveEntry.{ room_idx: ridx, broken: brk_b != 0u8, pad0: 0u8, pad1: 0u16, closed_fac: cfac })
+            }
+
+            Vec.push(inout regions, RegionState.{
+                region_code: move rcode,
+                consumed_items: move consumed,
+                lineage_steps: move lin,
+                visited_rooms: move vis,
+                shelter_states: move shs,
+            })
+        }
+
+        if cur != total {
+            fail SaveError.InvalidData
+        }
+
+        Self.{
+            cycle_number: cycle_number,
+            karma: karma,
+            karma_cap: karma_cap,
+            karma_reinforced: reinf_b != 0u8,
+            flower_room_name: move flower_room,
+            flower_pos_x: flower_x,
+            flower_pos_y: flower_y,
+            food: food,
+            slugcat_class: slug_cls,
+            den_room_name: move den_room,
+            shelter_items: move shelter_items,
+            passages: passages,
+            regions: move regions,
+        }
+    }
+
+    // Atomic temp-file write + rename persistence with path validation and .tmp cleanup on all failure paths.
+    pub fn save_to_file(in self: Self, path: Str) needs Alloc fails SaveError {
+        validate_save_path(path)?
+        let encoded = Self.encode_checked(in self)?
+        match fs_path.parent(path) {
+            .Some(parent) => {
+                if Slice.len(parent) > 0usize {
+                    fs_ops.mkdir_all(parent) catch |_| { fail SaveError.IoError }
+                }
+            }
+            .None => {},
+        }
+        var tmp_path = String.from_str(path)
+        String.push_str(inout tmp_path, ".tmp")
+        fs_ops.write_file(String.as_str(tmp_path), Vec.as_slice(encoded)) catch |_| {
+            let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
+            fail SaveError.IoError
+        }
+        fs_ops.rename(String.as_str(tmp_path), path) catch |_| {
+            let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
+            fail SaveError.IoError
+        }
+    }
+
+    // Bounded file read prevents loading arbitrarily large files into memory before decoding.
+    pub fn load_from_file(path: Str) -> Self needs Alloc fails SaveError {
+        validate_save_path(path)?
+        let raw = fs_ops.read_file_bounded(path, MAX_SAVE_BYTES) catch |e| {
+            match e {
+                .FileTooLarge => { fail SaveError.LimitExceeded }
+                _ => { fail SaveError.IoError }
+            }
+        }
+        Self.decode(Vec.as_slice(raw))?
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_u32(inout h, self.cycle_number)
+        rwc.StateHasher.write_i32(inout h, self.karma)
+        rwc.StateHasher.write_i32(inout h, self.karma_cap)
+        rwc.StateHasher.write_bool(inout h, self.karma_reinforced)
+        let flw = String.as_str(self.flower_room_name)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Slice.len(flw)))
+        for i in 0usize..Slice.len(flw) {
+            rwc.StateHasher.write_u8(inout h, flw[i])
+        }
+        rwc.StateHasher.write_f32(inout h, self.flower_pos_x)
+        rwc.StateHasher.write_f32(inout h, self.flower_pos_y)
+        rwc.StateHasher.write_i32(inout h, self.food)
+        rwc.StateHasher.write_u8(inout h, self.slugcat_class)
+        let den = String.as_str(self.den_room_name)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Slice.len(den)))
+        for i in 0usize..Slice.len(den) {
+            rwc.StateHasher.write_u8(inout h, den[i])
+        }
+        for i in 0usize..PASSAGE_COUNT {
+            rwc.StateHasher.write_i32(inout h, self.passages[i])
+        }
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.shelter_items)))
+        for i in 0usize..Vec.len(self.shelter_items) {
+            rwc.StateHasher.write_u8(inout h, self.shelter_items[i].item_kind)
+            rwc.StateHasher.write_u32(inout h, u32.from(self.shelter_items[i].count))
+        }
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.regions)))
+        for i in 0usize..Vec.len(self.regions) {
+            RegionState.hash_into(in self.regions[i], inout h)
+        }
+    }
+}
+
+// XDG Base Directory compliant resolution: ignores non-absolute XDG_DATA_HOME values per spec!
+pub fn resolve_save_dir(xdg_data_home: Option[Str], home_dir: Option[Str]) -> String needs Alloc {
+    match xdg_data_home {
+        .Some(xdg) => {
+            if (Slice.len(xdg) > 0usize) and fs_path.is_absolute(xdg) {
+                return fs_path.join(xdg, "stria-rw/saves")
+            }
+        }
+        .None => {},
+    }
+    match home_dir {
+        .Some(home) => {
+            if Slice.len(home) > 0usize {
+                return fs_path.join(home, ".local/share/stria-rw/saves")
+            }
+        }
+        .None => {},
+    }
+    String.from_str(".local/share/stria-rw/saves")
+}
+
+// Resolves $XDG_DATA_HOME/stria-rw/saves or ~/.local/share/stria-rw/saves.
+pub fn default_save_dir() -> String needs Alloc {
+    let xdg_s = match env.get("XDG_DATA_HOME") {
+        .Some(s) => move s,
+        .None => String.new(),
+    }
+    let home_s = match env.home_dir() {
+        .Some(s) => move s,
+        .None => String.new(),
+    }
+    let xdg_opt = if String.len(xdg_s) > 0usize {
+        Option.[Str].Some(String.as_str(xdg_s))
+    } else {
+        Option.[Str].None
+    }
+    let home_opt = if String.len(home_s) > 0usize {
+        Option.[Str].Some(String.as_str(home_s))
+    } else {
+        Option.[Str].None
+    }
+    resolve_save_dir(xdg_opt, home_opt)
+}
+
+pub fn default_save_path(slot: u32) -> String needs Alloc {
+    let dir = default_save_dir()
+    var fname = String.from_str("save_slot_")
+    strconv.append_u64_radix(inout fname, u64.from(slot), 10u32, false)
+    String.push_str(inout fname, ".rwsave")
+    fs_path.join(String.as_str(dir), String.as_str(fname))
+}
+
+// ---- Little-endian binary codec helpers ----
+
+fn push_u16(inout buf: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout buf, u8.trunc(v & 0xFFu16))
+    Vec.push(inout buf, u8.trunc((v >> 8u16) & 0xFFu16))
+}
+
+fn push_u32(inout buf: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout buf, u8.trunc(v & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 24u32) & 0xFFu32))
+}
+
+fn push_i32(inout buf: Vec[u8], v: i32) needs Alloc {
+    push_u32(inout buf, bitcast.[u32](v))
+}
+
+fn push_f32(inout buf: Vec[u8], v: f32) needs Alloc {
+    push_u32(inout buf, bitcast.[u32](v))
+}
+
+fn push_str(inout buf: Vec[u8], s: Str) needs Alloc {
+    let n = Slice.len(s)
+    push_u32(inout buf, u32.trunc(n))
+    for i in 0usize..n {
+        Vec.push(inout buf, s[i])
+    }
+}
+
+fn patch_u32(inout buf: Vec[u8], off: usize, v: u32) {
+    buf[off] = u8.trunc(v & 0xFFu32)
+    buf[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+    buf[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+    buf[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+}
+
+fn read_u8(data: view [u8], inout cur: usize) -> u8 fails SaveError {
+    if cur >= Slice.len(data) {
+        fail SaveError.UnexpectedEof
+    }
+    let v = data[cur]
+    cur = cur + 1usize
+    v
+}
+
+fn read_u16(data: view [u8], inout cur: usize) -> u16 fails SaveError {
+    let b0 = read_u8(data, inout cur)?
+    let b1 = read_u8(data, inout cur)?
+    u16.from(b0) | (u16.from(b1) << 8u16)
+}
+
+fn read_u32(data: view [u8], inout cur: usize) -> u32 fails SaveError {
+    let b0 = read_u8(data, inout cur)?
+    let b1 = read_u8(data, inout cur)?
+    let b2 = read_u8(data, inout cur)?
+    let b3 = read_u8(data, inout cur)?
+    u32.from(b0) | (u32.from(b1) << 8u32) | (u32.from(b2) << 16u32) | (u32.from(b3) << 24u32)
+}
+
+fn read_i32(data: view [u8], inout cur: usize) -> i32 fails SaveError {
+    bitcast.[i32](read_u32(data, inout cur)?)
+}
+
+fn read_f32(data: view [u8], inout cur: usize) -> f32 fails SaveError {
+    bitcast.[f32](read_u32(data, inout cur)?)
+}
+
+fn read_str(data: view [u8], inout cur: usize) -> String needs Alloc fails SaveError {
+    let n = usize.from(read_u32(data, inout cur)?)
+    if n > MAX_STRING_LEN {
+        fail SaveError.LimitExceeded
+    }
+    if (cur > Slice.len(data)) or (n > (Slice.len(data) - cur)) {
+        fail SaveError.UnexpectedEof
+    }
+    let s = String.from_str(Slice.sub(data, cur, cur + n))
+    cur = cur + n
+    move s
+}
+
+fn reseal_save_crc(inout buf: Vec[u8]) {
+    let total = Vec.len(buf)
+    let crc = crc32.ieee(Slice.sub(Vec.as_slice(buf), SAVE_HEADER_SIZE, total))
+    patch_u32(inout buf, 8usize, u32.trunc(total))
+    patch_u32(inout buf, 12usize, crc)
+}
+
+fn decode_fails_with(data: view [u8], in expected: SaveError) -> bool needs Alloc {
+    let _ = SaveState.decode(data) catch |e| {
+        return SaveError.eq(in e, in expected)
+    }
+    false
+}
+
+test "save state atomic roundtrip crc32 prealloc dos guard and domain validation" {
+    var st = SaveState.new(0u8, "SU_S01")
+    SaveState.on_hibernate(inout st, "SU_S01", 3i32)
+    SaveState.add_shelter_item(inout st, 1u8, 2u16)
+    st.karma_reinforced = true
+    st.flower_room_name = String.from_str("SU_A01")
+    st.flower_pos_x = 120.0f32
+    st.flower_pos_y = 64.0f32
+    st.passages[PASSAGE_TRAVELLER] = 4i32
+    let ri = SaveState.find_or_add_region(inout st, "SU")
+    RegionState.mark_room_visited(inout st.regions[ri], 0u32)
+    RegionState.set_shelter_state(inout st.regions[ri], 2u32, false, 1.0f32)
+
+    let encoded = SaveState.encode_checked(in st) catch |_| {
+        assert(false)
+        return
+    }
+    let decoded = SaveState.decode(Vec.as_slice(encoded)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(decoded.cycle_number == 1u32)
+    assert(decoded.karma == 1i32)
+    assert(decoded.karma_reinforced)
+    assert(decoded.food == 3i32)
+    assert(String.as_str(decoded.den_room_name) == "SU_S01")
+    assert(decoded.passages[PASSAGE_TRAVELLER] == 4i32)
+    assert(Vec.len(decoded.shelter_items) == 1usize)
+    assert(decoded.shelter_items[0usize].count == 2u16)
+    assert(Vec.len(decoded.regions) == 1usize)
+    assert(Vec.len(decoded.regions[0usize].visited_rooms) == 1usize)
+
+    // Corrupt byte fails with ChecksumMismatch.
+    var bad = SaveState.encode(in st)
+    let last_i = Vec.len(bad) - 1usize
+    bad[last_i] = bad[last_i] ^ 0xFFu8
+    assert(decode_fails_with(Vec.as_slice(bad), in SaveError.ChecksumMismatch))
+
+    // Truncated buffer fails with UnexpectedEof.
+    assert(decode_fails_with(Slice.sub(Vec.as_slice(encoded), 0usize, 8usize), in SaveError.UnexpectedEof))
+
+    // Regression (Finding 15): ~100B CRC-valid payload claiming item_cnt=4096 inside a 4 KiB allocator
+    // fails UnexpectedEof WITHOUT preallocating 16 KiB / OOMing!
+    let base_empty = SaveState.new(0u8, "")
+    var dos_buf = SaveState.encode(in base_empty)
+    // Header(20) + cycle(4) + karma(4) + cap(4) + flags(4) + flw_xy(8) + food(4) + 2 empty strs(8) + 10 passages(40) = 96 -> item_cnt at offset 96!
+    patch_u32(inout dos_buf, 96usize, 4096u32)
+    reseal_save_crc(inout dos_buf)
+    let dos_slice = Vec.as_slice(dos_buf)
+    var tiny_ta = mem.TestingAllocator.with_capacity(4096usize, 64usize)
+    var saw_dos_eof = false
+    with Alloc = tiny_ta {
+        saw_dos_eof = decode_fails_with(dos_slice, in SaveError.UnexpectedEof)
+    }
+    assert(saw_dos_eof)
+    let _ = (mem.TestingAllocator.check_leaks(in tiny_ta) catch |_| assert(false))
+
+    // Regression (Finding 18): domain validation rejects karma > karma_cap, NaN flower_pos_x, closed_fac > 1.0, slug_cls == 99.
+    var bad_karma = SaveState.new(0u8, "")
+    bad_karma.karma = 6i32
+    bad_karma.karma_cap = 4i32
+    let bk_enc = SaveState.encode(in bad_karma)
+    assert(decode_fails_with(Vec.as_slice(bk_enc), in SaveError.InvalidData))
+
+    var bad_nan = SaveState.new(0u8, "")
+    bad_nan.flower_pos_x = math.nan_f32()
+    let bn_enc = SaveState.encode(in bad_nan)
+    assert(decode_fails_with(Vec.as_slice(bn_enc), in SaveError.InvalidData))
+
+    var bad_cls = SaveState.new(99u8, "")
+    let bc_enc = SaveState.encode(in bad_cls)
+    assert(decode_fails_with(Vec.as_slice(bc_enc), in SaveError.InvalidData))
+
+    var bad_fac = SaveState.new(0u8, "")
+    let bri = SaveState.find_or_add_region(inout bad_fac, "SU")
+    Vec.push(inout bad_fac.regions[bri].shelter_states, ShelterSaveEntry.{
+        room_idx: 1u32,
+        broken: false,
+        pad0: 0u8,
+        pad1: 0u16,
+        closed_fac: 2.0f32,
+    })
+    let bf_enc = SaveState.encode(in bad_fac)
+    assert(decode_fails_with(Vec.as_slice(bf_enc), in SaveError.InvalidData))
+
+    // Regression (Finding 19): invalid paths ("", "/tmp/dir/") and relative XDG_DATA_HOME fallback.
+    var saw_empty_path = false
+    let _ = SaveState.save_to_file(in st, "") catch |e| {
+        saw_empty_path = SaveError.eq(in e, in SaveError.InvalidData)
+    }
+    assert(saw_empty_path)
+    var saw_dir_path = false
+    let _ = SaveState.save_to_file(in st, "/tmp/dir/") catch |e| {
+        saw_dir_path = SaveError.eq(in e, in SaveError.InvalidData)
+    }
+    assert(saw_dir_path)
+    let rel_xdg = resolve_save_dir(Option.[Str].Some("relative/xdg"), Option.[Str].Some("/home/tester"))
+    assert(String.as_str(rel_xdg) == "/home/tester/.local/share/stria-rw/saves")
+    let abs_xdg = resolve_save_dir(Option.[Str].Some("/var/data"), Option.[Str].Some("/home/tester"))
+    assert(String.as_str(abs_xdg) == "/var/data/stria-rw/saves")
+
+    // Unique temp file atomic save & load roundtrip.
+    let tmp = env.temp_dir()
+    var uniq = String.from_str("stria_rw_save_")
+    let ns = u64.trunc(instant.unix_epoch_ns())
+    strconv.append_u64_radix(inout uniq, ns, 16u32, false)
+    String.push_str(inout uniq, ".rwsave")
+    let save_path = fs_path.join(String.as_str(tmp), String.as_str(uniq))
+    SaveState.save_to_file(in st, String.as_str(save_path)) catch |_| assert(false)
+    let loaded = SaveState.load_from_file(String.as_str(save_path)) catch |_| {
+        assert(false)
+        SaveState.new(0u8, "")
+    }
+    assert(loaded.cycle_number == 1u32)
+    assert(String.as_str(loaded.den_room_name) == "SU_S01")
+    let _ = fs_ops.remove_file(String.as_str(save_path)) catch |_| {}
+}

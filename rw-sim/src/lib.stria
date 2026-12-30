@@ -1,0 +1,496 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Pure-Stria Rain World deterministic room-sharded SoA simulation kernel (rw-sim).
+
+module rw_sim
+
+import entities/items as items_mod
+import entities/player as player_mod
+import math/rw_custom as rwc
+import pack/atlases as patlas
+import pack/audio as paudio
+import pack/error as perr
+import pack/images as pimg
+import pack/screens as pscr
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import session/game as game_mod
+import session/save as save_mod
+import std/mem as mem
+import world/doors as doors_mod
+import world/environment as env_mod
+import world/room_cmd as rcmd
+import world/scratch as scratch_mod
+
+// Public type re-exports.
+pub type Vec2 = rwc.Vec2
+pub type IntVec2 = rwc.IntVec2
+pub type FloatRect = rwc.FloatRect
+pub type RngKey = rwc.RngKey
+pub type StateHasher = rwc.StateHasher
+pub type TickBumpArena = scratch_mod.TickBumpArena
+pub type RoomScratch = scratch_mod.RoomScratch
+pub type RoomCmd = rcmd.RoomCmd
+pub type BodyChunkTable = pchunks.BodyChunkTable
+pub type ProjectileHitKind = pchunks.ProjectileHitKind
+pub type ProjectileHit = pchunks.ProjectileHit
+pub type DeathRainMode = env_mod.DeathRainMode
+pub type RainCycle = env_mod.RainCycle
+pub type GlobalRain = env_mod.GlobalRain
+pub type RoomRain = env_mod.RoomRain
+pub type SurfacePoint = env_mod.SurfacePoint
+pub type Water = env_mod.Water
+pub type ShortcutHandler = env_mod.ShortcutHandler
+pub type ShelterDoorState = doors_mod.ShelterDoorState
+pub type ShelterDoor = doors_mod.ShelterDoor
+pub type RegionGateMode = doors_mod.RegionGateMode
+pub type RegionGate = doors_mod.RegionGate
+pub type ItemHandle = items_mod.ItemHandle
+pub type ItemKind = items_mod.ItemKind
+pub type ItemMode = items_mod.ItemMode
+pub type ItemStore = items_mod.ItemStore
+pub type SlugcatClass = player_mod.SlugcatClass
+pub type PlayerInput = player_mod.PlayerInput
+pub type BodyModeIndex = player_mod.BodyModeIndex
+pub type AnimationIndex = player_mod.AnimationIndex
+pub type TailSegment = player_mod.TailSegment
+pub type PlayerGraphics = player_mod.PlayerGraphics
+pub type Player = player_mod.Player
+pub type PlayerStore = player_mod.PlayerStore
+pub type SaveError = save_mod.SaveError
+pub type StoredItem = save_mod.StoredItem
+pub type RegionState = save_mod.RegionState
+pub type SaveState = save_mod.SaveState
+pub type SimMode = game_mod.SimMode
+pub type ProcessState = game_mod.ProcessState
+pub type TickContext = game_mod.TickContext
+pub type RoomSim = game_mod.RoomSim
+pub type WorldMeta = game_mod.WorldMeta
+pub type SimWorld = game_mod.SimWorld
+pub type OverWorld = game_mod.OverWorld
+pub type StoryGameSession = game_mod.StoryGameSession
+pub type RainWorldGame = game_mod.RainWorldGame
+pub type ProcessManager = game_mod.ProcessManager
+
+// ---- Synthetic multi-room integration fixture in authentic Rain World pack Y-order (0=top, H-1=bottom) ----
+
+fn build_synthetic_world_scenario() -> scen.Scenario needs Alloc fails perr.PackError {
+    var wb = pworld.WorldPackBuilder.new()
+    let _ = pworld.WorldPackBuilder.add_region(inout wb, "SU", pworld.RegionEntry.{
+        code_off: 0u32,
+        code_len: 0u32,
+        display_name_off: 0u32,
+        display_name_len: 0u32,
+        default_palette: 0i32,
+        water_palette: 0i32,
+        first_prop: 0u32,
+        prop_count: 0u32,
+        first_room: 0u32,
+        room_count: 8u32,
+        first_gate: 0u32,
+        gate_count: 0u32,
+        first_shelter: 0u32,
+        shelter_count: 1u32,
+        first_subregion: 0u32,
+        subregion_count: 0u32,
+        first_template: 0u32,
+        template_count: 0u32,
+    })?
+
+    // Build 8 rooms in region SU in Rain World pack Y-order (pack_y=0 top ceiling, pack_y=H-1 bottom solid floor):
+    // Room 0 (SU_A01): floor, floor slope SLOPE_DOWN_RIGHT at (12, sim_ty=1), vertical pole at x=10,
+    //                  one-way platform at x=14 sim_ty=3, room exit shortcut at (18, sim_ty=1) -> Room 1!
+    // Room 1 (SU_S01): shelter room receiving player from Room 0.
+    // Rooms 2..7: water + rain + item rooms exercising parallel sharding across 1, 2, 4, 8 threads!
+    for r in 0u32..8u32 {
+        let w: u32 = 24u32
+        let h: u32 = 14u32
+        let tile_off = u32.trunc(Vec.len(wb.tiles))
+        for x in 0u32..w {
+            for pack_y in 0u32..h {
+                let sim_ty = rwc.pack_y_to_sim_ty(i32.trunc(pack_y), h)
+                var cell = pworld.TileCell.air()
+                if (sim_ty == 0i32) or (pack_y == 0u32) or (x == 0u32) or (x == (w - 1u32)) {
+                    cell.terrain = pworld.TERRAIN_SOLID
+                } else if (r == 0u32) and (x == 10u32) and (sim_ty >= 1i32) and (sim_ty <= 7i32) {
+                    cell.flags = pworld.TILE_FLAG_VERTICAL_BEAM
+                } else if (r == 0u32) and (x == 18u32) and (sim_ty == 1i32) {
+                    cell.terrain = pworld.TERRAIN_SHORTCUT_ENTRANCE
+                    cell.shortcut_type = pworld.SHORTCUT_ROOM_EXIT
+                } else if (r == 0u32) and (x == 14u32) and (sim_ty == 3i32) {
+                    cell.terrain = pworld.TERRAIN_FLOOR
+                }
+                Vec.push(inout wb.tiles, cell)
+                let is_coll = (cell.terrain == pworld.TERRAIN_SOLID) or (cell.terrain == pworld.TERRAIN_FLOOR) or (cell.terrain == pworld.TERRAIN_SLOPE)
+                let prox: u8 = if is_coll { 0u8 } else if (sim_ty <= 2i32) or (pack_y <= 2u32) { 1u8 } else { 3u8 }
+                Vec.push(inout wb.terrain_prox, prox)
+                Vec.push(inout wb.aimap, 0u8)
+            }
+        }
+
+        let exit_first = u32.trunc(Vec.len(wb.exits))
+        var exit_count: u32 = 0u32
+        let sc_first = u32.trunc(Vec.len(wb.shortcuts))
+        var sc_count: u32 = 0u32
+        let node_first = u32.trunc(Vec.len(wb.nodes))
+        var node_count: u32 = 0u32
+        if r == 0u32 {
+            // Pack Y for sim_ty=1 in h=14 is 12!
+            let py1: i32 = rwc.sim_ty_to_pack_y(1i32, h)
+            Vec.push(inout wb.exits, pworld.RoomExit.{
+                room_idx: 0u32,
+                exit_idx: 0u32,
+                target_room_idx: 1u32,
+                target_exit_idx: 0u32,
+                tile_x: 18i32,
+                tile_y: py1,
+                target_name_off: 0u32,
+                target_name_len: 0u32,
+                conditional_slugcat_mask: 0u64,
+            })
+            exit_count = 1u32
+            let node_idx = i32.trunc(Vec.len(wb.nodes))
+            Vec.push(inout wb.nodes, pworld.AbstractNode.{
+                node_type: pworld.NODE_EXIT,
+                pad0: 0u8,
+                pad1: 0u16,
+                tile_x: 18i32,
+                tile_y: py1,
+                entrance_width: 1i32,
+                connection_idx: 0i32,
+            })
+            node_count = 1u32
+            let coord_first = u32.trunc(Vec.len(wb.shortcut_coords))
+            Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: 18i16, y: i16.trunc(py1) })
+            Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: 19i16, y: i16.trunc(py1) })
+            Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: 20i16, y: i16.trunc(py1) })
+            Vec.push(inout wb.shortcuts, pworld.ShortcutPath.{
+                start_x: 18i32,
+                start_y: py1,
+                dest_x: 20i32,
+                dest_y: py1,
+                shortcut_type: pworld.SHORTCUT_ROOM_EXIT,
+                pad0: 0u8,
+                pad1: 0u16,
+                path_first: coord_first,
+                path_len: 3u32,
+                dest_node_idx: node_idx,
+            })
+            sc_count = 1u32
+        } else if r == 1u32 {
+            let py2: i32 = rwc.sim_ty_to_pack_y(2i32, h)
+            Vec.push(inout wb.exits, pworld.RoomExit.{
+                room_idx: 1u32,
+                exit_idx: 0u32,
+                target_room_idx: 0u32,
+                target_exit_idx: 0u32,
+                tile_x: 6i32,
+                tile_y: py2,
+                target_name_off: 0u32,
+                target_name_len: 0u32,
+                conditional_slugcat_mask: 0u64,
+            })
+            exit_count = 1u32
+            Vec.push(inout wb.shelters, 1u32)
+        }
+
+        let flags: u32 = if r == 1u32 {
+            pworld.ROOM_FLAG_IS_SHELTER | pworld.ROOM_FLAG_BORDER_SOLID
+        } else if (r % 2u32) == 0u32 {
+            pworld.ROOM_FLAG_HAS_WATER | pworld.ROOM_FLAG_BORDER_SOLID
+        } else {
+            pworld.ROOM_FLAG_BORDER_SOLID
+        }
+        let wlvl: i32 = if (flags & pworld.ROOM_FLAG_HAS_WATER) != 0u32 { 2i32 } else { -1i32 }
+        let rname = if r == 0u32 {
+            "SU_A01"
+        } else if r == 1u32 {
+            "SU_S01"
+        } else if r == 2u32 {
+            "SU_A02"
+        } else if r == 3u32 {
+            "SU_A03"
+        } else if r == 4u32 {
+            "SU_A04"
+        } else if r == 5u32 {
+            "SU_A05"
+        } else if r == 6u32 {
+            "SU_A06"
+        } else {
+            "SU_A07"
+        }
+        let _ = pworld.WorldPackBuilder.add_room(inout wb, rname, pworld.RoomEntry.{
+            name_off: 0u32,
+            name_len: 0u32,
+            region_idx: 0u32,
+            subregion_idx: 0xFFFF_FFFFu32,
+            width: w,
+            height: h,
+            water_level: wlvl,
+            default_water: wlvl,
+            flags: flags,
+            camera_first: 0u32,
+            camera_count: 0u32,
+            tile_offset: tile_off,
+            tile_len: w * h,
+            exit_first: exit_first,
+            exit_count: exit_count,
+            shortcut_first: sc_first,
+            shortcut_count: sc_count,
+            node_first: node_first,
+            node_count: node_count,
+            placed_obj_first: 0u32,
+            placed_obj_count: 0u32,
+            effect_first: 0u32,
+            effect_count: 0u32,
+            ambient_sound_first: 0u32,
+            ambient_sound_count: 0u32,
+            spawn_first: 0u32,
+            spawn_count: 0u32,
+            settings_template_idx: 0xFFFF_FFFFu32,
+            settings_idx: 0xFFFF_FFFFu32,
+            terrain_prox_offset: tile_off,
+            aimap_offset: tile_off,
+            reserved: 0u32,
+        })?
+    }
+
+    let ab = patlas.AtlasPackBuilder.new()
+    let aub = paudio.AudioPackBuilder.new()
+    let ib = pimg.ImagePackBuilder.new()
+    let sb = pscr.ScreenPackBuilder.new()
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb)?,
+        patlas.AtlasPackBuilder.build(in ab)?,
+        paudio.AudioPackBuilder.build(in aub)?,
+        pimg.ImagePackBuilder.build(in ib)?,
+        pscr.ScreenPackBuilder.build(in sb)?,
+    )?
+}
+
+fn scripted_input(t: u32) -> PlayerInput {
+    var inp = PlayerInput.neutral()
+    if t < 25u32 {
+        inp.x = 1i8
+        if t == 10u32 { inp.jmp = true }
+    } else if t < 45u32 {
+        inp.y = 1i8
+        if t == 40u32 {
+            inp.x = 1i8
+            inp.jmp = true
+        }
+    } else if t < 75u32 {
+        inp.x = 1i8
+        if (t == 46u32) or (t == 50u32) { inp.pckp = true }
+        if t == 60u32 { inp.thrw = true }
+    } else if t < 130u32 {
+        inp.x = 1i8
+        if (t == 90u32) or (t == 110u32) { inp.jmp = true }
+    } else {
+        inp.y = -1i8
+    }
+    inp
+}
+
+fn run_determinism_scenario(in sc: scen.Scenario, threads: u32) -> u64 needs Alloc, Tasks {
+    var world = SimWorld.load_region(in sc, 0u32, SlugcatClass.Survivor, 420i32)
+    for r in 0u32..8u32 {
+        let _ = SimWorld.spawn_item_in_room(inout world, r, ItemKind.Rock, 140.0f32, 160.0f32)
+        let _ = SimWorld.spawn_item_in_room(inout world, r, ItemKind.Spear, 220.0f32, 120.0f32)
+        let _ = SimWorld.spawn_item_in_room(inout world, r, ItemKind.DangleFruit, 180.0f32, 90.0f32)
+    }
+    for t in 0u32..220u32 {
+        let inp = scripted_input(t)
+        SimWorld.step_parallel(inout world, in sc, in inp, threads)
+    }
+    SimWorld.state_hash(in world)
+}
+
+test "bit exact determinism across 1 2 4 and 8 threads over 220 ticks" {
+    var sc = build_synthetic_world_scenario() catch |_| {
+        assert(false)
+        return
+    }
+    let h1 = run_determinism_scenario(in sc, 1u32)
+    let h2 = run_determinism_scenario(in sc, 2u32)
+    let h4 = run_determinism_scenario(in sc, 4u32)
+    let h8 = run_determinism_scenario(in sc, 8u32)
+    assert(h1 != 0u64)
+    assert(h1 == h2)
+    assert(h1 == h4)
+    assert(h1 == h8)
+    scen.Scenario.close(inout sc)
+}
+
+test "real format rain world pack room y-orientation slope climb and bottom shortcut entry" {
+    // Regression (Finding 1): pack-order room with solid ceiling at row 0, solid floor at row H-1 (sim_ty=0),
+    // raised step at x=8..13 sim_ty=1 with SLOPE_DOWN_RIGHT (/|) ramp at x=7 sim_ty=1, and shortcut at (11, sim_ty=2) -> Room 1!
+    var wb = pworld.WorldPackBuilder.new()
+    let _ = pworld.WorldPackBuilder.add_region(inout wb, "SU", pworld.RegionEntry.{
+        code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+        default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+        first_room: 0u32, room_count: 2u32, first_gate: 0u32, gate_count: 0u32,
+        first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+        first_template: 0u32, template_count: 0u32,
+    }) catch |_| 0u32
+
+    let w: u32 = 16u32
+    let h: u32 = 10u32
+    for r in 0u32..2u32 {
+        let tile_off = u32.trunc(Vec.len(wb.tiles))
+        for x in 0u32..w {
+            for pack_y in 0u32..h {
+                var cell = pworld.TileCell.air()
+                // Pack coordinates directly: pack_y=0 is ceiling, pack_y=9 is bottom solid floor!
+                if (pack_y == 0u32) or (pack_y == (h - 1u32)) or (x == 0u32) or (x == (w - 1u32)) {
+                    cell.terrain = pworld.TERRAIN_SOLID
+                } else if (r == 0u32) and (pack_y == 8u32) and (x == 7u32) {
+                    // Floor slope rising right (/|) right in front of solid step at x=8!
+                    cell.terrain = pworld.TERRAIN_SLOPE
+                    cell.slope_dir = pworld.SLOPE_DOWN_RIGHT
+                } else if (r == 0u32) and (pack_y == 8u32) and (x >= 8u32) and (x <= 13u32) {
+                    cell.terrain = pworld.TERRAIN_SOLID
+                } else if (r == 0u32) and (pack_y == 7u32) and (x == 11u32) {
+                    cell.terrain = pworld.TERRAIN_SHORTCUT_ENTRANCE
+                    cell.shortcut_type = pworld.SHORTCUT_ROOM_EXIT
+                }
+                Vec.push(inout wb.tiles, cell)
+                Vec.push(inout wb.terrain_prox, if cell.terrain != pworld.TERRAIN_AIR { 0u8 } else { 1u8 })
+                Vec.push(inout wb.aimap, 0u8)
+            }
+        }
+        let ex_f = u32.trunc(Vec.len(wb.exits))
+        let sc_f = u32.trunc(Vec.len(wb.shortcuts))
+        let nd_f = u32.trunc(Vec.len(wb.nodes))
+        var ex_c: u32 = 0u32
+        var sc_c: u32 = 0u32
+        var nd_c: u32 = 0u32
+        if r == 0u32 {
+            Vec.push(inout wb.exits, pworld.RoomExit.{
+                room_idx: 0u32, exit_idx: 0u32, target_room_idx: 1u32, target_exit_idx: 0u32,
+                tile_x: 11i32, tile_y: 7i32, target_name_off: 0u32, target_name_len: 0u32, conditional_slugcat_mask: 0u64,
+            })
+            ex_c = 1u32
+            let ni = i32.trunc(Vec.len(wb.nodes))
+            Vec.push(inout wb.nodes, pworld.AbstractNode.{
+                node_type: pworld.NODE_EXIT, pad0: 0u8, pad1: 0u16, tile_x: 11i32, tile_y: 7i32, entrance_width: 1i32, connection_idx: 0i32,
+            })
+            nd_c = 1u32
+            let cf = u32.trunc(Vec.len(wb.shortcut_coords))
+            Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: 11i16, y: 7i16 })
+            Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: 12i16, y: 7i16 })
+            Vec.push(inout wb.shortcuts, pworld.ShortcutPath.{
+                start_x: 11i32, start_y: 7i32, dest_x: 12i32, dest_y: 7i32,
+                shortcut_type: pworld.SHORTCUT_ROOM_EXIT, pad0: 0u8, pad1: 0u16,
+                path_first: cf, path_len: 2u32, dest_node_idx: ni,
+            })
+            sc_c = 1u32
+        } else {
+            Vec.push(inout wb.exits, pworld.RoomExit.{
+                room_idx: 1u32, exit_idx: 0u32, target_room_idx: 0u32, target_exit_idx: 0u32,
+                tile_x: 4i32, tile_y: 8i32, target_name_off: 0u32, target_name_len: 0u32, conditional_slugcat_mask: 0u64,
+            })
+            ex_c = 1u32
+        }
+        let _ = pworld.WorldPackBuilder.add_room(inout wb, if r == 0u32 { "SU_REAL0" } else { "SU_REAL1" }, pworld.RoomEntry.{
+            name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+            width: w, height: h, water_level: -1i32, default_water: -1i32,
+            flags: pworld.ROOM_FLAG_BORDER_SOLID,
+            camera_first: 0u32, camera_count: 0u32, tile_offset: tile_off, tile_len: w * h,
+            exit_first: ex_f, exit_count: ex_c, shortcut_first: sc_f, shortcut_count: sc_c,
+            node_first: nd_f, node_count: nd_c, placed_obj_first: 0u32, placed_obj_count: 0u32,
+            effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+            spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+            settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: tile_off, aimap_offset: tile_off, reserved: 0u32,
+        }) catch |_| 0u32
+    }
+
+    let ab = patlas.AtlasPackBuilder.new()
+    let aub = paudio.AudioPackBuilder.new()
+    let ib = pimg.ImagePackBuilder.new()
+    let sb = pscr.ScreenPackBuilder.new()
+    var sc = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        patlas.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new(),
+        paudio.AudioPackBuilder.build(in aub) catch |_| Vec.[u8].new(),
+        pimg.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new(),
+        pscr.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    var world = SimWorld.load_region(in sc, 0u32, SlugcatClass.Survivor, 1200i32)
+    // Place Slugcat on bottom solid floor at x=90 (tile 4, sim_ty=1 -> y=30) and walk right up the slope into the shortcut!
+    let p0 = world.rooms[0usize].players.players[0usize]
+    pchunks.BodyChunkTable.set_pos(inout world.rooms[0usize].chunks, p0.body_chunk, 90.0f32, 30.0f32)
+    pchunks.BodyChunkTable.set_pos(inout world.rooms[0usize].chunks, p0.head_chunk, 90.0f32, 47.0f32)
+    // Stand still 5 ticks: Slugcat rests on bottom row (y >= 27.5, NOT falling out or stuck on ceiling!).
+    for _ in 0u32..5u32 {
+        SimWorld.step_sequential(inout world, in sc, in PlayerInput.neutral())
+    }
+    let y_stand = world.rooms[0usize].chunks.pos_y[usize.from(p0.body_chunk)]
+    assert((y_stand >= 27.0f32) and (y_stand <= 35.0f32))
+
+    // Walk right up SLOPE_DOWN_RIGHT onto the raised step (y >= 47) and into the shortcut at (11, sim_ty=2) -> Room 1!
+    var walked_up_slope = false
+    var right_inp = PlayerInput.neutral()
+    right_inp.x = 1i8
+    for _ in 0u32..80u32 {
+        SimWorld.step_sequential(inout world, in sc, in right_inp)
+        if world.meta.player_room_idx == 0u32 {
+            let cy = world.rooms[0usize].chunks.pos_y[usize.from(p0.body_chunk)]
+            if cy >= 46.0f32 {
+                walked_up_slope = true
+            }
+        }
+    }
+    assert(walked_up_slope)
+    assert(world.meta.player_room_idx == 1u32)
+    scen.Scenario.close(inout sc)
+}
+
+fn run_steady_state_ticks(ticks: u32) -> u64 needs Alloc {
+    var sc = build_synthetic_world_scenario() catch |_| {
+        assert(false)
+        return 0u64
+    }
+    var world = SimWorld.load_region(in sc, 0u32, SlugcatClass.Survivor, 600i32)
+    for r in 0u32..8u32 {
+        let _ = SimWorld.spawn_item_in_room(inout world, r, ItemKind.Rock, 120.0f32, 140.0f32)
+        let _ = SimWorld.spawn_item_in_room(inout world, r, ItemKind.Spear, 200.0f32, 120.0f32)
+    }
+    for t in 0u32..ticks {
+        var inp = PlayerInput.neutral()
+        inp.x = if (t % 20u32) < 10u32 { 1i8 } else { -1i8 }
+        if (t % 15u32) == 0u32 { inp.jmp = true }
+        SimWorld.step_sequential(inout world, in sc, in inp)
+    }
+    let h = SimWorld.state_hash(in world)
+    scen.Scenario.close(inout sc)
+    h
+}
+
+test "steady state zero heap allocations and zero memory leaks via TestingAllocator" {
+    var ta_short = mem.TestingAllocator.with_capacity(16777216usize, 32768usize)
+    var h_short: u64 = 0u64
+    with Alloc = ta_short {
+        h_short = run_steady_state_ticks(5u32)
+    }
+    var ta_long = mem.TestingAllocator.with_capacity(16777216usize, 32768usize)
+    var h_long: u64 = 0u64
+    with Alloc = ta_long {
+        h_long = run_steady_state_ticks(65u32)
+    }
+    assert((h_short != 0u64) and (h_long != 0u64))
+
+    let st_short = mem.TestingAllocator.stats(in ta_short)
+    let st_long = mem.TestingAllocator.stats(in ta_long)
+    assert(st_long.alloc_count == st_short.alloc_count)
+    assert(st_long.free_count == st_long.alloc_count)
+    assert((st_long.live_allocs == 0usize) and (st_long.live_bytes == 0usize))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_short) catch |_| assert(false))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_long) catch |_| assert(false))
+}
