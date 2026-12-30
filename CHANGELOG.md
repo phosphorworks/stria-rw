@@ -10,3 +10,7 @@ All notable changes to `stria-rw` appear in this file.
 ### Added
 
 - Initial repository scaffold, REUSE and Stria CI workflow, and `rw-pack` workspace package.
+- Five-blob binary pack format (`world.rwbin`, `atlases.rwbin`, `audio.rwbin`, `images.pngpack`, `screens.m77pack`) with zero-copy `MmapBlob` and O(1) hash tables in `rw-pack`.
+- Immutable zero-copy `mmap` frozen `Scenario` loader and O(1) query API in `rw-scenario`.
+- Pure-Stria offline asset compiler CLI (`tools/rwassets`) supporting layered mod `modify/` merging, shortcut BFS, and precomputed terrain proximity and `AImap`.
+- Unity `resources.assets` atlas extraction, AssetBundle audio extraction, PNG packing, and planar M77 room screen encoding in `tools/rwassets`.

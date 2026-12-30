@@ -1,0 +1,524 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Indexed zero-copy PNG image pack (images.pngpack) for palettes, decals, scenes, and illustrations.
+
+module images
+
+import codecs as codecs
+import error as perr
+import io as pio
+import mmap_blob as mblob
+import std/fs/ops as fs_ops
+import std/hash/crc32 as crc32
+
+pub const IMAGE_HEADER_SIZE: usize = 72usize
+pub const IMAGE_ENTRY_SIZE: usize = 40usize
+
+pub const IMG_CAT_OTHER: u8 = 0u8
+pub const IMG_CAT_PALETTE: u8 = 1u8
+pub const IMG_CAT_DECAL: u8 = 2u8
+pub const IMG_CAT_ILLUSTRATION: u8 = 3u8
+pub const IMG_CAT_SCENE: u8 = 4u8
+pub const IMG_CAT_PROJECTION: u8 = 5u8
+pub const IMG_CAT_TERRAIN_PALETTE: u8 = 6u8
+
+@flat
+pub struct ImageEntry {
+    name_off: u32,
+    name_len: u32,
+    category: u8,
+    color_type: u8,
+    bit_depth: u8,
+    flags: u8,
+    width: u32,
+    height: u32,
+    payload_off: u64,
+    payload_len: u32,
+    payload_crc32: u32,
+    reserved: u32,
+}
+
+@flat
+pub struct PngQuickInfo {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+}
+
+fn read_be_u32(data: view [u8], off: usize) -> u32 {
+    (u32.from(data[off]) << 24u32) |
+    (u32.from(data[off + 1usize]) << 16u32) |
+    (u32.from(data[off + 2usize]) << 8u32) |
+    u32.from(data[off + 3usize])
+}
+
+// Validates PNG signature + IHDR chunk header without decompressing image pixels.
+pub fn probe_png_header(png_bytes: view [u8]) -> PngQuickInfo fails perr.PackError {
+    if Slice.len(png_bytes) < 29usize {
+        fail perr.PackError.InvalidData
+    }
+    if (png_bytes[0usize] != 137u8) or
+        (png_bytes[1usize] != 80u8) or
+        (png_bytes[2usize] != 78u8) or
+        (png_bytes[3usize] != 71u8) or
+        (png_bytes[4usize] != 13u8) or
+        (png_bytes[5usize] != 10u8) or
+        (png_bytes[6usize] != 26u8) or
+        (png_bytes[7usize] != 10u8)
+    {
+        fail perr.PackError.InvalidData
+    }
+    if (png_bytes[12usize] != 73u8) or
+        (png_bytes[13usize] != 72u8) or
+        (png_bytes[14usize] != 68u8) or
+        (png_bytes[15usize] != 82u8)
+    {
+        fail perr.PackError.InvalidData
+    }
+    let w = read_be_u32(png_bytes, 16usize)
+    let h = read_be_u32(png_bytes, 20usize)
+    if (w == 0u32) or (h == 0u32) {
+        fail perr.PackError.InvalidData
+    }
+    PngQuickInfo.{
+        width: w,
+        height: h,
+        bit_depth: png_bytes[24usize],
+        color_type: png_bytes[25usize],
+    }
+}
+
+struct PendingImage {
+    name_ref: pio.StrRef,
+    category: u8,
+    color_type: u8,
+    bit_depth: u8,
+    width: u32,
+    height: u32,
+    payload_crc32: u32,
+    payload: Vec[u8],
+}
+
+pub struct ImagePackBuilder {
+    pool: pio.StringPoolBuilder,
+    hash: pio.NameHashBuilder,
+    items: Vec[PendingImage],
+}
+
+impl ImagePackBuilder {
+    pub fn new() -> Self {
+        Self.{
+            pool: pio.StringPoolBuilder.new(),
+            hash: pio.NameHashBuilder.new(true),
+            items: Vec.[PendingImage].new(),
+        }
+    }
+
+    pub fn count(in self: Self) -> u32 {
+        u32.trunc(Vec.len(self.items))
+    }
+
+    pub fn add_png(
+        inout self: Self,
+        name: Str,
+        category: u8,
+        move png_bytes: Vec[u8],
+    ) needs Alloc fails perr.PackError {
+        let info = probe_png_header(Vec.as_slice(png_bytes))?
+        let name_ref = pio.StringPoolBuilder.intern(inout self.pool, name)?
+        let idx = u32.trunc(Vec.len(self.items))
+        pio.NameHashBuilder.add(inout self.hash, name, name_ref, idx)
+        let bcrc = crc32.ieee(Vec.as_slice(png_bytes))
+        Vec.push(inout self.items, PendingImage.{
+            name_ref: name_ref,
+            category: category,
+            color_type: info.color_type,
+            bit_depth: info.bit_depth,
+            width: info.width,
+            height: info.height,
+            payload_crc32: bcrc,
+            payload: move png_bytes,
+        })
+    }
+
+    pub fn build(in self: Self) -> Vec[u8] needs Alloc fails perr.PackError {
+        let count = Vec.len(self.items)
+        if u64.from(count) > 0xFFFF_FFFFu64 {
+            fail perr.PackError.LimitExceeded
+        }
+        var w = pio.PackWriter.with_capacity(IMAGE_HEADER_SIZE + (count * IMAGE_ENTRY_SIZE) + 1024usize)
+        pio.PackWriter.write_zeros(inout w, IMAGE_HEADER_SIZE)
+
+        let entries_off = u64.from(pio.PackWriter.len(in w))
+        let entries_start = pio.PackWriter.len(in w)
+        pio.PackWriter.write_zeros(inout w, count * IMAGE_ENTRY_SIZE)
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let hash_off = u64.from(pio.PackWriter.len(in w))
+        pio.NameHashBuilder.write_into(in self.hash, inout w)?
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let strings_off = u64.from(pio.PackWriter.len(in w))
+        let strings_len = u64.from(pio.StringPoolBuilder.len(in self.pool))
+        pio.PackWriter.write_bytes(inout w, pio.StringPoolBuilder.as_slice(in self.pool))
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let payloads_off = u64.from(pio.PackWriter.len(in w))
+        var cur_off = payloads_off
+        for i in 0usize..count {
+            let plen = Vec.len(self.items[i].payload)
+            if u64.from(plen) > 0xFFFF_FFFFu64 {
+                fail perr.PackError.LimitExceeded
+            }
+            let e_off = entries_start + (i * IMAGE_ENTRY_SIZE)
+            let packed_meta = u32.from(self.items[i].category) |
+            (u32.from(self.items[i].color_type) << 8u32) |
+            (u32.from(self.items[i].bit_depth) << 16u32)
+            pio.PackWriter.patch_u32(inout w, e_off, self.items[i].name_ref.off)?
+            pio.PackWriter.patch_u32(inout w, e_off + 4usize, self.items[i].name_ref.len)?
+            pio.PackWriter.patch_u32(inout w, e_off + 8usize, packed_meta)?
+            pio.PackWriter.patch_u32(inout w, e_off + 12usize, self.items[i].width)?
+            pio.PackWriter.patch_u32(inout w, e_off + 16usize, self.items[i].height)?
+            pio.PackWriter.patch_u32(inout w, e_off + 20usize, u32.trunc(plen))?
+            pio.PackWriter.patch_u64(inout w, e_off + 24usize, cur_off)?
+            pio.PackWriter.patch_u32(inout w, e_off + 32usize, self.items[i].payload_crc32)?
+            pio.PackWriter.patch_u32(inout w, e_off + 36usize, 0u32)?
+            cur_off = perr.checked_add_u64(cur_off, u64.from(plen))?
+            cur_off = perr.checked_add_u64(cur_off, 7u64)? & ~7u64
+        }
+
+        let index_crc = crc32.ieee(Slice.sub(
+            pio.PackWriter.as_slice(in w),
+            usize.trunc(entries_off),
+            usize.trunc(payloads_off),
+        ))
+
+        for i in 0usize..count {
+            pio.PackWriter.write_bytes(inout w, Vec.as_slice(self.items[i].payload))
+            pio.PackWriter.align(inout w, 8usize)?
+        }
+
+        let total_size = u64.from(pio.PackWriter.len(in w))
+        pio.PackWriter.patch_u32(inout w, 0usize, perr.PNGPACK_MAGIC)?
+        pio.PackWriter.patch_u32(inout w, 4usize, perr.PACK_FORMAT_VERSION)?
+        pio.PackWriter.patch_u32(inout w, 8usize, 0u32)?
+        pio.PackWriter.patch_u32(inout w, 12usize, u32.trunc(count))?
+        pio.PackWriter.patch_u64(inout w, 16usize, entries_off)?
+        pio.PackWriter.patch_u64(inout w, 24usize, hash_off)?
+        pio.PackWriter.patch_u64(inout w, 32usize, strings_off)?
+        pio.PackWriter.patch_u64(inout w, 40usize, strings_len)?
+        pio.PackWriter.patch_u64(inout w, 48usize, payloads_off)?
+        pio.PackWriter.patch_u32(inout w, 56usize, index_crc)?
+        pio.PackWriter.patch_u32(inout w, 60usize, 0u32)?
+        pio.PackWriter.patch_u64(inout w, 64usize, total_size)?
+
+        pio.PackWriter.into_vec(move w)
+    }
+
+    pub fn write_to_file(in self: Self, path: Str) needs Alloc fails perr.PackError {
+        let bytes = Self.build(in self)?
+        fs_ops.write_file(path, Vec.as_slice(bytes)) catch |_| {
+            fail perr.PackError.IoError
+        }
+    }
+}
+
+@flat
+struct ParsedImageHeader {
+    entry_count: u32,
+    entries_off: usize,
+    strings_off: usize,
+    strings_len: usize,
+    index_crc32: u32,
+    name_index: pio.NameHashIndex,
+}
+
+fn parse_image_header(in blob: mblob.MmapBlob, in limits: perr.PackLimits) -> ParsedImageHeader fails perr.PackError {
+    let total = mblob.MmapBlob.len(in blob)
+    if total < IMAGE_HEADER_SIZE {
+        fail perr.PackError.UnexpectedEof
+    }
+    let magic = mblob.MmapBlob.read_u32_le(in blob, 0usize)?
+    if magic != perr.PNGPACK_MAGIC {
+        fail perr.PackError.InvalidMagic
+    }
+    let ver = mblob.MmapBlob.read_u32_le(in blob, 4usize)?
+    if ver != perr.PACK_FORMAT_VERSION {
+        fail perr.PackError.UnsupportedVersion
+    }
+    let count = perr.PackLimits.validate_entry_count(in limits, mblob.MmapBlob.read_u32_le(in blob, 12usize)?)?
+    let entries_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 16usize)?
+    let hash_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 24usize)?
+    let strings_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 32usize)?
+    let strings_len_u64 = mblob.MmapBlob.read_u64_le(in blob, 40usize)?
+    if strings_len_u64 > u64.from(limits.max_string_bytes) {
+        fail perr.PackError.LimitExceeded
+    }
+    let payloads_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 48usize)?
+    let expected_crc = mblob.MmapBlob.read_u32_le(in blob, 56usize)?
+    let total_size = mblob.MmapBlob.read_u64_le(in blob, 64usize)?
+    if total_size != u64.from(total) {
+        fail perr.PackError.InvalidHeader
+    }
+    let entries_off = perr.validate_table_range(total, entries_off_u64, count, IMAGE_ENTRY_SIZE)?
+    let strings_off = perr.validate_range(total, strings_off_u64, strings_len_u64)?
+    let strings_len = usize.trunc(strings_len_u64)
+    let payloads_off = perr.validate_range(total, payloads_off_u64, 0u64)?
+    if payloads_off < entries_off {
+        fail perr.PackError.InvalidHeader
+    }
+    let actual_crc = mblob.MmapBlob.crc32_range(in blob, entries_off, payloads_off - entries_off)?
+    if actual_crc != expected_crc {
+        fail perr.PackError.ChecksumMismatch
+    }
+    let name_index = pio.NameHashIndex.open(
+        in blob,
+        hash_off_u64,
+        strings_off,
+        strings_len,
+        true,
+        in limits,
+    )?
+    ParsedImageHeader.{
+        entry_count: count,
+        entries_off: entries_off,
+        strings_off: strings_off,
+        strings_len: strings_len,
+        index_crc32: expected_crc,
+        name_index: name_index,
+    }
+}
+
+pub struct ImagePack {
+    blob: mblob.MmapBlob,
+    limits: perr.PackLimits,
+    entry_count: u32,
+    entries_off: usize,
+    strings_off: usize,
+    strings_len: usize,
+    index_crc32: u32,
+    name_index: pio.NameHashIndex,
+}
+
+impl ImagePack {
+    pub fn open_blob(move blob: mblob.MmapBlob, in limits: perr.PackLimits) -> Self fails perr.PackError {
+        var b = move blob
+        let hdr = parse_image_header(in b, in limits) catch |e| {
+            mblob.MmapBlob.close(inout b)
+            fail e
+        }
+        Self.{
+            blob: move b,
+            limits: limits,
+            entry_count: hdr.entry_count,
+            entries_off: hdr.entries_off,
+            strings_off: hdr.strings_off,
+            strings_len: hdr.strings_len,
+            index_crc32: hdr.index_crc32,
+            name_index: hdr.name_index,
+        }
+    }
+
+    pub fn open_file(path: Str, in limits: perr.PackLimits) -> Self needs Alloc fails perr.PackError {
+        let blob = mblob.MmapBlob.open_file(path, in limits)?
+        Self.open_blob(move blob, in limits)?
+    }
+
+    pub fn close(inout self: Self) {
+        mblob.MmapBlob.close(inout self.blob)
+        self.entry_count = 0u32
+    }
+
+    pub fn count(in self: Self) -> u32 {
+        self.entry_count
+    }
+
+    pub fn byte_len(in self: Self) -> usize {
+        mblob.MmapBlob.len(in self.blob)
+    }
+
+    pub fn index_crc32(in self: Self) -> u32 {
+        self.index_crc32
+    }
+
+    pub fn entry(in self: Self, idx: u32) -> ImageEntry fails perr.PackError {
+        if idx >= self.entry_count {
+            fail perr.PackError.OutOfBounds
+        }
+        let off = self.entries_off + (usize.from(idx) * IMAGE_ENTRY_SIZE)
+        let packed_meta = mblob.MmapBlob.read_u32_le(in self.blob, off + 8usize)?
+        ImageEntry.{
+            name_off: mblob.MmapBlob.read_u32_le(in self.blob, off)?,
+            name_len: mblob.MmapBlob.read_u32_le(in self.blob, off + 4usize)?,
+            category: u8.trunc(packed_meta & 0xFFu32),
+            color_type: u8.trunc((packed_meta >> 8u32) & 0xFFu32),
+            bit_depth: u8.trunc((packed_meta >> 16u32) & 0xFFu32),
+            flags: u8.trunc((packed_meta >> 24u32) & 0xFFu32),
+            width: mblob.MmapBlob.read_u32_le(in self.blob, off + 12usize)?,
+            height: mblob.MmapBlob.read_u32_le(in self.blob, off + 16usize)?,
+            payload_len: mblob.MmapBlob.read_u32_le(in self.blob, off + 20usize)?,
+            payload_off: mblob.MmapBlob.read_u64_le(in self.blob, off + 24usize)?,
+            payload_crc32: mblob.MmapBlob.read_u32_le(in self.blob, off + 32usize)?,
+            reserved: mblob.MmapBlob.read_u32_le(in self.blob, off + 36usize)?,
+        }
+    }
+
+    pub fn entry_name(in self: Self, idx: u32) -> String needs Alloc fails perr.PackError {
+        let e = Self.entry(in self, idx)?
+        let off = usize.from(e.name_off)
+        let len = usize.from(e.name_len)
+        if (off > self.strings_len) or (len > (self.strings_len - off)) {
+            fail perr.PackError.OutOfBounds
+        }
+        mblob.MmapBlob.read_string(in self.blob, self.strings_off + off, len)?
+    }
+
+    pub fn find(in self: Self, name: Str) -> Option[u32] {
+        pio.NameHashIndex.find(in self.name_index, in self.blob, name)
+    }
+
+    pub fn read_png_bytes(in self: Self, idx: u32) -> Vec[u8] needs Alloc fails perr.PackError {
+        let e = Self.entry(in self, idx)?
+        if (e.width > self.limits.max_image_dim) or (e.height > self.limits.max_image_dim) {
+            fail perr.PackError.LimitExceeded
+        }
+        let plen = perr.PackLimits.validate_payload_bytes(in self.limits, u64.from(e.payload_len))?
+        let total = mblob.MmapBlob.len(in self.blob)
+        let p_off = perr.validate_range(total, e.payload_off, u64.from(e.payload_len))?
+        let raw = mblob.MmapBlob.copy_range(in self.blob, p_off, plen)?
+        if crc32.ieee(Vec.as_slice(raw)) != e.payload_crc32 {
+            fail perr.PackError.ChecksumMismatch
+        }
+        move raw
+    }
+
+    pub fn decode_rgba8(in self: Self, idx: u32) -> codecs.ImageRgba8 needs Alloc fails perr.PackError {
+        let raw = Self.read_png_bytes(in self, idx)?
+        let info = probe_png_header(Vec.as_slice(raw))?
+        if (info.width > self.limits.max_image_dim) or (info.height > self.limits.max_image_dim) {
+            fail perr.PackError.LimitExceeded
+        }
+        codecs.decode_png_rgba8(Vec.as_slice(raw)) catch |_| {
+            fail perr.PackError.CodecError
+        }
+    }
+
+    pub fn verify_all_payloads(in self: Self) fails perr.PackError {
+        let total = mblob.MmapBlob.len(in self.blob)
+        for i in 0u32..self.entry_count {
+            let e = Self.entry(in self, i)?
+            let p_off = perr.validate_range(total, e.payload_off, u64.from(e.payload_len))?
+            let actual = mblob.MmapBlob.crc32_range(in self.blob, p_off, usize.from(e.payload_len))?
+            if actual != e.payload_crc32 {
+                fail perr.PackError.ChecksumMismatch
+            }
+        }
+    }
+}
+
+test "image pack roundtrip and on-demand png decode" {
+    var pixels = Vec.[u8].new()
+    for i in 0u8..16u8 {
+        Vec.push(inout pixels, i * 10u8)
+        Vec.push(inout pixels, 200u8)
+        Vec.push(inout pixels, 50u8)
+        Vec.push(inout pixels, 255u8)
+    }
+    let png = codecs.encode_png_rgba8(4u32, 4u32, Vec.as_slice(pixels)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    var b = ImagePackBuilder.new()
+    let _ = ImagePackBuilder.add_png(inout b, "palettes/palette0", IMG_CAT_PALETTE, move png) catch |_| assert(false)
+    let raw = ImagePackBuilder.build(in b) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let lim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in lim) catch |_| {
+        assert(false)
+        mblob.MmapBlob.empty()
+    }
+    var ip = ImagePack.open_blob(move blob, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(ImagePack.count(in ip) == 1u32)
+    let idx = match ImagePack.find(in ip, "PALETTES/PALETTE0") {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let e = ImagePack.entry(in ip, idx) catch |_| {
+        assert(false)
+        return
+    }
+    assert((e.width == 4u32) and (e.height == 4u32) and (e.category == IMG_CAT_PALETTE))
+    let decoded = ImagePack.decode_rgba8(in ip, idx) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.as_slice(decoded.pixels) == Vec.as_slice(pixels))
+    let _ = ImagePack.verify_all_payloads(in ip) catch |_| assert(false)
+    ImagePack.close(inout ip)
+
+    // Regression: tight max_payload_bytes and max_string_bytes are enforced on read and open.
+    let raw2 = ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+    var tight = perr.PackLimits.default_limits()
+    tight.max_payload_bytes = 4usize
+    let blob2 = mblob.MmapBlob.from_vec(move raw2, in tight) catch |_| mblob.MmapBlob.empty()
+    var ip2 = ImagePack.open_blob(move blob2, in tight) catch |_| {
+        assert(false)
+        return
+    }
+    var payload_rejected = false
+    let _ = ImagePack.read_png_bytes(in ip2, 0u32) catch |e| {
+        payload_rejected = perr.PackError.eq(in e, in perr.PackError.LimitExceeded)
+        Vec.[u8].new()
+    }
+    assert(payload_rejected)
+    ImagePack.close(inout ip2)
+
+    // Regression: spoofed 1x1 index metadata cannot bypass max_image_dim for an embedded 4x4 PNG.
+    var raw3 = ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+    let payloads_off = usize.from(raw3[48usize]) |
+    (usize.from(raw3[49usize]) << 8usize) |
+    (usize.from(raw3[50usize]) << 16usize) |
+    (usize.from(raw3[51usize]) << 24usize)
+    var r3m = Vec.as_mut_slice(inout raw3)
+    // Patch entry[0].width = 1, entry[0].height = 1.
+    r3m[IMAGE_HEADER_SIZE + 12usize] = 1u8
+    r3m[IMAGE_HEADER_SIZE + 13usize] = 0u8
+    r3m[IMAGE_HEADER_SIZE + 14usize] = 0u8
+    r3m[IMAGE_HEADER_SIZE + 15usize] = 0u8
+    r3m[IMAGE_HEADER_SIZE + 16usize] = 1u8
+    r3m[IMAGE_HEADER_SIZE + 17usize] = 0u8
+    r3m[IMAGE_HEADER_SIZE + 18usize] = 0u8
+    r3m[IMAGE_HEADER_SIZE + 19usize] = 0u8
+    // Recompute index_crc over [entries_off, payloads_off) and patch header+56.
+    let spoof_crc = crc32.ieee(Slice.sub(Vec.as_slice(raw3), IMAGE_HEADER_SIZE, payloads_off))
+    var r3m2 = Vec.as_mut_slice(inout raw3)
+    r3m2[56usize] = u8.trunc(spoof_crc & 0xFFu32)
+    r3m2[57usize] = u8.trunc((spoof_crc >> 8u32) & 0xFFu32)
+    r3m2[58usize] = u8.trunc((spoof_crc >> 16u32) & 0xFFu32)
+    r3m2[59usize] = u8.trunc((spoof_crc >> 24u32) & 0xFFu32)
+
+    var dim_lim = perr.PackLimits.default_limits()
+    dim_lim.max_image_dim = 2u32
+    let blob3 = mblob.MmapBlob.from_vec(move raw3, in dim_lim) catch |_| mblob.MmapBlob.empty()
+    var ip3 = ImagePack.open_blob(move blob3, in dim_lim) catch |_| {
+        assert(false)
+        return
+    }
+    var spoof_rejected = false
+    let _ = ImagePack.decode_rgba8(in ip3, 0u32) catch |e| {
+        spoof_rejected = perr.PackError.eq(in e, in perr.PackError.LimitExceeded)
+        codecs.ImageRgba8.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+    }
+    assert(spoof_rejected)
+    ImagePack.close(inout ip3)
+}
