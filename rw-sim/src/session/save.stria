@@ -5,6 +5,7 @@
 
 module session/save
 
+import ai/static_world as sw
 import math/rw_custom as rwc
 import std/env as env
 import std/fs/ops as fs_ops
@@ -16,7 +17,8 @@ import std/strconv as strconv
 import std/time/instant as instant
 
 pub const SAVE_MAGIC: u32 = 0x5653_5752u32 // "RWSV" LE
-pub const SAVE_VERSION: u32 = 1u32
+pub const SAVE_VERSION_V1: u32 = 1u32
+pub const SAVE_VERSION: u32 = 2u32
 pub const SAVE_HEADER_SIZE: usize = 20usize
 
 pub const MAX_SAVE_BYTES: usize = 8388608usize
@@ -32,6 +34,7 @@ const WIRE_CONSUMED_ITEM: usize = 12usize
 const WIRE_LINEAGE_PROGRESS: usize = 8usize
 const WIRE_VISITED_ROOM: usize = 4usize
 const WIRE_SHELTER_ENTRY: usize = 12usize
+const WIRE_COMM_REGIONAL: usize = 8usize
 
 // Passage indices (Rain World's 10 classic passages).
 pub const PASSAGE_SURVIVOR: usize = 0usize
@@ -196,6 +199,7 @@ pub struct SaveState {
     shelter_items: Vec[StoredItem],
     passages: [i32; 10],
     regions: Vec[RegionState],
+    communities: sw.CreatureCommunities,
 }
 
 fn check_vec_count(
@@ -248,6 +252,7 @@ impl SaveState {
             shelter_items: Vec.[StoredItem].new(),
             passages: [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32],
             regions: Vec.[RegionState].new(),
+            communities: sw.CreatureCommunities.new(),
         }
     }
 
@@ -278,6 +283,7 @@ impl SaveState {
         if self.karma >= self.karma_cap {
             self.passages[PASSAGE_SURVIVOR] = self.passages[PASSAGE_SURVIVOR] + 1i32
         }
+        sw.CreatureCommunities.cycle_decay(inout self.communities)
     }
 
     pub fn add_shelter_item(inout self: Self, item_kind: u8, count: u16) needs Alloc {
@@ -334,6 +340,18 @@ impl SaveState {
                 if !math.is_finite_f32(cf) or (cf < 0.0f32) or (cf > 1.0f32) {
                     fail SaveError.InvalidData
                 }
+            }
+        }
+        for ci in 0usize..sw.COMMUNITY_COUNT {
+            let gv = self.communities.global_like[ci]
+            if !math.is_finite_f32(gv) or (gv < -1.0f32) or (gv > 1.0f32) {
+                fail SaveError.InvalidData
+            }
+        }
+        for ri in 0usize..(sw.COMMUNITY_COUNT * sw.MAX_COMM_REGIONS) {
+            let rv = self.communities.regional_like[ri]
+            if !math.is_finite_f32(rv) or (rv < -1.0f32) or (rv > 1.0f32) {
+                fail SaveError.InvalidData
             }
         }
     }
@@ -399,6 +417,31 @@ impl SaveState {
             }
         }
 
+        // Version 2 trailing CreatureCommunities section: 8 global f32s + sparse non-zero regional entries.
+        for ci in 0usize..sw.COMMUNITY_COUNT {
+            push_f32(inout out, self.communities.global_like[ci])
+        }
+        var nz_cnt: u32 = 0u32
+        for ci in 0usize..sw.COMMUNITY_COUNT {
+            for rj in 0usize..sw.MAX_COMM_REGIONS {
+                if self.communities.regional_like[(ci * sw.MAX_COMM_REGIONS) + rj] != 0.0f32 {
+                    nz_cnt = nz_cnt + 1u32
+                }
+            }
+        }
+        push_u32(inout out, nz_cnt)
+        for ci in 0usize..sw.COMMUNITY_COUNT {
+            for rj in 0usize..sw.MAX_COMM_REGIONS {
+                let v = self.communities.regional_like[(ci * sw.MAX_COMM_REGIONS) + rj]
+                if v != 0.0f32 {
+                    Vec.push(inout out, u8.trunc(ci))
+                    Vec.push(inout out, u8.trunc(rj))
+                    push_u16(inout out, 0u16)
+                    push_f32(inout out, v)
+                }
+            }
+        }
+
         let total = Vec.len(out)
         let body_crc = crc32.ieee(Slice.sub(Vec.as_slice(out), SAVE_HEADER_SIZE, total))
         patch_u32(inout out, 0usize, SAVE_MAGIC)
@@ -432,7 +475,7 @@ impl SaveState {
             fail SaveError.InvalidMagic
         }
         let ver = read_u32(data, inout cur)?
-        if ver != SAVE_VERSION {
+        if (ver != SAVE_VERSION_V1) and (ver != SAVE_VERSION) {
             fail SaveError.UnsupportedVersion
         }
         let declared_len = read_u32(data, inout cur)?
@@ -548,6 +591,37 @@ impl SaveState {
             })
         }
 
+        var communities = sw.CreatureCommunities.new()
+        if ver == SAVE_VERSION {
+            for ci in 0usize..sw.COMMUNITY_COUNT {
+                let gv = read_f32(data, inout cur)?
+                if !math.is_finite_f32(gv) or (gv < -1.0f32) or (gv > 1.0f32) {
+                    fail SaveError.InvalidData
+                }
+                communities.global_like[ci] = gv
+            }
+            let reg_like_cnt = usize.from(read_u32(data, inout cur)?)
+            check_vec_count(total, cur, reg_like_cnt, WIRE_COMM_REGIONAL, sw.COMMUNITY_COUNT * sw.MAX_COMM_REGIONS)?
+            var seen_reg_bits: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+            for _ in 0usize..reg_like_cnt {
+                let ci = usize.from(read_u8(data, inout cur)?)
+                let rj = usize.from(read_u8(data, inout cur)?)
+                let _p = read_u16(data, inout cur)?
+                let rv = read_f32(data, inout cur)?
+                if (ci >= sw.COMMUNITY_COUNT) or (rj >= sw.MAX_COMM_REGIONS) or !math.is_finite_f32(rv) or (rv < -1.0f32) or (rv > 1.0f32) {
+                    fail SaveError.InvalidData
+                }
+                let slot_idx = (ci * sw.MAX_COMM_REGIONS) + rj
+                let w_i = slot_idx / 64usize
+                let bit = 1u64 << u64.from(u32.trunc(slot_idx % 64usize))
+                if (seen_reg_bits[w_i] & bit) != 0u64 {
+                    fail SaveError.InvalidData
+                }
+                seen_reg_bits[w_i] = seen_reg_bits[w_i] | bit
+                communities.regional_like[slot_idx] = rv
+            }
+        }
+
         if cur != total {
             fail SaveError.InvalidData
         }
@@ -566,6 +640,7 @@ impl SaveState {
             shelter_items: move shelter_items,
             passages: passages,
             regions: move regions,
+            communities: communities,
         }
     }
 
@@ -636,6 +711,7 @@ impl SaveState {
         for i in 0usize..Vec.len(self.regions) {
             RegionState.hash_into(in self.regions[i], inout h)
         }
+        sw.CreatureCommunities.hash_into(in self.communities, inout h)
     }
 }
 
@@ -798,6 +874,7 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     let ri = SaveState.find_or_add_region(inout st, "SU")
     RegionState.mark_room_visited(inout st.regions[ri], 0u32)
     RegionState.set_shelter_state(inout st.regions[ri], 2u32, false, 1.0f32)
+    sw.CreatureCommunities.influence_like_of_player(inout st.communities, sw.COMM_SCAVENGERS, 0u32, 0.6f32)
 
     let encoded = SaveState.encode_checked(in st) catch |_| {
         assert(false)
@@ -817,6 +894,20 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(decoded.shelter_items[0usize].count == 2u16)
     assert(Vec.len(decoded.regions) == 1usize)
     assert(Vec.len(decoded.regions[0usize].visited_rooms) == 1usize)
+    assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in decoded.communities, sw.COMM_SCAVENGERS, 0u32), 0.6f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in decoded.communities, sw.COMM_SCAVENGERS, 1u32), 0.3f32, 1.0e-4f32))
+
+    // Backwards compatibility: v1 save without trailing CreatureCommunities section decodes cleanly!
+    var v1_buf = SaveState.encode(in SaveState.new(0u8, ""))
+    let v1_len = Vec.len(v1_buf) - 36usize
+    Vec.resize(inout v1_buf, v1_len, 0u8)
+    patch_u32(inout v1_buf, 4usize, SAVE_VERSION_V1)
+    reseal_save_crc(inout v1_buf)
+    let v1_dec = SaveState.decode(Vec.as_slice(v1_buf)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in v1_dec.communities, sw.COMM_SCAVENGERS, 0u32), 0.0f32, 1.0e-5f32))
 
     // Corrupt byte fails with ChecksumMismatch.
     var bad = SaveState.encode(in st)
@@ -902,4 +993,91 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(loaded.cycle_number == 1u32)
     assert(String.as_str(loaded.den_room_name) == "SU_S01")
     let _ = fs_ops.remove_file(String.as_str(save_path)) catch |_| {}
+}
+
+test "save v2 communities validation duplicate slots out of range nan dos and hibernate decay" {
+    // 1. on_hibernate decays communities gently toward neutral!
+    var st_dec = SaveState.new(0u8, "SU_S01")
+    sw.CreatureCommunities.influence_like_of_player(inout st_dec.communities, sw.COMM_SCAVENGERS, 0u32, 0.8f32)
+    let before_like = sw.CreatureCommunities.like_of_player(in st_dec.communities, sw.COMM_SCAVENGERS, 0u32)
+    SaveState.on_hibernate(inout st_dec, "SU_S01", 2i32)
+    let after_like = sw.CreatureCommunities.like_of_player(in st_dec.communities, sw.COMM_SCAVENGERS, 0u32)
+    assert((after_like > 0.0f32) and (after_like < before_like))
+
+    // Helper: base empty v2 save has trailing communities section starting at (len - 36): 8*4B global_like + 4B reg_like_cnt!
+    let base_empty = SaveState.new(0u8, "")
+    let base_buf = SaveState.encode(in base_empty)
+    let comm_off = Vec.len(base_buf) - 36usize
+    let reg_cnt_off = Vec.len(base_buf) - 4usize
+
+    // 2. Duplicate (ci, rj) regional entry fails SaveError.InvalidData!
+    var dup_buf = SaveState.encode(in base_empty)
+    patch_u32(inout dup_buf, reg_cnt_off, 2u32)
+    for _ in 0u32..2u32 {
+        Vec.push(inout dup_buf, u8.trunc(sw.COMM_SCAVENGERS))
+        Vec.push(inout dup_buf, 0u8)
+        push_u16(inout dup_buf, 0u16)
+        push_f32(inout dup_buf, 0.5f32)
+    }
+    reseal_save_crc(inout dup_buf)
+    assert(decode_fails_with(Vec.as_slice(dup_buf), in SaveError.InvalidData))
+
+    // 3. Out-of-range ci and rj fail SaveError.InvalidData!
+    var bad_ci = SaveState.encode(in base_empty)
+    patch_u32(inout bad_ci, reg_cnt_off, 1u32)
+    Vec.push(inout bad_ci, u8.trunc(sw.COMMUNITY_COUNT))
+    Vec.push(inout bad_ci, 0u8)
+    push_u16(inout bad_ci, 0u16)
+    push_f32(inout bad_ci, 0.25f32)
+    reseal_save_crc(inout bad_ci)
+    assert(decode_fails_with(Vec.as_slice(bad_ci), in SaveError.InvalidData))
+
+    var bad_rj = SaveState.encode(in base_empty)
+    patch_u32(inout bad_rj, reg_cnt_off, 1u32)
+    Vec.push(inout bad_rj, u8.trunc(sw.COMM_LIZARDS))
+    Vec.push(inout bad_rj, u8.trunc(sw.MAX_COMM_REGIONS))
+    push_u16(inout bad_rj, 0u16)
+    push_f32(inout bad_rj, 0.25f32)
+    reseal_save_crc(inout bad_rj)
+    assert(decode_fails_with(Vec.as_slice(bad_rj), in SaveError.InvalidData))
+
+    // 4. Non-finite / out-of-[-1, 1] floats in global_like and regional_like fail SaveError.InvalidData!
+    var bad_gnan = SaveState.encode(in base_empty)
+    patch_u32(inout bad_gnan, comm_off, bitcast.[u32](math.nan_f32()))
+    reseal_save_crc(inout bad_gnan)
+    assert(decode_fails_with(Vec.as_slice(bad_gnan), in SaveError.InvalidData))
+
+    var bad_goor = SaveState.encode(in base_empty)
+    patch_u32(inout bad_goor, comm_off, bitcast.[u32](1.5f32))
+    reseal_save_crc(inout bad_goor)
+    assert(decode_fails_with(Vec.as_slice(bad_goor), in SaveError.InvalidData))
+
+    var bad_rnan = SaveState.encode(in base_empty)
+    patch_u32(inout bad_rnan, reg_cnt_off, 1u32)
+    Vec.push(inout bad_rnan, u8.trunc(sw.COMM_SCAVENGERS))
+    Vec.push(inout bad_rnan, 1u8)
+    push_u16(inout bad_rnan, 0u16)
+    push_f32(inout bad_rnan, math.nan_f32())
+    reseal_save_crc(inout bad_rnan)
+    assert(decode_fails_with(Vec.as_slice(bad_rnan), in SaveError.InvalidData))
+
+    var bad_roor = SaveState.encode(in base_empty)
+    patch_u32(inout bad_roor, reg_cnt_off, 1u32)
+    Vec.push(inout bad_roor, u8.trunc(sw.COMM_SCAVENGERS))
+    Vec.push(inout bad_roor, 1u8)
+    push_u16(inout bad_roor, 0u16)
+    push_f32(inout bad_roor, -1.25f32)
+    reseal_save_crc(inout bad_roor)
+    assert(decode_fails_with(Vec.as_slice(bad_roor), in SaveError.InvalidData))
+
+    // 5. reg_like_cnt DoS (above cap -> LimitExceeded, within cap but truncated -> UnexpectedEof).
+    var dos_cap = SaveState.encode(in base_empty)
+    patch_u32(inout dos_cap, reg_cnt_off, 4096u32)
+    reseal_save_crc(inout dos_cap)
+    assert(decode_fails_with(Vec.as_slice(dos_cap), in SaveError.LimitExceeded))
+
+    var dos_eof = SaveState.encode(in base_empty)
+    patch_u32(inout dos_eof, reg_cnt_off, 128u32)
+    reseal_save_crc(inout dos_eof)
+    assert(decode_fails_with(Vec.as_slice(dos_eof), in SaveError.UnexpectedEof))
 }
