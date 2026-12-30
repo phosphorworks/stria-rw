@@ -9,6 +9,7 @@ import ai/static_world as sw
 import entities/creatures as creatures_mod
 import entities/items as items_mod
 import entities/player as player_mod
+import entities/tier2/specialists as spec_mod
 import math/rw_custom as rwc
 import pack/atlases as pa_g
 import pack/audio as pau_g
@@ -106,6 +107,7 @@ pub struct RoomSim {
     items: items_mod.ItemStore,
     players: player_mod.PlayerStore,
     creatures: creatures_mod.CreatureStore,
+    worm_grass: spec_mod.WormGrassStore,
     scratch: scratch_mod.RoomScratch,
     out_cmds: Vec[rcmd.RoomCmd],
 }
@@ -200,9 +202,18 @@ impl RoomSim {
             items: items_mod.ItemStore.new(),
             players: player_mod.PlayerStore.new(),
             creatures: creatures_mod.CreatureStore.new(),
+            worm_grass: spec_mod.WormGrassStore.from_room(in scenario, in rm),
             scratch: scratch_mod.RoomScratch.empty(),
             out_cmds: Vec.[rcmd.RoomCmd].new(),
         }
+    }
+
+    pub fn add_worm_grass_patch(inout self: Self, min_x: f32, max_x: f32, floor_y: f32) -> bool {
+        spec_mod.WormGrassStore.add_patch(inout self.worm_grass, min_x, max_x, floor_y)
+    }
+
+    pub fn vulture_summon_count(in self: Self) -> u32 {
+        self.creatures.vulture_summon_count
     }
 
     pub fn prewarm_buffers(inout self: Self) needs Alloc {
@@ -299,9 +310,11 @@ impl RoomSim {
 
     fn despawn_creature_by_id(inout self: Self, creature_id: u32) {
         var chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
+        var items = core.replace(inout self.items, items_mod.ItemStore.new())
         var creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
-        creatures_mod.CreatureStore.despawn_by_id(inout creatures, inout chunks, creature_id)
+        creatures_mod.CreatureStore.despawn_by_id_with_items(inout creatures, inout chunks, inout items, creature_id)
         self.chunks = move chunks
+        self.items = move items
         self.creatures = move creatures
     }
 
@@ -493,10 +506,11 @@ impl RoomSim {
         let has_cooldowns = Vec.len(self.shortcuts.cooldowns) > 0usize
         let has_players = Vec.len(self.players.players) > 0usize
         let has_items = Vec.len(self.items.alive) > 0usize
-        let has_creatures = Vec.len(self.creatures.alive) > 0usize
+        let has_creatures = (Vec.len(self.creatures.alive) > 0usize) or creatures_mod.CreatureStore.has_active_projectiles(in self.creatures)
+        let has_worm_grass = self.worm_grass.patch_count > 0u8
         let has_shelter = match self.shelter { .Some(_) => true, .None => false }
         let has_gate = match self.gate { .Some(_) => true, .None => false }
-        if (!has_chunks) and (!has_vessels) and (!has_cooldowns) and (!has_players) and (!has_items) and (!has_creatures) and (!has_shelter) and (!has_gate) {
+        if (!has_chunks) and (!has_vessels) and (!has_cooldowns) and (!has_players) and (!has_items) and (!has_creatures) and (!has_worm_grass) and (!has_shelter) and (!has_gate) {
             return
         }
 
@@ -578,6 +592,49 @@ impl RoomSim {
                 in rm,
                 inout out_cmds,
             )
+        }
+
+        if has_worm_grass {
+            var wg = self.worm_grass
+            spec_mod.WormGrassStore.begin_tick(inout wg)
+            for pi in 0usize..Vec.len(players.players) {
+                let pid = players.players[pi].player_id
+                if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid)) {
+                    if spec_mod.WormGrassStore.step_target(inout wg, true, pid, players.players[pi].body_chunk, inout chunks) {
+                        players.players[pi].dead = true
+                        players.players[pi].body_mode = player_mod.BodyModeIndex.Dead
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                            room_idx: ridx,
+                            killer_id: spec_mod.WORM_GRASS_KILLER_ID,
+                            victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                            pad0: 0u8,
+                            pad1: 0u16,
+                        }))
+                    }
+                }
+            }
+            for ci in 0usize..Vec.len(creatures.alive) {
+                if (!creatures.alive[ci]) or creatures.slots[ci].health_state.dead or creatures.slots[ci].in_den or creatures.slots[ci].pending_transfer or (creatures.slots[ci].held_by_player_id != creatures_mod.INVALID_CREATURE) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, creatures.slots[ci].creature_id) {
+                    continue
+                }
+                let ckid = sw.creature_kind_to_u8(creatures.slots[ci].kind)
+                if (ckid == sw.creature_kind_to_u8(sw.CreatureKind.PoleMimic)) or (ckid == sw.creature_kind_to_u8(sw.CreatureKind.TentaclePlant)) or (ckid == sw.creature_kind_to_u8(sw.CreatureKind.GarbageWorm)) or (ckid == sw.creature_kind_to_u8(sw.CreatureKind.Deer)) {
+                    continue
+                }
+                if spec_mod.WormGrassStore.step_target(inout wg, false, creatures.slots[ci].creature_id, creatures.slots[ci].first_chunk, inout chunks) {
+                    creatures_mod.CreatureStore.kill_slot_externally(
+                        inout creatures,
+                        ci,
+                        ridx,
+                        spec_mod.WORM_GRASS_KILLER_ID,
+                        inout chunks,
+                        inout items,
+                        inout out_cmds,
+                    )
+                }
+            }
+            spec_mod.WormGrassStore.end_tick(inout wg)
+            self.worm_grass = wg
         }
 
         if has_chunks {
@@ -684,6 +741,7 @@ impl RoomSim {
         items_mod.ItemStore.hash_into(in self.items, inout h)
         player_mod.PlayerStore.hash_into(in self.players, inout h)
         creatures_mod.CreatureStore.hash_into(in self.creatures, inout h)
+        spec_mod.WormGrassStore.hash_into(in self.worm_grass, inout h)
     }
 }
 
@@ -1239,10 +1297,12 @@ impl SimWorld {
             }
         }
         var food: i32 = 0i32
+        var sed: f32 = 0.0f32
         var cls = self.meta.slugcat_class
         for pi in 0usize..Vec.len(self.rooms[from_slot].players.players) {
             if self.rooms[from_slot].players.players[pi].alive and (self.rooms[from_slot].players.players[pi].player_id == player_id) {
                 food = self.rooms[from_slot].players.players[pi].food_in_stomach
+                sed = self.rooms[from_slot].players.players[pi].sedation
                 cls = self.rooms[from_slot].players.players[pi].slugcat_class
                 break
             }
@@ -1253,6 +1313,9 @@ impl SimWorld {
         RoomSim.prewarm_buffers(inout self.rooms[to_slot])
         let dest = rwc.tile_center(dest_tile_x, dest_tile_y)
         let new_pslot = RoomSim.spawn_player(inout self.rooms[to_slot], player_id, cls, dest.x, dest.y, food)
+        if new_pslot < Vec.len(self.rooms[to_slot].players.players) {
+            self.rooms[to_slot].players.players[new_pslot].sedation = sed
+        }
         RoomSim.restore_player_items(inout self.rooms[to_slot], new_pslot, dest.x, dest.y, g0, g1, back)
         env_mod.ShortcutHandler.set_cooldown(inout self.rooms[to_slot].shortcuts, env_mod.VESSEL_ENTITY_PLAYER, player_id, 24u16)
         self.meta.player_room_idx = to_room
@@ -2126,6 +2189,87 @@ test "tier1 r1 regression player transfer releases held cicada and clears boost"
     assert(Vec.len(w.rooms[1usize].players.players) >= 1usize)
     assert(!w.rooms[1usize].players.players[0usize].held_creature_cicada_boost)
     assert(!w.rooms[1usize].players.players[0usize].cicada_boost_heavy)
+
+    scen.Scenario.close(inout sc)
+}
+
+test "tier2 room_sim worm grass grab escalation consumption and eggbug burst" {
+    var sc = make_two_region_scenario()
+    var w = SimWorld.load_region(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32)
+    let r0_idx = w.rooms[0usize].room_idx
+    let p_bi = usize.from(w.rooms[0usize].players.players[0usize].body_chunk)
+    let px = w.rooms[0usize].chunks.pos_x[p_bi]
+    let py = w.rooms[0usize].chunks.pos_y[p_bi]
+    // Wide floor patch covering the room so both standing Slugcat and sprinting EggBug are dragged down!
+    assert(RoomSim.add_worm_grass_patch(inout w.rooms[0usize], 0.0f32, 400.0f32, py - 10.0f32))
+    let _ = SimWorld.spawn_creature_in_room(inout w, r0_idx, sw.CreatureKind.EggBug, px + 10.0f32, py, 0u32)
+
+    // Standing still inside WormGrass consumes Slugcat within ~40 ticks and drags down sprinting EggBug too!
+    // Also verify WormGrass steps EXACTLY ONCE per tick (Finding 1 regression: grab_strength += ~0.028, ticks_in_grass == 1)!
+    SimWorld.step_sequential(inout w, in sc, in player_mod.PlayerInput.neutral())
+    assert(w.rooms[0usize].worm_grass.target_count >= 1u8)
+    var saw_p_wg = false
+    for ti in 0usize..usize.from(w.rooms[0usize].worm_grass.target_count) {
+        if w.rooms[0usize].worm_grass.targets[ti].is_player {
+            saw_p_wg = true
+            assert(w.rooms[0usize].worm_grass.targets[ti].ticks_in_grass == 1u16)
+            assert((w.rooms[0usize].worm_grass.targets[ti].grab_strength > 0.02f32) and (w.rooms[0usize].worm_grass.targets[ti].grab_strength < 0.04f32))
+        }
+    }
+    assert(saw_p_wg)
+
+    for _ in 0u32..160u32 {
+        SimWorld.step_sequential(inout w, in sc, in player_mod.PlayerInput.neutral())
+    }
+    assert(w.rooms[0usize].players.players[0usize].dead)
+    assert(w.rooms[0usize].creatures.slots[0usize].health_state.dead)
+    // EggBug consumed by WormGrass burst its 6 DangleFruit eggs once!
+    var fruit_cnt: u32 = 0u32
+    for ii in 0usize..Vec.len(w.rooms[0usize].items.alive) {
+        if w.rooms[0usize].items.alive[ii] {
+            match w.rooms[0usize].items.kind[ii] {
+                .DangleFruit => { fruit_cnt = fruit_cnt + 1u32 }
+                _ => {},
+            }
+        }
+    }
+    assert(fruit_cnt == 6u32)
+    scen.Scenario.close(inout sc)
+}
+
+test "tier2 r1 regressions player sedation transfer and garbage worm despawn releases spear" {
+    var sc = make_two_region_scenario()
+    var w = SimWorld.load_region(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32)
+    assert(SimWorld.loaded_room_count(in w) >= 2usize)
+    let r0_idx = w.rooms[0usize].room_idx
+    let r1_idx = w.rooms[1usize].room_idx
+    let pid = w.meta.player_id
+
+    // Finding 14: Player.sedation is preserved across room transfers!
+    w.rooms[0usize].players.players[0usize].sedation = 0.72f32
+    Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.TransferPlayerToRoom(rcmd.TransferPlayerCmd.{
+        player_id: pid, from_room: r0_idx, to_room: r1_idx, dest_exit_idx: 0u32, dest_tile_x: 4i32, dest_tile_y: 1i32,
+    }))
+    SimWorld.commit_all_room_cmds(inout w, in sc)
+    assert(Vec.len(w.rooms[1usize].players.players) >= 1usize)
+    assert(math.abs_f32(w.rooms[1usize].players.players[0usize].sedation - 0.72f32) < 1.0e-4f32)
+
+    // Finding 12: Despawning a GarbageWorm holding a stolen Spear returns the Spear to ItemMode.Free!
+    let _ = SimWorld.spawn_creature_in_room(inout w, r0_idx, sw.CreatureKind.GarbageWorm, 120.0f32, 30.0f32, 0u32)
+    let gw_cid = w.rooms[0usize].creatures.slots[0usize].creature_id
+    let gti = usize.from(w.rooms[0usize].creatures.slots[0usize].tier2_idx)
+    var chunks0 = core.replace(inout w.rooms[0usize].chunks, pchunks.BodyChunkTable.new())
+    var items0 = core.replace(inout w.rooms[0usize].items, items_mod.ItemStore.new())
+    let sp_idx = items_mod.ItemStore.spawn(inout items0, inout chunks0, items_mod.ItemKind.Spear, 125.0f32, 50.0f32)
+    items_mod.ItemStore.set_carried(inout items0, inout chunks0, sp_idx)
+    let sp_h = items_mod.ItemStore.handle_of(in items0, sp_idx)
+    w.rooms[0usize].chunks = move chunks0
+    w.rooms[0usize].items = move items0
+    w.rooms[0usize].creatures.tier2.garbage_worms.states[gti].stolen_item = sp_h
+    RoomSim.despawn_creature_by_id(inout w.rooms[0usize], gw_cid)
+    let is_free_after = match w.rooms[0usize].items.mode[usize.from(sp_idx)] { .Free => true, _ => false }
+    assert(is_free_after)
+    assert(!w.rooms[0usize].chunks.kinematic[usize.from(w.rooms[0usize].items.chunk_idx[usize.from(sp_idx)])])
 
     scen.Scenario.close(inout sc)
 }
