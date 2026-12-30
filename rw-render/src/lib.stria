@@ -1,0 +1,611 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Pure-Stria Rain World Futile-replacement 12-layer Stage, Vulkan SPIR-V 1.5 shaders,
+// RoomCamera, HUD widgets, and core Menu screens (rw-render).
+
+module rw_render
+
+import camera/room_camera as cam_mod
+import codecs as codecs
+import core/error as err_mod
+import core/types as types_mod
+import font/atlas/glyph_atlas as fgatlas
+import font/core/error as ferr
+import gpu/renderer as gpu_mod
+import hud/hud as hud_mod
+import menu/menus as menu_mod
+import pack/atlases as patlas
+import pack/audio as paudio
+import pack/error as perr
+import pack/images as pimg
+import pack/screens as pscr
+import pack/world as pworld
+import platform/app/platform as papp
+import platform/gpu/device as pgpu
+import platform/gpu/types as pgt
+import scenario as scen
+import shaders/rw_shaders as sh_mod
+import sim/entities/items as rw_items
+import sim/entities/player as rw_player
+import sim/math/rw_custom as rwc
+import sim/session/game as rw_game
+import sim/session/save as rw_save
+import stage/stage as stg_mod
+
+// Core re-exports.
+pub const CANONICAL_WIDTH: f32 = types_mod.CANONICAL_WIDTH
+pub const CANONICAL_HEIGHT: f32 = types_mod.CANONICAL_HEIGHT
+pub const LAYER_COUNT: usize = types_mod.LAYER_COUNT
+pub const SHADER_COUNT: usize = types_mod.SHADER_COUNT
+pub const TEX_WHITE: u32 = types_mod.TEX_WHITE
+pub const TEX_LEVEL: u32 = types_mod.TEX_LEVEL
+pub const TEX_FONT_ATLAS: u32 = types_mod.TEX_FONT_ATLAS
+pub const TEX_DYNAMIC_BASE: u32 = types_mod.TEX_DYNAMIC_BASE
+
+pub type RenderError = err_mod.RenderError
+pub type Vec2F = types_mod.Vec2F
+pub type RectF = types_mod.RectF
+pub type Color4 = types_mod.Color4
+pub type BlendKind = types_mod.BlendKind
+pub type StageVertex = types_mod.StageVertex
+pub type ShaderId = types_mod.ShaderId
+pub type ContainerLayer = types_mod.ContainerLayer
+
+// Shader re-exports.
+pub type RoomShaderUniforms = sh_mod.RoomShaderUniforms
+pub type RoomUniformData = sh_mod.RoomUniformData
+
+// Stage re-exports.
+pub type LabelAlign = stg_mod.LabelAlign
+pub type SpriteDraw = stg_mod.SpriteDraw
+pub type TriMeshSpan = stg_mod.TriMeshSpan
+pub type LabelDraw = stg_mod.LabelDraw
+pub type DrawBatch = stg_mod.DrawBatch
+pub type SpriteList = stg_mod.SpriteList
+pub type TriMeshList = stg_mod.TriMeshList
+pub type LabelList = stg_mod.LabelList
+pub type AtlasSpriteEntry = stg_mod.AtlasSpriteEntry
+pub type AtlasIndex = stg_mod.AtlasIndex
+pub type StageFont = stg_mod.StageFont
+pub type Stage = stg_mod.Stage
+
+// GPU renderer re-exports.
+pub type VulkanStageRenderer = gpu_mod.VulkanStageRenderer
+
+// Camera re-exports.
+pub type RoomCamera = cam_mod.RoomCamera
+
+// HUD re-exports.
+pub type FoodMeter = hud_mod.FoodMeter
+pub type KarmaMeter = hud_mod.KarmaMeter
+pub type RainMeter = hud_mod.RainMeter
+pub type RegionMap = hud_mod.RegionMap
+pub type DialogBox = hud_mod.DialogBox
+pub type HudState = hud_mod.HudState
+
+// Menu re-exports.
+pub type MenuScreen = menu_mod.MenuScreen
+pub type MenuInput = menu_mod.MenuInput
+pub type MenuAction = menu_mod.MenuAction
+pub type EngineOptions = menu_mod.EngineOptions
+pub type CampaignPreview = menu_mod.CampaignPreview
+pub type SleepDeathSummary = menu_mod.SleepDeathSummary
+pub type MenuManager = menu_mod.MenuManager
+
+pub fn framebuffer_hash_fnv1a64(pixels: view [u8]) -> u64 {
+    types_mod.framebuffer_hash_fnv1a64(pixels)
+}
+
+pub fn default_options_path() -> String needs Alloc {
+    menu_mod.default_options_path()
+}
+
+pub fn vertex_spirv() -> view [u32] {
+    sh_mod.vertex_spirv()
+}
+
+pub fn fragment_spirv(id: ShaderId) -> view [u32] {
+    sh_mod.fragment_spirv(id)
+}
+
+// Builds a rich self-contained synthetic Outskirts-style Scenario with zero copyrighted assets
+// for standalone rendering, determinism verification, and GPU integration tests.
+pub fn build_synthetic_demo_scenario() -> scen.Scenario needs Alloc fails RenderError {
+    var wb = pworld.WorldPackBuilder.new()
+    let disp = pworld.WorldPackBuilder.intern(inout wb, "Synthetic Outskirts") catch |e| {
+        fail RenderError.from_pack(move e)
+    }
+    let _ = pworld.WorldPackBuilder.add_region(inout wb, "SU", pworld.RegionEntry.{
+        code_off: 0u32,
+        code_len: 0u32,
+        display_name_off: disp.off,
+        display_name_len: disp.len,
+        default_palette: 0i32,
+        water_palette: 0i32,
+        first_prop: 0u32,
+        prop_count: 0u32,
+        first_room: 0u32,
+        room_count: 2u32,
+        first_gate: 0u32,
+        gate_count: 0u32,
+        first_shelter: 0u32,
+        shelter_count: 1u32,
+        first_subregion: 0u32,
+        subregion_count: 0u32,
+        first_template: 0u32,
+        template_count: 0u32,
+    }) catch |e| {
+        fail RenderError.from_pack(move e)
+    }
+
+    // Add RoomSettingsEntry with palette 0 -> fade_palette 1 so Sampler2DArray crossfade is exercised natively.
+    var rset = pworld.RoomSettingsEntry.default_entry()
+    rset.palette = 0i32
+    rset.fade_palette = 1i32
+    rset.fade_strength = 0.0f32
+    rset.effect_color_a = 0i32
+    rset.effect_color_b = 1i32
+    rset.grime = 0.25f32
+    Vec.push(inout wb.settings, rset)
+
+    // Room 0 (SU_DEMO01): 68x39 tiles (1360x780 px) with ledges, slope, vertical/horizontal poles, water basin, and shortcut!
+    // Room 1 (SU_S01): Shelter room connected to Room 0.
+    let w: u32 = 68u32
+    let h: u32 = 39u32
+    for r in 0u32..2u32 {
+        let tile_off = u32.trunc(Vec.len(wb.tiles))
+        for x in 0u32..w {
+            for pack_y in 0u32..h {
+                let sim_ty = rwc.pack_y_to_sim_ty(i32.trunc(pack_y), h)
+                var cell = pworld.TileCell.air()
+                if (sim_ty <= 2i32) or (pack_y <= 1u32) or (x <= 1u32) or (x >= (w - 2u32)) {
+                    cell.terrain = pworld.TERRAIN_SOLID
+                } else if r == 0u32 {
+                    // Carved water basin on right side (x=42..60, sim_ty=3..6)
+                    if (x >= 42u32) and (x <= 60u32) and (sim_ty <= 4i32) {
+                        cell.terrain = pworld.TERRAIN_AIR
+                    } else if (x >= 4u32) and (x <= 24u32) and (sim_ty <= 8i32) {
+                        cell.terrain = pworld.TERRAIN_SOLID
+                    } else if (x == 25u32) and (sim_ty == 8i32) {
+                        cell.terrain = pworld.TERRAIN_SLOPE
+                        cell.slope_dir = pworld.SLOPE_DOWN_LEFT
+                    } else if (x >= 28u32) and (x <= 40u32) and (sim_ty == 13i32) {
+                        cell.terrain = pworld.TERRAIN_FLOOR
+                    } else if (x >= 46u32) and (x <= 62u32) and (sim_ty == 15i32) {
+                        cell.terrain = pworld.TERRAIN_SOLID
+                    } else if (x == 16u32) and (sim_ty >= 9i32) and (sim_ty <= 24i32) {
+                        cell.flags = pworld.TILE_FLAG_VERTICAL_BEAM
+                    } else if (sim_ty == 18i32) and (x >= 16u32) and (x <= 36u32) {
+                        cell.flags = pworld.TILE_FLAG_HORIZONTAL_BEAM
+                    } else if (x == 8u32) and (sim_ty == 9i32) {
+                        cell.terrain = pworld.TERRAIN_SHORTCUT_ENTRANCE
+                        cell.shortcut_type = pworld.SHORTCUT_ROOM_EXIT
+                    }
+                    if ((x >= 6u32) and (x <= 22u32) and (sim_ty >= 9i32) and (sim_ty <= 22i32)) or
+                        ((x >= 48u32) and (x <= 62u32) and (sim_ty >= 16i32) and (sim_ty <= 26i32))
+                    {
+                        cell.flags = cell.flags | pworld.TILE_FLAG_WALL_BEHIND
+                    }
+                }
+                Vec.push(inout wb.tiles, cell)
+                let is_c = (cell.terrain == pworld.TERRAIN_SOLID) or (cell.terrain == pworld.TERRAIN_FLOOR) or (cell.terrain == pworld.TERRAIN_SLOPE)
+                Vec.push(inout wb.terrain_prox, if is_c { 0u8 } else { 2u8 })
+                Vec.push(inout wb.aimap, if is_c { 0u8 } else { pworld.AIMAP_AIR_OPEN })
+            }
+        }
+        let ex_f = u32.trunc(Vec.len(wb.exits))
+        let sc_f = u32.trunc(Vec.len(wb.shortcuts))
+        let nd_f = u32.trunc(Vec.len(wb.nodes))
+        var ex_c: u32 = 0u32
+        var sc_c: u32 = 0u32
+        var nd_c: u32 = 0u32
+        if r == 0u32 {
+            let py = rwc.sim_ty_to_pack_y(9i32, h)
+            Vec.push(inout wb.exits, pworld.RoomExit.{
+                room_idx: 0u32,
+                exit_idx: 0u32,
+                target_room_idx: 1u32,
+                target_exit_idx: 0u32,
+                tile_x: 8i32,
+                tile_y: py,
+                target_name_off: 0u32,
+                target_name_len: 0u32,
+                conditional_slugcat_mask: 0u64,
+            })
+            ex_c = 1u32
+            let ni = i32.trunc(Vec.len(wb.nodes))
+            Vec.push(inout wb.nodes, pworld.AbstractNode.{
+                node_type: pworld.NODE_EXIT,
+                pad0: 0u8,
+                pad1: 0u16,
+                tile_x: 8i32,
+                tile_y: py,
+                entrance_width: 1i32,
+                connection_idx: 0i32,
+            })
+            nd_c = 1u32
+            let cf = u32.trunc(Vec.len(wb.shortcut_coords))
+            Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: 8i16, y: i16.trunc(py) })
+            Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: 7i16, y: i16.trunc(py) })
+            Vec.push(inout wb.shortcuts, pworld.ShortcutPath.{
+                start_x: 8i32,
+                start_y: py,
+                dest_x: 7i32,
+                dest_y: py,
+                shortcut_type: pworld.SHORTCUT_ROOM_EXIT,
+                pad0: 0u8,
+                pad1: 0u16,
+                path_first: cf,
+                path_len: 2u32,
+                dest_node_idx: ni,
+            })
+            sc_c = 1u32
+        } else {
+            let py = rwc.sim_ty_to_pack_y(4i32, h)
+            Vec.push(inout wb.exits, pworld.RoomExit.{
+                room_idx: 1u32,
+                exit_idx: 0u32,
+                target_room_idx: 0u32,
+                target_exit_idx: 0u32,
+                tile_x: 10i32,
+                tile_y: py,
+                target_name_off: 0u32,
+                target_name_len: 0u32,
+                conditional_slugcat_mask: 0u64,
+            })
+            ex_c = 1u32
+            Vec.push(inout wb.shelters, 1u32)
+        }
+
+        let flags = if r == 0u32 {
+            pworld.ROOM_FLAG_HAS_WATER | pworld.ROOM_FLAG_BORDER_SOLID
+        } else {
+            pworld.ROOM_FLAG_IS_SHELTER | pworld.ROOM_FLAG_BORDER_SOLID
+        }
+        let _ = pworld.WorldPackBuilder.add_room(inout wb, if r == 0u32 { "SU_DEMO01" } else { "SU_S01" }, pworld.RoomEntry.{
+            name_off: 0u32,
+            name_len: 0u32,
+            region_idx: 0u32,
+            subregion_idx: 0xFFFF_FFFFu32,
+            width: w,
+            height: h,
+            water_level: if r == 0u32 { 6i32 } else { -1i32 },
+            default_water: if r == 0u32 { 6i32 } else { -1i32 },
+            flags: flags,
+            camera_first: 0u32,
+            camera_count: 0u32,
+            tile_offset: tile_off,
+            tile_len: w * h,
+            exit_first: ex_f,
+            exit_count: ex_c,
+            shortcut_first: sc_f,
+            shortcut_count: sc_c,
+            node_first: nd_f,
+            node_count: nd_c,
+            placed_obj_first: 0u32,
+            placed_obj_count: 0u32,
+            effect_first: 0u32,
+            effect_count: 0u32,
+            ambient_sound_first: 0u32,
+            ambient_sound_count: 0u32,
+            spawn_first: 0u32,
+            spawn_count: 0u32,
+            settings_template_idx: 0xFFFF_FFFFu32,
+            settings_idx: if r == 0u32 { 0u32 } else { 0xFFFF_FFFFu32 },
+            terrain_prox_offset: tile_off,
+            aimap_offset: tile_off,
+            reserved: 0u32,
+        }) catch |e| {
+            fail RenderError.from_pack(move e)
+        }
+    }
+
+    // Pack two synthetic palettes into ImagePack so palette loading and fading are tested end-to-end.
+    var ib = pimg.ImagePackBuilder.new()
+    let pal0_px = gpu_mod.generate_synthetic_palette_rgba8(0u32)
+    let pal1_px = gpu_mod.generate_synthetic_palette_rgba8(1u32)
+    let png0 = codecs.encode_png_rgba8(gpu_mod.PALETTE_WIDTH, gpu_mod.PALETTE_HEIGHT, Vec.as_slice(pal0_px)) catch |e| {
+        fail RenderError.from_codec(move e)
+    }
+    let png1 = codecs.encode_png_rgba8(gpu_mod.PALETTE_WIDTH, gpu_mod.PALETTE_HEIGHT, Vec.as_slice(pal1_px)) catch |e| {
+        fail RenderError.from_codec(move e)
+    }
+    pimg.ImagePackBuilder.add_png(inout ib, "palettes/palette0", pimg.IMG_CAT_PALETTE, move png0) catch |e| {
+        fail RenderError.from_pack(move e)
+    }
+    pimg.ImagePackBuilder.add_png(inout ib, "palettes/palette1", pimg.IMG_CAT_PALETTE, move png1) catch |e| {
+        fail RenderError.from_pack(move e)
+    }
+
+    let ab = patlas.AtlasPackBuilder.new()
+    let aub = paudio.AudioPackBuilder.new()
+    let sb = pscr.ScreenPackBuilder.new()
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |e| { fail RenderError.from_pack(move e) },
+        patlas.AtlasPackBuilder.build(in ab) catch |e| { fail RenderError.from_pack(move e) },
+        paudio.AudioPackBuilder.build(in aub) catch |e| { fail RenderError.from_pack(move e) },
+        pimg.ImagePackBuilder.build(in ib) catch |e| { fail RenderError.from_pack(move e) },
+        pscr.ScreenPackBuilder.build(in sb) catch |e| { fail RenderError.from_pack(move e) },
+    ) catch |e| {
+        fail RenderError.from_pack(move e)
+    }
+}
+
+fn count_non_black_pixels(rgba: view [u8]) -> usize {
+    let n = Slice.len(rgba) / 4usize
+    var count: usize = 0usize
+    for i in 0usize..n {
+        let o = i * 4usize
+        if (rgba[o] > 8u8) or (rgba[o + 1usize] > 8u8) or (rgba[o + 2usize] > 8u8) {
+            count = count + 1usize
+        }
+    }
+    count
+}
+
+// ---- End-to-End Real-Vulkan Offscreen GPU Integration Tests ----
+
+test "vulkan stage renderer compiles all 19 shaders Sampler2DArray fade vkCmdCopyImage grab and deterministic readback" {
+    let cfg = papp.PlatformConfig.headless("rw_render_gpu_test", 320, 180)
+    var plat = papp.Platform.create_headless(in cfg) catch |e| {
+        match e {
+            .InitFailed | .Unsupported | .ResourceNotFound => {
+                io.println("SKIP: Vulkan GPU unavailable on host")
+                return
+            }
+            _ => {
+                assert(false)
+                return
+            }
+        }
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var renderer = VulkanStageRenderer.create(in plat.gpu, 320u32, 180u32, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer VulkanStageRenderer.destroy(inout renderer, in plat.gpu)
+    assert(VulkanStageRenderer.pipeline_count(in renderer) == SHADER_COUNT)
+
+    var sc = build_synthetic_demo_scenario() catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc)
+
+    var world = rw_game.SimWorld.load_region(in sc, 0u32, rw_player.SlugcatClass.Survivor, 1200i32)
+    let _ = rw_game.SimWorld.spawn_item_in_room(inout world, 0u32, rw_items.ItemKind.Lantern, 380.0f32, 230.0f32)
+    let _ = rw_game.SimWorld.spawn_item_in_room(inout world, 0u32, rw_items.ItemKind.Spear, 440.0f32, 220.0f32)
+    let _ = rw_game.SimWorld.spawn_item_in_room(inout world, 0u32, rw_items.ItemKind.DangleFruit, 520.0f32, 240.0f32)
+    for _ in 0u32..6u32 {
+        rw_game.SimWorld.step_sequential(inout world, in sc, in rw_player.PlayerInput.neutral())
+    }
+
+    var cam = RoomCamera.new()
+    RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
+    RoomCamera.sync_gpu_assets(inout cam, in sc, inout renderer, in plat.gpu) catch |_| {
+        assert(false)
+        return
+    }
+
+    var hud = HudState.new(rw_player.SlugcatClass.Survivor)
+    DialogBox.show_message(inout hud.dialog, "ITERATOR", "THE RAIN APPROACHES", 80u32)
+    HudState.update(inout hud, in world, false, 15u32)
+
+    var stage = Stage.new()
+    Stage.begin_frame(inout stage)
+    RoomCamera.draw_world(inout cam, in world, in sc, inout stage)
+    // Also exercise ShockWave (gpu.atan2 + _GrabTexture), Smoke, CicadaWing, WaterFall, CustomDepth!
+    Stage.add_rect_params(inout stage, ContainerLayer.GrabShaders, ShaderId.ShockWave, TEX_WHITE, 500.0f32, 240.0f32, 180.0f32, 180.0f32, Color4.rgba(0.9f32, 0.95f32, 1.0f32, 0.8f32), [0.55f32, 0.22f32, 0.0f32, 0.0f32])
+    Stage.add_rect_params(inout stage, ContainerLayer.GrabShaders, ShaderId.Smoke, TEX_WHITE, 260.0f32, 300.0f32, 90.0f32, 90.0f32, Color4.rgba(0.6f32, 0.6f32, 0.65f32, 0.5f32), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    HudState.draw(in hud, in world, in sc, inout stage)
+    Stage.compile_batches(inout stage)
+
+    // Render pass A (palette_fade = 0.0) twice -> verify bit-exact deterministic RGBA8 FNV-1a64 hash + real vkCmdCopyImage grabs!
+    RoomCamera.set_palette_fade(inout cam, 0.0f32)
+    let u0 = RoomCamera.build_uniforms(in cam, in world)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u0) catch |_| {
+        assert(false)
+        return
+    }
+    let px1 = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(VulkanStageRenderer.grab_copy_count(in renderer) > 0u64)
+
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u0) catch |_| {
+        assert(false)
+        return
+    }
+    let px2 = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let h1 = framebuffer_hash_fnv1a64(Vec.as_slice(px1))
+    let h2 = framebuffer_hash_fnv1a64(Vec.as_slice(px2))
+    assert((h1 != 0u64) and (h1 == h2))
+    let non_black = count_non_black_pixels(Vec.as_slice(px1))
+    assert(non_black > 40000usize)
+
+    // Render pass B with palette_fade = 1.0 -> real Sampler2DArray layer 1 changes output hash!
+    RoomCamera.set_palette_fade(inout cam, 1.0f32)
+    let u1 = RoomCamera.build_uniforms(in cam, in world)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u1) catch |_| {
+        assert(false)
+        return
+    }
+    let px_pal1 = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let h_pal1 = framebuffer_hash_fnv1a64(Vec.as_slice(px_pal1))
+    assert(h_pal1 != h1)
+
+    // Render through Platform swapchain path: submit 3 back-to-back frames with distinct uniforms/geometry
+    // (exercises multi-frame-in-flight synchronization with HeadlessPresenter max_frames_in_flight = 2!).
+    let swap_fades: [f32; 3] = [0.0f32, 0.5f32, 1.0f32]
+    for fi in 0usize..3usize {
+        RoomCamera.set_palette_fade(inout cam, swap_fades[fi])
+        let uf = RoomCamera.build_uniforms(in cam, in world)
+        let acq = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
+        match move acq {
+            .Skip => assert(false),
+            .Ready(frame) => {
+                let done_frame = VulkanStageRenderer.render_to_swapchain(inout renderer, inout plat, move frame, in stage, in uf) catch |_| {
+                    assert(false)
+                    return
+                }
+                papp.Platform.submit_frame(inout plat, move done_frame) catch |_| {
+                    assert(false)
+                }
+            }
+        }
+    }
+    let sc_px = papp.Platform.readback_rgba(inout plat) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(sc_px) == (320usize * 180usize * 4usize))
+    assert(count_non_black_pixels(Vec.as_slice(sc_px)) > 40000usize)
+    let sc_hash = framebuffer_hash_fnv1a64(Vec.as_slice(sc_px))
+    assert(sc_hash == h_pal1)
+
+    // Verify Finding #5: BackgroundShortcuts (layer 1) is visible on top of LevelColor (layer 0 Shadows)!
+    Stage.begin_frame(inout stage)
+    RoomCamera.draw_world(inout cam, in world, in sc, inout stage)
+    Stage.add_rect(inout stage, ContainerLayer.BackgroundShortcuts, ShaderId.Basic, 40.0f32, 40.0f32, 80.0f32, 60.0f32, Color4.rgba(1.0f32, 0.0f32, 1.0f32, 1.0f32))
+    Stage.compile_batches(inout stage)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u0) catch |_| {
+        assert(false)
+        return
+    }
+    let bg_px = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    var magenta_hits: usize = 0usize
+    for pi in 0usize..(Vec.len(bg_px) / 4usize) {
+        let o = pi * 4usize
+        if (bg_px[o] > 200u8) and (bg_px[o + 1usize] < 40u8) and (bg_px[o + 2usize] > 200u8) {
+            magenta_hits = magenta_hits + 1usize
+        }
+    }
+    assert(magenta_hits > 50usize)
+
+    // Verify Finding #2: WaterSurface, Smoke, Spores, Steam, WaterFall, and ShockWave with odd-size quad hitting uv=(0.5, 0.5)
+    // produce deterministic output with zero NaN / smoothstep UB!
+    Stage.begin_frame(inout stage)
+    Stage.add_rect_params(inout stage, ContainerLayer.Water, ShaderId.WaterSurface, TEX_WHITE, 0.0f32, 40.0f32, 101.0f32, 41.0f32, Color4.white(), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.add_rect_params(inout stage, ContainerLayer.GrabShaders, ShaderId.Smoke, TEX_WHITE, 110.0f32, 20.0f32, 61.0f32, 61.0f32, Color4.white(), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.add_rect_params(inout stage, ContainerLayer.GrabShaders, ShaderId.Spores, TEX_WHITE, 180.0f32, 20.0f32, 61.0f32, 61.0f32, Color4.white(), [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    Stage.add_rect_params(inout stage, ContainerLayer.GrabShaders, ShaderId.Steam, TEX_WHITE, 250.0f32, 20.0f32, 61.0f32, 61.0f32, Color4.white(), [0.0f32, 0.0f32, 0.0f32, 2.0f32])
+    Stage.add_rect_params(inout stage, ContainerLayer.GrabShaders, ShaderId.WaterFall, TEX_WHITE, 10.0f32, 90.0f32, 61.0f32, 81.0f32, Color4.white(), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.add_rect_params(inout stage, ContainerLayer.GrabShaders, ShaderId.ShockWave, TEX_WHITE, 100.0f32, 40.0f32, 101.0f32, 101.0f32, Color4.white(), [0.05f32, 0.22f32, 0.0f32, 0.0f32])
+    Stage.compile_batches(inout stage)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u0) catch |_| {
+        assert(false)
+        return
+    }
+    let sh_px1 = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u0) catch |_| {
+        assert(false)
+        return
+    }
+    let sh_px2 = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    let sh_h1 = framebuffer_hash_fnv1a64(Vec.as_slice(sh_px1))
+    let sh_h2 = framebuffer_hash_fnv1a64(Vec.as_slice(sh_px2))
+    assert((sh_h1 == sh_h2) and (count_non_black_pixels(Vec.as_slice(sh_px1)) > 5000usize))
+
+    // Verify Finding #3: Grab shader as the ONLY batch immediately after create/resize captures cleared scene_tex (not garbage)!
+    var fresh_ren = VulkanStageRenderer.create(in plat.gpu, 160u32, 90u32, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer VulkanStageRenderer.destroy(inout fresh_ren, in plat.gpu)
+    Stage.begin_frame(inout stage)
+    Stage.add_rect_params(inout stage, ContainerLayer.GrabShaders, ShaderId.ShockWave, TEX_WHITE, 0.0f32, 0.0f32, 1366.0f32, 768.0f32, Color4.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32), [0.35f32, 0.5f32, 0.0f32, 0.0f32])
+    Stage.compile_batches(inout stage)
+    var u_clr = RoomUniformData.default_canonical()
+    u_clr.sky_color = Color4.rgba(0.20f32, 0.60f32, 0.80f32, 1.0f32)
+    VulkanStageRenderer.render_to_texture(inout fresh_ren, in plat.gpu, in stage, in u_clr) catch |_| {
+        assert(false)
+        return
+    }
+    assert(VulkanStageRenderer.grab_copy_count(in fresh_ren) == 1u64)
+    let g_px1 = VulkanStageRenderer.readback_rgba8(inout fresh_ren, in plat.gpu) catch |_| Vec.[u8].new()
+    // Center pixel must reflect clear color (~51, 153, 204), never garbage or black!
+    let c_off = ((45usize * 160usize) + 80usize) * 4usize
+    assert((g_px1[c_off] >= 40u8) and (g_px1[c_off] <= 65u8))
+    assert((g_px1[c_off + 1usize] >= 140u8) and (g_px1[c_off + 1usize] <= 168u8))
+    assert((g_px1[c_off + 2usize] >= 190u8) and (g_px1[c_off + 2usize] <= 220u8))
+    // Resize and verify lone grab batch again captures cleared color cleanly!
+    VulkanStageRenderer.resize(inout fresh_ren, in plat.gpu, 128u32, 72u32) catch |_| {
+        assert(false)
+        return
+    }
+    VulkanStageRenderer.render_to_texture(inout fresh_ren, in plat.gpu, in stage, in u_clr) catch |_| {
+        assert(false)
+        return
+    }
+    let g_px2 = VulkanStageRenderer.readback_rgba8(inout fresh_ren, in plat.gpu) catch |_| Vec.[u8].new()
+    let c2_off = ((36usize * 128usize) + 64usize) * 4usize
+    assert((g_px2[c2_off + 1usize] >= 140u8) and (g_px2[c2_off + 2usize] >= 190u8))
+
+    // Verify Finding #8 & #13: upload_atlas_page rejects empty/undersized slices without mutating renderer,
+    // resize(0, 0) fails cleanly, and sync_font_atlas keeps dirty flag true on upload error!
+    let empty_px = Vec.[u8].new()
+    var atlas_err = false
+    let _ = VulkanStageRenderer.upload_atlas_page(inout fresh_ren, in plat.gpu, 8u32, 8u32, Vec.as_slice(empty_px)) catch |_| {
+        atlas_err = true
+        0u32
+    }
+    assert(atlas_err)
+    var resize_err = false
+    let _ = VulkanStageRenderer.resize(inout fresh_ren, in plat.gpu, 0u32, 0u32) catch |_| {
+        resize_err = true
+    }
+    assert(resize_err and (VulkanStageRenderer.width(in fresh_ren) == 128u32))
+
+    let flim = ferr.FontLimits.default_limits()
+    var bad_atlas = fgatlas.FontAtlas.new(32u32, 32u32, fgatlas.AtlasFormat.AnalyticR8, 1u32, in flim) catch |_| {
+        assert(false)
+        return
+    }
+    fgatlas.FontAtlas.grow(inout bad_atlas, 64u32, 64u32) catch |_| {
+        assert(false)
+        return
+    }
+    assert(fgatlas.FontAtlas.dirty_rect(in bad_atlas).dirty)
+    Vec.clear(inout bad_atlas.pixels) // Force undersized pixel validation failure!
+    var font_err = false
+    let _ = VulkanStageRenderer.sync_font_atlas(inout fresh_ren, in plat.gpu, inout bad_atlas) catch |_| {
+        font_err = true
+    }
+    assert(font_err)
+    assert(fgatlas.FontAtlas.dirty_rect(in bad_atlas).dirty)
+
+    // Verify all 5 Menu screens render cleanly to real Vulkan RGBA8 framebuffers with non-black coverage!
+    var mm = MenuManager.new(MenuScreen.MainMenu)
+    let mscreens: [MenuScreen; 5] = [
+        MenuScreen.MainMenu,
+        MenuScreen.SlugcatSelect,
+        MenuScreen.SleepScreen,
+        MenuScreen.PauseMenu,
+        MenuScreen.OptionsMenu,
+    ]
+    for mi in 0usize..5usize {
+        MenuManager.set_screen(inout mm, mscreens[mi])
+        Stage.begin_frame(inout stage)
+        MenuManager.draw(in mm, inout stage)
+        Stage.compile_batches(inout stage)
+        VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u0) catch |_| {
+            assert(false)
+            return
+        }
+        let mpx = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(count_non_black_pixels(Vec.as_slice(mpx)) > 5000usize)
+    }
+}

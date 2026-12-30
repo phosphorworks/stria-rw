@@ -4,7 +4,8 @@
 # stria-rw
 
 `stria-rw` is a pure-Stria Rain World engine with binary packs (`rw-pack`), frozen `Scenario` loading (`rw-scenario`), and offline asset compilation (`rwassets`).
-It provides deterministic room-sharded simulation (`rw-sim`, `rwsim`) and hard real-time audio (`rw-audio`, `rwaudio`), with clean-room code only and no copyrighted game assets.
+It provides deterministic room-sharded simulation (`rw-sim`, `rwsim`), hard real-time audio (`rw-audio`, `rwaudio`), and Vulkan SPIR-V rendering (`rw-render`, `rwview`).
+The repository holds clean-room engine code only and no copyrighted game assets.
 
 ## Features
 
@@ -14,6 +15,7 @@ It provides deterministic room-sharded simulation (`rw-sim`, `rwsim`) and hard r
 - Memory-maps frozen `Scenario` packs via `mmap` with O(1) name hash tables and CRC32 verification.
 - Simulates active regions and whole worlds deterministically across threads in `rw-sim`, with headless benchmarking in `rwsim`.
 - Mixes spatial room sound effects, UI audio, and phase-locked procedural threat music in `rw-audio`, with offline rendering and benchmarking in `rwaudio`.
+- Renders 12-layer scenes, 19 Rain World SPIR-V shaders, HUD widgets, and core menus over Vulkan in `rw-render`, with live and headless viewing in `rwview`.
 
 ## Install
 
@@ -30,9 +32,11 @@ STRIA_STD_DIR=../Stria/std ../Stria/build/stria test .
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native tools/rwassets -o /tmp/rwassets
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native tools/rwsim -o /tmp/rwsim
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native tools/rwaudio -o /tmp/rwaudio
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native tools/rwview -o /tmp/rwview
 /tmp/rwassets --help
 /tmp/rwsim --help
 /tmp/rwaudio --help
+/tmp/rwview --help
 ```
 
 ## Contributing
