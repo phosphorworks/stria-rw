@@ -9,7 +9,9 @@ import codecs as codecs
 import error as cerr
 import pack/atlases as patlas
 import pack/audio as paudio
+import pack/error as pack_err
 import pack/images as pimg
+import pack/mmap_blob as mblob
 import pack/screens as pscr
 import std/collections/str_map as strmap
 import std/fs/ops as fs_ops
@@ -724,6 +726,218 @@ fn pack_image_category(
     }
 }
 
+fn pack_scene_metadata(
+    in vfs: vfs_mod.LayeredVfs,
+    inout ib: pimg.ImagePackBuilder,
+) needs Alloc fails cerr.CompilerError {
+    let files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, "scenes", ".txt")
+    for i in 0usize..Vec.len(files) {
+        let rel = String.as_str(files[i])
+        let fname = match fs_path.file_name(rel) {
+            .Some(f) => f,
+            .None => { continue }
+        }
+        if !str_mod.eq_ignore_ascii_case(fname, "positions.txt") {
+            continue
+        }
+        let merged = match vfs_mod.LayeredVfs.read_merged_text(in vfs, rel) {
+            .Some(txt) => move txt,
+            .None => { continue }
+        }
+        let clean = vfs_mod.strip_bom(String.as_str(merged))
+        var raw = Vec.[u8].with_capacity(Slice.len(clean))
+        Vec.extend_from_slice(inout raw, clean)
+        // eq_ignore_ascii_case(fname, "positions.txt") guarantees a 4-byte ".txt" suffix in any case.
+        let key = if Slice.len(rel) > 4usize {
+            Slice.sub(rel, 0usize, Slice.len(rel) - 4usize)
+        } else {
+            rel
+        }
+        pimg.ImagePackBuilder.add_raw_blob(inout ib, key, pimg.IMG_CAT_SCENE_META, move raw) catch |_| {
+            fail cerr.CompilerError.PackError
+        }
+    }
+}
+
+pub fn is_bmfont_text(text: Str) -> bool {
+    let clean = vfs_mod.strip_bom(text)
+    let head_len = if Slice.len(clean) > 2048usize { 2048usize } else { Slice.len(clean) }
+    let head = Slice.sub(clean, 0usize, head_len)
+    if str_mod.contains(head, "\"frames\"") {
+        return false
+    }
+    str_mod.starts_with(head, "info face=") or str_mod.contains(head, "chars count=")
+}
+
+pub fn extract_bmfont_page_stem(text: Str) -> Option[String] needs Alloc {
+    let clean = vfs_mod.strip_bom(text)
+    let head_len = if Slice.len(clean) > 2048usize { 2048usize } else { Slice.len(clean) }
+    let head = Slice.sub(clean, 0usize, head_len)
+    let lines = str_mod.split_lines(head)
+    for i in 0usize..Vec.len(lines) {
+        let line = str_mod.trim(vfs_mod.strip_cr(str_mod.span_slice(head, lines[i])))
+        if !str_mod.starts_with(line, "page ") {
+            continue
+        }
+        let pos = match str_mod.find(line, "file=\"") {
+            .Some(p) => p + 6usize,
+            .None => { continue }
+        }
+        let rest = Slice.sub(line, pos, Slice.len(line))
+        let end_q = match str_mod.find(rest, "\"") {
+            .Some(q) => q,
+            .None => { continue }
+        }
+        let fname = Slice.sub(rest, 0usize, end_q)
+        let stem = match fs_path.file_stem(fname) {
+            .Some(s) => s,
+            .None => fname,
+        }
+        if Slice.len(stem) > 0usize {
+            return Option.[String].Some(String.from_str(stem))
+        }
+    }
+    Option.[String].None
+}
+
+fn collect_futile_frame_stems(json_text: Str, inout out: strmap.StrMap[bool]) needs Alloc {
+    let clean = vfs_mod.strip_bom(json_text)
+    let doc = json.parse(clean) catch |_| { return }
+    let root = jdoc.JsonDoc.root(in doc)
+    let frames_id = match jdoc.JsonDoc.object_get(in doc, root, "frames") {
+        .Some(id) => id,
+        .None => { return }
+    }
+    var cur = jdoc.JsonDoc.object_head(in doc, frames_id)
+    loop {
+        if cur == jdoc.JSON_NONE {
+            break
+        }
+        let raw_key = jdoc.JsonDoc.object_entry_key(in doc, cur)
+        let stem = if (Slice.len(raw_key) > 4usize) and str_mod.eq_ignore_ascii_case(Slice.sub(raw_key, Slice.len(raw_key) - 4usize, Slice.len(raw_key)), ".png") {
+            Slice.sub(raw_key, 0usize, Slice.len(raw_key) - 4usize)
+        } else {
+            raw_key
+        }
+        let low = str_mod.to_ascii_lower(stem)
+        if String.len(low) > 0usize {
+            let _ = strmap.StrMap.insert(inout out, String.as_str(low), true)
+        }
+        cur = jdoc.JsonDoc.object_entry_next(in doc, cur)
+    }
+}
+
+fn compile_bmfonts_from_resources(
+    in vfs: vfs_mod.LayeredVfs,
+    inout ib: pimg.ImagePackBuilder,
+) needs Alloc fails cerr.CompilerError {
+    let res_path = match vfs_mod.resolve_case_insensitive(vfs_mod.LayeredVfs.data_dir(in vfs), "resources.assets") {
+        .Some(p) => move p,
+        .None => { return }
+    }
+    let res_bytes = fs_ops.read_file(String.as_str(res_path)) catch |_| { fail cerr.CompilerError.IoError }
+    let ulim = make_large_unity_limits()
+    let sf = unity.parse_serialized_file_with_limits(Vec.as_slice(res_bytes), in ulim) catch |_| {
+        fail cerr.CompilerError.UnityError
+    }
+    let uver = ubtypes.UnityVersion.parse(String.as_str(sf.unity_version))
+    let ress_bytes = match vfs_mod.resolve_case_insensitive(
+        vfs_mod.LayeredVfs.data_dir(in vfs),
+        "resources.assets.resS",
+    ) {
+        .Some(rp) => fs_ops.read_file(String.as_str(rp)) catch |_| Vec.[u8].new(),
+        .None => Vec.[u8].new(),
+    }
+
+    var tex_by_name = strmap.StrMap.[usize].new()
+    var futile_packed = strmap.StrMap.[bool].new()
+    let obj_count = usf.SerializedFile.object_count(in sf)
+    for i in 0usize..obj_count {
+        if sf.objects[i].class_id == ucids.CLASS_TEXTURE2D {
+            let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
+            let tex = utex.Texture2DAsset.parse(ob, sf.big_endian, in uver, in ulim) catch |_| { continue }
+            let low = str_mod.to_ascii_lower(String.as_str(tex.name))
+            if (String.len(low) > 0usize) and (!strmap.StrMap.contains(in tex_by_name, String.as_str(low))) {
+                let _ = strmap.StrMap.insert(inout tex_by_name, String.as_str(low), i)
+            }
+        } else if sf.objects[i].class_id == ucids.CLASS_TEXT_ASSET {
+            let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
+            let ta = uts.TextAsset.parse(ob, sf.big_endian, in ulim) catch |_| { continue }
+            let script = Vec.as_slice(ta.script)
+            if str_mod.contains(script, "\"frames\"") {
+                let low_page = str_mod.to_ascii_lower(String.as_str(ta.name))
+                if String.len(low_page) > 0usize {
+                    let _ = strmap.StrMap.insert(inout futile_packed, String.as_str(low_page), true)
+                }
+                collect_futile_frame_stems(script, inout futile_packed)
+            }
+        }
+    }
+
+    var seen_fonts = strmap.StrMap.[bool].new()
+    var seen_pages = strmap.StrMap.[bool].new()
+    for i in 0usize..obj_count {
+        if sf.objects[i].class_id != ucids.CLASS_TEXT_ASSET {
+            continue
+        }
+        let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
+        let ta = uts.TextAsset.parse(ob, sf.big_endian, in ulim) catch |_| { continue }
+        let uts.TextAsset { name: ta_name, script: ta_script } = move ta
+        if !is_bmfont_text(Vec.as_slice(ta_script)) {
+            continue
+        }
+        let low_name = str_mod.to_ascii_lower(String.as_str(ta_name))
+        if String.len(low_name) == 0usize {
+            continue
+        }
+        if strmap.StrMap.contains(in seen_fonts, String.as_str(low_name)) {
+            continue
+        }
+        let page_stem_opt = extract_bmfont_page_stem(Vec.as_slice(ta_script))
+        var fkey = String.from_str("fonts/")
+        String.push_str(inout fkey, String.as_str(low_name))
+        pimg.ImagePackBuilder.add_raw_blob(inout ib, String.as_str(fkey), pimg.IMG_CAT_FONT_META, move ta_script) catch |_| {
+            fail cerr.CompilerError.PackError
+        }
+        let _ = strmap.StrMap.insert(inout seen_fonts, String.as_str(low_name), true)
+
+        // If a standalone font page Texture2D exists (and is not already packed in a Futile atlas), pack it too.
+        match move page_stem_opt {
+            .Some(pstem) => {
+                let low_page = str_mod.to_ascii_lower(String.as_str(pstem))
+                if (String.len(low_page) > 0usize) and
+                    (!strmap.StrMap.contains(in futile_packed, String.as_str(low_page))) and
+                    (!strmap.StrMap.contains(in seen_pages, String.as_str(low_page))) {
+                    match strmap.StrMap.get(in tex_by_name, String.as_str(low_page)) {
+                        .Some(tex_idx) => {
+                            let tob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), tex_idx) catch |_| { continue }
+                            let tex = utex.Texture2DAsset.parse(tob, sf.big_endian, in uver, in ulim) catch |_| { continue }
+                            if (tex.width > 0u32) and (tex.height > 0u32) and (tex.width <= ulim.max_texture_dim) and (tex.height <= ulim.max_texture_dim) {
+                                let rgba = if Vec.len(tex.image_data) > 0usize {
+                                    utex.Texture2DAsset.decode_rgba8(in tex, true, in ulim) catch |_| { continue }
+                                } else {
+                                    utex.Texture2DAsset.decode_rgba8_from_external(in tex, Vec.as_slice(ress_bytes), true, in ulim) catch |_| {
+                                        continue
+                                    }
+                                }
+                                let png = codecs.encode_png_rgba8(tex.width, tex.height, Vec.as_slice(rgba)) catch |_| { continue }
+                                var pkey = String.from_str("fonts/page/")
+                                String.push_str(inout pkey, String.as_str(low_page))
+                                pimg.ImagePackBuilder.add_png(inout ib, String.as_str(pkey), pimg.IMG_CAT_FONT_PAGE, move png) catch |_| {
+                                    fail cerr.CompilerError.PackError
+                                }
+                                let _ = strmap.StrMap.insert(inout seen_pages, String.as_str(low_page), true)
+                            }
+                        }
+                        .None => {},
+                    }
+                }
+            }
+            .None => {},
+        }
+    }
+}
+
 pub fn compile_images(in vfs: vfs_mod.LayeredVfs, inout ib: pimg.ImagePackBuilder) needs Alloc fails cerr.CompilerError {
     pack_image_category(in vfs, "palettes", pimg.IMG_CAT_PALETTE, inout ib)?
     pack_image_category(in vfs, "decals", pimg.IMG_CAT_DECAL, inout ib)?
@@ -731,6 +945,8 @@ pub fn compile_images(in vfs: vfs_mod.LayeredVfs, inout ib: pimg.ImagePackBuilde
     pack_image_category(in vfs, "scenes", pimg.IMG_CAT_SCENE, inout ib)?
     pack_image_category(in vfs, "projections", pimg.IMG_CAT_PROJECTION, inout ib)?
     pack_image_category(in vfs, "terrainpalettes", pimg.IMG_CAT_TERRAIN_PALETTE, inout ib)?
+    pack_scene_metadata(in vfs, inout ib)?
+    compile_bmfonts_from_resources(in vfs, inout ib)?
 }
 
 fn find_room_screen_png(
@@ -885,5 +1101,252 @@ test "media compiler corrupt unity errors and loose mod audio override precedenc
         ab_err = cerr.CompilerError.eq(in e, in cerr.CompilerError.UnityError)
     }
     assert(ab_err)
+    let _ = fs_ops.remove_dir_all(base) catch |_| {}
+}
+
+fn push_le_u16_test(inout out: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu16))
+    Vec.push(inout out, u8.trunc((v >> 8u16) & 0xFFu16))
+}
+
+fn push_le_u32_test(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+}
+
+fn push_be_u32_test(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+}
+
+fn push_le_u64_test(inout out: Vec[u8], v: u64) needs Alloc {
+    push_le_u32_test(inout out, u32.trunc(v & 0xFFFF_FFFFu64))
+    push_le_u32_test(inout out, u32.trunc(v >> 32u64))
+}
+
+fn push_cstr_test(inout out: Vec[u8], s: Str) needs Alloc {
+    Vec.extend_from_slice(inout out, s)
+    Vec.push(inout out, 0u8)
+}
+
+fn align4_test(inout out: Vec[u8]) needs Alloc {
+    let rem = Vec.len(out) & 3usize
+    if rem != 0usize {
+        for _ in 0usize..(4usize - rem) {
+            Vec.push(inout out, 0u8)
+        }
+    }
+}
+
+fn push_aligned_str_le_test(inout out: Vec[u8], s: Str) needs Alloc {
+    push_le_u32_test(inout out, u32.trunc(Slice.len(s)))
+    Vec.extend_from_slice(inout out, s)
+    align4_test(inout out)
+}
+
+fn build_text_asset_le_test(name: Str, script: Str) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].new()
+    push_aligned_str_le_test(inout out, name)
+    push_aligned_str_le_test(inout out, script)
+    move out
+}
+
+fn build_texture2d_rgba32_le_test(name: Str, w: u32, h: u32) -> Vec[u8] needs Alloc {
+    let byte_len = usize.from(w) * usize.from(h) * 4usize
+    var out = Vec.[u8].with_capacity(byte_len + 128usize)
+    push_aligned_str_le_test(inout out, name)
+    push_le_u32_test(inout out, 4u32) // forced_fallback_format
+    Vec.push(inout out, 0u8) // downscale_fallback
+    Vec.push(inout out, 0u8)
+    Vec.push(inout out, 0u8)
+    Vec.push(inout out, 0u8) // align4
+    push_le_u32_test(inout out, w)
+    push_le_u32_test(inout out, h)
+    push_le_u32_test(inout out, u32.trunc(byte_len))
+    push_le_u32_test(inout out, u32.trunc(utex.TEX_FORMAT_RGBA32))
+    push_le_u32_test(inout out, 1u32) // mip_count
+    Vec.push(inout out, 1u8) // is_readable
+    Vec.push(inout out, 0u8) // ignore_master_texture_limit (2019.3+)
+    Vec.push(inout out, 0u8) // streaming_mipmaps (2018.2+)
+    Vec.push(inout out, 0u8) // align4
+    push_le_u32_test(inout out, 0u32) // streaming_mipmaps_priority
+    push_le_u32_test(inout out, 1u32) // image_count
+    push_le_u32_test(inout out, 2u32) // texture_dimension
+    for _ in 0usize..6usize { push_le_u32_test(inout out, 0u32) } // GLTextureSettings
+    push_le_u32_test(inout out, 0u32) // lightmap_format
+    push_le_u32_test(inout out, 1u32) // color_space
+    push_le_u32_test(inout out, u32.trunc(byte_len))
+    for _ in 0usize..byte_len { Vec.push(inout out, 200u8) }
+    align4_test(inout out)
+    push_le_u32_test(inout out, 0u32) // StreamingInfo offset
+    push_le_u32_test(inout out, 0u32) // StreamingInfo size
+    push_aligned_str_le_test(inout out, "")
+    move out
+}
+
+fn build_synthetic_resources_sf_test(in type_indices: Vec[u32], in payloads: Vec[Vec[u8]]) -> Vec[u8] needs Alloc {
+    var meta = Vec.[u8].new()
+    push_cstr_test(inout meta, "2019.4.40f1")
+    push_le_u32_test(inout meta, 19u32) // target platform
+    Vec.push(inout meta, 0u8) // enable_type_tree = false
+
+    // 2 types: 0 = TextAsset (49), 1 = Texture2D (28)
+    push_le_u32_test(inout meta, 2u32)
+    let cids: [u32; 2] = [49u32, 28u32]
+    for ti in 0usize..2usize {
+        push_le_u32_test(inout meta, cids[ti])
+        Vec.push(inout meta, 0u8) // is_stripped_type
+        push_le_u16_test(inout meta, 0xFFFFu16) // script_type_index = -1
+        for _ in 0usize..16usize { Vec.push(inout meta, 0x11u8) } // old_type_hash
+    }
+
+    let n = Vec.len(payloads)
+    push_le_u32_test(inout meta, u32.trunc(n))
+    var data_blob = Vec.[u8].new()
+    for oi in 0usize..n {
+        align4_test(inout data_blob)
+        let start = u32.trunc(Vec.len(data_blob))
+        let sz = u32.trunc(Vec.len(payloads[oi]))
+        Vec.extend_from_slice(inout data_blob, Vec.as_slice(payloads[oi]))
+        align4_test(inout meta)
+        push_le_u64_test(inout meta, u64.from(oi + 1usize))
+        push_le_u32_test(inout meta, start)
+        push_le_u32_test(inout meta, sz)
+        push_le_u32_test(inout meta, type_indices[oi])
+    }
+    push_le_u32_test(inout meta, 0u32) // ScriptTypes
+    push_le_u32_test(inout meta, 0u32) // Externals
+    push_cstr_test(inout meta, "") // User info
+
+    let hdr_len: usize = 20usize
+    let meta_len = Vec.len(meta)
+    let data_off = hdr_len + meta_len
+    let total_len = data_off + Vec.len(data_blob)
+    var out = Vec.[u8].with_capacity(total_len)
+    push_be_u32_test(inout out, u32.trunc(meta_len))
+    push_be_u32_test(inout out, u32.trunc(total_len))
+    push_be_u32_test(inout out, 17u32) // version 17
+    push_be_u32_test(inout out, u32.trunc(data_off))
+    Vec.push(inout out, 0u8) // little endian
+    Vec.push(inout out, 0u8)
+    Vec.push(inout out, 0u8)
+    Vec.push(inout out, 0u8)
+    Vec.extend_from_slice(inout out, Vec.as_slice(meta))
+    Vec.extend_from_slice(inout out, Vec.as_slice(data_blob))
+    move out
+}
+
+test "media compiler scene positions metadata and bmfont detector" {
+    assert(is_bmfont_text("info face=\"Segoe UI\" size=15\ncommon lineHeight=15\npage id=0 file=\"font.png\"\nchars count=10\n"))
+    assert(!is_bmfont_text("{\"frames\": {\"a.png\": {}}}"))
+    match extract_bmfont_page_stem("info face=\"F\"\npage id=0 file=\"DisplayFont.png\"\n") {
+        .Some(stem) => assert(String.as_str(stem) == "DisplayFont"),
+        .None => assert(false),
+    }
+
+    let base = "/tmp/stria_rw_scene_meta_test_dir"
+    let _ = fs_ops.remove_dir_all(base) catch |_| {}
+    // Mixed-case Positions.Txt with UTF-8 BOM + direct mod override + modify/ patch.
+    let scene_dir = fs_path.join(base, "StreamingAssets/scenes/main menu")
+    let _ = fs_ops.mkdir_all(String.as_str(scene_dir)) catch |_| assert(false)
+    let pos_path = fs_path.join(String.as_str(scene_dir), "Positions.Txt")
+    let _ = fs_ops.write_file(String.as_str(pos_path), "\xEF\xBB\xBF-183, -22\n-175, -33\n") catch |_| assert(false)
+    let cam_path = fs_path.join(String.as_str(scene_dir), "camera.txt")
+    let _ = fs_ops.write_file(String.as_str(cam_path), "0, 0, 1\n") catch |_| assert(false)
+
+    // Mod 1: direct override of Positions.Txt; Mod 2: modify/ patch appending a line.
+    let mod1_dir = fs_path.join(base, "StreamingAssets/mods/mod_override/scenes/main menu")
+    let mod2_dir = fs_path.join(base, "StreamingAssets/mods/mod_patch/modify/scenes/main menu")
+    let _ = fs_ops.mkdir_all(String.as_str(mod1_dir)) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(mod2_dir)) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(mod1_dir), "Positions.Txt")), "\xEF\xBB\xBF10, 20\n") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(mod2_dir), "positions.txt")), "[ADD]30, 40\n") catch |_| assert(false)
+
+    // Synthetic resources.assets exercising:
+    // - Futile atlas "fontAtlas" with frame "font.png" + matching Texture2D "font" -> fonts/font packed, NO duplicate fonts/page/font!
+    // - Empty-name BMFont TextAsset -> skipped cleanly!
+    // - Standalone >2048px BMFont page ("BigPage", 2052x1) -> fonts/bigfont AND fonts/page/bigpage both packed!
+    // - Standalone 0-width BMFont page ("ZeroPage", 0x4) -> fonts/zerofont packed, fonts/page/zeropage rejected!
+    var t_idx = Vec.[u32].new()
+    var objs = Vec.[Vec[u8]].new()
+    // 0: Futile fontAtlas TextAsset
+    Vec.push(inout t_idx, 0u32)
+    Vec.push(inout objs, build_text_asset_le_test("fontAtlas", "{\"frames\":{\"font.png\":{\"frame\":{\"x\":0,\"y\":0,\"w\":4,\"h\":4}}}}"))
+    // 1: Texture2D "font" (already inside fontAtlas frames)
+    Vec.push(inout t_idx, 1u32)
+    Vec.push(inout objs, build_texture2d_rgba32_le_test("font", 4u32, 4u32))
+    // 2: BMFont "font" referencing "font.png"
+    Vec.push(inout t_idx, 0u32)
+    Vec.push(inout objs, build_text_asset_le_test("font", "info face=\"Segoe UI\" size=15\ncommon lineHeight=15\npage id=0 file=\"font.png\"\nchars count=1\n"))
+    // 3: Empty-name BMFont (must be skipped!)
+    Vec.push(inout t_idx, 0u32)
+    Vec.push(inout objs, build_text_asset_le_test("", "info face=\"Anon\" size=12\npage id=0 file=\"anon.png\"\nchars count=1\n"))
+    // 4: Standalone >2048px page Texture2D "BigPage" (2052x1)
+    Vec.push(inout t_idx, 1u32)
+    Vec.push(inout objs, build_texture2d_rgba32_le_test("BigPage", 2052u32, 1u32))
+    // 5: Standalone BMFont "BigFont" referencing "BigPage.png"
+    Vec.push(inout t_idx, 0u32)
+    Vec.push(inout objs, build_text_asset_le_test("BigFont", "info face=\"Big\" size=32\npage id=0 file=\"BigPage.png\"\nchars count=1\n"))
+    // 6: Zero-width Texture2D "ZeroPage" (0x4)
+    Vec.push(inout t_idx, 1u32)
+    Vec.push(inout objs, build_texture2d_rgba32_le_test("ZeroPage", 0u32, 4u32))
+    // 7: BMFont "ZeroFont" referencing "ZeroPage.png"
+    Vec.push(inout t_idx, 0u32)
+    Vec.push(inout objs, build_text_asset_le_test("ZeroFont", "info face=\"Zero\" size=16\npage id=0 file=\"ZeroPage.png\"\nchars count=1\n"))
+
+    let sf_bytes = build_synthetic_resources_sf_test(in t_idx, in objs)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(base, "resources.assets")), Vec.as_slice(sf_bytes)) catch |_| assert(false)
+
+    var mods = Vec.[String].new()
+    Vec.push(inout mods, String.from_str("mod_override"))
+    Vec.push(inout mods, String.from_str("mod_patch"))
+    let vfs = vfs_mod.LayeredVfs.open(base, in mods) catch |_| {
+        assert(false)
+        return
+    }
+    var ib = pimg.ImagePackBuilder.new()
+    let _ = compile_images(in vfs, inout ib) catch |_| assert(false)
+
+    let pack_bytes = pimg.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new()
+    let plim = pack_err.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move pack_bytes, in plim) catch |_| {
+        assert(false)
+        return
+    }
+    var ip = pimg.ImagePack.open_blob(move blob, in plim) catch |_| {
+        assert(false)
+        return
+    }
+    // Expect exactly 5 entries: scenes/main menu/positions, fonts/font, fonts/bigfont, fonts/page/bigpage, fonts/zerofont!
+    assert(pimg.ImagePack.count(in ip) == 5u32)
+
+    // Mixed-case Positions.Txt stripped cleanly to scenes/main menu/positions, BOM stripped, override + modify/ applied!
+    let pos_idx = match pimg.ImagePack.find(in ip, "scenes/main menu/positions") {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let pos_raw = pimg.ImagePack.read_raw_bytes(in ip, pos_idx) catch |_| Vec.[u8].new()
+    let pos_txt = Vec.as_slice(pos_raw)
+    assert(str_mod.contains(pos_txt, "10, 20") and str_mod.contains(pos_txt, "30, 40") and (!str_mod.contains(pos_txt, "-183")))
+
+    // Futile-packed font.png is NOT duplicated under fonts/page/font!
+    assert(match pimg.ImagePack.find(in ip, "fonts/font") { .Some(_) => true, .None => false })
+    assert(match pimg.ImagePack.find(in ip, "fonts/page/font") { .None => true, .Some(_) => false })
+    // Empty-name BMFont was skipped!
+    assert(match pimg.ImagePack.find(in ip, "fonts/") { .None => true, .Some(_) => false })
+    // >2048px standalone BigPage passed while 0-width ZeroPage was rejected!
+    assert(match pimg.ImagePack.find(in ip, "fonts/bigfont") { .Some(_) => true, .None => false })
+    assert(match pimg.ImagePack.find(in ip, "fonts/page/bigpage") { .Some(_) => true, .None => false })
+    assert(match pimg.ImagePack.find(in ip, "fonts/zerofont") { .Some(_) => true, .None => false })
+    assert(match pimg.ImagePack.find(in ip, "fonts/page/zeropage") { .None => true, .Some(_) => false })
+
+    pimg.ImagePack.close(inout ip)
     let _ = fs_ops.remove_dir_all(base) catch |_| {}
 }

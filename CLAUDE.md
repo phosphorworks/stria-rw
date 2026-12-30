@@ -32,7 +32,7 @@ This repository contains clean-room engine code and synthetic test fixtures only
 | `rw-scenario/` | Immutable zero-copy `mmap` frozen `Scenario` loader and O(1) query API |
 | `rw-sim/` | Deterministic room-sharded SoA simulation kernel, Slugcat physics, doors, items, and XDG saves |
 | `rw-audio/` | Hard real-time Rain World audio engine, `VirtualMicrophone`, `MenuMicrophone`, and phase-locked procedural music |
-| `rw-render/` | Flat 12-layer `Stage`, 19 pure-Stria SPIR-V 1.5 shaders, `VulkanStageRenderer`, `RoomCamera`, HUD widgets, and core menus |
+| `rw-render/` | Flat 12-layer `Stage` integrated with `stria-2d`, 20 pure-Stria SPIR-V 1.5 shader pipelines, `VulkanStageRenderer`, `RoomCamera`, depth-parallax `MenuScene`, HUD widgets, and core menus |
 | `tools/rwassets/` | Pure-Stria offline Rain World asset compiler and pack inspector CLI |
 | `tools/rwsim/` | Headless simulation, determinism verifier, and performance benchmark CLI |
 | `tools/rwaudio/` | Audio pack inspector, offline PCM/WAV renderer, determinism verifier, and real-time mixer benchmark CLI |

@@ -10,12 +10,13 @@ The repository holds clean-room engine code only and no copyrighted game assets.
 ## Features
 
 - Compiles local Rain World installations and mod overlays into five versioned binary packs with `rwassets`.
-- Extracts Unity `resources.assets` atlases, AssetBundle audio clips, PNG images, and planar M77 room screens.
+- Extracts Unity `resources.assets` atlases and BMFonts, AssetBundle audio clips, PNG images, scene `positions.txt` metadata, and planar M77 room screens.
 - Precomputes shortcut BFS paths, terrain proximity fields, and `AImap` tile accessibility bitmasks at pack time.
 - Memory-maps frozen `Scenario` packs via `mmap` with O(1) name hash tables and CRC32 verification.
 - Simulates active regions and whole worlds deterministically across threads in `rw-sim`, with headless benchmarking in `rwsim`.
 - Mixes spatial room sound effects, UI audio, and phase-locked procedural threat music in `rw-audio`, with offline rendering and benchmarking in `rwaudio`.
-- Renders 12-layer scenes, 19 Rain World SPIR-V shaders, HUD widgets, and core menus over Vulkan in `rw-render`, with live and headless viewing in `rwview`.
+- Renders 12-layer scenes and 20 Rain World SPIR-V shader pipelines over Vulkan in `rw-render`, with live and headless viewing in `rwview`.
+- Draws depth-parallax `MenuScene` art, BMFont text, Futile UI sprites, HUD widgets, and menus using `stria-2d`.
 
 ## Install
 
