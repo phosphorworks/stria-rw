@@ -1,0 +1,271 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Persistent engine options (atomic XDG binary encoding) and OptionsMenu renderer.
+
+module menu/options
+
+import core/error as rerr
+import core/types as ct
+import menu/scene as mscene
+import menu/types as mtypes
+import menu/widgets as mwidgets
+import platform/gpu/types as pgt
+import rwaudio/mic/modifiers as rw_mods
+import stage/stage as stg
+import std/encoding/bin as bin
+import std/env as env
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/hash/crc32 as crc32
+
+pub const OPTIONS_MAGIC: u32 = 0x504F_5752u32 // "RWOP" LE
+pub const OPTIONS_VERSION: u32 = 1u32
+pub const OPTIONS_FILE_BYTES: usize = 56usize
+
+// Persistent engine options stored atomically in $XDG_CONFIG_HOME/stria-rw/options.bin.
+@flat
+pub struct EngineOptions {
+    volumes: rw_mods.BusVolumes,
+    fullscreen: bool,
+    present_mode: u8,
+    resolution_idx: u8,
+    pad0: u8,
+}
+
+impl EngineOptions {
+    pub fn default_options() -> Self {
+        Self.{
+            volumes: rw_mods.BusVolumes.default(),
+            fullscreen: false,
+            present_mode: 0u8, // 0=Fifo, 1=Mailbox, 2=Immediate
+            resolution_idx: 0u8, // 0=1366x768, 1=1920x1080, 2=1280x720
+            pad0: 0u8,
+        }
+    }
+
+    pub fn present_mode_enum(in self: Self) -> pgt.PresentMode {
+        if self.present_mode == 1u8 { return pgt.PresentMode.Mailbox }
+        if self.present_mode == 2u8 { return pgt.PresentMode.Immediate }
+        pgt.PresentMode.Fifo
+    }
+
+    pub fn resolution_dims(in self: Self) -> (u32, u32) {
+        if self.resolution_idx == 1u8 { return (1920u32, 1080u32) }
+        if self.resolution_idx == 2u8 { return (1280u32, 720u32) }
+        (1366u32, 768u32)
+    }
+
+    pub fn sanitize(inout self: Self) {
+        self.volumes.master = mtypes.clamp_unit(self.volumes.master, 1.0f32)
+        self.volumes.sfx = mtypes.clamp_unit(self.volumes.sfx, 1.0f32)
+        self.volumes.music = mtypes.clamp_unit(self.volumes.music, 1.0f32)
+        self.volumes.ambient = mtypes.clamp_unit(self.volumes.ambient, 1.0f32)
+        self.volumes.ui = mtypes.clamp_unit(self.volumes.ui, 1.0f32)
+        self.volumes.pause_damp = mtypes.clamp_unit(self.volumes.pause_damp, 0.25f32)
+        if self.present_mode > 2u8 { self.present_mode = 0u8 }
+        if self.resolution_idx > 2u8 { self.resolution_idx = 0u8 }
+    }
+
+    pub fn encode(in self: Self) -> Vec[u8] needs Alloc {
+        var opt = self
+        Self.sanitize(inout opt)
+        var buf = Vec.[u8].new()
+        Vec.resize(inout buf, OPTIONS_FILE_BYTES, 0u8)
+        var m = Vec.as_mut_slice(inout buf)
+        bin.write_u32_le(inout m, 0usize, OPTIONS_MAGIC)
+        bin.write_u32_le(inout m, 4usize, OPTIONS_VERSION)
+        bin.write_u32_le(inout m, 8usize, u32.trunc(OPTIONS_FILE_BYTES))
+        bin.write_f32_le(inout m, 16usize, opt.volumes.master)
+        bin.write_f32_le(inout m, 20usize, opt.volumes.sfx)
+        bin.write_f32_le(inout m, 24usize, opt.volumes.music)
+        bin.write_f32_le(inout m, 28usize, opt.volumes.ambient)
+        bin.write_f32_le(inout m, 32usize, opt.volumes.ui)
+        bin.write_f32_le(inout m, 36usize, opt.volumes.pause_damp)
+        m[40usize] = if opt.fullscreen { 1u8 } else { 0u8 }
+        m[41usize] = opt.present_mode
+        m[42usize] = opt.resolution_idx
+        m[43usize] = 0u8
+        let crc = crc32.ieee(Slice.sub(Vec.as_slice(buf), 16usize, OPTIONS_FILE_BYTES))
+        var m2 = Vec.as_mut_slice(inout buf)
+        bin.write_u32_le(inout m2, 12usize, crc)
+        move buf
+    }
+
+    pub fn decode(data: view [u8]) -> Self fails rerr.RenderError {
+        if Slice.len(data) != OPTIONS_FILE_BYTES {
+            fail rerr.RenderError.IoError
+        }
+        let magic = bin.read_u32_le(data, 0usize)
+        let ver = bin.read_u32_le(data, 4usize)
+        let sz = bin.read_u32_le(data, 8usize)
+        let expected_crc = bin.read_u32_le(data, 12usize)
+        if (magic != OPTIONS_MAGIC) or (ver != OPTIONS_VERSION) or (usize.from(sz) != OPTIONS_FILE_BYTES) {
+            fail rerr.RenderError.IoError
+        }
+        let actual_crc = crc32.ieee(Slice.sub(data, 16usize, OPTIONS_FILE_BYTES))
+        if actual_crc != expected_crc {
+            fail rerr.RenderError.IoError
+        }
+        let master = bin.read_f32_le(data, 16usize)
+        let sfx = bin.read_f32_le(data, 20usize)
+        let music = bin.read_f32_le(data, 24usize)
+        let ambient = bin.read_f32_le(data, 28usize)
+        let ui = bin.read_f32_le(data, 32usize)
+        let pause_damp = bin.read_f32_le(data, 36usize)
+        if (!mtypes.is_unit_finite(master)) or (!mtypes.is_unit_finite(sfx)) or (!mtypes.is_unit_finite(music)) or
+            (!mtypes.is_unit_finite(ambient)) or (!mtypes.is_unit_finite(ui)) or (!mtypes.is_unit_finite(pause_damp))
+        {
+            fail rerr.RenderError.IoError
+        }
+        let fs_byte = data[40usize]
+        let pm_byte = data[41usize]
+        let res_byte = data[42usize]
+        if (fs_byte > 1u8) or (pm_byte > 2u8) or (res_byte > 2u8) {
+            fail rerr.RenderError.IoError
+        }
+        Self.{
+            volumes: rw_mods.BusVolumes.{
+                master: master,
+                sfx: sfx,
+                music: music,
+                ambient: ambient,
+                ui: ui,
+                pause_damp: pause_damp,
+            },
+            fullscreen: fs_byte != 0u8,
+            present_mode: pm_byte,
+            resolution_idx: res_byte,
+            pad0: 0u8,
+        }
+    }
+
+    // Atomic temp-file write + rename into $XDG_CONFIG_HOME/stria-rw/options.bin (or explicit path).
+    pub fn save_to_file(in self: Self, path: Str) needs Alloc fails rerr.RenderError {
+        validate_options_path(path)?
+        let encoded = Self.encode(in self)
+        match fs_path.parent(path) {
+            .Some(parent) => {
+                if Slice.len(parent) > 0usize {
+                    fs_ops.mkdir_all(parent) catch |_| { fail rerr.RenderError.IoError }
+                }
+            }
+            .None => {},
+        }
+        var tmp_path = String.from_str(path)
+        String.push_str(inout tmp_path, ".tmp")
+        fs_ops.write_file(String.as_str(tmp_path), Vec.as_slice(encoded)) catch |_| {
+            let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
+            fail rerr.RenderError.IoError
+        }
+        fs_ops.rename(String.as_str(tmp_path), path) catch |_| {
+            let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
+            fail rerr.RenderError.IoError
+        }
+    }
+
+    pub fn load_from_file(path: Str) -> Self needs Alloc fails rerr.RenderError {
+        validate_options_path(path)?
+        let raw = fs_ops.read_file_bounded(path, 4096usize) catch |_| {
+            fail rerr.RenderError.IoError
+        }
+        Self.decode(Vec.as_slice(raw))?
+    }
+}
+
+pub fn validate_options_path(path: Str) fails rerr.RenderError {
+    let n = Slice.len(path)
+    if n == 0usize {
+        fail rerr.RenderError.IoError
+    }
+    let last = path[n - 1usize]
+    if (last == 47u8) or (last == 92u8) {
+        fail rerr.RenderError.IoError
+    }
+    for i in 0usize..n {
+        if path[i] == 0u8 {
+            fail rerr.RenderError.IoError
+        }
+    }
+}
+
+pub fn resolve_options_path(xdg: Option[Str], home: Option[Str]) -> String needs Alloc {
+    match xdg {
+        .Some(s) => {
+            if (Slice.len(s) > 0usize) and fs_path.is_absolute(s) {
+                return fs_path.join(s, "stria-rw/options.bin")
+            }
+        }
+        .None => {},
+    }
+    match home {
+        .Some(h) => {
+            if Slice.len(h) > 0usize {
+                return fs_path.join(h, ".config/stria-rw/options.bin")
+            }
+        }
+        .None => {},
+    }
+    String.from_str(".config/stria-rw/options.bin")
+}
+
+pub fn default_options_path() -> String needs Alloc {
+    var xdg_buf = String.new()
+    var has_xdg = false
+    match env.get("XDG_CONFIG_HOME") {
+        .Some(s) => {
+            xdg_buf = move s
+            has_xdg = true
+        }
+        .None => {},
+    }
+    var home_buf = String.new()
+    var has_home = false
+    match env.home_dir() {
+        .Some(s) => {
+            home_buf = move s
+            has_home = true
+        }
+        .None => {},
+    }
+    let xdg_s = if has_xdg { Option.[Str].Some(String.as_str(xdg_buf)) } else { Option.[Str].None }
+    let home_s = if has_home { Option.[Str].Some(String.as_str(home_buf)) } else { Option.[Str].None }
+    resolve_options_path(xdg_s, home_s)
+}
+
+pub fn draw_options_menu(in scene: mscene.MenuScene, in options: EngineOptions, focus_idx: usize, anim_time: f32, inout stage: stg.Stage) needs Alloc {
+    mwidgets.draw_scene_or_backdrop(in scene, inout stage)
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 62.0f32, 30.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.white(), "OPTIONS")
+
+    mwidgets.draw_menu_slider(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 0usize), "MASTER VOLUME", options.volumes.master, focus_idx == 0usize)
+    mwidgets.draw_menu_slider(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 1usize), "SFX VOLUME", options.volumes.sfx, focus_idx == 1usize)
+    mwidgets.draw_menu_slider(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 2usize), "MUSIC VOLUME", options.volumes.music, focus_idx == 2usize)
+    mwidgets.draw_menu_slider(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 3usize), "AMBIENT VOLUME", options.volumes.ambient, focus_idx == 3usize)
+    mwidgets.draw_menu_slider(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 4usize), "UI VOLUME", options.volumes.ui, focus_idx == 4usize)
+
+    let fs_lbl = if options.fullscreen { "ON" } else { "OFF" }
+    let pm_lbl = if options.present_mode == 1u8 { "MAILBOX" } else if options.present_mode == 2u8 { "IMMEDIATE" } else { "FIFO VSYNC" }
+    let res_lbl = if options.resolution_idx == 1u8 { "1920X1080" } else if options.resolution_idx == 2u8 { "1280X720" } else { "1366X768" }
+    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 5usize), "FULLSCREEN", fs_lbl, focus_idx == 5usize)
+    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 6usize), "PRESENT MODE", pm_lbl, focus_idx == 6usize)
+    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 7usize), "RESOLUTION", res_lbl, focus_idx == 7usize)
+
+    // Controls bindings summary panel on the right.
+    let ctrl = ct.RectF.new(820.0f32, 148.0f32, 340.0f32, 406.0f32)
+    stg.Stage.add_rounded_box(inout stage, ct.ContainerLayer.Hud, ctrl, 1.5f32, ct.Color4.rgba(0.0f32, 0.0f32, 0.0f32, 0.84f32), ct.Color4.rgba(0.50f32, 0.54f32, 0.60f32, 0.78f32))
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ctrl.x + 20.0f32, ctrl.y + 20.0f32, 15.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.white(), "CONTROLS")
+    let lines: [Str; 7] = [
+        "ARROWS / WASD : MOVE",
+        "Z / SPACE     : JUMP",
+        "X / SHIFT     : PICKUP",
+        "C / CTRL      : THROW",
+        "M / TAB       : REGION MAP",
+        "ESC           : PAUSE",
+        "GAMEPAD       : SUPPORTED",
+    ]
+    for li in 0usize..7usize {
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ctrl.x + 20.0f32, ctrl.y + 68.0f32 + (f32.from(li) * 42.0f32), 14.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.80f32, 0.85f32, 0.92f32, 0.92f32), lines[li])
+    }
+
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 8usize), "SAVE & BACK", focus_idx == 8usize, anim_time * 4.0f32)
+}

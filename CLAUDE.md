@@ -20,43 +20,43 @@ fit each prompt.
 
 ## Overview
 
-Pure-Stria Rain World engine, offline asset compiler (`rwassets`), room-sharded SoA simulation (`rw-sim`), hard real-time audio (`rw-audio`), and Vulkan SPIR-V renderer (`rw-render`).
+Pure-Stria Rain World engine with a root CLI (`src/main.stria`) and five workspace library packages under `pkgs/`.
 This repository contains clean-room engine code and synthetic test fixtures only, with zero copyrighted game assets.
 
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `stria.toml` | Root Stria virtual workspace manifest |
-| `rw-pack/` | 5-blob binary pack format definitions, zero-copy `mmap` readers, and pack writers |
-| `rw-scenario/` | Immutable zero-copy `mmap` frozen `Scenario` loader and O(1) query API |
-| `rw-sim/` | Deterministic room-sharded SoA simulation kernel, Slugcat physics, doors, items, and XDG saves |
-| `rw-audio/` | Hard real-time Rain World audio engine, `VirtualMicrophone`, `MenuMicrophone`, and phase-locked procedural music |
-| `rw-render/` | Flat 12-layer `Stage` integrated with `stria-2d`, 20 pure-Stria SPIR-V 1.5 shader pipelines, `VulkanStageRenderer`, `RoomCamera`, depth-parallax `MenuScene`, HUD widgets, and core menus |
-| `tools/rwassets/` | Pure-Stria offline Rain World asset compiler and pack inspector CLI |
-| `tools/rwsim/` | Headless simulation, determinism verifier, and performance benchmark CLI |
-| `tools/rwaudio/` | Audio pack inspector, offline PCM/WAV renderer, determinism verifier, and real-time mixer benchmark CLI |
-| `tools/rwview/` | Live Wayland and headless Vulkan viewer, PNG renderer, determinism verifier, and GPU benchmark CLI |
+| `stria.toml` | Root `stria_rw` package and workspace manifest |
+| `src/main.stria` | Root CLI subcommand router (`play`, `assets`, `sim`, `audio`) |
+| `src/cli/play.stria` | Live Wayland and headless Vulkan viewer, PNG renderer, and GPU benchmark subcommand |
+| `src/cli/assets/` | Offline Rain World asset compiler and pack inspector subcommand |
+| `src/cli/sim.stria` | Headless simulation, determinism verifier, and performance benchmark subcommand |
+| `src/cli/audio.stria` | Audio pack inspector, offline WAV renderer, determinism verifier, and mixer benchmark subcommand |
+| `pkgs/pack/` | Five-blob binary pack format definitions, zero-copy `mmap` readers, and pack writers (`rw_pack`) |
+| `pkgs/scenario/` | Immutable zero-copy `mmap` frozen `Scenario` loader and O(1) query API (`rw_scenario`) |
+| `pkgs/sim/` | Deterministic room-sharded SoA simulation kernel, creatures, items, story systems, and saves (`rw_sim`) |
+| `pkgs/audio/` | Hard real-time Rain World audio engine, `VirtualMicrophone`, and procedural music (`rw_audio`) |
+| `pkgs/render/` | 12-layer `Stage`, 20 SPIR-V shaders, `VulkanStageRenderer`, `RoomCamera`, HUD, and menus (`rw_render`) |
 | `LICENSES/` | Full SPDX license texts (`GPL-3.0-or-later`, `CC0-1.0`) |
 
 ## Build and test
 
-Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` pointing at `../Stria/std`:
+Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` set to `../Stria/std`:
 
 ```sh
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria fmt --check .
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria lint .
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria check .
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test .
-../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c rw-pack
-../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c rw-scenario
-../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c rw-sim
-../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c rw-audio
-../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c rw-render
-../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c tools/rwassets
-../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c tools/rwsim
-../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c tools/rwaudio
-../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c tools/rwview
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test pkgs/pack
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test pkgs/scenario
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test pkgs/sim
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test pkgs/audio
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test pkgs/render
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c .
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria build .
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria run -- --help
 ```
 
 ## Rules

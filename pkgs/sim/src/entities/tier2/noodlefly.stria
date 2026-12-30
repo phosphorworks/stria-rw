@@ -1,0 +1,610 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Tier 2 Noodleflies: SmallNeedleWorm (follows nearest BigNeedleWorm mother, edible +2 food, triggers maternal rage on harm)
+// and BigNeedleWorm (sinuous flight, Aiming -> Lunging -> StuckInWall needle strike with raycast anti-tunneling).
+
+module entities/tier2/noodlefly
+
+import math/custom as rwc
+import pack/atlases as pa_nf
+import pack/audio as pau_nf
+import pack/images as pi_nf
+import pack/screens as ps_nf
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/cmd as rcmd
+
+pub const INVALID_MOTHER_ID: u32 = 0xFFFF_FFFFu32
+
+// ---- SmallNeedleWorm ----
+
+@flat
+pub struct SmallNeedleState {
+    alive: bool,
+    pad0: u8,
+    distress_ticks: u16,
+    mother_id: u32,
+    hover_phase: f32,
+    home_y: f32,
+}
+
+impl SmallNeedleState {
+    @no_drop_alloc
+    pub fn new(y: f32, seed: u32) -> Self {
+        let ph = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        let hy = if math.is_finite_f32(y) { y } else { 80.0f32 }
+        Self.{
+            alive: true,
+            pad0: 0u8,
+            distress_ticks: 0u16,
+            mother_id: INVALID_MOTHER_ID,
+            hover_phase: ph,
+            home_y: hy,
+        }
+    }
+
+    pub fn step_follow(
+        inout self: Self,
+        head_chunk: u32,
+        has_mother: bool,
+        mother_id: u32,
+        mother_pos: rwc.Vec2,
+        water_y: f32,
+        inout chunks: pchunks.BodyChunkTable,
+    ) {
+        if self.distress_ticks > 0u16 {
+            self.distress_ticks = self.distress_ticks - 1u16
+        }
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return
+        }
+        self.hover_phase = self.hover_phase + 0.24f32
+        if self.hover_phase > 6.283185f32 {
+            self.hover_phase = self.hover_phase - 6.283185f32
+        }
+        let pos = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+        if !math.is_finite_f32(pos.x) or !math.is_finite_f32(pos.y) {
+            return
+        }
+        let bob = math.sin_f32(self.hover_phase) * 1.4f32
+        let safe_wy = if math.is_finite_f32(water_y) { water_y } else { -10000.0f32 }
+        let safe_hy = if math.is_finite_f32(self.home_y) { self.home_y } else { 80.0f32 }
+
+        if has_mother and math.is_finite_f32(mother_pos.x) and math.is_finite_f32(mother_pos.y) {
+            self.mother_id = mother_id
+            let target = rwc.Vec2.new(mother_pos.x, mother_pos.y - 16.0f32 + (bob * 6.0f32))
+            let to_m = rwc.Vec2.sub(target, pos)
+            let d = rwc.Vec2.len(to_m)
+            if math.is_finite_f32(d) and (d > 22.0f32) {
+                let dir = rwc.Vec2.normalized(to_m)
+                chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * 4.8f32, 0.25f32)
+                chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * 4.8f32) + 0.9f32, 0.25f32)
+            } else {
+                chunks.vel_x[hu] = chunks.vel_x[hu] * 0.85f32
+                chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], bob + 0.9f32, 0.3f32)
+            }
+        } else {
+            self.mother_id = INVALID_MOTHER_ID
+            let desired_y = math.max_f32(safe_hy, safe_wy + 40.0f32)
+            let raw_pull = (desired_y - pos.y) * 0.08f32
+            let dy_pull = if math.is_finite_f32(raw_pull) { math.clamp_f32(raw_pull, -2.5f32, 2.5f32) } else { 0.0f32 }
+            chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], dy_pull + bob + 0.9f32, 0.28f32)
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_u32(inout h, u32.from(self.distress_ticks))
+        rwc.StateHasher.write_u32(inout h, self.mother_id)
+        rwc.StateHasher.write_f32(inout h, self.hover_phase)
+        rwc.StateHasher.write_f32(inout h, self.home_y)
+    }
+}
+
+pub struct SmallNeedlePool {
+    states: Vec[SmallNeedleState],
+}
+
+impl SmallNeedlePool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[SmallNeedleState].new() }
+    }
+
+    pub fn alloc(inout self: Self, y: f32, seed: u32) -> u32 needs Alloc {
+        let st = SmallNeedleState.new(y, seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            SmallNeedleState.hash_into(in self.states[i], inout h)
+        }
+    }
+}
+
+// ---- BigNeedleWorm ----
+
+@flat
+pub enum NeedleLungeState {
+    Idle,
+    Aiming,
+    Lunging,
+    StuckInWall,
+}
+
+@no_drop_alloc
+pub fn needle_lunge_state_to_u8(s: NeedleLungeState) -> u8 {
+    match s {
+        .Idle => 0u8,
+        .Aiming => 1u8,
+        .Lunging => 2u8,
+        .StuckInWall => 3u8,
+    }
+}
+
+@flat
+pub struct NeedleStrikeResult {
+    hit_target: bool,
+    stuck_in_wall: bool,
+    pad0: u16,
+}
+
+impl NeedleStrikeResult {
+    @no_drop_alloc
+    pub fn none() -> Self {
+        Self.{ hit_target: false, stuck_in_wall: false, pad0: 0u16 }
+    }
+}
+
+@flat
+pub struct BigNeedleState {
+    alive: bool,
+    lunge_state: NeedleLungeState,
+    rage_active: bool,
+    rage_target_is_player: bool,
+    rage_target_id: u32,
+    rage_ticks: u16,
+    aim_ticks: u16,
+    lunge_ticks: u16,
+    stuck_ticks: u16,
+    lunge_cooldown: u16,
+    pad0: u16,
+    hover_phase: f32,
+    lunge_dir_x: f32,
+    lunge_dir_y: f32,
+    stuck_x: f32,
+    stuck_y: f32,
+}
+
+impl BigNeedleState {
+    @no_drop_alloc
+    pub fn new(seed: u32) -> Self {
+        let ph = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        Self.{
+            alive: true,
+            lunge_state: NeedleLungeState.Idle,
+            rage_active: false,
+            rage_target_is_player: false,
+            rage_target_id: 0u32,
+            rage_ticks: 0u16,
+            aim_ticks: 0u16,
+            lunge_ticks: 0u16,
+            stuck_ticks: 0u16,
+            lunge_cooldown: 0u16,
+            pad0: 0u16,
+            hover_phase: ph,
+            lunge_dir_x: 1.0f32,
+            lunge_dir_y: 0.0f32,
+            stuck_x: 0.0f32,
+            stuck_y: 0.0f32,
+        }
+    }
+
+    pub fn trigger_maternal_rage(inout self: Self, target_is_player: bool, target_id: u32) {
+        self.rage_active = true
+        self.rage_target_is_player = target_is_player
+        self.rage_target_id = target_id
+        self.rage_ticks = 600u16
+    }
+
+    pub fn cancel_lunge(inout self: Self) {
+        self.lunge_state = NeedleLungeState.Idle
+        self.aim_ticks = 0u16
+        self.lunge_ticks = 0u16
+        self.stuck_ticks = 0u16
+    }
+
+    // Distance squared from point P to segment AB (with non-finite guards for accurate high-speed needle strike hit check!).
+    fn point_seg_dist_sq(p: rwc.Vec2, a: rwc.Vec2, b: rwc.Vec2) -> f32 {
+        if !math.is_finite_f32(p.x) or !math.is_finite_f32(p.y) or !math.is_finite_f32(a.x) or !math.is_finite_f32(a.y) or !math.is_finite_f32(b.x) or !math.is_finite_f32(b.y) {
+            return 1.0e30f32
+        }
+        let abx = b.x - a.x
+        let aby = b.y - a.y
+        let ab_len2 = (abx * abx) + (aby * aby)
+        if !math.is_finite_f32(ab_len2) or !(ab_len2 > 1.0e-6f32) {
+            let d2_a = rwc.dist_sq(p, a)
+            return if math.is_finite_f32(d2_a) { d2_a } else { 1.0e30f32 }
+        }
+        let proj = (((p.x - a.x) * abx) + ((p.y - a.y) * aby)) / ab_len2
+        if !math.is_finite_f32(proj) {
+            return 1.0e30f32
+        }
+        let t = math.clamp_f32(proj, 0.0f32, 1.0f32)
+        let cx = a.x + (abx * t)
+        let cy = a.y + (aby * t)
+        let res = rwc.dist_sq(p, rwc.Vec2.new(cx, cy))
+        if math.is_finite_f32(res) { res } else { 1.0e30f32 }
+    }
+
+    // Steps BigNeedleWorm sinuous flight, maternal-rage aim warning, anti-tunneling needle lunge, and wall-stick!
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        head_chunk: u32,
+        has_target: bool,
+        target_pos: rwc.Vec2,
+        target_rad: f32,
+        water_y: f32,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> NeedleStrikeResult needs Alloc {
+        if self.lunge_cooldown > 0u16 {
+            self.lunge_cooldown = self.lunge_cooldown - 1u16
+        }
+        if self.rage_ticks > 0u16 {
+            self.rage_ticks = self.rage_ticks - 1u16
+            if self.rage_ticks == 0u16 {
+                self.rage_active = false
+            }
+        }
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return NeedleStrikeResult.none()
+        }
+        let head = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+        if !math.is_finite_f32(head.x) or !math.is_finite_f32(head.y) {
+            return NeedleStrikeResult.none()
+        }
+        let safe_target = has_target and math.is_finite_f32(target_pos.x) and math.is_finite_f32(target_pos.y)
+
+        self.hover_phase = self.hover_phase + 0.18f32
+        if self.hover_phase > 6.283185f32 {
+            self.hover_phase = self.hover_phase - 6.283185f32
+        }
+
+        match self.lunge_state {
+            .Idle => {
+                // Sinuous aerial hovering with gravity compensation.
+                let wave = math.sin_f32(self.hover_phase) * 1.8f32
+                let safe_wy = if math.is_finite_f32(water_y) { water_y } else { -10000.0f32 }
+                var hover_vy = wave + 0.9f32
+                if head.y < (safe_wy + 45.0f32) {
+                    hover_vy = hover_vy + 2.2f32
+                }
+                if self.rage_active and safe_target {
+                    let to_t = rwc.Vec2.sub(target_pos, head)
+                    let d = rwc.Vec2.len(to_t)
+                    let dir = rwc.Vec2.normalized(to_t)
+                    chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * 6.2f32, 0.28f32)
+                    chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * 5.2f32) + hover_vy, 0.28f32)
+                    // Start charging aim when in strike range with clear LOS!
+                    if (self.lunge_cooldown == 0u16) and (d >= 26.0f32) and (d <= 320.0f32) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head, target_pos) {
+                        self.lunge_state = NeedleLungeState.Aiming
+                        self.aim_ticks = 18u16
+                        self.lunge_dir_x = dir.x
+                        self.lunge_dir_y = dir.y
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                            room_idx: room_idx,
+                            sound_kind: rcmd.SOUND_HINT_NOODLE_SCREAM,
+                            pad0: 0u16,
+                            pos_x: head.x,
+                            pos_y: head.y,
+                            volume: 0.95f32,
+                        }))
+                    }
+                } else {
+                    chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], hover_vy, 0.22f32)
+                }
+                NeedleStrikeResult.none()
+            }
+            .Aiming => {
+                // Rear back while buzzing and tracking target direction.
+                if safe_target {
+                    let dir = rwc.Vec2.normalized(rwc.Vec2.sub(target_pos, head))
+                    if (dir.x != 0.0f32) or (dir.y != 0.0f32) {
+                        self.lunge_dir_x = dir.x
+                        self.lunge_dir_y = dir.y
+                    }
+                }
+                chunks.vel_x[hu] = -self.lunge_dir_x * 1.4f32
+                chunks.vel_y[hu] = (-self.lunge_dir_y * 1.4f32) + 0.9f32
+                if self.aim_ticks > 1u16 {
+                    self.aim_ticks = self.aim_ticks - 1u16
+                } else {
+                    self.aim_ticks = 0u16
+                    self.lunge_state = NeedleLungeState.Lunging
+                    self.lunge_ticks = 16u16
+                }
+                NeedleStrikeResult.none()
+            }
+            .Lunging => {
+                // High-speed needle strike with strict ray_trace_tiles_for_terrain anti-tunneling!
+                let speed = 26.0f32
+                let next_pos = rwc.Vec2.new(head.x + (self.lunge_dir_x * speed), head.y + (self.lunge_dir_y * speed))
+                let ray_clear = rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head, next_pos)
+                let next_tile = rwc.pos_to_tile(next_pos)
+                let next_cell = rwc.query_room_tile(in scenario, in rm, next_tile.x, next_tile.y)
+                let hit_wall = (!ray_clear) or (next_cell.terrain == pworld.TERRAIN_SOLID)
+
+                // Check target strike along segment (only if target is before any wall or ray is clear)!
+                if safe_target {
+                    let safe_rad = if math.is_finite_f32(target_rad) and (target_rad > 1.0f32) { target_rad } else { 8.0f32 }
+                    let hit_r = safe_rad + 11.0f32
+                    let seg_d2 = Self.point_seg_dist_sq(target_pos, head, next_pos)
+                    if (seg_d2 <= (hit_r * hit_r)) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head, target_pos) {
+                        chunks.vel_x[hu] = self.lunge_dir_x * 6.0f32
+                        chunks.vel_y[hu] = self.lunge_dir_y * 6.0f32
+                        self.lunge_state = NeedleLungeState.Idle
+                        self.lunge_ticks = 0u16
+                        self.lunge_cooldown = 45u16
+                        return NeedleStrikeResult.{ hit_target: true, stuck_in_wall: false, pad0: 0u16 }
+                    }
+                }
+
+                if hit_wall {
+                    // Embedded needle into solid wall -> briefly stuck & vulnerable!
+                    self.lunge_state = NeedleLungeState.StuckInWall
+                    self.stuck_ticks = 52u16
+                    self.stuck_x = head.x
+                    self.stuck_y = head.y
+                    chunks.vel_x[hu] = 0.0f32
+                    chunks.vel_y[hu] = 0.9f32
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_SPEAR_STICK_IN_WALL,
+                        pad0: 0u16,
+                        pos_x: head.x,
+                        pos_y: head.y,
+                        volume: 0.85f32,
+                    }))
+                    return NeedleStrikeResult.{ hit_target: false, stuck_in_wall: true, pad0: 0u16 }
+                }
+
+                chunks.vel_x[hu] = self.lunge_dir_x * speed
+                chunks.vel_y[hu] = (self.lunge_dir_y * speed) + 0.9f32
+                if self.lunge_ticks > 1u16 {
+                    self.lunge_ticks = self.lunge_ticks - 1u16
+                } else {
+                    self.lunge_ticks = 0u16
+                    self.lunge_state = NeedleLungeState.Idle
+                    self.lunge_cooldown = 40u16
+                }
+                NeedleStrikeResult.none()
+            }
+            .StuckInWall => {
+                pchunks.BodyChunkTable.set_pos(inout chunks, head_chunk, self.stuck_x, self.stuck_y)
+                chunks.vel_x[hu] = 0.0f32
+                chunks.vel_y[hu] = 0.9f32
+                if self.stuck_ticks > 1u16 {
+                    self.stuck_ticks = self.stuck_ticks - 1u16
+                } else {
+                    self.stuck_ticks = 0u16
+                    self.lunge_state = NeedleLungeState.Idle
+                    self.lunge_cooldown = 35u16
+                    // Pull free slightly opposite the impact vector.
+                    chunks.vel_x[hu] = -self.lunge_dir_x * 4.0f32
+                    chunks.vel_y[hu] = (-self.lunge_dir_y * 4.0f32) + 1.5f32
+                }
+                NeedleStrikeResult.none()
+            }
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_u8(inout h, needle_lunge_state_to_u8(self.lunge_state))
+        rwc.StateHasher.write_bool(inout h, self.rage_active)
+        rwc.StateHasher.write_bool(inout h, self.rage_target_is_player)
+        rwc.StateHasher.write_u32(inout h, self.rage_target_id)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.rage_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.aim_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.lunge_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.stuck_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.lunge_cooldown))
+        rwc.StateHasher.write_f32(inout h, self.hover_phase)
+        rwc.StateHasher.write_f32(inout h, self.lunge_dir_x)
+        rwc.StateHasher.write_f32(inout h, self.lunge_dir_y)
+        rwc.StateHasher.write_f32(inout h, self.stuck_x)
+        rwc.StateHasher.write_f32(inout h, self.stuck_y)
+    }
+}
+
+pub struct BigNeedlePool {
+    states: Vec[BigNeedleState],
+}
+
+impl BigNeedlePool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[BigNeedleState].new() }
+    }
+
+    pub fn alloc(inout self: Self, seed: u32) -> u32 needs Alloc {
+        let st = BigNeedleState.new(seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            BigNeedleState.hash_into(in self.states[i], inout h)
+        }
+    }
+}
+
+// ---- Unit Tests ----
+
+fn empty_atlas_nf() -> Vec[u8] needs Alloc {
+    let b = pa_nf.AtlasPackBuilder.new()
+    pa_nf.AtlasPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_audio_nf() -> Vec[u8] needs Alloc {
+    let b = pau_nf.AudioPackBuilder.new()
+    pau_nf.AudioPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_images_nf() -> Vec[u8] needs Alloc {
+    let b = pi_nf.ImagePackBuilder.new()
+    pi_nf.ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_screens_nf() -> Vec[u8] needs Alloc {
+    let b = ps_nf.ScreenPackBuilder.new()
+    ps_nf.ScreenPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn make_nf_scenario(with_mid_wall: bool) -> scen.Scenario needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 18u32
+    let h: u32 = 10u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var cell = pworld.TileCell.air()
+            if (sy == 0i32) or (py == 0u32) or (x == 0u32) or (x == (w - 1u32)) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            if with_mid_wall and (x == 8u32) and (sy >= 1i32) and (sy <= 8i32) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "NF_TEST", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_nf(), empty_audio_nf(), empty_images_nf(), empty_screens_nf(),
+    ) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+test "noodlefly infant follow maternal rage aim scream lethal strike and wall stick anti tunneling" {
+    var sc_open = make_nf_scenario(false)
+    let rm_open = scen.Scenario.room(in sc_open, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc_open)
+        return
+    }
+    var chunks = pchunks.BodyChunkTable.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+
+    // 1. SmallNeedleWorm follows mother!
+    let baby_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 60.0f32, 90.0f32, 4.5f32, 0.2f32, pchunks.OWNER_CREATURE, 0u32, 0u8)
+    var baby = SmallNeedleState.new(90.0f32, 1u32)
+    SmallNeedleState.step_follow(inout baby, baby_c, true, 99u32, rwc.Vec2.new(180.0f32, 100.0f32), -1000.0f32, inout chunks)
+    assert((baby.mother_id == 99u32) and (chunks.vel_x[usize.from(baby_c)] > 0.5f32))
+
+    // 2. BigNeedleWorm enters maternal rage -> Aiming (emits SOUND_HINT_NOODLE_SCREAM) -> Lunging -> hits target!
+    let mom_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 80.0f32, 100.0f32, 7.5f32, 1.4f32, pchunks.OWNER_CREATURE, 1u32, 0u8)
+    var mom = BigNeedleState.new(2u32)
+    BigNeedleState.trigger_maternal_rage(inout mom, true, 0u32)
+    var saw_scream = false
+    var saw_strike = false
+    for _ in 0u32..35u32 {
+        let res = BigNeedleState.step(inout mom, 0u32, mom_c, true, rwc.Vec2.new(190.0f32, 100.0f32), 8.0f32, -1000.0f32, inout chunks, in sc_open, in rm_open, inout cmds)
+        chunks.pos_x[usize.from(mom_c)] = chunks.pos_x[usize.from(mom_c)] + chunks.vel_x[usize.from(mom_c)]
+        chunks.pos_y[usize.from(mom_c)] = chunks.pos_y[usize.from(mom_c)] + chunks.vel_y[usize.from(mom_c)]
+        if res.hit_target {
+            saw_strike = true
+            break
+        }
+    }
+    for ci in 0usize..Vec.len(cmds) {
+        match cmds[ci] {
+            .EmitSoundHint(sh) => {
+                if sh.sound_kind == rcmd.SOUND_HINT_NOODLE_SCREAM { saw_scream = true }
+            }
+            _ => {},
+        }
+    }
+    assert(saw_scream and saw_strike)
+
+    // 3. Anti-tunneling wall stick: high-speed lunge into 1-tile solid wall at x=8 (x=160..180) embeds into StuckInWall!
+    var sc_wall = make_nf_scenario(true)
+    let rm_wall = scen.Scenario.room(in sc_wall, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc_wall)
+        scen.Scenario.close(inout sc_open)
+        return
+    }
+    pchunks.BodyChunkTable.set_pos(inout chunks, mom_c, 150.0f32, 100.0f32)
+    mom.lunge_state = NeedleLungeState.Lunging
+    mom.lunge_dir_x = 1.0f32
+    mom.lunge_dir_y = 0.0f32
+    mom.lunge_ticks = 15u16
+    let wall_res = BigNeedleState.step(inout mom, 0u32, mom_c, true, rwc.Vec2.new(195.0f32, 100.0f32), 8.0f32, -1000.0f32, inout chunks, in sc_wall, in rm_wall, inout cmds)
+    assert(wall_res.stuck_in_wall and (!wall_res.hit_target))
+    assert(needle_lunge_state_to_u8(mom.lunge_state) == needle_lunge_state_to_u8(NeedleLungeState.StuckInWall))
+    scen.Scenario.close(inout sc_wall)
+    scen.Scenario.close(inout sc_open)
+}

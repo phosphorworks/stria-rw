@@ -1,0 +1,279 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Story Echoes (Ghost encounters in vanilla rooms CC_C12, SI_B11, LF_B01, SH_A08, SB_A10, UW_A14):
+// prime conditions (karma / KarmaFlower / Monk & Hunter rules), encounter sequence (Dormant -> Primed -> FadingIn -> Complete),
+// Karma cap raise (+1/+2 up to 9), visited Echo tracking, and shelter cycle reset signal.
+
+module story/echo
+
+import math/custom as rwc
+import std/math as math
+import std/text/str as str_mod
+import world/cmd as rcmd
+
+pub const ECHO_CC: u8 = 0u8 // CC_C12
+pub const ECHO_SI: u8 = 1u8 // SI_B11
+pub const ECHO_LF: u8 = 2u8 // LF_B01
+pub const ECHO_SH: u8 = 3u8 // SH_A08
+pub const ECHO_SB: u8 = 4u8 // SB_A10
+pub const ECHO_UW: u8 = 5u8 // UW_A14
+pub const ECHO_COUNT: u8 = 6u8
+
+@no_drop_alloc
+pub fn echo_room_name(echo_id: u8) -> Str {
+    if echo_id == ECHO_CC { return "CC_C12" }
+    if echo_id == ECHO_SI { return "SI_B11" }
+    if echo_id == ECHO_LF { return "LF_B01" }
+    if echo_id == ECHO_SH { return "SH_A08" }
+    if echo_id == ECHO_SB { return "SB_A10" }
+    if echo_id == ECHO_UW { return "UW_A14" }
+    ""
+}
+
+pub fn echo_id_from_room_name(room_name: Str) -> Option[u8] {
+    if str_mod.eq_ignore_ascii_case(room_name, "CC_C12") { return Option.[u8].Some(ECHO_CC) }
+    if str_mod.eq_ignore_ascii_case(room_name, "SI_B11") { return Option.[u8].Some(ECHO_SI) }
+    if str_mod.eq_ignore_ascii_case(room_name, "LF_B01") { return Option.[u8].Some(ECHO_LF) }
+    if str_mod.eq_ignore_ascii_case(room_name, "SH_A08") { return Option.[u8].Some(ECHO_SH) }
+    if str_mod.eq_ignore_ascii_case(room_name, "SB_A10") { return Option.[u8].Some(ECHO_SB) }
+    if str_mod.eq_ignore_ascii_case(room_name, "UW_A14") { return Option.[u8].Some(ECHO_UW) }
+    Option.[u8].None
+}
+
+@no_drop_alloc
+pub fn echo_karma_threshold(echo_id: u8) -> i32 {
+    if (echo_id == ECHO_CC) or (echo_id == ECHO_UW) {
+        return 3i32
+    }
+    4i32
+}
+
+@flat
+pub enum EchoStage {
+    Dormant,
+    Primed,
+    FadingIn,
+    Complete,
+}
+
+@no_drop_alloc
+pub fn echo_stage_to_u8(s: EchoStage) -> u8 {
+    match s {
+        .Dormant => 0u8,
+        .Primed => 1u8,
+        .FadingIn => 2u8,
+        .Complete => 3u8,
+    }
+}
+
+@flat
+pub struct EchoState {
+    enabled: bool,
+    echo_id: u8,
+    stage: EchoStage,
+    visited: bool,
+    karma_threshold: i32,
+    pos_x: f32,
+    pos_y: f32,
+    fade_progress: f32,
+    sequence_ticks: u16,
+    chime_cooldown: u16,
+}
+
+impl EchoState {
+    @no_drop_alloc
+    pub fn none() -> Self {
+        Self.{
+            enabled: false,
+            echo_id: 0u8,
+            stage: EchoStage.Dormant,
+            visited: false,
+            karma_threshold: 4i32,
+            pos_x: 0.0f32,
+            pos_y: 0.0f32,
+            fade_progress: 0.0f32,
+            sequence_ticks: 0u16,
+            chime_cooldown: 0u16,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn new(echo_id: u8, pos_x: f32, pos_y: f32, already_visited: bool) -> Self {
+        if echo_id >= ECHO_COUNT {
+            return Self.none()
+        }
+        let px = if math.is_finite_f32(pos_x) { pos_x } else { 160.0f32 }
+        let py = if math.is_finite_f32(pos_y) { pos_y } else { 120.0f32 }
+        Self.{
+            enabled: true,
+            echo_id: echo_id,
+            stage: if already_visited { EchoStage.Complete } else { EchoStage.Dormant },
+            visited: already_visited,
+            karma_threshold: echo_karma_threshold(echo_id),
+            pos_x: px,
+            pos_y: py,
+            fade_progress: 0.0f32,
+            sequence_ticks: 0u16,
+            chime_cooldown: 0u16,
+        }
+    }
+
+    // Rain World prime check: respects karma threshold, KarmaFlower reinforcement, and Monk/Hunter campaign rules!
+    @no_drop_alloc
+    pub fn can_prime(
+        in self: Self,
+        slugcat_class: u8,
+        player_karma: i32,
+        player_karma_cap: i32,
+        karma_reinforced: bool,
+    ) -> bool {
+        if (!self.enabled) or self.visited {
+            return false
+        }
+        // Monk has lower karma threshold and primes directly when karma is close to max or flower active!
+        if slugcat_class == 1u8 {
+            let monk_req = if self.karma_threshold > 2i32 { self.karma_threshold - 1i32 } else { 2i32 }
+            return karma_reinforced or (player_karma >= monk_req) or (player_karma >= player_karma_cap)
+        }
+        // Hunter primes immediately at karma >= threshold or with KarmaFlower (no double-visit requirement)!
+        if slugcat_class == 2u8 {
+            return karma_reinforced or (player_karma >= self.karma_threshold) or (player_karma >= player_karma_cap)
+        }
+        // Survivor: primes with KarmaFlower active or karma >= threshold!
+        karma_reinforced or (player_karma >= self.karma_threshold)
+    }
+
+    // Steps Echo encounter state machine (Dormant -> Primed -> FadingIn -> Complete) and emits EchoEncounterComplete!
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        player_present: bool,
+        player_pos: rwc.Vec2,
+        slugcat_class: u8,
+        player_karma: i32,
+        player_karma_cap: i32,
+        karma_reinforced: bool,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        if (!self.enabled) or self.visited {
+            return
+        }
+        if self.chime_cooldown > 0u16 {
+            self.chime_cooldown = self.chime_cooldown - 1u16
+        }
+        let safe_p = player_present and math.is_finite_f32(player_pos.x) and math.is_finite_f32(player_pos.y)
+        let echo_pos = rwc.Vec2.new(self.pos_x, self.pos_y)
+
+        match self.stage {
+            .Dormant => {
+                if safe_p and Self.can_prime(in self, slugcat_class, player_karma, player_karma_cap, karma_reinforced) {
+                    self.stage = EchoStage.Primed
+                }
+            }
+            .Primed => {
+                if safe_p and rwc.dist_less(echo_pos, player_pos, 220.0f32) {
+                    self.stage = EchoStage.FadingIn
+                    self.sequence_ticks = 0u16
+                    self.fade_progress = 0.0f32
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_ECHO_CHIME,
+                        pad0: 0u16,
+                        pos_x: self.pos_x,
+                        pos_y: self.pos_y,
+                        volume: 0.9f32,
+                    }))
+                }
+            }
+            .FadingIn => {
+                if !safe_p {
+                    self.stage = EchoStage.Primed
+                    self.sequence_ticks = 0u16
+                    self.fade_progress = 0.0f32
+                    return
+                }
+                self.sequence_ticks = self.sequence_ticks + 1u16
+                self.fade_progress = math.clamp_f32(f32.from(self.sequence_ticks) / 30.0f32, 0.0f32, 1.0f32)
+                if self.chime_cooldown == 0u16 {
+                    self.chime_cooldown = 15u16
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_ECHO_CHIME,
+                        pad0: 0u16,
+                        pos_x: self.pos_x,
+                        pos_y: self.pos_y,
+                        volume: 0.7f32 + (self.fade_progress * 0.3f32),
+                    }))
+                }
+                if self.sequence_ticks >= 30u16 {
+                    self.stage = EchoStage.Complete
+                    self.visited = true
+                    self.fade_progress = 1.0f32
+                    // Rain World Karma cap raise: first Echo raises +2 (4->6), subsequent Echoes raise +1 up to 9 (X)!
+                    let bonus: i32 = if player_karma_cap < 6i32 { 2i32 } else { 1i32 }
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EchoEncounterComplete(rcmd.EchoCompleteCmd.{
+                        echo_id: self.echo_id,
+                        reset_cycle: true,
+                        pad0: 0u16,
+                        karma_cap_bonus: bonus,
+                    }))
+                }
+            }
+            .Complete => {},
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.enabled)
+        if !self.enabled {
+            return
+        }
+        rwc.StateHasher.write_u8(inout h, self.echo_id)
+        rwc.StateHasher.write_u8(inout h, echo_stage_to_u8(self.stage))
+        rwc.StateHasher.write_bool(inout h, self.visited)
+        rwc.StateHasher.write_i32(inout h, self.karma_threshold)
+        rwc.StateHasher.write_f32(inout h, self.pos_x)
+        rwc.StateHasher.write_f32(inout h, self.pos_y)
+        rwc.StateHasher.write_f32(inout h, self.fade_progress)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.sequence_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.chime_cooldown))
+    }
+}
+
+test "echo vanilla room mapping prime rules sequence and karma cap raise" {
+    match echo_id_from_room_name("CC_C12") { .Some(id) => assert(id == ECHO_CC), .None => assert(false) }
+    match echo_id_from_room_name("SI_B11") { .Some(id) => assert(id == ECHO_SI), .None => assert(false) }
+    match echo_id_from_room_name("LF_B01") { .Some(id) => assert(id == ECHO_LF), .None => assert(false) }
+    match echo_id_from_room_name("SH_A08") { .Some(id) => assert(id == ECHO_SH), .None => assert(false) }
+    match echo_id_from_room_name("SB_A10") { .Some(id) => assert(id == ECHO_SB), .None => assert(false) }
+    match echo_id_from_room_name("UW_A14") { .Some(id) => assert(id == ECHO_UW), .None => assert(false) }
+    match echo_id_from_room_name("SU_A01") { .Some(_) => assert(false), .None => {} }
+
+    var echo = EchoState.new(ECHO_SI, 160.0f32, 120.0f32, false)
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    // Survivor at karma 1 without flower stays Dormant!
+    EchoState.step(inout echo, 0u32, true, rwc.Vec2.new(170.0f32, 120.0f32), 0u8, 1i32, 4i32, false, inout cmds)
+    assert(echo_stage_to_u8(echo.stage) == echo_stage_to_u8(EchoStage.Dormant))
+
+    // With KarmaFlower (or karma >= 4), progresses Primed -> FadingIn -> Complete and raises karma_cap!
+    var saw_primed = false
+    var saw_fading = false
+    var saw_complete_cmd = false
+    for _ in 0u32..40u32 {
+        EchoState.step(inout echo, 0u32, true, rwc.Vec2.new(170.0f32, 120.0f32), 0u8, 4i32, 4i32, false, inout cmds)
+        let st = echo_stage_to_u8(echo.stage)
+        if st == echo_stage_to_u8(EchoStage.Primed) { saw_primed = true }
+        if st == echo_stage_to_u8(EchoStage.FadingIn) { saw_fading = true }
+    }
+    for ci in 0usize..Vec.len(cmds) {
+        match cmds[ci] {
+            .EchoEncounterComplete(c) => {
+                assert((c.echo_id == ECHO_SI) and (c.karma_cap_bonus == 2i32) and c.reset_cycle)
+                saw_complete_cmd = true
+            }
+            _ => {},
+        }
+    }
+    assert(saw_primed and saw_fading and echo.visited and saw_complete_cmd)
+}

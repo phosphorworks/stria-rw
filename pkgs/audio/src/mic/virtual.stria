@@ -1,0 +1,961 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// VirtualMicrophone (40 Hz room-space sound engine) and pause-safe disembodied MenuMicrophone.
+
+module mic/virtual
+
+import audio as saudio
+import audio/core/command as scmd
+import audio/dsp/spatial as spatial
+import audio/mixer/voice as svoice
+import codecs as codecs
+import codecs/core/media as cmedia
+import core/error as rerr
+import core/sound as sid
+import mic/emitter as emit
+import mic/modifiers as mods
+import pack/audio as paudio
+import pack/error as perr
+import pack/mmap/blob as mblob
+import sim/world/cmd as rcmd
+import std/math as math
+
+const PARAM_EPSILON: f32 = 1.0e-4f32
+const DEFAULT_ROOM_FADE_TICKS: u32 = 8u32
+
+// Pause-safe disembodied UI sound controller on BUS_UI with zero spatialization.
+pub struct MenuMicrophone {
+    ui_volume: f32,
+    rng: sid.AudioRng,
+    variant_scratch: Vec[sid.ResolvedVariant],
+    triggered_count: u64,
+}
+
+impl MenuMicrophone {
+    pub fn empty() -> Self {
+        Self.{
+            ui_volume: 1.0f32,
+            rng: sid.AudioRng.new(1u64),
+            variant_scratch: Vec.[sid.ResolvedVariant].new(),
+            triggered_count: 0u64,
+        }
+    }
+
+    pub fn new(seed: u64) -> Self needs Alloc {
+        Self.{
+            ui_volume: 1.0f32,
+            rng: sid.AudioRng.new(seed ^ 0x4D45_4E55_5F55_4931u64),
+            variant_scratch: Vec.[sid.ResolvedVariant].with_capacity(8usize),
+            triggered_count: 0u64,
+        }
+    }
+
+    // Sets BUS_UI gain authoritatively via MixerControl (no double-scaling on voice gain).
+    pub fn set_ui_volume(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        vol: f32,
+    ) fails rerr.RwAudioError {
+        let clamped = mods.clamp_f32(vol, 0.0f32, 2.0f32)
+        self.ui_volume = clamped
+        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_UI, clamped) catch |e| {
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+    }
+
+    pub fn sync_ui_volume(inout self: Self, vol: f32) {
+        self.ui_volume = mods.clamp_f32(vol, 0.0f32, 2.0f32)
+    }
+
+    pub fn triggered_count(in self: Self) -> u64 {
+        self.triggered_count
+    }
+
+    pub fn play_sound_name(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        name: Str,
+        vol: f32,
+        pitch: f32,
+    ) -> u32 needs Alloc fails rerr.RwAudioError {
+        let sidx = match paudio.AudioPack.find_sound_id(in pack, name) {
+            .Some(i) => i,
+            .None => { fail rerr.RwAudioError.SoundIdNotFound(String.from_str(name)) }
+        }
+        var rng = self.rng
+        let n = sid.resolve_sound_variants(in pack, sidx, inout rng, inout self.variant_scratch)?
+        self.rng = rng
+        var started: u32 = 0u32
+        for i in 0usize..n {
+            let rv = self.variant_scratch[i]
+            let cid = sid.SoundLoader.ensure_clip(inout loader, inout mixer, in pack, rv.clip_idx, false)?
+            var pp = saudio.PlayParams.for_clip(cid)
+            pp.bus = svoice.BUS_UI
+            pp.priority = 220u8
+            // BUS_UI gain in MixerControl handles ui_volume authoritatively.
+            pp.gain = mods.clamp_f32(rv.volume * vol, 0.0f32, 2.0f32)
+            pp.pan = 0.0f32
+            pp.pitch = mods.clamp_f32(rv.pitch * pitch, 0.1f32, 4.0f32)
+            pp.looping = false
+            pp.spatial = false
+            let _ = saudio.MixerControl.play(inout mixer, pp) catch |e| {
+                fail rerr.RwAudioError.MixerError(move e)
+            }
+            started = started + 1u32
+            self.triggered_count = self.triggered_count + 1u64
+        }
+        started
+    }
+
+    pub fn play_sound_id(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        id: sid.SoundId,
+        vol: f32,
+        pitch: f32,
+    ) -> u32 needs Alloc fails rerr.RwAudioError {
+        Self.play_sound_name(inout self, inout mixer, inout loader, in pack, sid.SoundId.name(id), vol, pitch)?
+    }
+}
+
+// Rain World 40 Hz VirtualMicrophone: tracks viewed room, emitters, acoustic modifiers, and wait-free SPSC mixer commands.
+pub struct VirtualMicrophone {
+    viewed_room_idx: u32,
+    ctx: mods.AcousticContext,
+    bus_vols: mods.BusVolumes,
+    rain_intensity: f32,
+    rng: sid.AudioRng,
+    emitters: emit.EmitterPool,
+    variant_scratch: Vec[sid.ResolvedVariant],
+    triggered_count: u64,
+}
+
+impl VirtualMicrophone {
+    pub fn empty() -> Self {
+        Self.{
+            viewed_room_idx: 0u32,
+            ctx: mods.AcousticContext.default(),
+            bus_vols: mods.BusVolumes.default(),
+            rain_intensity: 0.0f32,
+            rng: sid.AudioRng.new(1u64),
+            emitters: emit.EmitterPool.empty(),
+            variant_scratch: Vec.[sid.ResolvedVariant].new(),
+            triggered_count: 0u64,
+        }
+    }
+
+    pub fn new(seed: u64) -> Self needs Alloc {
+        Self.{
+            viewed_room_idx: 0u32,
+            ctx: mods.AcousticContext.default(),
+            bus_vols: mods.BusVolumes.default(),
+            rain_intensity: 0.0f32,
+            rng: sid.AudioRng.new(seed),
+            emitters: emit.EmitterPool.new(),
+            variant_scratch: Vec.[sid.ResolvedVariant].with_capacity(16usize),
+            triggered_count: 0u64,
+        }
+    }
+
+    pub fn viewed_room(in self: Self) -> u32 {
+        self.viewed_room_idx
+    }
+
+    pub fn active_emitter_count(in self: Self) -> usize {
+        emit.EmitterPool.active_count(in self.emitters)
+    }
+
+    pub fn triggered_count(in self: Self) -> u64 {
+        self.triggered_count
+    }
+
+    pub fn set_listener(inout self: Self, x: f32, y: f32, vx: f32, vy: f32) {
+        self.ctx.listener_x = mods.sanitize_f32(x, self.ctx.listener_x)
+        self.ctx.listener_y = mods.sanitize_f32(y, self.ctx.listener_y)
+        self.ctx.listener_vx = mods.sanitize_f32(vx, 0.0f32)
+        self.ctx.listener_vy = mods.sanitize_f32(vy, 0.0f32)
+    }
+
+    pub fn set_screen_size(inout self: Self, width: f32, height: f32) {
+        self.ctx.screen_width = mods.clamp_f32(width, 64.0f32, 16384.0f32)
+        self.ctx.screen_height = mods.clamp_f32(height, 64.0f32, 16384.0f32)
+    }
+
+    pub fn set_environment(
+        inout self: Self,
+        underwater_fac: f32,
+        rain_intensity: f32,
+        mushroom_fac: f32,
+        time_scale: f32,
+        paused: bool,
+    ) {
+        self.ctx.underwater_fac = mods.clamp_f32(underwater_fac, 0.0f32, 1.0f32)
+        self.rain_intensity = mods.clamp_f32(rain_intensity, 0.0f32, 1.0f32)
+        self.ctx.mushroom_fac = mods.clamp_f32(mushroom_fac, 0.0f32, 1.0f32)
+        self.ctx.time_scale = mods.clamp_f32(time_scale, 0.1f32, 4.0f32)
+        self.ctx.paused = paused
+    }
+
+    pub fn set_bus_volumes(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        vols: mods.BusVolumes,
+    ) fails rerr.RwAudioError {
+        self.bus_vols = vols
+        saudio.MixerControl.set_master_gain(inout mixer, mods.clamp_f32(vols.master, 0.0f32, 2.0f32)) catch |e| {
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_SFX, mods.clamp_f32(vols.sfx, 0.0f32, 2.0f32)) catch |e| {
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_MUSIC, mods.clamp_f32(vols.music, 0.0f32, 2.0f32)) catch |e| {
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_AMBIENCE, mods.clamp_f32(vols.ambient, 0.0f32, 2.0f32)) catch |e| {
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_UI, mods.clamp_f32(vols.ui, 0.0f32, 2.0f32)) catch |e| {
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+    }
+
+    // Transitions VirtualMicrophone to a new viewed room: fades non-inherited emitters and updates inherited ones.
+    pub fn new_room(inout self: Self, room_idx: u32, listener_x: f32, listener_y: f32) {
+        if room_idx != self.viewed_room_idx {
+            emit.EmitterPool.on_room_changed(inout self.emitters, room_idx, DEFAULT_ROOM_FADE_TICKS)
+            self.viewed_room_idx = room_idx
+        }
+        self.ctx.listener_x = mods.sanitize_f32(listener_x, self.ctx.listener_x)
+        self.ctx.listener_y = mods.sanitize_f32(listener_y, self.ctx.listener_y)
+        self.ctx.listener_vx = 0.0f32
+        self.ctx.listener_vy = 0.0f32
+    }
+
+    fn evaluate_slot_modifiers(in self: Self, in slot: emit.EmitterSlot) -> mods.SoundModifiers {
+        match slot.kind {
+            .Disembodied => mods.evaluate_disembodied(in self.ctx, in self.bus_vols, slot.base_vol, slot.base_pitch, false),
+            .Rectangular => {
+                let (cx, cy) = mods.closest_point_in_rect(
+                    self.ctx.listener_x,
+                    self.ctx.listener_y,
+                    slot.rect_min_x,
+                    slot.rect_min_y,
+                    slot.rect_max_x,
+                    slot.rect_max_y,
+                )
+                mods.evaluate_positioned(
+                    in self.ctx,
+                    in self.bus_vols,
+                    slot.base_vol,
+                    slot.base_pitch,
+                    0.0f32,
+                    slot.min_distance,
+                    slot.max_distance,
+                    cx,
+                    cy,
+                    0.0f32,
+                    0.0f32,
+                    slot.room_idx == self.viewed_room_idx,
+                    slot.terrain_occlusion,
+                    false,
+                )
+            }
+            .AmbientLoop => {
+                let (cx, cy) = mods.closest_point_in_rect(
+                    self.ctx.listener_x,
+                    self.ctx.listener_y,
+                    slot.rect_min_x,
+                    slot.rect_min_y,
+                    slot.rect_max_x,
+                    slot.rect_max_y,
+                )
+                mods.evaluate_positioned(
+                    in self.ctx,
+                    in self.bus_vols,
+                    slot.base_vol,
+                    slot.base_pitch,
+                    0.0f32,
+                    slot.min_distance,
+                    slot.max_distance,
+                    cx,
+                    cy,
+                    0.0f32,
+                    0.0f32,
+                    slot.room_idx == self.viewed_room_idx,
+                    slot.terrain_occlusion,
+                    true,
+                )
+            }
+            _ => mods.evaluate_positioned(
+                in self.ctx,
+                in self.bus_vols,
+                slot.base_vol,
+                slot.base_pitch,
+                slot.doppler_fac,
+                slot.min_distance,
+                slot.max_distance,
+                slot.pos_x,
+                slot.pos_y,
+                slot.vel_x,
+                slot.vel_y,
+                slot.room_idx == self.viewed_room_idx,
+                slot.terrain_occlusion,
+                false,
+            ),
+        }
+    }
+
+    // Rolls back a partially spawned PLAY_ALL sibling chain cleanly on failure (Finding 4).
+    fn rollback_chain(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        head: emit.EmitterHandle,
+    ) {
+        if !emit.EmitterHandle.is_valid(head) {
+            return
+        }
+        var cur = head
+        for _ in 0usize..emit.MAX_EMITTERS {
+            if !emit.EmitterPool.is_alive(in self.emitters, cur) {
+                break
+            }
+            let next_opt = emit.EmitterPool.next_live_sibling(in self.emitters, cur)
+            let idx = usize.from(cur.index)
+            let vid = self.emitters.slots[idx].voice_id
+            let cidx = emit.EmitterPool.release_slot(inout self.emitters, idx)
+            sid.SoundLoader.unpin_clip(inout loader, cidx)
+            if saudio.VoiceId.is_valid(vid) {
+                let _ = saudio.MixerControl.stop_voice(inout mixer, vid) catch |_| {}
+            }
+            if self.triggered_count > 0u64 {
+                self.triggered_count = self.triggered_count - 1u64
+            }
+            match next_opt {
+                .Some(nxt) => { cur = nxt },
+                .None => { break },
+            }
+        }
+    }
+
+    fn spawn_resolved_emitter(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        name: Str,
+        template: emit.EmitterSlot,
+        vol: f32,
+        pitch: f32,
+        bus: u8,
+        priority: u8,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        self.ctx.global_volume = paudio.AudioPack.global_volume(in pack)
+        self.ctx.volume_exponent = paudio.AudioPack.volume_exponent(in pack)
+        let sidx = match paudio.AudioPack.find_sound_id(in pack, name) {
+            .Some(i) => i,
+            .None => { fail rerr.RwAudioError.SoundIdNotFound(String.from_str(name)) }
+        }
+        var rng = self.rng
+        let n = sid.resolve_sound_variants(in pack, sidx, inout rng, inout self.variant_scratch)?
+        self.rng = rng
+        if n == 0usize {
+            return emit.EmitterHandle.invalid()
+        }
+        var first_handle = emit.EmitterHandle.invalid()
+        for i in 0usize..n {
+            let rv = self.variant_scratch[i]
+            var slot = template
+            slot.clip_idx = rv.clip_idx
+            slot.base_vol = rv.volume * vol
+            slot.base_pitch = rv.pitch * pitch
+            slot.doppler_fac = rv.doppler_fac
+            slot.min_distance = rv.min_distance
+            slot.max_distance = rv.max_distance
+            let m = Self.evaluate_slot_modifiers(in self, in slot)
+            // Skip inaudible non-looping one-shots to avoid wasting voices.
+            if (!slot.looping) and (!m.audible) {
+                continue
+            }
+            // Pin clip for the lifetime of this emitter (including one-shots, unpinned on voice finish/stop).
+            let cid = sid.SoundLoader.ensure_clip(inout loader, inout mixer, in pack, rv.clip_idx, true) catch |e| {
+                Self.rollback_chain(inout self, inout mixer, inout loader, first_handle)
+                fail move e
+            }
+            var pp = saudio.PlayParams.for_clip(cid)
+            pp.bus = bus
+            pp.priority = priority
+            pp.gain = m.gain
+            pp.pan = m.pan
+            pp.pitch = m.pitch
+            pp.looping = slot.looping
+            pp.spatial = false
+            let vid = saudio.MixerControl.play(inout mixer, pp) catch |e| {
+                sid.SoundLoader.unpin_clip(inout loader, rv.clip_idx)
+                Self.rollback_chain(inout self, inout mixer, inout loader, first_handle)
+                fail rerr.RwAudioError.MixerError(move e)
+            }
+            slot.voice_id = vid
+            slot.last_gain = m.gain
+            slot.last_pan = m.pan
+            slot.last_pitch = m.pitch
+            let handle = emit.EmitterPool.alloc_slot(inout self.emitters, slot) catch |e| {
+                let _ = saudio.MixerControl.stop_voice(inout mixer, vid) catch |_| {}
+                sid.SoundLoader.unpin_clip(inout loader, rv.clip_idx)
+                Self.rollback_chain(inout self, inout mixer, inout loader, first_handle)
+                fail move e
+            }
+            if !emit.EmitterHandle.is_valid(first_handle) {
+                first_handle = handle
+            } else {
+                let _ = emit.EmitterPool.link_sibling(inout self.emitters, first_handle, handle)
+            }
+            self.triggered_count = self.triggered_count + 1u64
+        }
+        first_handle
+    }
+
+    pub fn play_sound(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        name: Str,
+        room_idx: u32,
+        pos_x: f32,
+        pos_y: f32,
+        vol: f32,
+        pitch: f32,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        var slot = emit.EmitterSlot.empty()
+        slot.kind = emit.SoundEmitterKind.Positioned
+        slot.room_idx = room_idx
+        slot.pos_x = pos_x
+        slot.pos_y = pos_y
+        Self.spawn_resolved_emitter(inout self, inout mixer, inout loader, in pack, name, slot, vol, pitch, svoice.BUS_SFX, 128u8)?
+    }
+
+    pub fn play_chunk_sound(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        name: Str,
+        room_idx: u32,
+        pos_x: f32,
+        pos_y: f32,
+        vel_x: f32,
+        vel_y: f32,
+        vol: f32,
+        pitch: f32,
+        looping: bool,
+        require_active_upkeep: bool,
+        inherit_room: bool,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        var slot = emit.EmitterSlot.empty()
+        slot.kind = emit.SoundEmitterKind.Chunk
+        slot.room_idx = room_idx
+        slot.pos_x = pos_x
+        slot.pos_y = pos_y
+        slot.vel_x = vel_x
+        slot.vel_y = vel_y
+        slot.looping = looping
+        slot.require_active_upkeep = require_active_upkeep
+        slot.inherit_room = inherit_room
+        let prio: u8 = if looping { 160u8 } else { 136u8 }
+        Self.spawn_resolved_emitter(inout self, inout mixer, inout loader, in pack, name, slot, vol, pitch, svoice.BUS_SFX, prio)?
+    }
+
+    pub fn play_rect_sound(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        name: Str,
+        room_idx: u32,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        vol: f32,
+        pitch: f32,
+        looping: bool,
+        require_active_upkeep: bool,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        var slot = emit.EmitterSlot.empty()
+        slot.kind = emit.SoundEmitterKind.Rectangular
+        slot.room_idx = room_idx
+        slot.rect_min_x = min_x
+        slot.rect_min_y = min_y
+        slot.rect_max_x = max_x
+        slot.rect_max_y = max_y
+        slot.looping = looping
+        slot.require_active_upkeep = require_active_upkeep
+        Self.spawn_resolved_emitter(inout self, inout mixer, inout loader, in pack, name, slot, vol, pitch, svoice.BUS_SFX, 140u8)?
+    }
+
+    pub fn play_disembodied(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        name: Str,
+        vol: f32,
+        pitch: f32,
+        looping: bool,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        var slot = emit.EmitterSlot.empty()
+        slot.kind = emit.SoundEmitterKind.Disembodied
+        slot.room_idx = self.viewed_room_idx
+        slot.inherit_room = true
+        slot.looping = looping
+        Self.spawn_resolved_emitter(inout self, inout mixer, inout loader, in pack, name, slot, vol, pitch, svoice.BUS_SFX, 180u8)?
+    }
+
+    pub fn play_ambient_loop(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        name: Str,
+        room_idx: u32,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        vol: f32,
+        pitch: f32,
+        inherit_room: bool,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        var slot = emit.EmitterSlot.empty()
+        slot.kind = emit.SoundEmitterKind.AmbientLoop
+        slot.room_idx = room_idx
+        slot.rect_min_x = min_x
+        slot.rect_min_y = min_y
+        slot.rect_max_x = max_x
+        slot.rect_max_y = max_y
+        slot.looping = true
+        slot.inherit_room = inherit_room
+        Self.spawn_resolved_emitter(inout self, inout mixer, inout loader, in pack, name, slot, vol, pitch, svoice.BUS_AMBIENCE, 170u8)?
+    }
+
+    pub fn update_chunk_position(
+        inout self: Self,
+        h: emit.EmitterHandle,
+        x: f32,
+        y: f32,
+        vx: f32,
+        vy: f32,
+    ) -> bool {
+        emit.EmitterPool.update_position(inout self.emitters, h, x, y, vx, vy)
+    }
+
+    pub fn keep_emitter_alive(inout self: Self, h: emit.EmitterHandle) -> bool {
+        emit.EmitterPool.keep_alive(inout self.emitters, h)
+    }
+
+    // Stops an emitter and all of its PLAY_ALL siblings, retrying via pending_stop if the SPSC ring is full.
+    pub fn stop_emitter(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        h: emit.EmitterHandle,
+    ) fails rerr.RwAudioError {
+        if !emit.EmitterPool.is_alive(in self.emitters, h) {
+            return
+        }
+        var cur = h
+        var first_err = Option.[saudio.AudioError].None
+        for _ in 0usize..emit.MAX_EMITTERS {
+            if !emit.EmitterPool.is_alive(in self.emitters, cur) {
+                break
+            }
+            let next_opt = emit.EmitterPool.next_live_sibling(in self.emitters, cur)
+            let idx = usize.from(cur.index)
+            let vid = self.emitters.slots[idx].voice_id
+            if saudio.VoiceId.is_valid(vid) {
+                var stopped = true
+                saudio.MixerControl.stop_voice(inout mixer, vid) catch |e| {
+                    stopped = false
+                    self.emitters.slots[idx].fading_out = true
+                    self.emitters.slots[idx].fade_gain = 0.0f32
+                    self.emitters.slots[idx].pending_stop = true
+                    match first_err {
+                        .None => { first_err = Option.[saudio.AudioError].Some(move e) },
+                        .Some(_) => {},
+                    }
+                }
+                if stopped {
+                    let cidx = emit.EmitterPool.release_slot(inout self.emitters, idx)
+                    sid.SoundLoader.unpin_clip(inout loader, cidx)
+                }
+            } else {
+                let cidx = emit.EmitterPool.release_slot(inout self.emitters, idx)
+                sid.SoundLoader.unpin_clip(inout loader, cidx)
+            }
+            match next_opt {
+                .Some(nxt) => { cur = nxt },
+                .None => { break },
+            }
+        }
+        match move first_err {
+            .Some(e) => { fail rerr.RwAudioError.MixerError(move e) },
+            .None => {},
+        }
+    }
+
+    // Routes one real-time AudioEvent to VirtualMicrophone, releasing completed voices and unpinning their clips.
+    pub fn on_mixer_event(
+        inout self: Self,
+        inout loader: sid.SoundLoader,
+        ev: scmd.AudioEvent,
+    ) {
+        if (ev.kind == scmd.EVT_VOICE_FINISHED) or (ev.kind == scmd.EVT_VOICE_STOLEN) {
+            let vid = saudio.VoiceId.{ index: ev.index, generation: ev.generation }
+            let cidx = emit.EmitterPool.on_voice_finished(inout self.emitters, vid)
+            sid.SoundLoader.unpin_clip(inout loader, cidx)
+        }
+    }
+
+    // Consumes pkgs/sim SoundHintCmds (guaranteed ascending room_idx order) and triggers matching SoundIDs in the viewed room.
+    pub fn consume_sim_hints(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        hints: view [rcmd.SoundHintCmd],
+    ) -> u32 needs Alloc {
+        var dispatched: u32 = 0u32
+        let n = Slice.len(hints)
+        for i in 0usize..n {
+            let h = hints[i]
+            if h.room_idx != self.viewed_room_idx {
+                continue
+            }
+            let sname = match sid.sound_hint_to_name(h.sound_kind) {
+                .Some(nm) => nm,
+                .None => { continue }
+            }
+            match paudio.AudioPack.find_sound_id(in pack, sname) {
+                .Some(_) => {
+                    let handle = Self.play_sound(
+                        inout self,
+                        inout mixer,
+                        inout loader,
+                        in pack,
+                        sname,
+                        h.room_idx,
+                        h.pos_x,
+                        h.pos_y,
+                        h.volume,
+                        1.0f32,
+                    ) catch |_| {
+                        continue
+                    }
+                    if emit.EmitterHandle.is_valid(handle) {
+                        dispatched = dispatched + 1u32
+                    }
+                }
+                .None => {},
+            }
+        }
+        dispatched
+    }
+
+    // Advances VirtualMicrophone by one 40 Hz tick without draining MixerControl events (for central dispatch in RwAudioSystem).
+    pub fn step_40hz_no_drain(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+    ) fails rerr.RwAudioError {
+        self.ctx.global_volume = paudio.AudioPack.global_volume(in pack)
+        self.ctx.volume_exponent = paudio.AudioPack.volume_exponent(in pack)
+
+        // Sync listener position to MixerControl (best-effort if ring temporarily full).
+        let listener = spatial.Listener.{
+            pos: spatial.Vec3.new(self.ctx.listener_x, self.ctx.listener_y, 0.0f32),
+            vel: spatial.Vec3.new(self.ctx.listener_vx, self.ctx.listener_vy, 0.0f32),
+            forward: spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+            right: spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        }
+        let _ = saudio.MixerControl.set_listener(inout mixer, listener) catch |_| {}
+
+        // Update all active emitters with zero heap allocations and SPSC-full retry safety (Finding 7).
+        let n = Vec.len(self.emitters.slots)
+        for i in 0usize..n {
+            if !self.emitters.slots[i].active {
+                continue
+            }
+            self.emitters.slots[i].ticks_alive = self.emitters.slots[i].ticks_alive + 1u32
+
+            if self.emitters.slots[i].require_active_upkeep {
+                if !self.emitters.slots[i].alive_this_tick {
+                    self.emitters.slots[i].fading_out = true
+                    self.emitters.slots[i].fade_rate = 0.25f32
+                }
+                self.emitters.slots[i].alive_this_tick = false
+            }
+
+            if self.emitters.slots[i].fading_out and (!self.emitters.slots[i].pending_stop) {
+                self.emitters.slots[i].fade_gain = self.emitters.slots[i].fade_gain - self.emitters.slots[i].fade_rate
+                if self.emitters.slots[i].fade_gain <= 0.001f32 {
+                    self.emitters.slots[i].fade_gain = 0.0f32
+                    self.emitters.slots[i].pending_stop = true
+                }
+            }
+
+            if self.emitters.slots[i].pending_stop {
+                let vid = self.emitters.slots[i].voice_id
+                if saudio.VoiceId.is_valid(vid) {
+                    var stopped = true
+                    saudio.MixerControl.stop_voice(inout mixer, vid) catch |_| {
+                        stopped = false
+                    }
+                    if stopped {
+                        let cidx = emit.EmitterPool.release_slot(inout self.emitters, i)
+                        sid.SoundLoader.unpin_clip(inout loader, cidx)
+                    }
+                } else {
+                    let cidx = emit.EmitterPool.release_slot(inout self.emitters, i)
+                    sid.SoundLoader.unpin_clip(inout loader, cidx)
+                }
+                continue
+            }
+
+            let slot_snap = self.emitters.slots[i]
+            let m = Self.evaluate_slot_modifiers(in self, in slot_snap)
+            let target_gain = m.gain * slot_snap.fade_gain
+            let vid = slot_snap.voice_id
+
+            if math.abs_f32(target_gain - slot_snap.last_gain) > PARAM_EPSILON {
+                var ok_g = true
+                saudio.MixerControl.set_voice_gain(inout mixer, vid, target_gain) catch |_| {
+                    ok_g = false
+                }
+                if ok_g {
+                    self.emitters.slots[i].last_gain = target_gain
+                }
+            }
+            if math.abs_f32(m.pan - slot_snap.last_pan) > PARAM_EPSILON {
+                var ok_p = true
+                saudio.MixerControl.set_voice_pan(inout mixer, vid, m.pan) catch |_| {
+                    ok_p = false
+                }
+                if ok_p {
+                    self.emitters.slots[i].last_pan = m.pan
+                }
+            }
+            if math.abs_f32(m.pitch - slot_snap.last_pitch) > PARAM_EPSILON {
+                var ok_pt = true
+                saudio.MixerControl.set_voice_pitch(inout mixer, vid, m.pitch) catch |_| {
+                    ok_pt = false
+                }
+                if ok_pt {
+                    self.emitters.slots[i].last_pitch = m.pitch
+                }
+            }
+        }
+    }
+
+    // Standalone 40 Hz step that drains RT voice events and updates emitters.
+    pub fn step_40hz(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+    ) fails rerr.RwAudioError {
+        loop {
+            match saudio.MixerControl.poll_event(inout mixer) {
+                .Some(ev) => Self.on_mixer_event(inout self, inout loader, ev),
+                .None => { break },
+            }
+        }
+        Self.step_40hz_no_drain(inout self, inout mixer, inout loader, in pack)?
+    }
+}
+
+fn make_test_wav_pack() -> paudio.AudioPack needs Alloc {
+    var pb = paudio.AudioPackBuilder.new()
+    var pcm = cmedia.AudioPcmF32.new(48000u32, 1u16)
+    for i in 0usize..1024usize {
+        let ph = (math.TAU * 440.0 * f64.from(i)) / 48000.0
+        Vec.push(inout pcm.samples, f32.trunc(math.sin(ph)) * 0.6f32)
+    }
+    let wav = codecs.encode_wav_pcm16(in pcm) catch |_| Vec.[u8].new()
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "tone_a", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 21u32, move wav) catch |_| 0u32
+    let s1 = paudio.AudioPackBuilder.begin_sound_id(inout pb, "Slugcat_Normal_Jump", 0u32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s1, "tone_a", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32) catch |_| {}
+    let s2 = paudio.AudioPackBuilder.begin_sound_id(inout pb, "MENU_Button_Standard_Button_Pressed", 0u32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s2, "tone_a", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32) catch |_| {}
+    let s3 = paudio.AudioPackBuilder.begin_sound_id(inout pb, "PlayAll_Dual", paudio.SOUND_FLAG_PLAY_ALL, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s3, "tone_a", 1.0f32, 0.8f32, 0.8f32, 1.0f32, 1.0f32, 1.0f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s3, "tone_a", 1.0f32, 0.6f32, 0.6f32, 1.1f32, 1.1f32, 1.0f32) catch |_| {}
+    let raw = paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
+    let lim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in lim) catch |_| mblob.MmapBlob.empty()
+    paudio.AudioPack.open_blob(move blob, in lim) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+test "virtual microphone active upkeep room transition and pause-safe menu mic" {
+    var pack = make_test_wav_pack()
+    let (mc_raw, _me) = saudio.create_mixer(saudio.MixerConfig.default()) catch |_| {
+        assert(false)
+        return
+    }
+    var mixer = move mc_raw
+    var loader = sid.SoundLoader.new()
+    var vmic = VirtualMicrophone.new(123u64)
+    var menu = MenuMicrophone.new(456u64)
+
+    VirtualMicrophone.new_room(inout vmic, 0u32, 400.0f32, 200.0f32)
+    // Start a looping chunk emitter with require_active_upkeep = true.
+    let h_upkeep = VirtualMicrophone.play_chunk_sound(
+        inout vmic, inout mixer, inout loader, in pack,
+        "Slugcat_Normal_Jump", 0u32, 450.0f32, 200.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, true, true, false,
+    ) catch |_| {
+        assert(false)
+        emit.EmitterHandle.invalid()
+    }
+    assert(emit.EmitterHandle.is_valid(h_upkeep))
+    // Keep alive for 1 tick -> remains active.
+    assert(VirtualMicrophone.keep_emitter_alive(inout vmic, h_upkeep))
+    let _ = VirtualMicrophone.step_40hz(inout vmic, inout mixer, inout loader, in pack) catch |_| assert(false)
+    assert(VirtualMicrophone.active_emitter_count(in vmic) == 1usize)
+
+    // Stop refreshing -> fades out and stops cleanly within 6 ticks, unpinning its clip.
+    for _ in 0..8 {
+        let _ = VirtualMicrophone.step_40hz(inout vmic, inout mixer, inout loader, in pack) catch |_| assert(false)
+    }
+    assert(VirtualMicrophone.active_emitter_count(in vmic) == 0usize)
+    assert(sid.SoundLoader.pin_count(in loader, 0u32) == 0u32)
+
+    // Regression (Finding 4): PLAY_ALL sibling upkeep, position update, stop_emitter, and EmitterPoolFull rollback!
+    let h_dual = VirtualMicrophone.play_chunk_sound(
+        inout vmic, inout mixer, inout loader, in pack,
+        "PlayAll_Dual", 0u32, 450.0f32, 200.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, true, true, false,
+    ) catch |_| {
+        assert(false)
+        emit.EmitterHandle.invalid()
+    }
+    assert(VirtualMicrophone.active_emitter_count(in vmic) == 2usize)
+    assert(sid.SoundLoader.pin_count(in loader, 0u32) == 2u32)
+    for _ in 0..6 {
+        assert(VirtualMicrophone.keep_emitter_alive(inout vmic, h_dual))
+        assert(VirtualMicrophone.update_chunk_position(inout vmic, h_dual, 500.0f32, 200.0f32, 0.0f32, 0.0f32))
+        let _ = VirtualMicrophone.step_40hz(inout vmic, inout mixer, inout loader, in pack) catch |_| assert(false)
+    }
+    assert(VirtualMicrophone.active_emitter_count(in vmic) == 2usize)
+    let _ = VirtualMicrophone.stop_emitter(inout vmic, inout mixer, inout loader, h_dual) catch |_| assert(false)
+    assert(VirtualMicrophone.active_emitter_count(in vmic) == 0usize)
+    assert(sid.SoundLoader.pin_count(in loader, 0u32) == 0u32)
+
+    // Fill 127 of 128 emitter slots so spawning a 2-variant PLAY_ALL hits EmitterPoolFull on variant 2 and rolls back variant 1!
+    for _ in 0usize..127usize {
+        var dummy = emit.EmitterSlot.empty()
+        dummy.room_idx = 0u32
+        let _ = emit.EmitterPool.alloc_slot(inout vmic.emitters, dummy) catch |_| {
+            assert(false)
+            emit.EmitterHandle.invalid()
+        }
+    }
+    assert(VirtualMicrophone.active_emitter_count(in vmic) == 127usize)
+    var hit_full = false
+    let _ = VirtualMicrophone.play_chunk_sound(
+        inout vmic, inout mixer, inout loader, in pack,
+        "PlayAll_Dual", 0u32, 450.0f32, 200.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, true, false, false,
+    ) catch |_| {
+        hit_full = true
+        emit.EmitterHandle.invalid()
+    }
+    assert(hit_full)
+    assert(VirtualMicrophone.active_emitter_count(in vmic) == 127usize)
+    assert(sid.SoundLoader.pin_count(in loader, 0u32) == 0u32)
+    for si in 0usize..emit.MAX_EMITTERS {
+        let _ = emit.EmitterPool.release_slot(inout vmic.emitters, si)
+    }
+    assert(VirtualMicrophone.active_emitter_count(in vmic) == 0usize)
+
+    // Consume sim hints filters to viewed room.
+    let hints: [rcmd.SoundHintCmd; 2] = [
+        rcmd.SoundHintCmd.{ room_idx: 0u32, sound_kind: rcmd.SOUND_HINT_SLUGCAT_JUMP, pad0: 0u16, pos_x: 420.0f32, pos_y: 200.0f32, volume: 0.8f32 },
+        rcmd.SoundHintCmd.{ room_idx: 3u32, sound_kind: rcmd.SOUND_HINT_SLUGCAT_JUMP, pad0: 0u16, pos_x: 420.0f32, pos_y: 200.0f32, volume: 0.8f32 },
+    ]
+    let fired = VirtualMicrophone.consume_sim_hints(inout vmic, inout mixer, inout loader, in pack, Slice.as_view(hints))
+    assert(fired == 1u32)
+
+    // MenuMicrophone triggers UI sound cleanly even when paused.
+    VirtualMicrophone.set_environment(inout vmic, 0.0f32, 0.0f32, 0.0f32, 1.0f32, true)
+    let ui_n = MenuMicrophone.play_sound_id(
+        inout menu, inout mixer, inout loader, in pack,
+        sid.SoundId.MenuButtonStandardPressed, 1.0f32, 1.0f32,
+    ) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(ui_n == 1u32)
+
+    // Regression (Finding 7): SPSC CommandQueueFull retains pending_stop and unapplied pan/gain until queue drains!
+    var small_cfg = saudio.MixerConfig.default()
+    small_cfg.command_queue_cap = 64usize
+    let (sc_raw, se_raw) = saudio.create_mixer(small_cfg) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var smix = move sc_raw
+    var seng = move se_raw
+    var sloader = sid.SoundLoader.new()
+    var svmic = VirtualMicrophone.new(77u64)
+    VirtualMicrophone.new_room(inout svmic, 0u32, 400.0f32, 200.0f32)
+    let h_fade = VirtualMicrophone.play_chunk_sound(
+        inout svmic, inout smix, inout sloader, in pack,
+        "Slugcat_Normal_Jump", 0u32, 400.0f32, 200.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, true, false, false,
+    ) catch |_| {
+        assert(false)
+        emit.EmitterHandle.invalid()
+    }
+    let h_move = VirtualMicrophone.play_chunk_sound(
+        inout svmic, inout smix, inout sloader, in pack,
+        "Slugcat_Normal_Jump", 0u32, 400.0f32, 200.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, true, false, false,
+    ) catch |_| {
+        assert(false)
+        emit.EmitterHandle.invalid()
+    }
+    assert(emit.EmitterPool.begin_fade_out(inout svmic.emitters, h_fade, 1u32))
+    assert(VirtualMicrophone.update_chunk_position(inout svmic, h_move, 900.0f32, 200.0f32, 0.0f32, 0.0f32))
+    // Saturate the 64-slot SPSC ring.
+    for _ in 0..80 {
+        let _ = saudio.MixerControl.set_master_gain(inout smix, 1.0f32) catch |_| { break }
+    }
+    let prev_pan = svmic.emitters.slots[usize.from(h_move.index)].last_pan
+    let _ = VirtualMicrophone.step_40hz(inout svmic, inout smix, inout sloader, in pack) catch |_| assert(false)
+    // Because queue was full, h_fade stays alive (pending_stop=true) and h_move did not desync last_pan!
+    assert(emit.EmitterPool.is_alive(in svmic.emitters, h_fade))
+    assert(svmic.emitters.slots[usize.from(h_fade.index)].pending_stop)
+    assert(svmic.emitters.slots[usize.from(h_move.index)].last_pan == prev_pan)
+
+    // Drain SPSC queue via render_block and step again -> both stop and pan update apply cleanly!
+    var blk = Vec.[f32].new()
+    Vec.resize(inout blk, 512usize, 0.0f32)
+    var bm = Vec.as_mut_slice(inout blk)
+    saudio.MixerEngine.render_block(inout seng, inout bm)
+    let _ = VirtualMicrophone.step_40hz(inout svmic, inout smix, inout sloader, in pack) catch |_| assert(false)
+    assert(!emit.EmitterPool.is_alive(in svmic.emitters, h_fade))
+    assert(svmic.emitters.slots[usize.from(h_move.index)].last_pan > 0.5f32)
+
+    paudio.AudioPack.close(inout pack)
+}

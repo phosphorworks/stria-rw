@@ -1,0 +1,292 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// GarbageWorm pit-anchored spear stealer and hostile tentacle drag AI.
+
+module entities/tier2/specialists/garbage
+
+import entities/items as items_mod
+import math/custom as rwc
+import pack/world as pworld
+import physics/body/parts as bp
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+
+pub const GW_GRAB_NONE: u8 = 0u8
+pub const GW_GRAB_PLAYER: u8 = 1u8
+pub const GW_GRAB_CREATURE: u8 = 2u8
+
+// ---- GarbageWorm (Pit-Anchored Spear Stealer / Hostile Tentacle Drag) ----
+
+@flat
+pub struct GarbageWormState {
+    alive: bool,
+    angry: bool,
+    angry_target_is_player: bool,
+    grab_target_type: u8,
+    anchor_x: f32,
+    anchor_y: f32,
+    angry_target_id: u32,
+    grab_target_id: u32,
+    grab_chunk: u32,
+    angry_timer: u16,
+    steal_cooldown: u16,
+    sway_phase: f32,
+    stolen_item: items_mod.ItemHandle,
+    tentacle: bp.Tentacle,
+}
+
+impl GarbageWormState {
+    pub fn new(anchor_x: f32, anchor_y: f32, seed: u32) -> Self {
+        let ax = if math.is_finite_f32(anchor_x) { anchor_x } else { 0.0f32 }
+        let ay = if math.is_finite_f32(anchor_y) { anchor_y } else { 0.0f32 }
+        let ph = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        Self.{
+            alive: true,
+            angry: false,
+            angry_target_is_player: false,
+            grab_target_type: GW_GRAB_NONE,
+            anchor_x: ax,
+            anchor_y: ay,
+            angry_target_id: 0u32,
+            grab_target_id: 0u32,
+            grab_chunk: pchunks.INVALID_CHUNK,
+            angry_timer: 0u16,
+            steal_cooldown: 0u16,
+            sway_phase: ph,
+            stolen_item: items_mod.ItemHandle.invalid(),
+            tentacle: bp.Tentacle.new(ax, ay, 14u8, 175.0f32),
+        }
+    }
+
+    pub fn release_all(inout self: Self, inout items: items_mod.ItemStore, inout chunks: pchunks.BodyChunkTable) {
+        self.grab_target_type = GW_GRAB_NONE
+        self.grab_target_id = 0u32
+        self.grab_chunk = pchunks.INVALID_CHUNK
+        bp.Tentacle.clear_grab(inout self.tentacle)
+        if items_mod.ItemStore.is_handle_valid(in items, self.stolen_item) {
+            items_mod.ItemStore.set_free(inout items, inout chunks, self.stolen_item.idx, 0.0f32, 2.0f32)
+        }
+        self.stolen_item = items_mod.ItemHandle.invalid()
+    }
+
+    pub fn provoke(inout self: Self, attacker_is_player: bool, attacker_id: u32) {
+        self.angry = true
+        self.angry_target_is_player = attacker_is_player
+        self.angry_target_id = attacker_id
+        self.angry_timer = 500u16
+    }
+
+    // Steps GarbageWorm: when calm steals nearby/held Spears harmlessly; when angry (speared or hostile COMM_GARBAGE_WORMS rep) grabs & drags target!
+    // Returns (stole_item_handle, grabbed_target_now).
+    pub fn step(
+        inout self: Self,
+        tick: u32,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        comm_rep_hostile: bool,
+        has_spear_cand: bool,
+        spear_handle: items_mod.ItemHandle,
+        spear_pos: rwc.Vec2,
+        has_hostile_target: bool,
+        target_type: u8,
+        target_id: u32,
+        target_chunk: u32,
+        inout chunks: pchunks.BodyChunkTable,
+        inout items: items_mod.ItemStore,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+    ) -> (items_mod.ItemHandle, bool) {
+        if self.steal_cooldown > 0u16 { self.steal_cooldown = self.steal_cooldown - 1u16 }
+        if self.angry_timer > 0u16 {
+            self.angry_timer = self.angry_timer - 1u16
+            if (self.angry_timer == 0u16) and (!comm_rep_hostile) {
+                self.angry = false
+            }
+        }
+        if comm_rep_hostile {
+            self.angry = true
+        }
+        self.sway_phase = self.sway_phase + 0.1f32
+        if self.sway_phase > 6.283185f32 {
+            self.sway_phase = self.sway_phase - 6.283185f32
+        }
+
+        // Validate held stolen spear handle every tick!
+        if items_mod.ItemHandle.is_valid(self.stolen_item) and (!items_mod.ItemStore.is_handle_valid(in items, self.stolen_item)) {
+            self.stolen_item = items_mod.ItemHandle.invalid()
+        }
+
+        let ax = self.anchor_x
+        let ay = self.anchor_y
+        var newly_stolen = items_mod.ItemHandle.invalid()
+        var dragged_target = false
+
+        if self.angry {
+            // Drop any stolen spear so we can grab & drag the hostile target!
+            if items_mod.ItemHandle.is_valid(self.stolen_item) {
+                items_mod.ItemStore.set_free(inout items, inout chunks, self.stolen_item.idx, 0.0f32, 2.0f32)
+                self.stolen_item = items_mod.ItemHandle.invalid()
+            }
+            if self.grab_target_type != GW_GRAB_NONE {
+                let gu = usize.from(self.grab_chunk)
+                if (self.grab_chunk == pchunks.INVALID_CHUNK) or (gu >= Vec.len(chunks.alive)) or (!chunks.alive[gu]) or chunks.kinematic[gu] {
+                    self.grab_target_type = GW_GRAB_NONE
+                    self.grab_target_id = 0u32
+                    self.grab_chunk = pchunks.INVALID_CHUNK
+                } else {
+                    let tpos = rwc.Vec2.new(chunks.pos_x[gu], chunks.pos_y[gu])
+                    bp.Tentacle.set_grab_target(inout self.tentacle, tpos.x, tpos.y)
+                    self.tentacle.retract_fac = 0.45f32
+                    bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.15f32)
+                    let dx = ax - tpos.x
+                    let dy = ay - tpos.y
+                    let d = math.sqrt_f32((dx * dx) + (dy * dy))
+                    if d > 1.0e-4f32 {
+                        chunks.vel_x[gu] = rwc.lerp(chunks.vel_x[gu], (dx / d) * 4.5f32, 0.5f32)
+                        chunks.vel_y[gu] = rwc.lerp(chunks.vel_y[gu], (dy / d) * 4.5f32, 0.5f32)
+                    }
+                    dragged_target = true
+                }
+            } else if has_hostile_target and (target_chunk != pchunks.INVALID_CHUNK) {
+                let tu = usize.from(target_chunk)
+                if (tu < Vec.len(chunks.alive)) and chunks.alive[tu] and (!chunks.kinematic[tu]) {
+                    let tpos = rwc.Vec2.new(chunks.pos_x[tu], chunks.pos_y[tu])
+                    if rwc.dist_less(rwc.Vec2.new(ax, ay), tpos, 185.0f32) {
+                        self.tentacle.retract_fac = 0.0f32
+                        bp.Tentacle.set_grab_target(inout self.tentacle, tpos.x, tpos.y)
+                        bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.1f32)
+                        bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.1f32)
+                        let tip = rwc.Vec2.new(self.tentacle.tip_x, self.tentacle.tip_y)
+                        if rwc.dist_less(tip, tpos, 32.0f32) {
+                            self.grab_target_type = target_type
+                            self.grab_target_id = target_id
+                            self.grab_chunk = target_chunk
+                            dragged_target = true
+                        }
+                    } else {
+                        bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.2f32)
+                    }
+                }
+            } else {
+                bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.2f32)
+            }
+        } else {
+            // Calm mode: release any old combat grab; reach for and harmlessly steal nearby/held Spears!
+            self.grab_target_type = GW_GRAB_NONE
+            self.grab_target_id = 0u32
+            self.grab_chunk = pchunks.INVALID_CHUNK
+
+            if items_mod.ItemHandle.is_valid(self.stolen_item) {
+                // Hold stolen spear harmlessly above pit!
+                let hold_x = ax + (math.sin_f32(self.sway_phase) * 18.0f32)
+                let hold_y = ay + 110.0f32
+                self.tentacle.retract_fac = 0.15f32
+                bp.Tentacle.set_grab_target(inout self.tentacle, hold_x, hold_y)
+                bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.15f32)
+                let ic = items.chunk_idx[usize.from(self.stolen_item.idx)]
+                pchunks.BodyChunkTable.set_pos(inout chunks, ic, self.tentacle.tip_x, self.tentacle.tip_y)
+            } else if has_spear_cand and (self.steal_cooldown == 0u16) and items_mod.ItemStore.is_handle_valid(in items, spear_handle) and math.is_finite_f32(spear_pos.x) and math.is_finite_f32(spear_pos.y) {
+                if rwc.dist_less(rwc.Vec2.new(ax, ay), spear_pos, 185.0f32) {
+                    self.tentacle.retract_fac = 0.0f32
+                    bp.Tentacle.set_grab_target(inout self.tentacle, spear_pos.x, spear_pos.y)
+                    bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.1f32)
+                    bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.1f32)
+                    let tip = rwc.Vec2.new(self.tentacle.tip_x, self.tentacle.tip_y)
+                    if rwc.dist_less(tip, spear_pos, 32.0f32) {
+                        self.stolen_item = spear_handle
+                        self.steal_cooldown = 40u16
+                        items_mod.ItemStore.set_carried(inout items, inout chunks, spear_handle.idx)
+                        newly_stolen = spear_handle
+                    }
+                } else {
+                    bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.2f32)
+                }
+            } else {
+                let idle_x = ax + (math.sin_f32(self.sway_phase) * 26.0f32)
+                let idle_y = ay + 100.0f32
+                self.tentacle.retract_fac = 0.2f32
+                bp.Tentacle.set_grab_target(inout self.tentacle, idle_x, idle_y)
+                bp.Tentacle.step(inout self.tentacle, in scenario, in rm, tick, ax, ay, 0.2f32)
+            }
+        }
+
+        // Sync head chunk to tentacle tip & base chunk to pit anchor!
+        let nc = if usize.from(chunk_count) > 8usize { 8usize } else { usize.from(chunk_count) }
+        for ci in 0usize..nc {
+            let cidx = chunk_indices[ci]
+            let cu = usize.from(cidx)
+            if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                let px = if ci == 0usize { self.tentacle.tip_x } else { self.anchor_x }
+                let py = if ci == 0usize { self.tentacle.tip_y } else { self.anchor_y }
+                pchunks.BodyChunkTable.set_pos(inout chunks, cidx, px, py)
+                chunks.vel_x[cu] = 0.0f32
+                chunks.vel_y[cu] = 0.0f32
+                chunks.kinematic[cu] = true
+                chunks.collide_with_terrain[cu] = false
+                chunks.collide_with_objects[cu] = true
+            }
+        }
+        (newly_stolen, dragged_target)
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.angry)
+        rwc.StateHasher.write_bool(inout h, self.angry_target_is_player)
+        rwc.StateHasher.write_u8(inout h, self.grab_target_type)
+        rwc.StateHasher.write_f32(inout h, self.anchor_x)
+        rwc.StateHasher.write_f32(inout h, self.anchor_y)
+        rwc.StateHasher.write_u32(inout h, self.angry_target_id)
+        rwc.StateHasher.write_u32(inout h, self.grab_target_id)
+        rwc.StateHasher.write_u32(inout h, self.grab_chunk)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.angry_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.steal_cooldown))
+        rwc.StateHasher.write_f32(inout h, self.sway_phase)
+        rwc.StateHasher.write_u32(inout h, self.stolen_item.idx)
+        rwc.StateHasher.write_u32(inout h, self.stolen_item.gen)
+        bp.Tentacle.hash_into(in self.tentacle, inout h)
+    }
+}
+
+pub struct GarbageWormPool {
+    states: Vec[GarbageWormState],
+}
+
+impl GarbageWormPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[GarbageWormState].new() }
+    }
+
+    pub fn alloc(inout self: Self, x: f32, y: f32, seed: u32) -> u32 needs Alloc {
+        let st = GarbageWormState.new(x, y, seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            GarbageWormState.hash_into(in self.states[i], inout h)
+        }
+    }
+}

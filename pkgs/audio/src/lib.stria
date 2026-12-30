@@ -1,0 +1,663 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Pure-Stria Rain World hard real-time audio engine, VirtualMicrophone, and procedural Music (pkgs/audio).
+
+module rw_audio
+
+import audio as saudio
+import codecs as codecs
+import codecs/core/media as cmedia
+import codecs/fsb5/types as fsb5_types
+import codecs/ogg/demuxer as ogg_demux
+import codecs/vorbis/decoder as vorbis_dec
+import core/error as err_mod
+import core/sound as sid_mod
+import mic/emitter as emit_mod
+import mic/modifiers as mod_mod
+import mic/virtual as vmic_mod
+import music/player as mplayer_mod
+import music/procedural as proc_mod
+import music/threat as threat_mod
+import pack/atlases as patlas
+import pack/audio as paudio
+import pack/error as perr
+import pack/images as pimg
+import pack/mmap/blob as mblob
+import pack/screens as pscr
+import pack/world as pworld
+import scenario as scen
+import session/system as sys_mod
+import sim as rwsim
+import std/encoding/base64 as b64
+import std/math as math
+
+// Public type re-exports.
+pub type SoundHintCmd = rwsim.SoundHintCmd
+pub type RwAudioError = err_mod.RwAudioError
+pub type SoundId = sid_mod.SoundId
+pub type AudioRng = sid_mod.AudioRng
+pub type ResolvedVariant = sid_mod.ResolvedVariant
+pub type SoundLoader = sid_mod.SoundLoader
+pub type BusVolumes = mod_mod.BusVolumes
+pub type AcousticContext = mod_mod.AcousticContext
+pub type SoundModifiers = mod_mod.SoundModifiers
+pub type SoundEmitterKind = emit_mod.SoundEmitterKind
+pub type EmitterHandle = emit_mod.EmitterHandle
+pub type EmitterSlot = emit_mod.EmitterSlot
+pub type EmitterPool = emit_mod.EmitterPool
+pub type MenuMicrophone = vmic_mod.MenuMicrophone
+pub type VirtualMicrophone = vmic_mod.VirtualMicrophone
+pub type CreatureDangerClass = threat_mod.CreatureDangerClass
+pub type ThreatSource = threat_mod.ThreatSource
+pub type ThreatTracker = threat_mod.ThreatTracker
+pub type ProcTrackInfo = proc_mod.ProcTrackInfo
+pub type ProcLayerInfo = proc_mod.ProcLayerInfo
+pub type ProcMusicContext = proc_mod.ProcMusicContext
+pub type ProceduralMusic = proc_mod.ProceduralMusic
+pub type SongConfig = mplayer_mod.SongConfig
+pub type Song = mplayer_mod.Song
+pub type GhostSong = mplayer_mod.GhostSong
+pub type SongTrigger = mplayer_mod.SongTrigger
+pub type MusicPlayer = mplayer_mod.MusicPlayer
+pub type RwAudioConfig = sys_mod.RwAudioConfig
+pub type RwAudioSystem = sys_mod.RwAudioSystem
+
+pub fn sound_hint_to_id(sound_kind: u16) -> Option[SoundId] {
+    sid_mod.sound_hint_to_id(sound_kind)
+}
+
+pub fn sound_hint_to_name(sound_kind: u16) -> Option[Str] {
+    sid_mod.sound_hint_to_name(sound_kind)
+}
+
+pub fn decode_clip_from_pack(
+    in pack: paudio.AudioPack,
+    clip_idx: u32,
+    in vorbis_registry: codecs.Fsb5VorbisSetupRegistry,
+    in limits: codecs.DecodeLimits,
+) -> saudio.AudioClip needs Alloc fails RwAudioError {
+    sid_mod.decode_clip_from_pack(in pack, clip_idx, in vorbis_registry, in limits)?
+}
+
+pub fn pcm_hash_fnv1a64(samples: view [f32]) -> u64 {
+    sys_mod.pcm_hash_fnv1a64(samples)
+}
+
+pub fn compute_metrics(samples: view [f32], channels: u16) -> saudio.BlockMetrics {
+    sys_mod.compute_metrics(samples, channels)
+}
+
+pub fn encode_wav_pcm16(
+    samples: view [f32],
+    sample_rate: u32,
+    channels: u16,
+) -> Vec[u8] needs Alloc fails RwAudioError {
+    sys_mod.encode_wav_pcm16(samples, sample_rate, channels)?
+}
+
+pub fn write_wav_pcm16(
+    path: Str,
+    samples: view [f32],
+    sample_rate: u32,
+    channels: u16,
+) needs Alloc fails RwAudioError {
+    sys_mod.write_wav_pcm16(path, samples, sample_rate, channels)?
+}
+
+// ---- End-to-End Integration Fixtures & Tests ----
+
+fn make_sine_wav(freq_hz: f64, frames: usize, amp: f32) -> Vec[u8] needs Alloc {
+    var pcm = cmedia.AudioPcmF32.new(48000u32, 1u16)
+    for i in 0usize..frames {
+        let ph = (math.TAU * freq_hz * f64.from(i)) / 48000.0
+        Vec.push(inout pcm.samples, f32.trunc(math.sin(ph)) * amp)
+    }
+    codecs.encode_wav_pcm16(in pcm) catch |_| Vec.[u8].new()
+}
+
+fn build_e2e_audio_bytes() -> Vec[u8] needs Alloc {
+    var pb = paudio.AudioPackBuilder.new()
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "jump_a", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 60u32, make_sine_wav(520.0, 2880usize, 0.55f32)) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "step_a", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 30u32, make_sine_wav(260.0, 1440usize, 0.4f32)) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "ui_click", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 25u32, make_sine_wav(880.0, 1200usize, 0.5f32)) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "TH_SU - BASS", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_MUSIC_PROC, 1u8, 16u8, 48000u32, 100u32, make_sine_wav(110.0, 4800usize, 0.35f32)) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "TH_SU - DANGER", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_MUSIC_PROC, 1u8, 16u8, 48000u32, 100u32, make_sine_wav(220.0, 4800usize, 0.35f32)) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "Ghost_Theme", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_MUSIC_SONG, 1u8, 16u8, 48000u32, 100u32, make_sine_wav(330.0, 4800usize, 0.45f32)) catch |_| 0u32
+
+    let s_jmp = paudio.AudioPackBuilder.begin_sound_id(inout pb, "Slugcat_Normal_Jump", 0u32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1200.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_jmp, "jump_a", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32) catch |_| {}
+    let s_stp = paudio.AudioPackBuilder.begin_sound_id(inout pb, "Slugcat_Step_A", 0u32, 1.0f32, 0.7f32, 1.0f32, 0.0f32, 0.0f32, 1200.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_stp, "step_a", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32) catch |_| {}
+    let s_ui = paudio.AudioPackBuilder.begin_sound_id(inout pb, "MENU_Button_Standard_Button_Pressed", 0u32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_ui, "ui_click", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32) catch |_| {}
+
+    let ridx = paudio.AudioPackBuilder.begin_proc_music_region(inout pb, "SU") catch |_| 0u32
+    let t0 = paudio.AudioPackBuilder.add_proc_track(inout pb, ridx, "TH_SU - BASS", "NEUTRAL", paudio.PROC_TAG_NEUTRAL) catch |_| 0u32
+    let t1 = paudio.AudioPackBuilder.add_proc_track(inout pb, ridx, "TH_SU - DANGER", "DANGER", paudio.PROC_TAG_DANGER) catch |_| 0u32
+    let l0: [u32; 1] = [t0]
+    let l1: [u32; 2] = [t0, t1]
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, ridx, 0u32, 0.0f32, Slice.as_view(l0)) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, ridx, 1u32, 0.35f32, Slice.as_view(l1)) catch |_| {}
+    paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
+}
+
+fn build_e2e_scenario() -> scen.Scenario needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let _ = pworld.WorldPackBuilder.add_region(inout wb, "SU", pworld.RegionEntry.{
+        code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+        default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+        first_room: 0u32, room_count: 1u32, first_gate: 0u32, gate_count: 0u32,
+        first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+        first_template: 0u32, template_count: 0u32,
+    }) catch |_| 0u32
+    let w: u32 = 16u32
+    let h: u32 = 10u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            var cell = pworld.TileCell.air()
+            if (py == 0u32) or (py == (h - 1u32)) or (x == 0u32) or (x == (w - 1u32)) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SU_A01", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+
+    let ab = patlas.AtlasPackBuilder.new()
+    let ib = pimg.ImagePackBuilder.new()
+    let sb = pscr.ScreenPackBuilder.new()
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        patlas.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new(),
+        build_e2e_audio_bytes(),
+        pimg.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new(),
+        pscr.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new(),
+    ) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+fn run_sim_audio_pass(in sc: scen.Scenario, in apack: paudio.AudioPack) -> (Vec[f32], u64, u32) needs Alloc {
+    var world = rwsim.SimWorld.load_region(in sc, 0u32, rwsim.SlugcatClass.Survivor, 1200i32)
+    var sys = RwAudioSystem.new_offline(RwAudioConfig.offline_compact(48000u32)) catch |_| {
+        assert(false)
+        loop {}
+    }
+    let _ = RwAudioSystem.load_procedural_region(inout sys, in apack, "SU") catch |_| {
+        assert(false)
+        false
+    }
+    // Escalate threat midway and also trigger UI click + GhostSong override.
+    var all_pcm = Vec.[f32].new()
+    var total_dispatched: u32 = 0u32
+    for t in 0u32..40u32 {
+        var inp = rwsim.PlayerInput.neutral()
+        inp.x = 1i8
+        if (t == 8u32) or (t == 24u32) {
+            inp.jmp = true
+        }
+        rwsim.SimWorld.step_sequential(inout world, in sc, in inp)
+        if t == 15u32 {
+            ThreatTracker.add_source(inout sys.threat, ThreatSource.{
+                distance: 100.0f32,
+                visible: true,
+                aggression: 1.0f32,
+                danger_weight: 1.2f32,
+                creature_class: CreatureDangerClass.Apex,
+            })
+        }
+        if t == 20u32 {
+            let _ = RwAudioSystem.play_ui_sound(inout sys, in apack, SoundId.MenuButtonStandardPressed, 0.8f32, 1.0f32) catch |_| 0u32
+        }
+        if t == 30u32 {
+            let _ = RwAudioSystem.start_ghost_song(inout sys, in apack, "Ghost_Theme", 1.0f32) catch |_| false
+        }
+        let d = RwAudioSystem.step_from_sim(inout sys, in world, in apack, 160.0f32, 60.0f32, 0.0f32) catch |_| {
+            assert(false)
+            0u32
+        }
+        total_dispatched = total_dispatched + d
+        let tick_pcm = RwAudioSystem.render_tick_f32(inout sys) catch |_| {
+            assert(false)
+            Vec.[f32].new()
+        }
+        for i in 0usize..Vec.len(in tick_pcm) {
+            Vec.push(inout all_pcm, tick_pcm[i])
+        }
+    }
+    let h = pcm_hash_fnv1a64(Vec.as_slice(all_pcm))
+    (move all_pcm, h, total_dispatched)
+}
+
+test "end to end sim to audio offline render determinism wav roundtrip and music arbitration" {
+    var sc = build_e2e_scenario()
+    let raw_audio = build_e2e_audio_bytes()
+    let plim = perr.PackLimits.default_limits()
+    let ablob = mblob.MmapBlob.from_vec(move raw_audio, in plim) catch |_| {
+        assert(false)
+        mblob.MmapBlob.empty()
+    }
+    var apack = paudio.AudioPack.open_blob(move ablob, in plim) catch |_| {
+        assert(false)
+        return
+    }
+
+    let (pcm1, hash1, disp1) = run_sim_audio_pass(in sc, in apack)
+    let (pcm2, hash2, disp2) = run_sim_audio_pass(in sc, in apack)
+    assert(disp1 > 0u32)
+    assert(disp1 == disp2)
+    assert(hash1 == hash2)
+    assert(Vec.len(in pcm1) == (40usize * 1200usize * 2usize))
+
+    let metrics = compute_metrics(Vec.as_slice(pcm1), 2u16)
+    assert(metrics.frame_count == 48000usize)
+    assert((metrics.rms_left > 0.05f32) and (metrics.rms_right > 0.05f32))
+    assert((metrics.peak_left > 0.1f32) and (metrics.peak_left <= 1.0f32))
+
+    // WAV PCM16 round-trip check.
+    let wav = encode_wav_pcm16(Vec.as_slice(pcm1), 48000u32, 2u16) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let decoded = codecs.decode_wav_f32(Vec.as_slice(wav)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((decoded.audio.sample_rate == 48000u32) and (decoded.audio.channels == 2u16))
+    assert(Vec.len(in decoded.audio.samples) == Vec.len(in pcm1))
+
+    paudio.AudioPack.close(inout apack)
+    scen.Scenario.close(inout sc)
+}
+
+fn push_u16_le_it(inout b: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout b, u8.trunc(v & 0xFFu16))
+    Vec.push(inout b, u8.trunc((v >> 8u16) & 0xFFu16))
+}
+
+fn push_u32_le_it(inout b: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout b, u8.trunc(v & 0xFFu32))
+    Vec.push(inout b, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout b, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout b, u8.trunc((v >> 24u32) & 0xFFu32))
+}
+
+fn push_u64_le_it(inout b: Vec[u8], v: u64) needs Alloc {
+    push_u32_le_it(inout b, u32.trunc(v & 0xFFFF_FFFFu64))
+    push_u32_le_it(inout b, u32.trunc((v >> 32u64) & 0xFFFF_FFFFu64))
+}
+
+test "fsb5 vorbis registered setup decodes and plays through rw audio system" {
+    // Reassemble an FSB5-Vorbis bank from a synthetic Ogg Vorbis stream, register setup header, and play!
+    var s = String.with_capacity(6400usize)
+    String.push_str(inout s, "T2dnUwACAAAAAAAAAACE3gsVAAAAAIS1iwwBHgF2b3JiaXMAAAAAAoC7AAAAAAAAgLUBAAAAAAC4AU9nZ1MAAAAAAAAAAAAA")
+    String.push_str(inout s, "hN4LFQEAAAAYKxcDEUD///////////////////8HA3ZvcmJpcw0AAABMYXZmNjMuMTYuMTAwAQAAAB8AAABlbmNvZGVyPUxh")
+    String.push_str(inout s, "dmM2My4yNC4xMDAgbGlidm9yYmlzAQV2b3JiaXMlQkNWAQBAAAAkcxgqRqVzFoQQGkJQGeMcQs5r7BlCTBGCHDJMW8slc5Ah")
+    String.push_str(inout s, "pKBCiFsogdCQVQAAQAAAh0F4FISKQQghhCU9WJKDJz0IIYSIOXgUhGlBCCGEEEIIIYQQQgghhEU5aJKDJ0EIHYTjMDgMg+U4")
+    String.push_str(inout s, "+ByERTlYEIMnQegghA9CuJqDrDkIIYQkNUhQgwY56ByEwiwoioLEMLgWhAQ1KIyC5DDI1IMLQoiag0k1+BqEZ0F4FoRpQQgh")
+    String.push_str(inout s, "hCRBSJCDBkHIGIRGQViSgwY5uBSEy0GoGoQqOQgfhCA0ZBUAkAAAoKIoiqIoChAasgoAyAAAEEBRFMdxHMmRHMmxHAsIDVkF")
+    String.push_str(inout s, "AAABAAgAAKBIiqRIjuRIkiRZkiVZkiVZkuaJqizLsizLsizLMhAasgoASAAAUFEMRXEUBwgNWQUAZAAACKA4iqVYiqVoiueI")
+    String.push_str(inout s, "jgiEhqwCAIAAAAQAABA0Q1M8R5REz1RV17Zt27Zt27Zt27Zt27ZtW5ZlGQgNWQUAQAAAENJpZqkGiDADGQZCQ1YBAAgAAIAR")
+    String.push_str(inout s, "ijDEgNCQVQAAQAAAgBhKDqIJrTnfnOOgWQ6aSrE5HZxItXmSm4q5Oeecc87J5pwxzjnnnKKcWQyaCa0555zEoFkKmgmtOeec")
+    String.push_str(inout s, "J7F50JoqrTnnnHHO6WCcEcY555wmrXmQmo21OeecBa1pjppLsTnnnEi5eVKbS7U555xzzjnnnHPOOeec6sXpHJwTzjnnnKi9")
+    String.push_str(inout s, "uZab0MU555xPxunenBDOOeecc84555xzzjnnnCA0ZBUAAAQAQBCGjWHcKQjS52ggRhFiGjLpQffoMAkag5xC6tHoaKSUOggl")
+    String.push_str(inout s, "lXFSSicIDVkFAAACAEAIIYUUUkghhRRSSCGFFGKIIYYYcsopp6CCSiqpqKKMMssss8wyyyyzzDrsrLMOOwwxxBBDK63EUlNt")
+    String.push_str(inout s, "NdZYa+4555qDtFZaa621UkoppZRSCkJDVgEAIAAABEIGGWSQUUghhRRiiCmnnHIKKqiA0JBVAAAgAIAAAAAAT/Ic0REd0REd")
+    String.push_str(inout s, "0REd0REd0fEczxElURIlURIt0zI101NFVXVl15Z1Wbd9W9iFXfd93fd93fh1YViWZVmWZVmWZVmWZVmWZVmWIDRkFQAAAgAA")
+    String.push_str(inout s, "IIQQQkghhRRSSCnGGHPMOegklBAIDVkFAAACAAgAAABwFEdxHMmRHEmyJEvSJM3SLE/zNE8TPVEURdM0VdEVXVE3bVE2ZdM1")
+    String.push_str(inout s, "XVM2XVVWbVeWbVu2dduXZdv3fd/3fd/3fd/3fd/3fV0HQkNWAQASAAA6kiMpkiIpkuM4jiRJQGjIKgBABgBAAACK4iiO4ziS")
+    String.push_str(inout s, "JEmSJWmSZ3mWqJma6ZmeKqpAaMgqAAAQAEAAAAAAAACKpniKqXiKqHiO6IiSaJmWqKmaK8qm7Lqu67qu67qu67qu67qu67qu")
+    String.push_str(inout s, "67qu67qu67qu67qu67qu67quC4SGrAIAJAAAdCRHciRHUiRFUiRHcoDQkFUAgAwAgAAAHMMxJEVyLMvSNE/zNE8TPdETPdNT")
+    String.push_str(inout s, "RVd0gdCQVQAAIACAAAAAAAAADMmwFMvRHE0SJdVSLVVTLdVSRdVTVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV")
+    String.push_str(inout s, "TdM0TRMIDVkJAJABAJAQUy0txpoJiyRi0mqroGMMUuylsUgqZ7W3yjGFGLVeGoeUURB7qSRjikHMLaTQKSat1lRChRSkmGMq")
+    String.push_str(inout s, "FVIOUiA0ZIUAEJoB4HAcQLIsQLIsAAAAAAAAAJA0DdA8D7A0DwAAAAAAAAAkTQMsTwM0zwMAAAAAAAAAAAAAAAAAAAAAAAAA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQNI0QPM8QPM8AAAAAAAAANA8D/A8EfBE")
+    String.push_str(inout s, "EQAAAAAAAAAszwM00QM8UQQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAQNI0QPM8QPM8AAAAAAAAALA8D/BEEdA8EQAAAAAAAAAszwM8UQQ80QMAAAAAAAAAAAAAAAAAAAAAAAAA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAABAAABDgAAAQYCEUGrIiAIgTAHBIEiQJkgTNA0iWBU2DpsE0AZJlQdOgaTBNAAAAAAAAAAAA")
+    String.push_str(inout s, "ACRNg6ZB0yCKAEnToGnQNIgiAAAAAAAAAAAAAJKmQdOgaRBFgKRp0DRoGkQRAAAAAAAAAAAAAM80IYoQRZgmwDNNiCJEEaYJ")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAABhwAAAIMKEMFBqyIgCIEwBwOIplAQCA4ziWBQAAjuNYFgAAWJYligAAYFmaKAIA")
+    String.push_str(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAGHAAAAgw")
+    String.push_str(inout s, "oQwUGrISAIgCAHAoimUBx7Es4DiWBSTJsgCWBdA8gKYBRBEACAAAKHAAAAiwQVNicYBCQ1YCAFEAAAbFsSxNE0WSpGmaJ4ok")
+    String.push_str(inout s, "SdM8TxRpmud5nmnC8zzPNCGKomiaEEVRNE2YpmmqKjBNVRUAAFDgAAAQYIOmxOIAhYasBABCAgAcimJZmuZ5nieKpqmaJEnT")
+    String.push_str(inout s, "PE8URdE0TVNVSZKmeZ4oiqJpmqaqsixN8zxRFEXTVFVVhaZ5niiKommqqurC8zxPFEXRNFXVdeF5nieKomiaquq6EEVRNE3T")
+    String.push_str(inout s, "VE1VdV0giqZpmqqqqq4LRE8UTVNVXdd1geeJommqqqu6LhBN01RVVXVdWQaYpmmqquvKMkBVVdV1XVeWAaqqqq7rurIMUFXX")
+    String.push_str(inout s, "dV1ZlmUAruu6sizLAgAADhwAAAKMoJOMKouw0YQLD0ChISsCgCgAAMAYphRTyjAmIaQQGsYkhBRCJiWl0lKqIKRSUikVhFRK")
+    String.push_str(inout s, "KiWjlFJqKVUQUimplApCKiWVUgAA2IEDANiBhVBoyEoAIA8AgDBGKcYYc04ipBRjzjknEVKKMeeck0ox5pxzzkkpGXPMOeek")
+    String.push_str(inout s, "lM4555xzUkrmnHPOOSmlc84555yUUkrnnHNOSiklhM5BJ6WU0jnnnBMAAFTgAAAQYKPI5gQjQYWGrAQAUgEADI5jWZrmeaJo")
+    String.push_str(inout s, "mpYkaZrneZ4omqYmSZrmeZ4niqrJ8zxPFEXRNFWV53meKIqiaaoq1xVF0zRNVVVdsiyKpmmaquq6ME3TVFXXdV2Ypmmqquu6")
+    String.push_str(inout s, "LmxbVVXVdWUZtq2qquq6sgxc13Vl2ZaBLLuu7NqyAADwBAcAoAIbVkc4KRoLLDRkJQCQAQBAGIOQQgghZRBCCiGElFIICQAA")
+    String.push_str(inout s, "GHAAAAgwoQwUGrISAEgFAACMsdZaa6211kBnrbXWWmutgMxaa6211lprrbXWWmuttdZSa6211lprrbXWWmuttdZaa6211lpr")
+    String.push_str(inout s, "rbXWWmuttdZaa6211lprrbXWWmuttdZaa6211lprLaWUUkoppZRSSimllFJKKaWUUkoFAPpVOAD4P9iwOsJJ0VhgoSErAYBw")
+    String.push_str(inout s, "AADAGKUYcwxCKaVUCDHmnHRUWouxQogx5ySk1FpsxXPOQSghldZiLJ5zDkIpKcVWY1EphFJSSi22WItKoaOSUkqt1ViMMamk")
+    String.push_str(inout s, "1lqLrcZijEkptNRaizEWI2xNqbXYaquxGGNrKi20GGOMxQhfZGwtptpqDcYII1ssLdVaazDGGN1bi6W2mosxPvjaUiwx1lwA")
+    String.push_str(inout s, "AHeDAwBEgo0zrCSdFY4GFxqyEgAICQAgEFKKMcYYc84556RSjDnmnHMOQgihVIoxxpxzDkIIIZSMMeaccxBCCCGEUkrGnHMQ")
+    String.push_str(inout s, "QgghhJBS6pxzEEIIIYQQSimdcw5CCCGEEEIppYMQQgghhBBKKKWkFEIIIYQQQgippJRCCCGEUkIoIZWUUgghhBBCKSWklFIK")
+    String.push_str(inout s, "IYRSQgihhJRSSimFEEIIpZSSUkoppRJKCSWEElIpKaUUSgghlFJKSimlVEoJoYQSSiklpZRSSiGEEEopBQAAHDgAAAQYQScZ")
+    String.push_str(inout s, "VRZhowkXHoBCQ1YCAGQAAJCilFIpLUWCIqUYpBhLRhVzUFqKqHIMUs2pUs4g5iSWiDGElJNUMuYUQgxC6hx1TCkGLZUYQsYY")
+    String.push_str(inout s, "pNhyS6FzDgAAAEEAgICQAAADBAUzAMDgAOFzEHQCBEcbAIAgRGaIRMNCcHhQCRARUwFAYoJCLgBUWFykXVxAlwEu6OKuAyEE")
+    String.push_str(inout s, "IQhBLA6ggAQcnHDDE294wg1O0CkqdSAAAAAAAAwA8AAAkFwAERHRzGFkaGxwdHh8gISIjJAIAAAAAAAXAHwAACQlQERENHMY")
+    String.push_str(inout s, "GRobHB0eHyAhIiMkAQCAAAIAAAAAIIAABAQEAAAAAAACAAAABARPZ2dTAARgCQAAAAAAAITeCxUCAAAAFhB6VQs3JCIiJCIk")
+    String.push_str(inout s, "NzOZ24TtS7zYxoM2lKOs/Dgurl9fvHknmoYpEIDE8dc+7V0WrwrCtqNXoyXI0IHC5695/LhGP+qwRBV876s5e4DjvTr55PsH")
+    String.push_str(inout s, "AAAAAAAAAN6LZTBwY9b2LwWx6d1dk12Eb+s9u4DjvTrLxOFX95vjP930AQAAAAAAgMnq2b923j63jO+rM7uF4706S684Vm+e")
+    String.push_str(inout s, "f+dj6xoAAAAAAAC+75B3PEmlAYTvqzm7geG9Wmxi1O8BAAAAAAAAAB6v3aD822t6nWhmZNaaAXzvqzM7gOO9Osvk+9X909Vv")
+    String.push_str(inout s, "31xrAAAAAAAAEA6Sz9s91gOM76sxe4TjvTp5VwfHAwAAAAAAAABPOtz/DR4tejit9cMhKQB87Vx7Q5v3W0v59wEaVeeJweef")
+    String.push_str(inout s, "TWBW9F/MWacqjatuNU21GkIvslUovH59PD6Oj04Z7K+qKRQAdO9b2rHY/HhDefnpOzwAjQIAgKf2nU7E72MfeLOQudLjII6q")
+    String.push_str(inout s, "7dHVuLS8LlpdKBTIhYE+mpk+gyt/v3cfG95QU8xET+wpAF4T52ckfr9QU/wBT8+fff50PGSrff0+xQDAywAAwIBKpcJiAAAA")
+    String.push_str(inout s, "AAAAAAAAAPL7h2Dlctx8Woz7v2v2AQB4fQBwH/n0wWarzj0607lTkaIqdZXDh3l7XTJet2Ggms1FYWTG6Pf7MwUACwsAFnPt")
+    String.push_str(inout s, "wi7ztvv73puLuXaZN3vsMheDxVy7sAAA/ihuQ5+CivP4eLN6Q814KV7Eh+APrJ/BrT/vUFNTM048fvabjz1XH5phN9afe52W")
+    String.push_str(inout s, "oNLUjKiqCACAEAAAAPYWxyTHbe2Z3ePB67er6YZ+3kjd+lTRqX56h9Iqx7BseXo5fkIDb2ntXJcdL1Ny51rBLG5tcqfwIdcK")
+    String.push_str(inout s, "ZqfwJieCWezdaWFNRS6tHbeCdArLOBKkU1jGLQtrSkZrp5fxYrS21gUvU8uK1k4v48XIkSCdwjJuBSP2m5wIZrEPciIsvdOB")
+    String.push_str(inout s, "6+m7TGzvtH49h9LZA4f6nRPjtH5oIWMAHBkA")
+    let ogg_bytes = b64.decode(String.as_str(s)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let pkts = ogg_demux.demux_all_packets(Vec.as_slice(ogg_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    let ident = vorbis_dec.parse_ident_header(Vec.as_slice(pkts[0usize].data)) catch |_| {
+        assert(false)
+        return
+    }
+    let setup_slice = Vec.as_slice(pkts[2usize].data)
+
+    var fsb_payload = Vec.[u8].new()
+    for i in 3usize..Vec.len(pkts) {
+        let p = Vec.as_slice(pkts[i].data)
+        push_u16_le_it(inout fsb_payload, u16.trunc(Slice.len(p)))
+        Vec.extend_from_slice(inout fsb_payload, p)
+    }
+    push_u16_le_it(inout fsb_payload, 0u16)
+
+    let crc_id: u32 = 0x2468_1357u32
+    var sh = Vec.[u8].new()
+    push_u64_le_it(inout sh, 1u64 | (9u64 << 1u64) | (2400u64 << 34u64))
+    push_u32_le_it(inout sh, 1u32 | (1u32 << 1u32) | (fsb5_types.FSB5_CHUNK_CHANNELS << 25u32))
+    Vec.push(inout sh, u8.trunc(ident.channels))
+    push_u32_le_it(inout sh, 1u32 | (4u32 << 1u32) | (fsb5_types.FSB5_CHUNK_FREQUENCY << 25u32))
+    push_u32_le_it(inout sh, ident.sample_rate)
+    push_u32_le_it(inout sh, 0u32 | (4u32 << 1u32) | (fsb5_types.FSB5_CHUNK_VORBISDATA << 25u32))
+    push_u32_le_it(inout sh, crc_id)
+
+    var bank_b = Vec.[u8].new()
+    Vec.extend_from_slice(inout bank_b, "FSB5")
+    push_u32_le_it(inout bank_b, 1u32)
+    push_u32_le_it(inout bank_b, 1u32)
+    push_u32_le_it(inout bank_b, u32.trunc(Vec.len(sh)))
+    push_u32_le_it(inout bank_b, 0u32)
+    push_u32_le_it(inout bank_b, u32.trunc(Vec.len(fsb_payload)))
+    push_u32_le_it(inout bank_b, fsb5_types.Fsb5Mode.to_u32(in fsb5_types.Fsb5Mode.Vorbis))
+    for _ in 0usize..32usize {
+        Vec.push(inout bank_b, 0u8)
+    }
+    Vec.extend_from_slice(inout bank_b, Vec.as_slice(sh))
+    Vec.extend_from_slice(inout bank_b, Vec.as_slice(fsb_payload))
+
+    var pb = paudio.AudioPackBuilder.new()
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "vorbis_fx", paudio.AUDIO_FMT_FSB5_VORBIS, paudio.AUDIO_CAT_SFX, u8.trunc(ident.channels), 16u8, ident.sample_rate, 50u32, move bank_b) catch |_| 0u32
+    let sid = paudio.AudioPackBuilder.begin_sound_id(inout pb, "Vorbis_Test_Sfx", 0u32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, sid, "vorbis_fx", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32) catch |_| {}
+    let raw = paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
+    let plim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in plim) catch |_| mblob.MmapBlob.empty()
+    var pack = paudio.AudioPack.open_blob(move blob, in plim) catch |_| {
+        assert(false)
+        return
+    }
+
+    var sys = RwAudioSystem.new_offline(RwAudioConfig.offline_compact(48000u32)) catch |_| {
+        assert(false)
+        return
+    }
+    RwAudioSystem.register_vorbis_setup(inout sys, crc_id, setup_slice, ident.blocksize_0, ident.blocksize_1)
+    let _ = RwAudioSystem.play_sound(inout sys, in pack, "Vorbis_Test_Sfx", 0u32, 683.0f32, 384.0f32, 1.0f32, 1.0f32) catch |_| {
+        assert(false)
+        EmitterHandle.invalid()
+    }
+    let pcm = RwAudioSystem.render_frames_f32(inout sys, 2400usize) catch |_| {
+        assert(false)
+        Vec.[f32].new()
+    }
+    let m = compute_metrics(Vec.as_slice(pcm), 2u16)
+    assert(m.peak_left > 0.01f32)
+    paudio.AudioPack.close(inout pack)
+}
+
+test "non-looping song finishes cleanly bus volumes scale linearly and tight clip pool reclaims" {
+    // Build a synthetic pack with short non-looping songs (4800 frames = 0.1s), 2 proc regions, and SFX/UI clips.
+    var pb = paudio.AudioPackBuilder.new()
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "sfx_tone", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 100u32, make_sine_wav(440.0, 4800usize, 0.5f32)) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "ui_tone", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 100u32, make_sine_wav(660.0, 4800usize, 0.5f32)) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "short_song_a", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_MUSIC_SONG, 1u8, 16u8, 48000u32, 100u32, make_sine_wav(330.0, 4800usize, 0.5f32)) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "short_song_b", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_MUSIC_SONG, 1u8, 16u8, 48000u32, 100u32, make_sine_wav(290.0, 4800usize, 0.5f32)) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "TH_SU - ONE", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_MUSIC_PROC, 1u8, 16u8, 48000u32, 100u32, make_sine_wav(110.0, 4800usize, 0.5f32)) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "TH_HI - ONE", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_MUSIC_PROC, 1u8, 16u8, 48000u32, 100u32, make_sine_wav(150.0, 4800usize, 0.5f32)) catch |_| 0u32
+
+    let s_sfx = paudio.AudioPackBuilder.begin_sound_id(inout pb, "Test_Sfx", 0u32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 2000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_sfx, "sfx_tone", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32) catch |_| {}
+    let s_ui = paudio.AudioPackBuilder.begin_sound_id(inout pb, "MENU_Button_Standard_Button_Pressed", 0u32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 2000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_ui, "ui_tone", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32) catch |_| {}
+
+    let r0 = paudio.AudioPackBuilder.begin_proc_music_region(inout pb, "SU") catch |_| 0u32
+    let t0 = paudio.AudioPackBuilder.add_proc_track(inout pb, r0, "TH_SU - ONE", "NEUTRAL", paudio.PROC_TAG_NEUTRAL) catch |_| 0u32
+    let l0: [u32; 1] = [t0]
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, r0, 0u32, 0.0f32, Slice.as_view(l0)) catch |_| {}
+
+    let r1 = paudio.AudioPackBuilder.begin_proc_music_region(inout pb, "HI") catch |_| 0u32
+    let t1 = paudio.AudioPackBuilder.add_proc_track(inout pb, r1, "TH_HI - ONE", "NEUTRAL", paudio.PROC_TAG_NEUTRAL) catch |_| 0u32
+    let l1: [u32; 1] = [t1]
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, r1, 0u32, 0.0f32, Slice.as_view(l1)) catch |_| {}
+
+    let raw = paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
+    let plim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in plim) catch |_| mblob.MmapBlob.empty()
+    var pack = paudio.AudioPack.open_blob(move blob, in plim) catch |_| {
+        assert(false)
+        return
+    }
+    let no_hints = Vec.[SoundHintCmd].new()
+
+    // 1. Regression (Finding 1): non-looping Song finishes via EVT_STEM_GROUP_FINISHED -> ProceduralMusic resumes and lower-priority song can start!
+    var sys1 = RwAudioSystem.new_offline(RwAudioConfig.offline_compact(48000u32)) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    assert(RwAudioSystem.load_procedural_region(inout sys1, in pack, "SU") catch |_| false)
+    var hi_song = SongConfig.default()
+    hi_song.priority = 0.8f32
+    hi_song.fade_in_ticks = 1u32
+    hi_song.looping = false
+    assert(RwAudioSystem.request_song(inout sys1, in pack, "short_song_a", hi_song) catch |_| false)
+    assert(MusicPlayer.has_active_song(in sys1.music))
+
+    var pctx = ProcMusicContext.default()
+    pctx.threat = 0.2f32
+    // Step + render past the 0.1s (4800 frame = 4 tick) duration of short_song_a.
+    for _ in 0..12 {
+        let _ = RwAudioSystem.step_40hz(inout sys1, in pack, Vec.as_slice(no_hints), in pctx) catch |_| {
+            assert(false)
+            0u32
+        }
+        let _ = RwAudioSystem.render_tick_f32(inout sys1) catch |_| Vec.[f32].new()
+    }
+    assert(!MusicPlayer.has_active_song(in sys1.music))
+    // Step more ticks so ProceduralMusic ramps back up now that active_song cleared.
+    for _ in 0..60 {
+        let _ = RwAudioSystem.step_40hz(inout sys1, in pack, Vec.as_slice(no_hints), in pctx) catch |_| {
+            assert(false)
+            0u32
+        }
+        let _ = RwAudioSystem.render_tick_f32(inout sys1) catch |_| Vec.[f32].new()
+    }
+    assert(ProceduralMusic.current_stem_gain(in sys1.music.procedural, 0usize) > 0.4f32)
+    // A lower-priority song (0.3 < 0.8) can now start!
+    var lo_song = SongConfig.default()
+    lo_song.priority = 0.3f32
+    assert(RwAudioSystem.request_song(inout sys1, in pack, "short_song_b", lo_song) catch |_| false)
+    assert(MusicPlayer.has_active_song(in sys1.music))
+
+    // 2. Regression (Finding 2): bus volume 0.5 scales RMS linearly by ~0.5x (not ~0.25x) for SFX, Music, and UI!
+    // Check SFX bus linearity.
+    var cfg_lin = RwAudioConfig.offline_compact(48000u32)
+    cfg_lin.smooth_ms = 0.0f32
+    var s_sfx_full = RwAudioSystem.new_offline(cfg_lin) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var s_sfx_half = RwAudioSystem.new_offline(cfg_lin) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var v_half = BusVolumes.default()
+    v_half.sfx = 0.5f32
+    v_half.music = 0.5f32
+    v_half.ui = 0.5f32
+    let _ = RwAudioSystem.set_bus_volumes(inout s_sfx_half, v_half) catch |_| assert(false)
+    let _ = RwAudioSystem.play_sound(inout s_sfx_full, in pack, "Test_Sfx", 0u32, 683.0f32, 384.0f32, 0.5f32, 1.0f32) catch |_| EmitterHandle.invalid()
+    let _ = RwAudioSystem.play_sound(inout s_sfx_half, in pack, "Test_Sfx", 0u32, 683.0f32, 384.0f32, 0.5f32, 1.0f32) catch |_| EmitterHandle.invalid()
+    let b_sfx_full = RwAudioSystem.render_frames_f32(inout s_sfx_full, 2400usize) catch |_| Vec.[f32].new()
+    let b_sfx_half = RwAudioSystem.render_frames_f32(inout s_sfx_half, 2400usize) catch |_| Vec.[f32].new()
+    let m_sfx_full = compute_metrics(Vec.as_slice(b_sfx_full), 2u16)
+    let m_sfx_half = compute_metrics(Vec.as_slice(b_sfx_half), 2u16)
+    let ratio_sfx = m_sfx_half.rms_left / m_sfx_full.rms_left
+    assert((ratio_sfx > 0.45f32) and (ratio_sfx < 0.55f32))
+
+    // Check UI bus linearity.
+    var s_ui_full = RwAudioSystem.new_offline(cfg_lin) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var s_ui_half = RwAudioSystem.new_offline(cfg_lin) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    let _ = RwAudioSystem.set_bus_volumes(inout s_ui_half, v_half) catch |_| assert(false)
+    let _ = RwAudioSystem.play_ui_sound(inout s_ui_full, in pack, SoundId.MenuButtonStandardPressed, 0.5f32, 1.0f32) catch |_| 0u32
+    let _ = RwAudioSystem.play_ui_sound(inout s_ui_half, in pack, SoundId.MenuButtonStandardPressed, 0.5f32, 1.0f32) catch |_| 0u32
+    let b_ui_full = RwAudioSystem.render_frames_f32(inout s_ui_full, 2400usize) catch |_| Vec.[f32].new()
+    let b_ui_half = RwAudioSystem.render_frames_f32(inout s_ui_half, 2400usize) catch |_| Vec.[f32].new()
+    let ratio_ui = compute_metrics(Vec.as_slice(b_ui_half), 2u16).rms_left / compute_metrics(Vec.as_slice(b_ui_full), 2u16).rms_left
+    assert((ratio_ui > 0.45f32) and (ratio_ui < 0.55f32))
+
+    // Check Music bus linearity.
+    var s_mus_full = RwAudioSystem.new_offline(cfg_lin) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var s_mus_half = RwAudioSystem.new_offline(cfg_lin) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    let _ = RwAudioSystem.set_bus_volumes(inout s_mus_half, v_half) catch |_| assert(false)
+    var m_song = SongConfig.default()
+    m_song.fade_in_ticks = 1u32
+    m_song.base_volume = 0.5f32
+    m_song.looping = true
+    assert(RwAudioSystem.request_song(inout s_mus_full, in pack, "short_song_a", m_song) catch |_| false)
+    assert(RwAudioSystem.request_song(inout s_mus_half, in pack, "short_song_a", m_song) catch |_| false)
+    let _ = RwAudioSystem.step_40hz(inout s_mus_full, in pack, Vec.as_slice(no_hints), in pctx) catch |_| {
+        assert(false)
+        0u32
+    }
+    let _ = RwAudioSystem.step_40hz(inout s_mus_half, in pack, Vec.as_slice(no_hints), in pctx) catch |_| {
+        assert(false)
+        0u32
+    }
+    let b_mus_full = RwAudioSystem.render_frames_f32(inout s_mus_full, 2400usize) catch |_| Vec.[f32].new()
+    let b_mus_half = RwAudioSystem.render_frames_f32(inout s_mus_half, 2400usize) catch |_| Vec.[f32].new()
+    let ratio_mus = compute_metrics(Vec.as_slice(b_mus_half), 2u16).rms_left / compute_metrics(Vec.as_slice(b_mus_full), 2u16).rms_left
+    assert((ratio_mus > 0.45f32) and (ratio_mus < 0.55f32))
+
+    // 3. Regression (Finding 3): cycle regions + songs in tight clip_pool_samples (16000 samples = ~3 clips) without ClipTableFull!
+    var tight_cfg = RwAudioConfig.offline_compact(48000u32)
+    tight_cfg.clip_pool_samples = 16000usize
+    var s_tight = RwAudioSystem.new_offline(tight_cfg) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    SoundLoader.set_max_cached(inout s_tight.loader, 2usize)
+    for cycle in 0..4 {
+        let reg_name = if (cycle & 1) == 0 { "SU" } else { "HI" }
+        assert(RwAudioSystem.load_procedural_region(inout s_tight, in pack, reg_name) catch |_| false)
+        let _ = RwAudioSystem.render_frames_f32(inout s_tight, 512usize) catch |_| Vec.[f32].new()
+        let _ = RwAudioSystem.step_40hz(inout s_tight, in pack, Vec.as_slice(no_hints), in pctx) catch |_| {
+            assert(false)
+            0u32
+        }
+    }
+
+    // 4. Regression (Round-2 #2): stale queued EVT_STEM_GROUP_FINISHED from Song A must NOT clobber Song B!
+    var s_stale = RwAudioSystem.new_offline(RwAudioConfig.offline_compact(48000u32)) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var song_a_cfg = SongConfig.default()
+    song_a_cfg.fade_in_ticks = 1u32
+    song_a_cfg.looping = false
+    assert(RwAudioSystem.request_song(inout s_stale, in pack, "short_song_a", song_a_cfg) catch |_| false)
+    // Render past short_song_a's 0.1s duration WITHOUT calling step_40hz so EVT_STEM_GROUP_FINISHED queues up.
+    for _ in 0..12 {
+        let _ = RwAudioSystem.render_tick_f32(inout s_stale) catch |_| Vec.[f32].new()
+    }
+    // Now request Song B; request_song must drain the stale event before starting Song B.
+    var song_b_cfg = SongConfig.default()
+    song_b_cfg.fade_in_ticks = 1u32
+    song_b_cfg.looping = true
+    assert(RwAudioSystem.request_song(inout s_stale, in pack, "short_song_b", song_b_cfg) catch |_| false)
+    let _ = RwAudioSystem.step_40hz(inout s_stale, in pack, Vec.as_slice(no_hints), in pctx) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(MusicPlayer.has_active_song(in s_stale.music))
+    let clip_a_idx = match paudio.AudioPack.find_clip(in pack, "short_song_a") {
+        .Some(idx) => idx,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let clip_b_idx = match paudio.AudioPack.find_clip(in pack, "short_song_b") {
+        .Some(idx) => idx,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    assert(SoundLoader.pin_count(in s_stale.loader, clip_a_idx) == 0u32)
+    assert(SoundLoader.pin_count(in s_stale.loader, clip_b_idx) == 1u32)
+
+    paudio.AudioPack.close(inout pack)
+}

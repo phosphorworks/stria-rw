@@ -1,0 +1,540 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Dropwig (DropBug) ceiling ambush, bait placement, and downward lunge AI.
+
+module entities/tier1/dropwig
+
+import ai/world as sw
+import entities/items as items_mod
+import entities/tier1/leech as leech_mod
+import math/custom as rwc
+import pack/atlases as pa_ld
+import pack/audio as pau_ld
+import pack/images as pi_ld
+import pack/screens as ps_ld
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/cmd as rcmd
+
+// ---- Dropwig (DropBug): Ceiling Ambush, Bait Placement, and Downward Lunge ----
+
+@flat
+pub enum DropwigAmbushState {
+    Searching,
+    PlacingBait,
+    Waiting,
+    Lunging,
+    Chasing,
+}
+
+@no_drop_alloc
+pub fn dropwig_state_to_u8(s: DropwigAmbushState) -> u8 {
+    match s {
+        .Searching => 0u8,
+        .PlacingBait => 1u8,
+        .Waiting => 2u8,
+        .Lunging => 3u8,
+        .Chasing => 4u8,
+    }
+}
+
+@flat
+pub struct DropwigState {
+    alive: bool,
+    ambush_state: DropwigAmbushState,
+    has_perch: bool,
+    bait_placed: bool,
+    perch_tile_x: i32,
+    perch_tile_y: i32,
+    floor_tile_y: i32,
+    bait_item: items_mod.ItemHandle,
+    lunge_timer: u16,
+    chase_timer: u16,
+    search_cooldown: u16,
+    pad0: u16,
+}
+
+impl DropwigState {
+    @no_drop_alloc
+    pub fn new() -> Self {
+        Self.{
+            alive: true,
+            ambush_state: DropwigAmbushState.Searching,
+            has_perch: false,
+            bait_placed: false,
+            perch_tile_x: 0i32,
+            perch_tile_y: 0i32,
+            floor_tile_y: 0i32,
+            bait_item: items_mod.ItemHandle.invalid(),
+            lunge_timer: 0u16,
+            chase_timer: 0u16,
+            search_cooldown: 0u16,
+            pad0: 0u16,
+        }
+    }
+
+    // Breaks a stunned/hit Dropwig off its ceiling perch so it cannot snap/levitate back after stun!
+    pub fn break_ambush_on_hit(inout self: Self) {
+        self.ambush_state = DropwigAmbushState.Chasing
+        self.chase_timer = 120u16
+        self.has_perch = false
+        self.bait_placed = false
+        self.bait_item = items_mod.ItemHandle.invalid()
+    }
+
+    // Finds an open ceiling tile directly below TERRAIN_SOLID above a walkable floor corridor (3..12 tiles drop).
+    pub fn find_ceiling_perch(
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        from_tx: i32,
+        from_ty: i32,
+    ) -> (bool, i32, i32, i32) {
+        let rw = i32.trunc(rm.width)
+        let rh = i32.trunc(rm.height)
+        var best_found = false
+        var best_dist: i32 = 1000000i32
+        var best_x: i32 = from_tx
+        var best_cy: i32 = from_ty
+        var best_fy: i32 = 1i32
+
+        let min_x = if (from_tx - 10i32) < 1i32 { 1i32 } else { from_tx - 10i32 }
+        let max_x = if (from_tx + 10i32) >= (rw - 1i32) { rw - 2i32 } else { from_tx + 10i32 }
+        var tx = min_x
+        loop {
+            if tx > max_x {
+                break
+            }
+            var cy = rh - 2i32
+            loop {
+                if cy < 3i32 {
+                    break
+                }
+                let cell = rwc.query_room_tile(in scenario, in rm, tx, cy)
+                let above = rwc.query_room_tile(in scenario, in rm, tx, cy + 1i32)
+                if (cell.terrain == pworld.TERRAIN_AIR) and (above.terrain == pworld.TERRAIN_SOLID) {
+                    // Trace clear vertical shaft downward to find walkable floor!
+                    var fy = -1i32
+                    for drop in 1i32..13i32 {
+                        let y_chk = cy - drop
+                        if y_chk < 0i32 { break }
+                        let below = rwc.query_room_tile(in scenario, in rm, tx, y_chk)
+                        if (below.terrain == pworld.TERRAIN_SOLID) or (below.terrain == pworld.TERRAIN_FLOOR) {
+                            if drop >= 3i32 {
+                                fy = y_chk + 1i32
+                            }
+                            break
+                        }
+                    }
+                    if fy >= 1i32 {
+                        let dx = tx - from_tx
+                        let dy = cy - from_ty
+                        let d2 = (dx * dx) + (dy * dy)
+                        if d2 < best_dist {
+                            best_dist = d2
+                            best_x = tx
+                            best_cy = cy
+                            best_fy = fy
+                            best_found = true
+                        }
+                    }
+                }
+                cy = cy - 1i32
+            }
+            tx = tx + 1i32
+        }
+        (best_found, best_x, best_cy, best_fy)
+    }
+
+    // Steps Dropwig ceiling ambush state machine: Searching -> PlacingBait -> Waiting -> Lunging -> Chasing!
+    // Returns true when Dropwig is actively lunging into contact with prey_pos (caller executes ambush bite!).
+    pub fn step_ambush(
+        inout self: Self,
+        room_idx: u32,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        has_prey: bool,
+        prey_pos: rwc.Vec2,
+        inout chunks: pchunks.BodyChunkTable,
+        inout items: items_mod.ItemStore,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if self.search_cooldown > 0u16 {
+            self.search_cooldown = self.search_cooldown - 1u16
+        }
+        let hu = usize.from(chunk_indices[0usize])
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return false
+        }
+        let head = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+        let htile = rwc.pos_to_tile(head)
+        let nc = usize.from(chunk_count)
+
+        match self.ambush_state {
+            .Searching => {
+                if !self.has_perch {
+                    if self.search_cooldown == 0u16 {
+                        let (found, px, cy, fy) = Self.find_ceiling_perch(in scenario, in rm, htile.x, htile.y)
+                        if found {
+                            self.has_perch = true
+                            self.perch_tile_x = px
+                            self.perch_tile_y = cy
+                            self.floor_tile_y = fy
+                            self.bait_placed = false
+                        } else {
+                            self.search_cooldown = 40u16
+                        }
+                    }
+                    return false
+                }
+
+                // Climb toward ceiling perch position.
+                let perch_pt = rwc.Vec2.new(
+                    (f32.from(self.perch_tile_x) * rwc.TILE_SIZE) + rwc.HALF_TILE,
+                    (f32.from(self.perch_tile_y + 1i32) * rwc.TILE_SIZE) - 7.5f32,
+                )
+                let to_p = rwc.Vec2.sub(perch_pt, head)
+                let d = rwc.Vec2.len(to_p)
+                if d <= 18.0f32 {
+                    self.ambush_state = DropwigAmbushState.PlacingBait
+                    return false
+                }
+                let dir = rwc.Vec2.normalized(to_p)
+                for ci in 0usize..nc {
+                    let cu = usize.from(chunk_indices[ci])
+                    if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                        chunks.vel_y[cu] = chunks.vel_y[cu] + 0.9f32
+                    }
+                }
+                chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * 5.0f32, 0.3f32)
+                chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * 5.0f32) + 0.9f32, 0.3f32)
+                false
+            }
+            .PlacingBait => {
+                // Position a nearby shiny free item (Rock/Fruit/Spear/Pearl) directly beneath the ceiling perch!
+                let bait_x = (f32.from(self.perch_tile_x) * rwc.TILE_SIZE) + rwc.HALF_TILE
+                let bait_y = (f32.from(self.floor_tile_y) * rwc.TILE_SIZE) + 8.0f32
+                if !self.bait_placed {
+                    let found = items_mod.ItemStore.find_nearest_free(in items, in chunks, bait_x, bait_y, 240.0f32, false)
+                    if items_mod.ItemHandle.is_valid(found) {
+                        let ii = usize.from(found.idx)
+                        let ic = items.chunk_idx[ii]
+                        let icu = usize.from(ic)
+                        if (icu < Vec.len(chunks.alive)) and chunks.alive[icu] {
+                            pchunks.BodyChunkTable.set_pos(inout chunks, ic, bait_x, bait_y)
+                            chunks.vel_x[icu] = 0.0f32
+                            chunks.vel_y[icu] = 0.0f32
+                            self.bait_item = found
+                            self.bait_placed = true
+                        }
+                    }
+                }
+                self.ambush_state = DropwigAmbushState.Waiting
+                false
+            }
+            .Waiting => {
+                // Attach motionless upside-down on ceiling perch (break into Chasing if knocked away by >36px)!
+                let perch_x = (f32.from(self.perch_tile_x) * rwc.TILE_SIZE) + rwc.HALF_TILE
+                let perch_y = (f32.from(self.perch_tile_y + 1i32) * rwc.TILE_SIZE) - 7.5f32
+                if !rwc.dist_less(head, rwc.Vec2.new(perch_x, perch_y), 36.0f32) {
+                    Self.break_ambush_on_hit(inout self)
+                    return false
+                }
+                for ci in 0usize..nc {
+                    let cu = usize.from(chunk_indices[ci])
+                    if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                        chunks.pos_x[cu] = rwc.lerp(chunks.pos_x[cu], perch_x, 0.45f32)
+                        chunks.pos_y[cu] = rwc.lerp(chunks.pos_y[cu], perch_y, 0.45f32)
+                        chunks.vel_x[cu] = 0.0f32
+                        chunks.vel_y[cu] = 0.9f32
+                    }
+                }
+
+                // Trigger high-speed downward ambush lunge when prey passes in corridor below with clear vertical LOS!
+                if has_prey {
+                    let dx = math.abs_f32(prey_pos.x - perch_x)
+                    let floor_y = f32.from(self.floor_tile_y) * rwc.TILE_SIZE
+                    let in_corridor_below = (dx <= 38.0f32) and (prey_pos.y < (perch_y - 14.0f32)) and (prey_pos.y >= (floor_y - 24.0f32))
+                    if in_corridor_below and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, rwc.Vec2.new(perch_x, perch_y), prey_pos) {
+                        self.ambush_state = DropwigAmbushState.Lunging
+                        self.lunge_timer = 26u16
+                        let aim = rwc.Vec2.normalized(rwc.Vec2.sub(prey_pos, rwc.Vec2.new(perch_x, perch_y)))
+                        for ci in 0usize..nc {
+                            let cu = usize.from(chunk_indices[ci])
+                            if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                                chunks.vel_x[cu] = aim.x * 16.0f32
+                                chunks.vel_y[cu] = math.min_f32(aim.y * 19.0f32, -14.0f32)
+                            }
+                        }
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                            room_idx: room_idx,
+                            sound_kind: rcmd.SOUND_HINT_DROPWIG_LUNGE,
+                            pad0: 0u16,
+                            pos_x: perch_x,
+                            pos_y: perch_y,
+                            volume: 0.95f32,
+                        }))
+                        return false
+                    }
+                }
+                false
+            }
+            .Lunging => {
+                if has_prey and rwc.dist_less(head, prey_pos, 26.0f32) {
+                    self.ambush_state = DropwigAmbushState.Chasing
+                    self.chase_timer = 80u16
+                    return true
+                }
+                if self.lunge_timer > 0u16 {
+                    self.lunge_timer = self.lunge_timer - 1u16
+                }
+                if (self.lunge_timer == 0u16) or (chunks.contact_y[hu] == -1i8) {
+                    self.ambush_state = DropwigAmbushState.Chasing
+                    self.chase_timer = 120u16
+                }
+                false
+            }
+            .Chasing => {
+                if self.chase_timer > 0u16 {
+                    self.chase_timer = self.chase_timer - 1u16
+                } else {
+                    self.ambush_state = DropwigAmbushState.Searching
+                    self.has_perch = false
+                    self.bait_placed = false
+                    self.bait_item = items_mod.ItemHandle.invalid()
+                }
+                false
+            }
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_u8(inout h, dropwig_state_to_u8(self.ambush_state))
+        rwc.StateHasher.write_bool(inout h, self.has_perch)
+        rwc.StateHasher.write_bool(inout h, self.bait_placed)
+        rwc.StateHasher.write_i32(inout h, self.perch_tile_x)
+        rwc.StateHasher.write_i32(inout h, self.perch_tile_y)
+        rwc.StateHasher.write_i32(inout h, self.floor_tile_y)
+        rwc.StateHasher.write_u32(inout h, self.bait_item.idx)
+        rwc.StateHasher.write_u32(inout h, self.bait_item.gen)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.lunge_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.chase_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.search_cooldown))
+    }
+}
+
+pub struct DropwigPool {
+    states: Vec[DropwigState],
+}
+
+impl DropwigPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[DropwigState].new() }
+    }
+
+    pub fn alloc(inout self: Self) -> u32 needs Alloc {
+        let st = DropwigState.new()
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            DropwigState.hash_into(in self.states[i], inout h)
+        }
+    }
+}
+
+// ---- Unit Tests ----
+
+fn empty_atlas_ld() -> Vec[u8] needs Alloc {
+    let b = pa_ld.AtlasPackBuilder.new()
+    pa_ld.AtlasPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_audio_ld() -> Vec[u8] needs Alloc {
+    let b = pau_ld.AudioPackBuilder.new()
+    pau_ld.AudioPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_images_ld() -> Vec[u8] needs Alloc {
+    let b = pi_ld.ImagePackBuilder.new()
+    pi_ld.ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_screens_ld() -> Vec[u8] needs Alloc {
+    let b = ps_ld.ScreenPackBuilder.new()
+    ps_ld.ScreenPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn make_ld_scenario() -> scen.Scenario needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 16u32
+    let h: u32 = 10u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var cell = pworld.TileCell.air()
+            if (sy == 0i32) or (py == 0u32) or (x == 0u32) or (x == (w - 1u32)) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "LD_TEST", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: 4i32, default_water: 4i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID | pworld.ROOM_FLAG_HAS_WATER,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_ld(), empty_audio_ld(), empty_images_ld(), empty_screens_ld(),
+    ) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+test "leech latch drown drag dry detach and dropwig ceiling bait ambush lunge" {
+    var sc = make_ld_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    var chunks = pchunks.BodyChunkTable.new()
+    var items = items_mod.ItemStore.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+
+    // 1. SeaLeech vs Red Leech submerged latch & drown drag comparison!
+    let swimmer = pchunks.BodyChunkTable.add_chunk(inout chunks, 100.0f32, 40.0f32, 8.0f32, 0.7f32, pchunks.OWNER_PLAYER, 0u32, 1u8)
+    let red_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 105.0f32, 40.0f32, 4.0f32, 0.15f32, pchunks.OWNER_CREATURE, 0u32, 0u8)
+    let sea_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 105.0f32, 40.0f32, 4.6f32, 0.22f32, pchunks.OWNER_CREATURE, 1u32, 0u8)
+    chunks.submersion[usize.from(swimmer)] = 1.0f32
+    chunks.submersion[usize.from(red_c)] = 1.0f32
+    chunks.submersion[usize.from(sea_c)] = 1.0f32
+
+    var red_l = leech_mod.LeechState.new(sw.CreatureKind.Leech, 1u32)
+    var sea_l = leech_mod.LeechState.new(sw.CreatureKind.SeaLeech, 2u32)
+    let _ = leech_mod.LeechState.step_aquatic(inout red_l, red_c, true, leech_mod.LATCH_PLAYER, 0u32, swimmer, 0u32, 0u32, 1u32, inout chunks)
+    let _ = leech_mod.LeechState.step_aquatic(inout sea_l, sea_c, true, leech_mod.LATCH_PLAYER, 0u32, swimmer, 0u32, 0u32, 2u32, inout chunks)
+    assert(red_l.latched_target_type == leech_mod.LATCH_PLAYER)
+    assert(sea_l.latched_target_type == leech_mod.LATCH_PLAYER)
+    assert(sea_l.bite_hold_ticks > red_l.bite_hold_ticks)
+
+    chunks.vel_y[usize.from(swimmer)] = 0.0f32
+    let _ = leech_mod.LeechState.step_aquatic(inout red_l, red_c, true, leech_mod.LATCH_PLAYER, 0u32, swimmer, 1u32, 0u32, 1u32, inout chunks)
+    let red_drag = -chunks.vel_y[usize.from(swimmer)]
+    chunks.vel_y[usize.from(swimmer)] = 0.0f32
+    let _ = leech_mod.LeechState.step_aquatic(inout sea_l, sea_c, true, leech_mod.LATCH_PLAYER, 0u32, swimmer, 1u32, 0u32, 2u32, inout chunks)
+    let sea_drag = -chunks.vel_y[usize.from(swimmer)]
+    assert((red_drag > 0.4f32) and (sea_drag > red_drag))
+
+    // Dragging target onto dry land detaches Leech!
+    chunks.submersion[usize.from(swimmer)] = 0.0f32
+    for t in 2u32..20u32 {
+        let _ = leech_mod.LeechState.step_aquatic(inout red_l, red_c, true, leech_mod.LATCH_PLAYER, 0u32, swimmer, t, 0u32, 1u32, inout chunks)
+    }
+    assert(red_l.latched_target_type == leech_mod.LATCH_NONE)
+
+    // Dry land flops & increments air_drown_timer!
+    chunks.submersion[usize.from(red_c)] = 0.0f32
+    chunks.contact_y[usize.from(red_c)] = -1i8
+    let _ = leech_mod.LeechState.step_aquatic(inout red_l, red_c, false, leech_mod.LATCH_NONE, 0u32, pchunks.INVALID_CHUNK, 21u32, 0u32, 1u32, inout chunks)
+    assert((red_l.air_drown_timer > 0u16) and (chunks.vel_y[usize.from(red_c)] > 2.0f32))
+
+    // 2. Dropwig finds ceiling perch, places Rock bait directly below perch, waits upside-down, and lunges on prey!
+    let dw0 = pchunks.BodyChunkTable.add_chunk(inout chunks, 150.0f32, 150.0f32, 7.5f32, 0.55f32, pchunks.OWNER_CREATURE, 2u32, 0u8)
+    let dw1 = pchunks.BodyChunkTable.add_chunk(inout chunks, 142.0f32, 150.0f32, 7.5f32, 0.55f32, pchunks.OWNER_CREATURE, 2u32, 1u8)
+    let dw2 = pchunks.BodyChunkTable.add_chunk(inout chunks, 134.0f32, 150.0f32, 7.5f32, 0.55f32, pchunks.OWNER_CREATURE, 2u32, 2u8)
+    let dw_idx: [u32; 8] = [dw0, dw1, dw2, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK]
+    let bait_rock = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.Rock, 210.0f32, 30.0f32)
+    var dw = DropwigState.new()
+
+    for _ in 0u32..40u32 {
+        let _ = DropwigState.step_ambush(inout dw, 0u32, dw_idx, 3u8, false, rwc.Vec2.zero(), inout chunks, inout items, in sc, in rm, inout cmds)
+        pchunks.step_chunk_terrain(inout chunks, usize.from(dw0), in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        if dropwig_state_to_u8(dw.ambush_state) == dropwig_state_to_u8(DropwigAmbushState.Waiting) {
+            break
+        }
+    }
+    assert(dw.has_perch and dw.bait_placed and items_mod.ItemHandle.is_valid(dw.bait_item))
+    assert(dw.bait_item.idx == bait_rock)
+    assert(dropwig_state_to_u8(dw.ambush_state) == dropwig_state_to_u8(DropwigAmbushState.Waiting))
+    let perch_x = (f32.from(dw.perch_tile_x) * rwc.TILE_SIZE) + rwc.HALF_TILE
+    let rock_ci = usize.from(items.chunk_idx[usize.from(bait_rock)])
+    assert(math.approx_eq_f32(chunks.pos_x[rock_ci], perch_x, 2.0f32))
+
+    // Finding 14: Dropwig skips Carried/OnBack items and resets bait_item handle to invalid on return to Searching!
+    var dw_skip = DropwigState.new()
+    dw_skip.ambush_state = DropwigAmbushState.PlacingBait
+    dw_skip.has_perch = true
+    dw_skip.perch_tile_x = dw.perch_tile_x
+    dw_skip.perch_tile_y = dw.perch_tile_y
+    dw_skip.floor_tile_y = dw.floor_tile_y
+    items_mod.ItemStore.set_carried(inout items, inout chunks, bait_rock)
+    let _ = DropwigState.step_ambush(inout dw_skip, 0u32, dw_idx, 3u8, false, rwc.Vec2.zero(), inout chunks, inout items, in sc, in rm, inout cmds)
+    assert((!dw_skip.bait_placed) and (!items_mod.ItemHandle.is_valid(dw_skip.bait_item)))
+    items_mod.ItemStore.set_free(inout items, inout chunks, bait_rock, 0.0f32, 0.0f32)
+
+    // Prey walks beneath perch -> Dropwig triggers downward ambush lunge & emits SOUND_HINT_DROPWIG_LUNGE!
+    let _ = DropwigState.step_ambush(inout dw, 0u32, dw_idx, 3u8, true, rwc.Vec2.new(perch_x, 30.0f32), inout chunks, inout items, in sc, in rm, inout cmds)
+    assert(dropwig_state_to_u8(dw.ambush_state) == dropwig_state_to_u8(DropwigAmbushState.Lunging))
+    assert(chunks.vel_y[usize.from(dw0)] <= -14.0f32)
+    var saw_lunge = false
+    for ci in 0usize..Vec.len(cmds) {
+        match cmds[ci] {
+            .EmitSoundHint(sh) => {
+                if sh.sound_kind == rcmd.SOUND_HINT_DROPWIG_LUNGE { saw_lunge = true }
+            }
+            _ => {},
+        }
+    }
+    assert(saw_lunge)
+
+    // Returning from Chasing to Searching resets bait_item handle to invalid!
+    dw.ambush_state = DropwigAmbushState.Chasing
+    dw.chase_timer = 0u16
+    let _ = DropwigState.step_ambush(inout dw, 0u32, dw_idx, 3u8, false, rwc.Vec2.zero(), inout chunks, inout items, in sc, in rm, inout cmds)
+    assert(dropwig_state_to_u8(dw.ambush_state) == dropwig_state_to_u8(DropwigAmbushState.Searching))
+    assert(!items_mod.ItemHandle.is_valid(dw.bait_item))
+
+    // Finding 12: Leech air_drown_timer saturates cleanly at max_dry!
+    red_l.air_drown_timer = 340u16
+    let dried = leech_mod.LeechState.step_aquatic(inout red_l, red_c, false, leech_mod.LATCH_NONE, 0u32, pchunks.INVALID_CHUNK, 22u32, 0u32, 1u32, inout chunks)
+    assert(dried and (red_l.air_drown_timer == 340u16))
+
+    scen.Scenario.close(inout sc)
+}

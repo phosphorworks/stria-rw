@@ -1,0 +1,435 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Pure-Stria offline Rain World asset compiler and pack inspector CLI (stria-rw assets).
+
+module cli/assets/cmd
+
+import cli/assets/error as cerr
+import cli/assets/media as media
+import pack/atlases as patlas
+import pack/audio as paudio
+import pack/images as pimg
+import pack/screens as pscr
+import pack/world as pworld
+import scenario as scen
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/io as std_io
+import std/strconv as strconv
+import std/text/str as str_mod
+import std/time/duration as dur
+import std/time/instant as instant
+import cli/assets/vfs as vfs_mod
+import cli/assets/world as wparse
+
+struct PackOptions {
+    game_dir: String,
+    out_dir: String,
+    mods: Vec[String],
+    regions: Vec[String],
+    skip_screens: bool,
+    skip_audio: bool,
+    verify: bool,
+}
+
+struct InspectOptions {
+    pack_dir: String,
+    room_name: String,
+    verify: bool,
+    bench: bool,
+}
+
+fn print_line(s: Str) {
+    std_io.write_line(s)
+}
+
+fn print_kv_u64(label: Str, v: u64) needs Alloc {
+    var line = String.from_str(label)
+    strconv.append_u64_radix(inout line, v, 10u32, false)
+    std_io.write_line(String.as_str(line))
+}
+
+pub fn print_help() {
+    print_line("stria-rw assets: Pure-Stria Rain World offline asset compiler and pack inspector")
+    print_line("")
+    print_line("Usage:")
+    print_line("  stria-rw assets pack --game-dir <path> --out-dir <path> [options]")
+    print_line("  stria-rw assets inspect --pack-dir <path> [--verify] [--bench] [--room <name>]")
+    print_line("  stria-rw assets --help")
+    print_line("")
+    print_line("Pack options:")
+    print_line("  --game-dir <path>         Path to Rain World install or RainWorld_Data")
+    print_line("  --out-dir <path>          Output directory for the 5 binary packs")
+    print_line("  --mods <m1,m2,...>        Comma-separated enabled mods (e.g. moreslugcats,watcher)")
+    print_line("  --regions <su,hi,...>     Comma-separated region code filter")
+    print_line("  --skip-screens            Skip M77 room screen encoding (writes empty screens.m77pack)")
+    print_line("  --skip-audio              Skip AssetBundle audio payloads (still compiles sounds.txt + music defs)")
+    print_line("  --verify                  Re-open output via Scenario.open_dir and verify all CRC32 checksums")
+}
+
+fn split_csv(csv: Str) -> Vec[String] needs Alloc {
+    var out = Vec.[String].new()
+    let spans = str_mod.split(csv, ",")
+    for i in 0usize..Vec.len(spans) {
+        let tok = str_mod.trim(str_mod.span_slice(csv, spans[i]))
+        if Slice.len(tok) > 0usize {
+            Vec.push(inout out, String.from_str(tok))
+        }
+    }
+    move out
+}
+
+fn run_pack(in opts: PackOptions) needs Alloc fails cerr.CompilerError {
+    if String.len(opts.game_dir) == 0usize {
+        fail cerr.CompilerError.MissingGameDir
+    }
+    if String.len(opts.out_dir) == 0usize {
+        fail cerr.CompilerError.MissingOutDir
+    }
+    let t0 = instant.Instant.now()
+    let vfs = vfs_mod.LayeredVfs.open(String.as_str(opts.game_dir), in opts.mods)?
+    fs_ops.mkdir_all(String.as_str(opts.out_dir)) catch |_| { fail cerr.CompilerError.IoError }
+
+    // 1. Compile world.rwbin
+    let tw0 = instant.Instant.now()
+    var wb = pworld.WorldPackBuilder.new()
+    let compiled_rooms = wparse.compile_world(in vfs, in opts.regions, inout wb)?
+    let world_path = fs_path.join(String.as_str(opts.out_dir), scen.WORLD_FILE_NAME)
+    pworld.WorldPackBuilder.write_to_file(in wb, String.as_str(world_path)) catch |_| { fail cerr.CompilerError.PackError }
+    let tw_ms = dur.Duration.as_millis(instant.Instant.elapsed(tw0))
+    print_kv_u64("  [world.rwbin]    rooms=", u64.from(Vec.len(wb.rooms)))
+    print_kv_u64("                   ms=", tw_ms)
+
+    // 2. Compile atlases.rwbin
+    let ta0 = instant.Instant.now()
+    var ab = patlas.AtlasPackBuilder.new()
+    media.compile_atlases(in vfs, inout ab)?
+    let atlas_path = fs_path.join(String.as_str(opts.out_dir), scen.ATLASES_FILE_NAME)
+    patlas.AtlasPackBuilder.write_to_file(in ab, String.as_str(atlas_path)) catch |_| { fail cerr.CompilerError.PackError }
+    let ta_ms = dur.Duration.as_millis(instant.Instant.elapsed(ta0))
+    print_kv_u64("  [atlases.rwbin]  sprites=", u64.from(patlas.AtlasPackBuilder.element_count(in ab)))
+    print_kv_u64("                   ms=", ta_ms)
+
+    // 3. Compile audio.rwbin
+    let tau0 = instant.Instant.now()
+    var aub = paudio.AudioPackBuilder.new()
+    media.compile_audio(in vfs, opts.skip_audio, inout aub)?
+    let audio_path = fs_path.join(String.as_str(opts.out_dir), scen.AUDIO_FILE_NAME)
+    paudio.AudioPackBuilder.write_to_file(in aub, String.as_str(audio_path)) catch |_| { fail cerr.CompilerError.PackError }
+    let tau_ms = dur.Duration.as_millis(instant.Instant.elapsed(tau0))
+    print_kv_u64("  [audio.rwbin]    clips=", u64.from(paudio.AudioPackBuilder.clip_count(in aub)))
+    print_kv_u64("                   ms=", tau_ms)
+
+    // 4. Compile images.pngpack
+    let ti0 = instant.Instant.now()
+    var ib = pimg.ImagePackBuilder.new()
+    media.compile_images(in vfs, inout ib)?
+    let img_path = fs_path.join(String.as_str(opts.out_dir), scen.IMAGES_FILE_NAME)
+    pimg.ImagePackBuilder.write_to_file(in ib, String.as_str(img_path)) catch |_| { fail cerr.CompilerError.PackError }
+    let ti_ms = dur.Duration.as_millis(instant.Instant.elapsed(ti0))
+    print_kv_u64("  [images.pngpack] images=", u64.from(pimg.ImagePackBuilder.count(in ib)))
+    print_kv_u64("                   ms=", ti_ms)
+
+    // 5. Compile screens.m77pack
+    let ts0 = instant.Instant.now()
+    var sb = pscr.ScreenPackBuilder.new()
+    media.compile_screens(in vfs, in compiled_rooms, opts.skip_screens, inout sb)?
+    let scr_path = fs_path.join(String.as_str(opts.out_dir), scen.SCREENS_FILE_NAME)
+    pscr.ScreenPackBuilder.write_to_file(in sb, String.as_str(scr_path)) catch |_| { fail cerr.CompilerError.PackError }
+    let ts_ms = dur.Duration.as_millis(instant.Instant.elapsed(ts0))
+    print_kv_u64("  [screens.m77pack] screens=", u64.from(pscr.ScreenPackBuilder.count(in sb)))
+    print_kv_u64("                    ms=", ts_ms)
+
+    let total_ms = dur.Duration.as_millis(instant.Instant.elapsed(t0))
+    print_kv_u64("Pack complete! Total compile time (ms): ", total_ms)
+
+    if opts.verify {
+        let iopts = InspectOptions.{
+            pack_dir: String.from_str(String.as_str(opts.out_dir)),
+            room_name: String.new(),
+            verify: true,
+            bench: false,
+        }
+        run_inspect(in iopts)?
+    }
+}
+
+fn run_inspect(in opts: InspectOptions) needs Alloc fails cerr.CompilerError {
+    let t0 = instant.Instant.now()
+    var sc = scen.Scenario.open_dir(String.as_str(opts.pack_dir)) catch |_| { fail cerr.CompilerError.PackError }
+    let open_us = dur.Duration.as_micros(instant.Instant.elapsed(t0))
+    let st = scen.Scenario.stats(in sc)
+
+    print_line("=== Scenario Pack Summary ===")
+    print_kv_u64("  mmap Scenario.open_dir (us): ", open_us)
+    print_kv_u64("  regions:          ", u64.from(st.region_count))
+    print_kv_u64("  rooms:            ", u64.from(st.room_count))
+    print_kv_u64("  tiles:            ", u64.from(st.tile_count))
+    print_kv_u64("  cameras:          ", u64.from(st.camera_count))
+    print_kv_u64("  exits:            ", u64.from(st.exit_count))
+    print_kv_u64("  shortcuts:        ", u64.from(st.shortcut_count))
+    print_kv_u64("  abstract_nodes:   ", u64.from(st.node_count))
+    print_kv_u64("  placed_objects:   ", u64.from(st.placed_object_count))
+    print_kv_u64("  effects:          ", u64.from(st.effect_count))
+    print_kv_u64("  ambient_sounds:   ", u64.from(st.ambient_sound_count))
+    print_kv_u64("  settings:         ", u64.from(st.settings_count))
+    print_kv_u64("  gates:            ", u64.from(st.gate_count))
+    print_kv_u64("  spawns:           ", u64.from(st.spawn_count))
+    print_kv_u64("  shelters:         ", u64.from(st.shelter_count))
+    print_kv_u64("  dialogues:        ", u64.from(st.dialogue_count))
+    print_kv_u64("  static_creatures: ", u64.from(st.static_creature_count))
+    print_kv_u64("  atlas_pages:      ", u64.from(st.atlas_page_count))
+    print_kv_u64("  atlas_sprites:    ", u64.from(st.atlas_element_count))
+    print_kv_u64("  audio_clips:      ", u64.from(st.audio_clip_count))
+    print_kv_u64("  sound_ids:        ", u64.from(st.sound_id_count))
+    print_kv_u64("  sound_variants:   ", u64.from(st.sound_variant_count))
+    print_kv_u64("  proc_music_regs:  ", u64.from(st.proc_music_region_count))
+    print_kv_u64("  images:           ", u64.from(st.image_count))
+    print_kv_u64("  screens:          ", u64.from(st.screen_count))
+    print_kv_u64("  world.rwbin (B):  ", u64.from(st.world_bytes))
+    print_kv_u64("  atlases.rwbin (B):", u64.from(st.atlas_bytes))
+    print_kv_u64("  audio.rwbin (B):  ", u64.from(st.audio_bytes))
+    print_kv_u64("  images.pngpack(B):", u64.from(st.image_bytes))
+    print_kv_u64("  screens.m77 (B):  ", u64.from(st.screen_bytes))
+    print_kv_u64("  total_bytes (B):  ", u64.from(st.total_bytes))
+
+    if opts.verify {
+        let tv0 = instant.Instant.now()
+        scen.Scenario.verify_all_checksums(in sc) catch |_| {
+            scen.Scenario.close(inout sc)
+            fail cerr.CompilerError.VerifyFailed
+        }
+        let tv_ms = dur.Duration.as_millis(instant.Instant.elapsed(tv0))
+        print_kv_u64("  verify_all_checksums OK (ms): ", tv_ms)
+    }
+
+    if opts.bench and (st.room_count > 0u32) {
+        let sample_name = scen.Scenario.room_name(in sc, 0u32) catch |_| String.from_str("SU_A01")
+        let sname = String.as_str(sample_name)
+        let iters: u64 = 100000u64
+        let tb0 = instant.Instant.now()
+        var hits: u64 = 0u64
+        for _ in 0u64..iters {
+            match scen.Scenario.find_room(in sc, sname) {
+                .Some(_) => {
+                    hits = hits + 1u64
+                }
+                .None => {},
+            }
+        }
+        let tb_us = dur.Duration.as_micros(instant.Instant.elapsed(tb0))
+        print_kv_u64("  bench find_room hits:   ", hits)
+        print_kv_u64("  bench find_room (us):   ", tb_us)
+    }
+
+    if String.len(opts.room_name) > 0usize {
+        let qname = String.as_str(opts.room_name)
+        match scen.Scenario.find_room(in sc, qname) {
+            .Some(ridx) => {
+                let rname = scen.Scenario.room_name(in sc, ridx) catch |_| String.from_str(qname)
+                let exits = scen.Scenario.room_exits(in sc, ridx) catch |_| Vec.[pworld.RoomExit].new()
+                var hdr = String.from_str("  room ")
+                String.push_str(inout hdr, String.as_str(rname))
+                String.push_str(inout hdr, " exits: ")
+                strconv.append_u64_radix(inout hdr, u64.from(Vec.len(exits)), 10u32, false)
+                print_line(String.as_str(hdr))
+                for ei in 0usize..Vec.len(exits) {
+                    let ex = exits[ei]
+                    let tname = if ex.target_room_idx != 0xFFFF_FFFFu32 {
+                        scen.Scenario.room_name(in sc, ex.target_room_idx) catch |_| String.from_str("?")
+                    } else {
+                        String.from_str("UNRESOLVED")
+                    }
+                    var line = String.from_str("    exit[")
+                    strconv.append_u64_radix(inout line, u64.from(ex.exit_idx), 10u32, false)
+                    String.push_str(inout line, "] -> ")
+                    String.push_str(inout line, String.as_str(tname))
+                    String.push_str(inout line, " (room_idx=")
+                    strconv.append_u64_radix(inout line, u64.from(ex.target_room_idx), 10u32, false)
+                    String.push_str(inout line, ", target_exit=")
+                    strconv.append_u64_radix(inout line, u64.from(ex.target_exit_idx), 10u32, false)
+                    String.push_str(inout line, ")")
+                    print_line(String.as_str(line))
+                }
+            }
+            .None => {
+                print_line("  room not found")
+            }
+        }
+    }
+
+    scen.Scenario.close(inout sc)
+}
+
+pub fn dispatch_args(in args: Vec[String]) -> i32 needs Alloc {
+    let argc = Vec.len(args)
+    if argc < 2usize {
+        print_help()
+        return 0i32
+    }
+    let cmd = String.as_str(args[1usize])
+    if (cmd == "--help") or (cmd == "-h") or (cmd == "help") {
+        print_help()
+        return 0i32
+    }
+    if cmd == "pack" {
+        var opts = PackOptions.{
+            game_dir: String.new(),
+            out_dir: String.new(),
+            mods: Vec.[String].new(),
+            regions: Vec.[String].new(),
+            skip_screens: false,
+            skip_audio: false,
+            verify: false,
+        }
+        var i: usize = 2usize
+        loop {
+            if i >= argc {
+                break
+            }
+            let arg = String.as_str(args[i])
+            if (arg == "--help") or (arg == "-h") {
+                print_help()
+                return 0i32
+            } else if arg == "--game-dir" {
+                if (i + 1usize) >= argc {
+                    print_line("Missing value for --game-dir")
+                    return 2i32
+                }
+                opts.game_dir = String.from_str(String.as_str(args[i + 1usize]))
+                i = i + 2usize
+            } else if arg == "--out-dir" {
+                if (i + 1usize) >= argc {
+                    print_line("Missing value for --out-dir")
+                    return 2i32
+                }
+                opts.out_dir = String.from_str(String.as_str(args[i + 1usize]))
+                i = i + 2usize
+            } else if arg == "--mods" {
+                if (i + 1usize) >= argc {
+                    print_line("Missing value for --mods")
+                    return 2i32
+                }
+                opts.mods = split_csv(String.as_str(args[i + 1usize]))
+                i = i + 2usize
+            } else if arg == "--regions" {
+                if (i + 1usize) >= argc {
+                    print_line("Missing value for --regions")
+                    return 2i32
+                }
+                opts.regions = split_csv(String.as_str(args[i + 1usize]))
+                i = i + 2usize
+            } else if arg == "--skip-screens" {
+                opts.skip_screens = true
+                i = i + 1usize
+            } else if arg == "--skip-audio" {
+                opts.skip_audio = true
+                i = i + 1usize
+            } else if arg == "--verify" {
+                opts.verify = true
+                i = i + 1usize
+            } else {
+                print_line("Unknown argument:")
+                print_line(arg)
+                return 2i32
+            }
+        }
+        run_pack(in opts) catch |e| {
+            print_line(cerr.CompilerError.message(in e))
+            return 1i32
+        }
+        return 0i32
+    }
+    if cmd == "inspect" {
+        var opts = InspectOptions.{
+            pack_dir: String.new(),
+            room_name: String.new(),
+            verify: false,
+            bench: false,
+        }
+        var i: usize = 2usize
+        loop {
+            if i >= argc {
+                break
+            }
+            let arg = String.as_str(args[i])
+            if (arg == "--help") or (arg == "-h") {
+                print_help()
+                return 0i32
+            } else if arg == "--pack-dir" {
+                if (i + 1usize) >= argc {
+                    print_line("Missing value for --pack-dir")
+                    return 2i32
+                }
+                opts.pack_dir = String.from_str(String.as_str(args[i + 1usize]))
+                i = i + 2usize
+            } else if arg == "--room" {
+                if (i + 1usize) >= argc {
+                    print_line("Missing value for --room")
+                    return 2i32
+                }
+                opts.room_name = String.from_str(String.as_str(args[i + 1usize]))
+                i = i + 2usize
+            } else if arg == "--verify" {
+                opts.verify = true
+                i = i + 1usize
+            } else if arg == "--bench" {
+                opts.bench = true
+                i = i + 1usize
+            } else {
+                print_line("Unknown argument:")
+                print_line(arg)
+                return 2i32
+            }
+        }
+        if String.len(opts.pack_dir) == 0usize {
+            print_line("Missing --pack-dir")
+            return 2i32
+        }
+        run_inspect(in opts) catch |e| {
+            print_line(cerr.CompilerError.message(in e))
+            return 1i32
+        }
+        return 0i32
+    }
+    print_help()
+    2i32
+}
+
+test "cli csv parsing and help dispatch" {
+    let parts = split_csv("su, hi, cc")
+    assert(Vec.len(parts) == 3usize)
+    assert(String.as_str(parts[0usize]) == "su")
+    assert(String.as_str(parts[1usize]) == "hi")
+    assert(String.as_str(parts[2usize]) == "cc")
+
+    var args = Vec.[String].new()
+    Vec.push(inout args, String.from_str("rwassets"))
+    Vec.push(inout args, String.from_str("--help"))
+    assert(dispatch_args(in args) == 0i32)
+
+    var phelp = Vec.[String].new()
+    Vec.push(inout phelp, String.from_str("rwassets"))
+    Vec.push(inout phelp, String.from_str("pack"))
+    Vec.push(inout phelp, String.from_str("--help"))
+    assert(dispatch_args(in phelp) == 0i32)
+
+    var ihelp = Vec.[String].new()
+    Vec.push(inout ihelp, String.from_str("rwassets"))
+    Vec.push(inout ihelp, String.from_str("inspect"))
+    Vec.push(inout ihelp, String.from_str("--help"))
+    assert(dispatch_args(in ihelp) == 0i32)
+
+    var pmiss = Vec.[String].new()
+    Vec.push(inout pmiss, String.from_str("rwassets"))
+    Vec.push(inout pmiss, String.from_str("pack"))
+    Vec.push(inout pmiss, String.from_str("--game-dir"))
+    assert(dispatch_args(in pmiss) == 2i32)
+
+    var imiss = Vec.[String].new()
+    Vec.push(inout imiss, String.from_str("rwassets"))
+    Vec.push(inout imiss, String.from_str("inspect"))
+    Vec.push(inout imiss, String.from_str("--pack-dir"))
+    assert(dispatch_args(in imiss) == 2i32)
+}

@@ -1,0 +1,497 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Binary writer, cursor, string pool, and O(1) open-addressed name hash table.
+
+module io
+
+import error as perr
+import mmap/blob as mblob
+import std/collections/str_map as strmap
+import std/hash/fnv as fnv
+
+pub const HASH_HEADER_SIZE: usize = 8usize
+pub const HASH_SLOT_SIZE: usize = 24usize
+pub const HASH_EMPTY_VALUE: u32 = 0xFFFF_FFFFu32
+
+// Computes a non-zero 64-bit FNV-1a hash (0 is reserved for empty slots).
+pub fn hash_bytes_exact(data: view [u8]) -> u64 {
+    let h = fnv.hash_bytes(data)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+// Computes a non-zero 64-bit FNV-1a hash over ASCII-lowercased bytes.
+pub fn hash_bytes_ascii_ci(data: view [u8]) -> u64 {
+    var h = fnv.Fnv1aHasher.new()
+    let n = Slice.len(data)
+    for i in 0usize..n {
+        let b = data[i]
+        let lb = if (b >= 65u8) and (b <= 90u8) { b + 32u8 } else { b }
+        fnv.Fnv1aHasher.write_byte(inout h, lb)
+    }
+    let out = h.state
+    if out == 0u64 { 1u64 } else { out }
+}
+
+pub struct PackWriter {
+    buf: Vec[u8],
+}
+
+impl PackWriter {
+    pub fn new() -> Self {
+        Self.{ buf: Vec.[u8].new() }
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self needs Alloc {
+        Self.{ buf: Vec.[u8].with_capacity(capacity) }
+    }
+
+    pub fn len(in self: Self) -> usize {
+        Vec.len(self.buf)
+    }
+
+    pub fn as_slice(in self: Self) -> view [u8] {
+        Vec.as_slice(self.buf)
+    }
+
+    pub fn into_vec(move self: Self) -> Vec[u8] {
+        let Self { buf } = move self
+        move buf
+    }
+
+    pub fn write_u8(inout self: Self, v: u8) needs Alloc {
+        Vec.push(inout self.buf, v)
+    }
+
+    pub fn write_u16(inout self: Self, v: u16) needs Alloc {
+        Vec.push(inout self.buf, u8.trunc(v & 0xFFu16))
+        Vec.push(inout self.buf, u8.trunc((v >> 8u16) & 0xFFu16))
+    }
+
+    pub fn write_i16(inout self: Self, v: i16) needs Alloc {
+        Self.write_u16(inout self, bitcast.[u16](v))
+    }
+
+    pub fn write_u32(inout self: Self, v: u32) needs Alloc {
+        Vec.push(inout self.buf, u8.trunc(v & 0xFFu32))
+        Vec.push(inout self.buf, u8.trunc((v >> 8u32) & 0xFFu32))
+        Vec.push(inout self.buf, u8.trunc((v >> 16u32) & 0xFFu32))
+        Vec.push(inout self.buf, u8.trunc((v >> 24u32) & 0xFFu32))
+    }
+
+    pub fn write_i32(inout self: Self, v: i32) needs Alloc {
+        Self.write_u32(inout self, bitcast.[u32](v))
+    }
+
+    pub fn write_u64(inout self: Self, v: u64) needs Alloc {
+        for i in 0u64..8u64 {
+            Vec.push(inout self.buf, u8.trunc((v >> (i * 8u64)) & 0xFFu64))
+        }
+    }
+
+    pub fn write_i64(inout self: Self, v: i64) needs Alloc {
+        Self.write_u64(inout self, bitcast.[u64](v))
+    }
+
+    pub fn write_f32(inout self: Self, v: f32) needs Alloc {
+        Self.write_u32(inout self, bitcast.[u32](v))
+    }
+
+    pub fn write_bytes(inout self: Self, data: view [u8]) needs Alloc {
+        Vec.extend_from_slice(inout self.buf, data)
+    }
+
+    pub fn write_zeros(inout self: Self, count: usize) needs Alloc {
+        for _ in 0usize..count {
+            Vec.push(inout self.buf, 0u8)
+        }
+    }
+
+    pub fn align(inout self: Self, alignment: usize) needs Alloc fails perr.PackError {
+        let cur = Vec.len(self.buf)
+        let target = perr.align_up_usize(cur, alignment)?
+        if target > cur {
+            Self.write_zeros(inout self, target - cur)
+        }
+    }
+
+    pub fn patch_u32(inout self: Self, off: usize, v: u32) fails perr.PackError {
+        let n = Vec.len(self.buf)
+        if (off > n) or (4usize > (n - off)) {
+            fail perr.PackError.OutOfBounds
+        }
+        var s = Vec.as_mut_slice(inout self.buf)
+        s[off] = u8.trunc(v & 0xFFu32)
+        s[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+        s[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+        s[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+    }
+
+    pub fn patch_u64(inout self: Self, off: usize, v: u64) fails perr.PackError {
+        let n = Vec.len(self.buf)
+        if (off > n) or (8usize > (n - off)) {
+            fail perr.PackError.OutOfBounds
+        }
+        var s = Vec.as_mut_slice(inout self.buf)
+        for i in 0usize..8usize {
+            s[off + i] = u8.trunc((v >> u64.from(i * 8usize)) & 0xFFu64)
+        }
+    }
+}
+
+// Reference into a pack string pool (relative to the section's strings_off base).
+@flat
+pub struct StrRef {
+    off: u32,
+    len: u32,
+}
+
+impl StrRef {
+    pub fn empty() -> Self {
+        Self.{ off: 0u32, len: 0u32 }
+    }
+}
+
+// Deduplicating string pool builder for compact packs.
+pub struct StringPoolBuilder {
+    bytes: Vec[u8],
+    dedup: strmap.StrMap[StrRef],
+}
+
+impl StringPoolBuilder {
+    pub fn new() -> Self {
+        Self.{
+            bytes: Vec.[u8].new(),
+            dedup: strmap.StrMap.[StrRef].new(),
+        }
+    }
+
+    pub fn intern(inout self: Self, s: Str) -> StrRef needs Alloc fails perr.PackError {
+        let slen = Slice.len(s)
+        if slen == 0usize {
+            return StrRef.empty()
+        }
+        match strmap.StrMap.get(in self.dedup, s) {
+            .Some(existing) => { return existing }
+            .None => {},
+        }
+        let cur = Vec.len(self.bytes)
+        if (u64.from(cur) + u64.from(slen)) > 0xFFFF_FFFFu64 {
+            fail perr.PackError.LimitExceeded
+        }
+        let r = StrRef.{
+            off: u32.trunc(cur),
+            len: u32.trunc(slen),
+        }
+        Vec.extend_from_slice(inout self.bytes, s)
+        let _ = strmap.StrMap.insert(inout self.dedup, s, r)
+        r
+    }
+
+    pub fn as_slice(in self: Self) -> view [u8] {
+        Vec.as_slice(self.bytes)
+    }
+
+    pub fn len(in self: Self) -> usize {
+        Vec.len(self.bytes)
+    }
+}
+
+@flat
+struct HashEntryBuild {
+    hash: u64,
+    str_off: u32,
+    str_len: u32,
+    value_idx: u32,
+}
+
+// Builds a flat power-of-two linear-probing hash table serialized directly into the pack.
+pub struct NameHashBuilder {
+    entries: Vec[HashEntryBuild],
+    case_insensitive: bool,
+}
+
+impl NameHashBuilder {
+    pub fn new(case_insensitive: bool) -> Self {
+        Self.{
+            entries: Vec.[HashEntryBuild].new(),
+            case_insensitive: case_insensitive,
+        }
+    }
+
+    pub fn add(inout self: Self, key: Str, str_ref: StrRef, value_idx: u32) needs Alloc {
+        let h = if self.case_insensitive {
+            hash_bytes_ascii_ci(key)
+        } else {
+            hash_bytes_exact(key)
+        }
+        Vec.push(inout self.entries, HashEntryBuild.{
+            hash: h,
+            str_off: str_ref.off,
+            str_len: str_ref.len,
+            value_idx: value_idx,
+        })
+    }
+
+    pub fn count(in self: Self) -> u32 {
+        u32.trunc(Vec.len(self.entries))
+    }
+
+    // Serializes header (8B) + bucket array (bucket_count * 24B) into PackWriter.
+    pub fn write_into(in self: Self, inout w: PackWriter) needs Alloc fails perr.PackError {
+        let n = Vec.len(self.entries)
+        if n == 0usize {
+            PackWriter.write_u32(inout w, 0u32)
+            PackWriter.write_u32(inout w, 0u32)
+            return
+        }
+        // Choose power-of-two bucket count with load factor <= 0.5 for ~1.2 average probe length.
+        var capacity: usize = 8usize
+        let target = perr.checked_mul_usize(n, 2usize)?
+        loop {
+            if capacity >= target {
+                break
+            }
+            capacity = perr.checked_mul_usize(capacity, 2usize)?
+        }
+        if u64.from(capacity) > 0xFFFF_FFFFu64 {
+            fail perr.PackError.LimitExceeded
+        }
+        var slots = Vec.[HashEntryBuild].new()
+        Vec.resize(inout slots, capacity, HashEntryBuild.{
+            hash: 0u64,
+            str_off: 0u32,
+            str_len: 0u32,
+            value_idx: HASH_EMPTY_VALUE,
+        })
+        let mask = capacity - 1usize
+        var sl = Vec.as_mut_slice(inout slots)
+        for i in 0usize..n {
+            let e = self.entries[i]
+            var idx = usize.trunc(e.hash) & mask
+            loop {
+                if sl[idx].hash == 0u64 {
+                    sl[idx] = e
+                    break
+                }
+                idx = (idx + 1usize) & mask
+            }
+        }
+        PackWriter.write_u32(inout w, u32.trunc(capacity))
+        PackWriter.write_u32(inout w, u32.trunc(n))
+        let view_slots = Vec.as_slice(slots)
+        for i in 0usize..capacity {
+            let s = view_slots[i]
+            PackWriter.write_u64(inout w, s.hash)
+            PackWriter.write_u32(inout w, s.str_off)
+            PackWriter.write_u32(inout w, s.str_len)
+            PackWriter.write_u32(inout w, s.value_idx)
+            PackWriter.write_u32(inout w, 0u32)
+        }
+    }
+}
+
+// Descriptor of a validated on-disk NameHashTable inside an MmapBlob.
+@flat
+pub struct NameHashIndex {
+    slots_off: usize,
+    bucket_count: u32,
+    entry_count: u32,
+    strings_off: usize,
+    strings_len: usize,
+    case_insensitive: bool,
+}
+
+impl NameHashIndex {
+    pub fn empty(case_insensitive: bool) -> Self {
+        Self.{
+            slots_off: 0usize,
+            bucket_count: 0u32,
+            entry_count: 0u32,
+            strings_off: 0usize,
+            strings_len: 0usize,
+            case_insensitive: case_insensitive,
+        }
+    }
+
+    // Validates a serialized NameHashTable header and bucket range at table_off inside blob.
+    pub fn open(
+        in blob: mblob.MmapBlob,
+        table_off: u64,
+        strings_off: usize,
+        strings_len: usize,
+        case_insensitive: bool,
+        in limits: perr.PackLimits,
+    ) -> Self fails perr.PackError {
+        let total = mblob.MmapBlob.len(in blob)
+        if (strings_off > total) or (strings_len > (total - strings_off)) {
+            fail perr.PackError.UnexpectedEof
+        }
+        if strings_len > limits.max_string_bytes {
+            fail perr.PackError.LimitExceeded
+        }
+        let off = perr.validate_range(total, table_off, u64.from(HASH_HEADER_SIZE))?
+        let bucket_count = mblob.MmapBlob.read_u32_le(in blob, off)?
+        let entry_count = mblob.MmapBlob.read_u32_le(in blob, off + 4usize)?
+        let _ = perr.PackLimits.validate_entry_count(in limits, entry_count)?
+        if bucket_count == 0u32 {
+            if entry_count != 0u32 {
+                fail perr.PackError.InvalidHeader
+            }
+            return Self.empty(case_insensitive)
+        }
+        // Bucket count must be a power of two, >= entry_count, and bounded by 4 * max_entries (min 8).
+        let scaled_cap = perr.checked_mul_u64(u64.from(limits.max_entries), 4u64)?
+        let max_buckets = if scaled_cap < 8u64 { 8u64 } else { scaled_cap }
+        if u64.from(bucket_count) > max_buckets {
+            fail perr.PackError.LimitExceeded
+        }
+        if ((bucket_count & (bucket_count - 1u32)) != 0u32) or (entry_count > bucket_count) {
+            fail perr.PackError.InvalidHeader
+        }
+        let slots_off_u64 = perr.checked_add_u64(table_off, u64.from(HASH_HEADER_SIZE))?
+        let slots_off = perr.validate_table_range(total, slots_off_u64, bucket_count, HASH_SLOT_SIZE)?
+        Self.{
+            slots_off: slots_off,
+            bucket_count: bucket_count,
+            entry_count: entry_count,
+            strings_off: strings_off,
+            strings_len: strings_len,
+            case_insensitive: case_insensitive,
+        }
+    }
+
+    // Zero-allocation O(1) lookup by key directly in the mapped blob.
+    pub fn find(in self: Self, in blob: mblob.MmapBlob, key: Str) -> Option[u32] {
+        if (self.bucket_count == 0u32) or (self.entry_count == 0u32) {
+            return Option.[u32].None
+        }
+        let h = if self.case_insensitive {
+            hash_bytes_ascii_ci(key)
+        } else {
+            hash_bytes_exact(key)
+        }
+        let mask = usize.from(self.bucket_count - 1u32)
+        var idx = usize.trunc(h) & mask
+        for _ in 0u32..self.bucket_count {
+            let slot_off = self.slots_off + (idx * HASH_SLOT_SIZE)
+            let sh = mblob.MmapBlob.read_u64_le(in blob, slot_off) catch |_| {
+                return Option.[u32].None
+            }
+            if sh == 0u64 {
+                return Option.[u32].None
+            }
+            if sh == h {
+                let soff = mblob.MmapBlob.read_u32_le(in blob, slot_off + 8usize) catch |_| {
+                    return Option.[u32].None
+                }
+                let slen = mblob.MmapBlob.read_u32_le(in blob, slot_off + 12usize) catch |_| {
+                    return Option.[u32].None
+                }
+                let val = mblob.MmapBlob.read_u32_le(in blob, slot_off + 16usize) catch |_| {
+                    return Option.[u32].None
+                }
+                let s_off = usize.from(soff)
+                let s_len = usize.from(slen)
+                if (s_off <= self.strings_len) and (s_len <= (self.strings_len - s_off)) {
+                    let abs_off = self.strings_off + s_off
+                    let matched = if self.case_insensitive {
+                        mblob.MmapBlob.eq_bytes_ascii_ci(in blob, abs_off, s_len, key)
+                    } else {
+                        mblob.MmapBlob.eq_bytes(in blob, abs_off, s_len, key)
+                    }
+                    if matched {
+                        return Option.[u32].Some(val)
+                    }
+                }
+            }
+            idx = (idx + 1usize) & mask
+        }
+        Option.[u32].None
+    }
+}
+
+test "name hash table roundtrip exact and case insensitive" {
+    var pool = StringPoolBuilder.new()
+    var nh = NameHashBuilder.new(true)
+    let r0 = StringPoolBuilder.intern(inout pool, "SU_A01") catch |_| {
+        assert(false)
+        StrRef.empty()
+    }
+    let r1 = StringPoolBuilder.intern(inout pool, "GATE_SU_HI") catch |_| {
+        assert(false)
+        StrRef.empty()
+    }
+    let r2 = StringPoolBuilder.intern(inout pool, "SU_A01") catch |_| {
+        assert(false)
+        StrRef.empty()
+    }
+    assert(r0.off == r2.off)
+    NameHashBuilder.add(inout nh, "SU_A01", r0, 7u32)
+    NameHashBuilder.add(inout nh, "GATE_SU_HI", r1, 42u32)
+
+    var w = PackWriter.new()
+    let table_off = u64.from(PackWriter.len(in w))
+    let _ = NameHashBuilder.write_into(in nh, inout w) catch |_| assert(false)
+    let strings_off = PackWriter.len(in w)
+    let strings_len = StringPoolBuilder.len(in pool)
+    PackWriter.write_bytes(inout w, StringPoolBuilder.as_slice(in pool))
+
+    let lim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(PackWriter.into_vec(move w), in lim) catch |_| {
+        assert(false)
+        mblob.MmapBlob.empty()
+    }
+    let idx = NameHashIndex.open(in blob, table_off, strings_off, strings_len, true, in lim) catch |_| {
+        assert(false)
+        NameHashIndex.empty(true)
+    }
+    match NameHashIndex.find(in idx, in blob, "su_a01") {
+        .Some(v) => assert(v == 7u32),
+        .None => assert(false),
+    }
+    match NameHashIndex.find(in idx, in blob, "GATE_SU_HI") {
+        .Some(v) => assert(v == 42u32),
+        .None => assert(false),
+    }
+    match NameHashIndex.find(in idx, in blob, "MISSING") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Regression: enforce bucket_count cap and strings_off + strings_len bounds.
+    var tight = perr.PackLimits.default_limits()
+    tight.max_entries = 1u32
+    tight.max_string_bytes = 2usize
+    var rejected_str = false
+    let _ = NameHashIndex.open(in blob, table_off, strings_off, strings_len, true, in tight) catch |e| {
+        rejected_str = perr.PackError.eq(in e, in perr.PackError.LimitExceeded)
+        NameHashIndex.empty(true)
+    }
+    assert(rejected_str)
+
+    var rejected_oob = false
+    let _ = NameHashIndex.open(in blob, table_off, mblob.MmapBlob.len(in blob), 4usize, true, in lim) catch |e| {
+        rejected_oob = perr.PackError.eq(in e, in perr.PackError.UnexpectedEof)
+        NameHashIndex.empty(true)
+    }
+    assert(rejected_oob)
+
+    // Craft a bucket_count of 16 against max_entries = 2 (cap = 8) -> LimitExceeded.
+    var bw = PackWriter.new()
+    PackWriter.write_u32(inout bw, 16u32)
+    PackWriter.write_u32(inout bw, 1u32)
+    PackWriter.write_zeros(inout bw, 16usize * HASH_SLOT_SIZE)
+    let bblob = mblob.MmapBlob.from_vec(PackWriter.into_vec(move bw), in lim) catch |_| {
+        assert(false)
+        mblob.MmapBlob.empty()
+    }
+    var tight_b = perr.PackLimits.default_limits()
+    tight_b.max_entries = 2u32
+    var rejected_buckets = false
+    let _ = NameHashIndex.open(in bblob, 0u64, 0usize, 0usize, true, in tight_b) catch |e| {
+        rejected_buckets = perr.PackError.eq(in e, in perr.PackError.LimitExceeded)
+        NameHashIndex.empty(true)
+    }
+    assert(rejected_buckets)
+}

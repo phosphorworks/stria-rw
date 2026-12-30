@@ -1,0 +1,238 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Leeches (Leech Red, SeaLeech Blue) swimming, latching, drown drag, and dry detach AI.
+
+module entities/tier1/leech
+
+import ai/world as sw
+import math/custom as rwc
+import physics/chunks as pchunks
+import std/math as math
+
+pub const LATCH_NONE: u8 = 0u8
+pub const LATCH_PLAYER: u8 = 1u8
+pub const LATCH_CREATURE: u8 = 2u8
+
+// ---- Leeches (Leech Red, SeaLeech Blue) ----
+
+@flat
+pub struct LeechState {
+    alive: bool,
+    is_sea_leech: bool,
+    latched_target_type: u8,
+    pad0: u8,
+    bite_hold_ticks: u16,
+    detach_cooldown: u16,
+    dry_detach_ticks: u16,
+    air_drown_timer: u16,
+    flop_timer: u16,
+    pad1: u16,
+    latched_target_id: u32,
+    swim_phase: f32,
+}
+
+impl LeechState {
+    @no_drop_alloc
+    pub fn new(kind: sw.CreatureKind, seed: u32) -> Self {
+        let sea = sw.creature_kind_to_u8(kind) == sw.creature_kind_to_u8(sw.CreatureKind.SeaLeech)
+        let ph = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        Self.{
+            alive: true,
+            is_sea_leech: sea,
+            latched_target_type: LATCH_NONE,
+            pad0: 0u8,
+            bite_hold_ticks: 0u16,
+            detach_cooldown: 0u16,
+            dry_detach_ticks: 0u16,
+            air_drown_timer: 0u16,
+            flop_timer: 0u16,
+            pad1: 0u16,
+            latched_target_id: 0u32,
+            swim_phase: ph,
+        }
+    }
+
+    pub fn detach(inout self: Self) {
+        self.latched_target_type = LATCH_NONE
+        self.latched_target_id = 0u32
+        self.bite_hold_ticks = 0u16
+        self.dry_detach_ticks = 0u16
+        self.detach_cooldown = 35u16
+    }
+
+    // Steps Leech swimming, latching, downward drown drag, dry-land flopping, and air drying!
+    // Returns true if air_drown_timer dried out the Leech (causes stun/death).
+    pub fn step_aquatic(
+        inout self: Self,
+        head_chunk: u32,
+        has_target: bool,
+        target_type: u8,
+        target_id: u32,
+        target_chunk: u32,
+        tick: u32,
+        room_idx: u32,
+        cid: u32,
+        inout chunks: pchunks.BodyChunkTable,
+    ) -> bool {
+        if self.detach_cooldown > 0u16 {
+            self.detach_cooldown = self.detach_cooldown - 1u16
+        }
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return false
+        }
+        let sub = chunks.submersion[hu]
+        let head = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+
+        // 1. Currently latched onto a swimmer: pull target downward to drown them!
+        if self.latched_target_type != LATCH_NONE {
+            let tu = usize.from(target_chunk)
+            let target_ok = has_target and
+                (target_type == self.latched_target_type) and
+                (target_id == self.latched_target_id) and
+                (target_chunk != pchunks.INVALID_CHUNK) and
+                (tu < Vec.len(chunks.alive)) and
+                chunks.alive[tu] and
+                (!chunks.kinematic[tu])
+            if !target_ok {
+                Self.detach(inout self)
+                return false
+            }
+            let t_sub = chunks.submersion[tu]
+            if t_sub < 0.1f32 {
+                self.dry_detach_ticks = self.dry_detach_ticks + 1u16
+                if self.dry_detach_ticks >= 14u16 {
+                    // Dragged onto dry land -> detaches!
+                    Self.detach(inout self)
+                    return false
+                }
+            } else {
+                self.dry_detach_ticks = 0u16
+                self.air_drown_timer = 0u16
+            }
+
+            if self.bite_hold_ticks == 0u16 {
+                Self.detach(inout self)
+                return false
+            }
+            self.bite_hold_ticks = self.bite_hold_ticks - 1u16
+
+            // Stick tightly onto latched target and apply downward drown drag!
+            let tx = chunks.pos_x[tu]
+            let ty = chunks.pos_y[tu]
+            chunks.pos_x[hu] = rwc.lerp(chunks.pos_x[hu], tx, 0.55f32)
+            chunks.pos_y[hu] = rwc.lerp(chunks.pos_y[hu], ty - 3.0f32, 0.55f32)
+            chunks.vel_x[hu] = chunks.vel_x[tu]
+            chunks.vel_y[hu] = chunks.vel_y[tu]
+
+            let drag_down: f32 = if self.is_sea_leech { 0.88f32 } else { 0.55f32 }
+            chunks.vel_y[tu] = chunks.vel_y[tu] - drag_down
+            chunks.vel_x[tu] = chunks.vel_x[tu] * 0.92f32
+            return false
+        }
+
+        // 2. Dry land behavior: flops awkwardly and accumulates air_drown_timer (saturated at max_dry)!
+        if sub < 0.2f32 {
+            let max_dry: u16 = if self.is_sea_leech { 260u16 } else { 340u16 }
+            if self.air_drown_timer < max_dry {
+                self.air_drown_timer = self.air_drown_timer + 1u16
+            }
+            if self.flop_timer > 0u16 {
+                self.flop_timer = self.flop_timer - 1u16
+            } else if chunks.contact_y[hu] == -1i8 {
+                let fdir: f32 = if (rwc.rng_u32(tick, room_idx, cid, 41u32) & 1u32) == 0u32 { 1.0f32 } else { -1.0f32 }
+                chunks.vel_x[hu] = fdir * 2.4f32
+                chunks.vel_y[hu] = 3.8f32
+                self.flop_timer = 18u16
+            }
+            return self.air_drown_timer >= max_dry
+        }
+
+        // 3. Submerged swimming pursuit & latch on contact!
+        if self.air_drown_timer > 2u16 {
+            self.air_drown_timer = self.air_drown_timer - 2u16
+        } else {
+            self.air_drown_timer = 0u16
+        }
+        self.swim_phase = self.swim_phase + 0.45f32
+        if self.swim_phase > 6.283185f32 {
+            self.swim_phase = self.swim_phase - 6.283185f32
+        }
+
+        if has_target and (target_chunk != pchunks.INVALID_CHUNK) {
+            let tu = usize.from(target_chunk)
+            if (tu < Vec.len(chunks.alive)) and chunks.alive[tu] and (!chunks.kinematic[tu]) and (chunks.submersion[tu] > 0.2f32) {
+                let tpos = rwc.Vec2.new(chunks.pos_x[tu], chunks.pos_y[tu])
+                let d = rwc.dist(head, tpos)
+                let swim_spd = if self.is_sea_leech { 5.4f32 } else { 4.4f32 }
+                let dir = rwc.Vec2.normalized(rwc.Vec2.sub(tpos, head))
+                let wiggle = math.sin_f32(self.swim_phase) * 0.45f32
+                chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], (dir.x * swim_spd) - (dir.y * wiggle), 0.35f32)
+                chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * swim_spd) + (dir.x * wiggle) + 0.22f32, 0.35f32)
+
+                if (self.detach_cooldown == 0u16) and (d <= (chunks.rad[hu] + chunks.rad[tu] + 8.0f32)) {
+                    self.latched_target_type = target_type
+                    self.latched_target_id = target_id
+                    self.bite_hold_ticks = if self.is_sea_leech { 220u16 } else { 150u16 }
+                    self.dry_detach_ticks = 0u16
+                }
+            }
+        }
+        false
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.is_sea_leech)
+        rwc.StateHasher.write_u8(inout h, self.latched_target_type)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.bite_hold_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.detach_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.dry_detach_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.air_drown_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.flop_timer))
+        rwc.StateHasher.write_u32(inout h, self.latched_target_id)
+        rwc.StateHasher.write_f32(inout h, self.swim_phase)
+    }
+}
+
+pub struct LeechPool {
+    states: Vec[LeechState],
+}
+
+impl LeechPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[LeechState].new() }
+    }
+
+    pub fn alloc(inout self: Self, kind: sw.CreatureKind, seed: u32) -> u32 needs Alloc {
+        let st = LeechState.new(kind, seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            LeechState.hash_into(in self.states[i], inout h)
+        }
+    }
+}

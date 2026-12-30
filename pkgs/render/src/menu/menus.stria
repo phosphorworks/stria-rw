@@ -1,0 +1,677 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Rain World Menu screens (MainMenu, SlugcatSelectMenu, SleepAndDeathMenu, PauseMenu, OptionsMenu),
+// zero-platform-gate widget toolkit, and bounded atomic XDG options persistence.
+
+module menu/menus
+
+import core/error as rerr
+import core/types as ct
+import gpu/renderer as gpu_ren
+import menu/main as mmain
+import menu/options as mopts
+import menu/pause as mpause
+import menu/scene as mscene
+import menu/sleep as msleep
+import menu/slugcat as mslug
+import menu/types as mtypes
+import pack/atlases as patlas
+import pack/audio as paudio
+import pack/images as pimg
+import pack/screens as pscr
+import pack/world as pworld
+import platform/gpu/device as pgpu
+import rwaudio/core/sound as rw_sid
+import scenario as scen
+import sim/entities/player as rw_player
+import sim/session/game as rw_game
+import sim/session/save as rw_save
+import stage/stage as stg
+import std/encoding/bin as bin
+import std/env as env
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/hash/crc32 as crc32
+import std/math as math
+import std/strconv as strconv
+import std/time/instant as instant
+
+pub const OPTIONS_MAGIC: u32 = mopts.OPTIONS_MAGIC
+pub const OPTIONS_VERSION: u32 = mopts.OPTIONS_VERSION
+pub const OPTIONS_FILE_BYTES: usize = mopts.OPTIONS_FILE_BYTES
+
+pub type MenuScreen = mtypes.MenuScreen
+pub type MenuInput = mtypes.MenuInput
+pub type MenuAction = mtypes.MenuAction
+pub type EngineOptions = mopts.EngineOptions
+pub type CampaignPreview = mtypes.CampaignPreview
+pub type SleepDeathSummary = mtypes.SleepDeathSummary
+
+pub fn validate_options_path(path: Str) fails rerr.RenderError {
+    mopts.validate_options_path(path)?
+}
+
+pub fn resolve_options_path(xdg: Option[Str], home: Option[Str]) -> String needs Alloc {
+    mopts.resolve_options_path(xdg, home)
+}
+
+pub fn default_options_path() -> String needs Alloc {
+    mopts.default_options_path()
+}
+
+// ---- MenuManager State Machine ----
+
+pub struct MenuManager {
+    screen: MenuScreen,
+    return_screen: MenuScreen,
+    focus_idx: usize,
+    selected_slugcat: usize,
+    anim_time: f32,
+    options: EngineOptions,
+    previews: [CampaignPreview; 3],
+    summary: SleepDeathSummary,
+    pending_sound: Option[rw_sid.SoundId],
+    scene: mscene.MenuScene,
+}
+
+impl MenuManager {
+    pub fn new(initial_screen: MenuScreen) -> Self needs Alloc {
+        let def_save = rw_save.SaveState.new(0u8, "SU_S01")
+        Self.{
+            screen: initial_screen,
+            return_screen: MenuScreen.MainMenu,
+            focus_idx: 0usize,
+            selected_slugcat: 0usize,
+            anim_time: 0.0f32,
+            options: EngineOptions.default_options(),
+            previews: [CampaignPreview.empty(), CampaignPreview.empty(), CampaignPreview.empty()],
+            summary: SleepDeathSummary.from_save(in def_save, false, false, "OUTSKIRTS"),
+            pending_sound: Option.[rw_sid.SoundId].None,
+            scene: mscene.MenuScene.new(),
+        }
+    }
+
+    pub fn active_scene_id(in self: Self) -> mscene.MenuSceneId {
+        match self.screen {
+            .MainMenu => mscene.MenuSceneId.MainMenu,
+            .SlugcatSelect => {
+                if self.selected_slugcat == 1usize {
+                    mscene.MenuSceneId.SlugcatYellow
+                } else if self.selected_slugcat == 2usize {
+                    mscene.MenuSceneId.SlugcatRed
+                } else {
+                    mscene.MenuSceneId.SlugcatWhite
+                }
+            }
+            .SleepScreen | .StarveScreen => match self.summary.slugcat_class {
+                .Monk => mscene.MenuSceneId.SleepYellow,
+                .Hunter => mscene.MenuSceneId.SleepRed,
+                .Survivor => mscene.MenuSceneId.SleepWhite,
+            },
+            .DeathScreen => mscene.MenuSceneId.DeathScreen,
+            .OptionsMenu => mscene.MenuSceneId.OptionsMenu,
+            .PauseMenu | .Hidden => mscene.MenuSceneId.None,
+        }
+    }
+
+    // Uploads Rain World Futile UI atlases, BMFonts, and the active MenuScene depth illustrations on demand.
+    pub fn sync_gpu_assets(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        inout renderer: gpu_ren.VulkanStageRenderer,
+        in dev: pgpu.GpuDevice,
+        inout stage: stg.Stage,
+    ) needs Alloc {
+        let sid = Self.active_scene_id(in self)
+        let show_flower = self.summary.karma_reinforced_before or self.summary.karma_reinforced_after
+        mscene.MenuScene.sync_gpu(inout self.scene, sid, show_flower, in scenario, inout renderer, in dev, inout stage)
+    }
+
+    pub fn set_screen(inout self: Self, s: MenuScreen) {
+        self.screen = s
+        self.focus_idx = 0usize
+    }
+
+    pub fn set_campaign_preview(inout self: Self, slot: usize, move preview: CampaignPreview) {
+        if slot < 3usize {
+            self.previews[slot] = move preview
+        }
+    }
+
+    pub fn set_sleep_death_summary(inout self: Self, move summary: SleepDeathSummary) {
+        self.summary = move summary
+    }
+
+    pub fn take_pending_sound(inout self: Self) -> Option[rw_sid.SoundId] {
+        let s = self.pending_sound
+        self.pending_sound = Option.[rw_sid.SoundId].None
+        s
+    }
+
+    fn item_count_for_screen(s: MenuScreen) -> usize {
+        match s {
+            .MainMenu => 3usize,
+            .SlugcatSelect => 3usize, // CONTINUE, NEW GAME, BACK (left/right switches Survivor/Monk/Hunter)
+            .SleepScreen | .DeathScreen | .StarveScreen => 2usize, // CONTINUE, EXIT TO MENU
+            .PauseMenu => 3usize, // CONTINUE, OPTIONS, EXIT TO MENU
+            .OptionsMenu => 9usize, // 5 volume sliders + Fullscreen + PresentMode + Resolution + SAVE & BACK
+            .Hidden => 0usize,
+        }
+    }
+
+    pub fn open_pause(inout self: Self, inout pm: rw_game.ProcessManager) {
+        self.screen = MenuScreen.PauseMenu
+        self.focus_idx = 0usize
+        rw_game.ProcessManager.set_paused(inout pm, true)
+    }
+
+    pub fn apply_action_to_process_manager(action: MenuAction, inout pm: rw_game.ProcessManager) {
+        match action {
+            .ResumeGame => {
+                rw_game.ProcessManager.set_paused(inout pm, false)
+            }
+            .ContinueAfterSleep => {
+                rw_game.ProcessManager.wake_from_sleep(inout pm)
+            }
+            .ExitToMainMenu => {
+                pm.state = rw_game.ProcessState.MainMenu
+            }
+            _ => {},
+        }
+    }
+
+    fn slugcat_card_rect(idx: usize) -> ct.RectF {
+        let cx = 290.0f32 + (f32.from(idx) * 393.0f32)
+        ct.RectF.new(cx - 165.0f32, 140.0f32, 330.0f32, 430.0f32)
+    }
+
+    pub fn update(inout self: Self, in inp: MenuInput, dt_sec: f32) -> MenuAction {
+        if math.is_finite_f32(dt_sec) and (dt_sec >= 0.0f32) {
+            self.anim_time = self.anim_time + dt_sec
+        }
+        mscene.MenuScene.update(inout self.scene, inp.mouse_x, inp.mouse_y, inp.mouse_moved, dt_sec)
+        let count = Self.item_count_for_screen(self.screen)
+        if count == 0usize {
+            return MenuAction.None
+        }
+        if inp.up {
+            self.focus_idx = if self.focus_idx == 0usize { count - 1usize } else { self.focus_idx - 1usize }
+            self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectGamepad)
+        }
+        if inp.down {
+            self.focus_idx = (self.focus_idx + 1usize) % count
+            self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectGamepad)
+        }
+
+        // Mouse hover / click hit-testing for active screen buttons (outside clicks never activate focused buttons).
+        var mouse_hit = false
+        let mouse_valid = math.is_finite_f32(inp.mouse_x) and math.is_finite_f32(inp.mouse_y)
+        if mouse_valid and (inp.mouse_moved or inp.mouse_clicked) {
+            for i in 0usize..count {
+                let r = Self.button_rect(self.screen, i)
+                if ct.RectF.contains(in r, inp.mouse_x, inp.mouse_y) {
+                    mouse_hit = true
+                    if self.focus_idx != i {
+                        self.focus_idx = i
+                        self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectMouse)
+                    }
+                    break
+                }
+            }
+        }
+        let activate = inp.confirm or (inp.mouse_clicked and mouse_hit)
+
+        match self.screen {
+            .MainMenu => {
+                if activate {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    if self.focus_idx == 0usize {
+                        self.screen = MenuScreen.SlugcatSelect
+                        self.focus_idx = 0usize
+                    } else if self.focus_idx == 1usize {
+                        self.return_screen = MenuScreen.MainMenu
+                        self.screen = MenuScreen.OptionsMenu
+                        self.focus_idx = 0usize
+                    } else {
+                        return MenuAction.QuitApp
+                    }
+                }
+            }
+            .SlugcatSelect => {
+                // In real MenuScene mode, hit-test top campaign tabs + left/right page arrows;
+                // in synthetic fallback mode, hit-test the 3 campaign portrait cards.
+                if mouse_valid and inp.mouse_clicked and (!mouse_hit) {
+                    if mscene.MenuScene.has_real_art(in self.scene) {
+                        var hit_tab = false
+                        for ci in 0usize..3usize {
+                            let tab = Self.slugcat_tab_rect(ci)
+                            if ct.RectF.contains(in tab, inp.mouse_x, inp.mouse_y) {
+                                hit_tab = true
+                                if self.selected_slugcat != ci {
+                                    self.selected_slugcat = ci
+                                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectMouse)
+                                }
+                                break
+                            }
+                        }
+                        if !hit_tab {
+                            let larrow = Self.slugcat_arrow_left_rect()
+                            let rarrow = Self.slugcat_arrow_right_rect()
+                            if ct.RectF.contains(in larrow, inp.mouse_x, inp.mouse_y) {
+                                self.selected_slugcat = if self.selected_slugcat == 0usize { 2usize } else { self.selected_slugcat - 1usize }
+                                self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectMouse)
+                            } else if ct.RectF.contains(in rarrow, inp.mouse_x, inp.mouse_y) {
+                                self.selected_slugcat = (self.selected_slugcat + 1usize) % 3usize
+                                self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectMouse)
+                            }
+                        }
+                    } else {
+                        for ci in 0usize..3usize {
+                            let card = Self.slugcat_card_rect(ci)
+                            if ct.RectF.contains(in card, inp.mouse_x, inp.mouse_y) {
+                                if self.selected_slugcat != ci {
+                                    self.selected_slugcat = ci
+                                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectMouse)
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+                if inp.left {
+                    self.selected_slugcat = if self.selected_slugcat == 0usize { 2usize } else { self.selected_slugcat - 1usize }
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectGamepad)
+                }
+                if inp.right {
+                    self.selected_slugcat = (self.selected_slugcat + 1usize) % 3usize
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectGamepad)
+                }
+                if inp.back {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    self.screen = MenuScreen.MainMenu
+                    self.focus_idx = 0usize
+                } else if activate {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    let cls = rw_player.slugcat_class_from_u8(u8.trunc(self.selected_slugcat))
+                    if self.focus_idx == 0usize {
+                        return MenuAction.StartStory(cls, false)
+                    } else if self.focus_idx == 1usize {
+                        return MenuAction.StartStory(cls, true)
+                    } else {
+                        self.screen = MenuScreen.MainMenu
+                        self.focus_idx = 0usize
+                    }
+                }
+            }
+            .SleepScreen | .StarveScreen => {
+                if activate {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    if self.focus_idx == 0usize {
+                        return MenuAction.ContinueAfterSleep
+                    } else {
+                        self.screen = MenuScreen.MainMenu
+                        self.focus_idx = 0usize
+                        return MenuAction.ExitToMainMenu
+                    }
+                }
+            }
+            .DeathScreen => {
+                if activate {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    if self.focus_idx == 0usize {
+                        return MenuAction.ContinueAfterDeath
+                    } else {
+                        self.screen = MenuScreen.MainMenu
+                        self.focus_idx = 0usize
+                        return MenuAction.ExitToMainMenu
+                    }
+                }
+            }
+            .PauseMenu => {
+                if inp.back {
+                    self.screen = MenuScreen.Hidden
+                    return MenuAction.ResumeGame
+                }
+                if activate {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    if self.focus_idx == 0usize {
+                        self.screen = MenuScreen.Hidden
+                        return MenuAction.ResumeGame
+                    } else if self.focus_idx == 1usize {
+                        self.return_screen = MenuScreen.PauseMenu
+                        self.screen = MenuScreen.OptionsMenu
+                        self.focus_idx = 0usize
+                    } else {
+                        self.screen = MenuScreen.MainMenu
+                        self.focus_idx = 0usize
+                        return MenuAction.ExitToMainMenu
+                    }
+                }
+            }
+            .OptionsMenu => {
+                // Mouse click on any of the 5 volume slider rows sets that slider proportionally along its track.
+                if mouse_valid and inp.mouse_clicked and mouse_hit and (self.focus_idx < 5usize) {
+                    let r = Self.button_rect(MenuScreen.OptionsMenu, self.focus_idx)
+                    let track_x = r.x + 220.0f32
+                    let track_w = r.w - 300.0f32
+                    let v = mtypes.clamp_unit((inp.mouse_x - track_x) / track_w, 0.5f32)
+                    if self.focus_idx == 0usize { self.options.volumes.master = v }
+                    if self.focus_idx == 1usize { self.options.volumes.sfx = v }
+                    if self.focus_idx == 2usize { self.options.volumes.music = v }
+                    if self.focus_idx == 3usize { self.options.volumes.ambient = v }
+                    if self.focus_idx == 4usize { self.options.volumes.ui = v }
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuSliderTick)
+                }
+                let delta: f32 = if inp.right { 0.05f32 } else if inp.left { -0.05f32 } else { 0.0f32 }
+                if delta != 0.0f32 {
+                    if self.focus_idx == 0usize { self.options.volumes.master = mtypes.clamp_unit(self.options.volumes.master + delta, 1.0f32) }
+                    if self.focus_idx == 1usize { self.options.volumes.sfx = mtypes.clamp_unit(self.options.volumes.sfx + delta, 1.0f32) }
+                    if self.focus_idx == 2usize { self.options.volumes.music = mtypes.clamp_unit(self.options.volumes.music + delta, 1.0f32) }
+                    if self.focus_idx == 3usize { self.options.volumes.ambient = mtypes.clamp_unit(self.options.volumes.ambient + delta, 1.0f32) }
+                    if self.focus_idx == 4usize { self.options.volumes.ui = mtypes.clamp_unit(self.options.volumes.ui + delta, 1.0f32) }
+                    if self.focus_idx == 5usize { self.options.fullscreen = !self.options.fullscreen }
+                    if self.focus_idx == 6usize {
+                        self.options.present_mode = if delta > 0.0f32 { (self.options.present_mode + 1u8) % 3u8 } else { (self.options.present_mode + 2u8) % 3u8 }
+                    }
+                    if self.focus_idx == 7usize {
+                        self.options.resolution_idx = if delta > 0.0f32 { (self.options.resolution_idx + 1u8) % 3u8 } else { (self.options.resolution_idx + 2u8) % 3u8 }
+                    }
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuSliderTick)
+                }
+                if inp.back or (activate and (self.focus_idx == 8usize)) {
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                    self.screen = self.return_screen
+                    self.focus_idx = 0usize
+                    return MenuAction.OptionsSaved
+                } else if activate and (self.focus_idx >= 5usize) and (self.focus_idx <= 7usize) {
+                    if self.focus_idx == 5usize { self.options.fullscreen = !self.options.fullscreen }
+                    if self.focus_idx == 6usize { self.options.present_mode = (self.options.present_mode + 1u8) % 3u8 }
+                    if self.focus_idx == 7usize { self.options.resolution_idx = (self.options.resolution_idx + 1u8) % 3u8 }
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                }
+            }
+            .Hidden => {},
+        }
+        MenuAction.None
+    }
+
+    fn slugcat_tab_rect(idx: usize) -> ct.RectF {
+        ct.RectF.new(413.0f32 + (f32.from(idx) * 190.0f32), 26.0f32, 160.0f32, 32.0f32)
+    }
+
+    fn slugcat_arrow_left_rect() -> ct.RectF {
+        ct.RectF.new(202.0f32, 324.0f32, 72.0f32, 72.0f32)
+    }
+
+    fn slugcat_arrow_right_rect() -> ct.RectF {
+        ct.RectF.new(1092.0f32, 324.0f32, 72.0f32, 72.0f32)
+    }
+
+    fn button_rect(s: MenuScreen, idx: usize) -> ct.RectF {
+        match s {
+            .MainMenu => ct.RectF.new(583.0f32, 410.0f32 + (f32.from(idx) * 58.0f32), 200.0f32, 40.0f32),
+            .SlugcatSelect => ct.RectF.new(333.0f32 + (f32.from(idx) * 240.0f32), 662.0f32, 200.0f32, 42.0f32),
+            .SleepScreen | .DeathScreen | .StarveScreen => ct.RectF.new(58.0f32 + (f32.from(idx) * 224.0f32), 676.0f32, 204.0f32, 42.0f32),
+            .PauseMenu => ct.RectF.new(563.0f32, 316.0f32 + (f32.from(idx) * 62.0f32), 240.0f32, 44.0f32),
+            .OptionsMenu => {
+                if idx == 8usize {
+                    ct.RectF.new(563.0f32, 668.0f32, 240.0f32, 44.0f32)
+                } else {
+                    ct.RectF.new(220.0f32, 148.0f32 + (f32.from(idx) * 52.0f32), 560.0f32, 42.0f32)
+                }
+            }
+            .Hidden => ct.RectF.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        }
+    }
+
+    pub fn draw(in self: Self, inout stage: stg.Stage) needs Alloc {
+        match self.screen {
+            .Hidden => { return }
+            .MainMenu => mmain.draw_main_menu(in self.scene, self.focus_idx, self.anim_time, inout stage),
+            .SlugcatSelect => mslug.draw_slugcat_select(in self.scene, in self.previews, self.selected_slugcat, self.focus_idx, self.anim_time, inout stage),
+            .SleepScreen | .StarveScreen => msleep.draw_sleep_or_death(in self.scene, in self.summary, false, self.focus_idx, self.anim_time, inout stage),
+            .DeathScreen => msleep.draw_sleep_or_death(in self.scene, in self.summary, true, self.focus_idx, self.anim_time, inout stage),
+            .PauseMenu => mpause.draw_pause_menu(self.focus_idx, self.anim_time, inout stage),
+            .OptionsMenu => mopts.draw_options_menu(in self.scene, in self.options, self.focus_idx, self.anim_time, inout stage),
+        }
+    }
+
+}
+
+test "menus navigation options atomic persistence and all 5 screens render" {
+    // 1. Atomic options encode/decode + file round-trip using unique temp path + defer cleanup.
+    var opts = EngineOptions.default_options()
+    opts.volumes.master = 0.85f32
+    opts.volumes.music = 0.65f32
+    opts.fullscreen = true
+    opts.present_mode = 1u8
+    opts.resolution_idx = 1u8
+    let tdir = env.temp_dir()
+    var fname = String.from_str("stria_rw_options_test_")
+    strconv.append_u64_radix(inout fname, u64.trunc(instant.unix_epoch_ns()), 10u32, false)
+    String.push_str(inout fname, ".bin")
+    let opt_path = fs_path.join(String.as_str(tdir), String.as_str(fname))
+    var opt_tmp = String.from_str(String.as_str(opt_path))
+    String.push_str(inout opt_tmp, ".tmp")
+    defer {
+        let _ = fs_ops.remove_file(String.as_str(opt_path)) catch |_| {}
+        let _ = fs_ops.remove_file(String.as_str(opt_tmp)) catch |_| {}
+    }
+
+    let _ = EngineOptions.save_to_file(in opts, String.as_str(opt_path)) catch |_| assert(false)
+    let loaded = EngineOptions.load_from_file(String.as_str(opt_path)) catch |_| {
+        assert(false)
+        EngineOptions.default_options()
+    }
+    assert((loaded.volumes.master > 0.84f32) and (loaded.volumes.master < 0.86f32))
+    assert((loaded.volumes.music > 0.64f32) and (loaded.volumes.music < 0.66f32))
+    assert(loaded.fullscreen and (loaded.present_mode == 1u8) and (loaded.resolution_idx == 1u8))
+
+    // 2. Corrupt CRC32 and out-of-domain payloads (with valid CRC32) rejected cleanly!
+    var enc = EngineOptions.encode(in opts)
+    enc[20usize] = enc[20usize] ^ 0xFFu8
+    var crc_err = false
+    let _ = EngineOptions.decode(Vec.as_slice(enc)) catch |_| {
+        crc_err = true
+        EngineOptions.default_options()
+    }
+    assert(crc_err)
+
+    // Out-of-range volume (1.5) with valid CRC32 must fail decode!
+    var bad_vol = EngineOptions.encode(in opts)
+    var bm = Vec.as_mut_slice(inout bad_vol)
+    bin.write_f32_le(inout bm, 16usize, 1.5f32)
+    let bcrc = crc32.ieee(Slice.sub(Vec.as_slice(bad_vol), 16usize, OPTIONS_FILE_BYTES))
+    var bm2 = Vec.as_mut_slice(inout bad_vol)
+    bin.write_u32_le(inout bm2, 12usize, bcrc)
+    var domain_err = false
+    let _ = EngineOptions.decode(Vec.as_slice(bad_vol)) catch |_| {
+        domain_err = true
+        EngineOptions.default_options()
+    }
+    assert(domain_err)
+
+    // NaN volume with valid CRC32 must fail decode!
+    var nan_vol = EngineOptions.encode(in opts)
+    var nm = Vec.as_mut_slice(inout nan_vol)
+    bin.write_f32_le(inout nm, 20usize, 0.0f32 / 0.0f32)
+    let ncrc = crc32.ieee(Slice.sub(Vec.as_slice(nan_vol), 16usize, OPTIONS_FILE_BYTES))
+    var nm2 = Vec.as_mut_slice(inout nan_vol)
+    bin.write_u32_le(inout nm2, 12usize, ncrc)
+    var nan_err = false
+    let _ = EngineOptions.decode(Vec.as_slice(nan_vol)) catch |_| {
+        nan_err = true
+        EngineOptions.default_options()
+    }
+    assert(nan_err)
+
+    // Invalid fullscreen byte (2) with valid CRC32 must fail decode!
+    var bad_flag = EngineOptions.encode(in opts)
+    bad_flag[40usize] = 2u8
+    let fcrc = crc32.ieee(Slice.sub(Vec.as_slice(bad_flag), 16usize, OPTIONS_FILE_BYTES))
+    var fm_mut = Vec.as_mut_slice(inout bad_flag)
+    bin.write_u32_le(inout fm_mut, 12usize, fcrc)
+    var flag_err = false
+    let _ = EngineOptions.decode(Vec.as_slice(bad_flag)) catch |_| {
+        flag_err = true
+        EngineOptions.default_options()
+    }
+    assert(flag_err)
+
+    // Path validation: empty, trailing slash, NUL rejected; resolve_options_path ignores relative XDG_CONFIG_HOME!
+    var p_err1 = false
+    let _ = EngineOptions.save_to_file(in opts, "") catch |_| { p_err1 = true }
+    assert(p_err1)
+    var p_err2 = false
+    let _ = EngineOptions.save_to_file(in opts, "/tmp/some_dir/") catch |_| { p_err2 = true }
+    assert(p_err2)
+    var p_err3 = false
+    let _ = EngineOptions.load_from_file("bad\x00path.bin") catch |_| {
+        p_err3 = true
+        EngineOptions.default_options()
+    }
+    assert(p_err3)
+    let p_abs = resolve_options_path(Option.[Str].Some("/custom/xdg"), Option.[Str].Some("/home/user"))
+    assert(Str.eq(String.as_str(p_abs), "/custom/xdg/stria-rw/options.bin"))
+    let p_rel = resolve_options_path(Option.[Str].Some("relative/xdg"), Option.[Str].Some("/home/user"))
+    assert(Str.eq(String.as_str(p_rel), "/home/user/.config/stria-rw/options.bin"))
+
+    // 3. MenuManager navigation across all 5 screens + Stage rendering.
+    var mm = MenuManager.new(MenuScreen.MainMenu)
+    var stage = stg.Stage.new()
+    let screens: [MenuScreen; 5] = [
+        MenuScreen.MainMenu,
+        MenuScreen.SlugcatSelect,
+        MenuScreen.SleepScreen,
+        MenuScreen.PauseMenu,
+        MenuScreen.OptionsMenu,
+    ]
+    for si in 0usize..5usize {
+        MenuManager.set_screen(inout mm, screens[si])
+        stg.Stage.begin_frame(inout stage)
+        MenuManager.draw(in mm, inout stage)
+        stg.Stage.compile_batches(inout stage)
+        assert(stg.Stage.vertex_count(in stage) > 20usize)
+    }
+
+    // 4. Mouse click outside all buttons at (10, 10) must return MenuAction.None on MainMenu, SlugcatSelect, PauseMenu, OptionsMenu!
+    var outside = MenuInput.neutral()
+    outside.mouse_x = 10.0f32
+    outside.mouse_y = 10.0f32
+    outside.mouse_clicked = true
+    for si in 0usize..5usize {
+        if si == 2usize { continue }
+        MenuManager.set_screen(inout mm, screens[si])
+        let act_out = MenuManager.update(inout mm, in outside, 0.025f32)
+        match act_out {
+            .None => {},
+            _ => assert(false),
+        }
+        assert(MenuScreen.id(mm.screen) == MenuScreen.id(screens[si]))
+    }
+
+    // 5. Clicking Slugcat card 2 (Hunter) selects Hunter in synthetic mode without activating bottom buttons.
+    MenuManager.set_screen(inout mm, MenuScreen.SlugcatSelect)
+    var click_card = MenuInput.neutral()
+    click_card.mouse_x = 290.0f32 + (2.0f32 * 393.0f32)
+    click_card.mouse_y = 300.0f32
+    click_card.mouse_clicked = true
+    match MenuManager.update(inout mm, in click_card, 0.025f32) {
+        .None => {},
+        _ => assert(false),
+    }
+    assert(mm.selected_slugcat == 2usize)
+
+    // 5b. With real MenuScene art loaded, clicking top tabs selects 0/1/2 and pageleft/pageright arrows cycle cleanly!
+    mm.scene.has_real_art = true
+    mm.selected_slugcat = 0usize
+    for ti in 0usize..3usize {
+        let tc = ct.RectF.center(in MenuManager.slugcat_tab_rect(ti))
+        var tab_inp = MenuInput.neutral()
+        tab_inp.mouse_x = tc.x
+        tab_inp.mouse_y = tc.y
+        tab_inp.mouse_clicked = true
+        match MenuManager.update(inout mm, in tab_inp, 0.025f32) {
+            .None => {},
+            _ => assert(false),
+        }
+        assert(mm.selected_slugcat == ti)
+    }
+    mm.selected_slugcat = 0usize
+    let lc = ct.RectF.center(in MenuManager.slugcat_arrow_left_rect())
+    var left_inp = MenuInput.neutral()
+    left_inp.mouse_x = lc.x
+    left_inp.mouse_y = lc.y
+    left_inp.mouse_clicked = true
+    let expected_left: [usize; 3] = [2usize, 1usize, 0usize]
+    for li in 0usize..3usize {
+        let _ = MenuManager.update(inout mm, in left_inp, 0.025f32)
+        assert(mm.selected_slugcat == expected_left[li])
+    }
+    let rc = ct.RectF.center(in MenuManager.slugcat_arrow_right_rect())
+    var right_inp = MenuInput.neutral()
+    right_inp.mouse_x = rc.x
+    right_inp.mouse_y = rc.y
+    right_inp.mouse_clicked = true
+    let expected_right: [usize; 3] = [1usize, 2usize, 0usize]
+    for ri in 0usize..3usize {
+        let _ = MenuManager.update(inout mm, in right_inp, 0.025f32)
+        assert(mm.selected_slugcat == expected_right[ri])
+    }
+    mm.scene.has_real_art = false
+
+    // 6. Clicking OptionsMenu slider 0 track at 50% updates master volume to ~0.5!
+    MenuManager.set_screen(inout mm, MenuScreen.OptionsMenu)
+    let r0 = MenuManager.button_rect(MenuScreen.OptionsMenu, 0usize)
+    var click_sl = MenuInput.neutral()
+    click_sl.mouse_x = r0.x + 220.0f32 + ((r0.w - 300.0f32) * 0.5f32)
+    click_sl.mouse_y = r0.y + (r0.h * 0.5f32)
+    click_sl.mouse_clicked = true
+    let _ = MenuManager.update(inout mm, in click_sl, 0.025f32)
+    assert(math.abs_f32(mm.options.volumes.master - 0.5f32) < 0.02f32)
+
+    // 7. NaN inputs to MenuManager.update and draw_menu_slider do not corrupt anim_time or crash!
+    let nan = 0.0f32 / 0.0f32
+    var nan_inp = MenuInput.neutral()
+    nan_inp.mouse_x = nan
+    nan_inp.mouse_y = nan
+    nan_inp.mouse_clicked = true
+    let _ = MenuManager.update(inout mm, in nan_inp, nan)
+    assert(math.is_finite_f32(mm.anim_time))
+    mm.options.volumes.sfx = nan
+    stg.Stage.begin_frame(inout stage)
+    MenuManager.draw(in mm, inout stage)
+    stg.Stage.compile_batches(inout stage)
+    assert(stg.Stage.vertex_count(in stage) > 20usize)
+
+    // 8. ProcessManager pause/resume and wake_from_sleep wiring!
+    let wb = pworld.WorldPackBuilder.new()
+    let wbytes = pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new()
+    let ab = patlas.AtlasPackBuilder.new()
+    let abytes = patlas.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new()
+    let aub = paudio.AudioPackBuilder.new()
+    let aubytes = paudio.AudioPackBuilder.build(in aub) catch |_| Vec.[u8].new()
+    let ib = pimg.ImagePackBuilder.new()
+    let ibytes = pimg.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new()
+    let sb = pscr.ScreenPackBuilder.new()
+    let sbytes = pscr.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new()
+    var sc = scen.Scenario.from_buffers(move wbytes, move abytes, move aubytes, move ibytes, move sbytes) catch |_| {
+        assert(false)
+        return
+    }
+    var pm = rw_game.ProcessManager.new()
+    rw_game.ProcessManager.start_game(inout pm, in sc, 0u32, rw_player.SlugcatClass.Survivor, 1200i32)
+    assert(rw_game.process_state_id(pm.state) == rw_game.process_state_id(rw_game.ProcessState.Game))
+    MenuManager.open_pause(inout mm, inout pm)
+    assert(rw_game.process_state_id(pm.state) == rw_game.process_state_id(rw_game.ProcessState.Paused))
+    var back_inp = MenuInput.neutral()
+    back_inp.back = true
+    let resume_act = MenuManager.update(inout mm, in back_inp, 0.025f32)
+    MenuManager.apply_action_to_process_manager(resume_act, inout pm)
+    assert(rw_game.process_state_id(pm.state) == rw_game.process_state_id(rw_game.ProcessState.Game))
+    pm.state = rw_game.ProcessState.SleepScreen
+    MenuManager.apply_action_to_process_manager(MenuAction.ContinueAfterSleep, inout pm)
+    assert(rw_game.process_state_id(pm.state) == rw_game.process_state_id(rw_game.ProcessState.Game))
+    scen.Scenario.close(inout sc)
+}

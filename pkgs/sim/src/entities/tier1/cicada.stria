@@ -1,0 +1,251 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Cicada (CicadaA White, CicadaB Black) hover stamina, perching, and charge ram AI.
+
+module entities/tier1/cicada
+
+import ai/world as sw
+import math/custom as rwc
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/cmd as rcmd
+
+pub const INVALID_TIER1_IDX: u32 = 0xFFFF_FFFFu32
+
+// ---- Cicada (CicadaA White, CicadaB Black) ----
+
+@flat
+pub struct CicadaState {
+    alive: bool,
+    is_black: bool,
+    resting_on_perch: bool,
+    carried_by_player: bool,
+    perch_timer: u16,
+    charge_counter: u16,
+    charge_cooldown: u16,
+    pad0: u16,
+    wing_phase: f32,
+    stamina: f32,
+    hover_target_y: f32,
+    charge_dir_x: f32,
+    charge_dir_y: f32,
+}
+
+impl CicadaState {
+    @no_drop_alloc
+    pub fn new(kind: sw.CreatureKind, start_y: f32, seed: u32) -> Self {
+        let is_b = sw.creature_kind_to_u8(kind) == sw.creature_kind_to_u8(sw.CreatureKind.CicadaB)
+        let phase = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        Self.{
+            alive: true,
+            is_black: is_b,
+            resting_on_perch: false,
+            carried_by_player: false,
+            perch_timer: 0u16,
+            charge_counter: 0u16,
+            charge_cooldown: 0u16,
+            pad0: 0u16,
+            wing_phase: phase,
+            stamina: 1.0f32,
+            hover_target_y: start_y + 40.0f32,
+            charge_dir_x: 1.0f32,
+            charge_dir_y: 0.0f32,
+        }
+    }
+
+    // Steps Cicada hovering wingbeat physics, stamina perch resting, and territorial charge/ram!
+    // Returns true if this tick delivered a territorial headbutt impact on target_chunk.
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        head_chunk: u32,
+        water_y: f32,
+        has_rival: bool,
+        rival_chunk: u32,
+        fleeing: bool,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if self.charge_cooldown > 0u16 {
+            self.charge_cooldown = self.charge_cooldown - 1u16
+        }
+        if self.carried_by_player {
+            // While carried by Slugcat, Cicada wings flutter to aid jumps and recover stamina slowly when grounded.
+            self.wing_phase = self.wing_phase + 0.65f32
+            if self.wing_phase > 6.283185f32 {
+                self.wing_phase = self.wing_phase - 6.283185f32
+            }
+            self.stamina = math.min_f32(1.0f32, self.stamina + 0.004f32)
+            self.charge_counter = 0u16
+            return false
+        }
+
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return false
+        }
+        let pos = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+
+        // Perch rest recovery when stamina depleted.
+        if self.resting_on_perch {
+            self.stamina = math.min_f32(1.0f32, self.stamina + 0.016f32)
+            chunks.vel_x[hu] = chunks.vel_x[hu] * 0.75f32
+            if self.perch_timer > 0u16 {
+                self.perch_timer = self.perch_timer - 1u16
+            }
+            if (self.stamina >= 0.92f32) or (self.perch_timer == 0u16) or fleeing {
+                self.resting_on_perch = false
+                chunks.vel_y[hu] = 4.5f32
+            }
+            return false
+        }
+
+        // Measure floor / water clearance below Cicada to compute target hover altitude.
+        let tile = rwc.pos_to_tile(pos)
+        var floor_y: f32 = water_y
+        for dy in 1i32..9i32 {
+            let cy = tile.y - dy
+            let cell = rwc.query_room_tile(in scenario, in rm, tile.x, cy)
+            if (cell.terrain == pworld.TERRAIN_SOLID) or (cell.terrain == pworld.TERRAIN_FLOOR) {
+                let top_y = f32.from(cy + 1i32) * rwc.TILE_SIZE
+                if top_y > floor_y {
+                    floor_y = top_y
+                }
+                break
+            }
+        }
+        let desired_alt = if self.is_black { 86.0f32 } else { 72.0f32 }
+        self.hover_target_y = math.max_f32(floor_y + desired_alt, 45.0f32)
+
+        // Wingbeat thrust & gentle stamina drain.
+        self.wing_phase = self.wing_phase + (if self.is_black { 0.52f32 } else { 0.58f32 })
+        if self.wing_phase > 6.283185f32 {
+            self.wing_phase = self.wing_phase - 6.283185f32
+        }
+        let alt_err = math.clamp_f32((self.hover_target_y - pos.y) * 0.03f32, -0.55f32, 0.85f32)
+        let flap_osc = math.sin_f32(self.wing_phase) * 0.28f32
+        // Counteract 0.9 room gravity + altitude correction + wing oscillation.
+        chunks.vel_y[hu] = chunks.vel_y[hu] + 0.92f32 + alt_err + flap_osc
+
+        self.stamina = math.max_f32(0.0f32, self.stamina - 0.0018f32)
+        if (self.stamina < 0.14f32) and (!fleeing) and (self.charge_counter == 0u16) {
+            self.resting_on_perch = true
+            self.perch_timer = 70u16
+            return false
+        }
+
+        // Territorial charge / headbutt ram against Slugcat or close rival (non-lethal knockback!).
+        if has_rival and (!fleeing) and (rival_chunk != pchunks.INVALID_CHUNK) {
+            let ru = usize.from(rival_chunk)
+            if (ru < Vec.len(chunks.alive)) and chunks.alive[ru] and (!chunks.kinematic[ru]) {
+                let rpos = rwc.Vec2.new(chunks.pos_x[ru], chunks.pos_y[ru])
+                let d = rwc.dist(pos, rpos)
+                if (self.charge_counter == 0u16) and (self.charge_cooldown == 0u16) and (d <= 150.0f32) {
+                    let dir = rwc.Vec2.normalized(rwc.Vec2.sub(rpos, pos))
+                    self.charge_dir_x = if math.abs_f32(dir.x) < 0.25f32 { if dir.x >= 0.0f32 { 1.0f32 } else { -1.0f32 } } else { dir.x }
+                    self.charge_dir_y = math.clamp_f32(dir.y, -0.25f32, 0.25f32)
+                    self.charge_counter = 1u16
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_CICADA_BUZZ,
+                        pad0: 0u16,
+                        pos_x: pos.x,
+                        pos_y: pos.y,
+                        volume: 0.7f32,
+                    }))
+                } else if self.charge_counter > 0u16 {
+                    self.charge_counter = self.charge_counter + 1u16
+                    if self.charge_counter <= 10u16 {
+                        // Brief wind-up pullback before ramming.
+                        chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], -self.charge_dir_x * 2.5f32, 0.35f32)
+                    } else if self.charge_counter <= 26u16 {
+                        // High-speed horizontal headbutt dash!
+                        let ram_spd = if self.is_black { 14.0f32 } else { 12.2f32 }
+                        chunks.vel_x[hu] = self.charge_dir_x * ram_spd
+                        chunks.vel_y[hu] = self.charge_dir_y * 4.0f32 + 0.9f32
+                        if d <= (chunks.rad[hu] + chunks.rad[ru] + 10.0f32) {
+                            let knock = if self.is_black { 10.5f32 } else { 8.5f32 }
+                            chunks.vel_x[ru] = chunks.vel_x[ru] + (self.charge_dir_x * knock)
+                            chunks.vel_y[ru] = chunks.vel_y[ru] + 3.8f32
+                            chunks.vel_x[hu] = -self.charge_dir_x * 4.0f32
+                            self.charge_counter = 0u16
+                            self.charge_cooldown = 70u16
+                            self.stamina = math.max_f32(0.15f32, self.stamina - 0.18f32)
+                            return true
+                        }
+                    } else {
+                        self.charge_counter = 0u16
+                        self.charge_cooldown = 55u16
+                    }
+                }
+            } else {
+                self.charge_counter = 0u16
+            }
+        } else if self.charge_counter > 0u16 {
+            self.charge_counter = 0u16
+        }
+
+        false
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.is_black)
+        rwc.StateHasher.write_bool(inout h, self.resting_on_perch)
+        rwc.StateHasher.write_bool(inout h, self.carried_by_player)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.perch_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.charge_counter))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.charge_cooldown))
+        rwc.StateHasher.write_f32(inout h, self.wing_phase)
+        rwc.StateHasher.write_f32(inout h, self.stamina)
+        rwc.StateHasher.write_f32(inout h, self.hover_target_y)
+        rwc.StateHasher.write_f32(inout h, self.charge_dir_x)
+        rwc.StateHasher.write_f32(inout h, self.charge_dir_y)
+    }
+}
+
+pub struct CicadaPool {
+    states: Vec[CicadaState],
+}
+
+impl CicadaPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[CicadaState].new() }
+    }
+
+    pub fn alloc(inout self: Self, kind: sw.CreatureKind, start_y: f32, seed: u32) -> u32 needs Alloc {
+        let st = CicadaState.new(kind, start_y, seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            CicadaState.hash_into(in self.states[i], inout h)
+        }
+    }
+}

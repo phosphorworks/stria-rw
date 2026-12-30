@@ -1,0 +1,329 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Generational CreatureHandle, Personality, HealthState, AbstractCreature, and flat CreatureSlot.
+
+module entities/creatures/slot
+
+import ai/aimap as aimap_mod
+import ai/trackers as trackers_mod
+import ai/world as sw
+import math/custom as rwc
+import physics/chunks as pchunks
+import std/math as math
+
+pub const INVALID_CREATURE: u32 = 0xFFFF_FFFFu32
+pub const MAX_CREATURE_CHUNKS: usize = 8usize
+
+// ---- Generational CreatureHandle (matching ItemHandle discipline) ----
+
+@flat
+pub struct CreatureHandle {
+    index: u32,
+    generation: u32,
+}
+
+impl CreatureHandle {
+    pub fn invalid() -> Self {
+        Self.{ index: INVALID_CREATURE, generation: 0u32 }
+    }
+
+    pub fn is_valid(h: Self) -> bool {
+        (h.index != INVALID_CREATURE) and (h.generation != 0u32)
+    }
+
+    pub fn eq(a: Self, b: Self) -> bool {
+        (a.index == b.index) and (a.generation == b.generation)
+    }
+}
+
+// ---- Rain World Deterministic Procedural Personality ----
+
+@flat
+pub struct Personality {
+    sympathy: f32,
+    energy: f32,
+    bravery: f32,
+    nervous: f32,
+    aggression: f32,
+    dominance: f32,
+}
+
+fn seed_unit_f32(seed: u32, salt: u32) -> f32 {
+    let h = rwc.lowbias32(seed ^ (salt *% 0x9E37_79B9u32)) >> 8u32
+    f32.from(h) * (1.0f32 / 16777216.0f32)
+}
+
+impl Personality {
+    pub fn from_seed(seed: u32) -> Self {
+        Self.{
+            sympathy: seed_unit_f32(seed, 1u32),
+            energy: seed_unit_f32(seed, 2u32),
+            bravery: seed_unit_f32(seed, 3u32),
+            nervous: seed_unit_f32(seed, 4u32),
+            aggression: seed_unit_f32(seed, 5u32),
+            dominance: seed_unit_f32(seed, 6u32),
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_f32(inout h, self.sympathy)
+        rwc.StateHasher.write_f32(inout h, self.energy)
+        rwc.StateHasher.write_f32(inout h, self.bravery)
+        rwc.StateHasher.write_f32(inout h, self.nervous)
+        rwc.StateHasher.write_f32(inout h, self.aggression)
+        rwc.StateHasher.write_f32(inout h, self.dominance)
+    }
+}
+
+// ---- Behavior & Grasp Enums ----
+
+@flat
+pub enum CreatureBehaviorState {
+    Idle,
+    Roam,
+    Hunt,
+    Flee,
+    InvestigateNoise,
+    ReturnToDen,
+    InDen,
+    Stunned,
+    Dead,
+    FollowFriend,
+    Ambush,
+}
+
+pub fn behavior_state_to_u8(b: CreatureBehaviorState) -> u8 {
+    match b {
+        .Idle => 0u8,
+        .Roam => 1u8,
+        .Hunt => 2u8,
+        .Flee => 3u8,
+        .InvestigateNoise => 4u8,
+        .ReturnToDen => 5u8,
+        .InDen => 6u8,
+        .Stunned => 7u8,
+        .Dead => 8u8,
+        .FollowFriend => 9u8,
+        .Ambush => 10u8,
+    }
+}
+
+@flat
+pub enum GraspTargetType {
+    None,
+    Player,
+    Creature,
+    Item,
+}
+
+pub fn grasp_target_type_to_u8(g: GraspTargetType) -> u8 {
+    match g {
+        .None => 0u8,
+        .Player => 1u8,
+        .Creature => 2u8,
+        .Item => 3u8,
+    }
+}
+
+// ---- HealthState & AbstractCreature ----
+
+@flat
+pub struct HealthState {
+    alive: bool,
+    dead: bool,
+    pad0: u16,
+    stun_ticks: u16,
+    pad1: u16,
+    health: f32,
+    max_health: f32,
+    bleed_rate: f32,
+    last_attacker_id: u32,
+}
+
+impl HealthState {
+    pub fn new(in tpl: sw.CreatureTemplate) -> Self {
+        let mh = math.max_f32(tpl.base_damage_resistance, 0.2f32)
+        Self.{
+            alive: true,
+            dead: false,
+            pad0: 0u16,
+            stun_ticks: 0u16,
+            pad1: 0u16,
+            health: mh,
+            max_health: mh,
+            bleed_rate: 0.0f32,
+            last_attacker_id: 0xFFFF_FFFFu32,
+        }
+    }
+
+    // Applies damage & stun respecting template resistances and instant_death_damage_limit; returns true if newly killed.
+    pub fn apply_hit(
+        inout self: Self,
+        in tpl: sw.CreatureTemplate,
+        raw_damage: f32,
+        raw_stun: f32,
+        attacker_id: u32,
+    ) -> bool {
+        if self.dead {
+            return false
+        }
+        self.last_attacker_id = attacker_id
+        let stun_res = math.max_f32(tpl.base_stun_resistance, 0.25f32)
+        let add_stun = f32.to_i32_sat(math.round_f32(raw_stun / stun_res))
+        if add_stun > 0i32 {
+            let next_s = u32.from(self.stun_ticks) + u32.trunc(add_stun)
+            self.stun_ticks = if next_s > 600u32 { 600u16 } else { u16.trunc(next_s) }
+        }
+        if raw_damage > 0.0f32 {
+            self.health = self.health - raw_damage
+            if (raw_damage >= tpl.instant_death_damage_limit) or (self.health <= 0.0f32) {
+                self.health = 0.0f32
+                self.alive = false
+                self.dead = true
+                self.bleed_rate = 0.0f32
+                return true
+            }
+            // Wounded creatures below 45% health bleed out slowly unless healed.
+            if self.health < (self.max_health * 0.45f32) {
+                self.bleed_rate = math.max_f32(self.bleed_rate, 0.0012f32)
+            }
+        }
+        false
+    }
+
+    // Steps stun decay and bleed-out at 40 Hz; returns true if bleed-out caused death this tick.
+    pub fn step_40hz(inout self: Self) -> bool {
+        if self.stun_ticks > 0u16 {
+            self.stun_ticks = self.stun_ticks - 1u16
+        }
+        if (!self.dead) and (self.bleed_rate > 0.0f32) {
+            self.health = self.health - self.bleed_rate
+            if self.health <= 0.0f32 {
+                self.health = 0.0f32
+                self.alive = false
+                self.dead = true
+                self.bleed_rate = 0.0f32
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        rwc.StateHasher.write_bool(inout h, self.dead)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.stun_ticks))
+        rwc.StateHasher.write_f32(inout h, self.health)
+        rwc.StateHasher.write_f32(inout h, self.max_health)
+        rwc.StateHasher.write_f32(inout h, self.bleed_rate)
+        rwc.StateHasher.write_u32(inout h, self.last_attacker_id)
+    }
+}
+
+@flat
+pub struct AbstractCreature {
+    creature_id: u32,
+    kind: sw.CreatureKind,
+    pad0: u8,
+    pad1: u16,
+    personality_seed: u32,
+    home_den_room: u32,
+    home_den_node: u32,
+    health: f32,
+    max_health: f32,
+    bleed_rate: f32,
+    hunger: f32,
+    last_attacker_id: u32,
+    dead: bool,
+    centi_wings_intact: bool,
+    centi_armor_shells: u8,
+    lizard_jump_charges: u8,
+    lizard_friend_player_id: u32,
+    lizard_camo_progress: f32,
+    cicada_stamina: f32,
+    eggbug_eggs_remaining: u8,
+    eggbug_eggs_dropped: bool,
+    hazer_ink_sprayed: bool,
+    vulture_grub_summoned: bool,
+    noodle_rage_ticks: u16,
+    noodle_rage_is_player: bool,
+    pad_t2: u8,
+    noodle_rage_target_id: u32,
+    sedation: f32,
+    vulture_has_mask: bool,
+    scav_role: u8,
+    scav_has_traded: bool,
+    overseer_color: u8,
+    overseer_eye_dropped: bool,
+    pad_t3a: u8,
+    pad_t3b: u16,
+    scav_trade_value: i32,
+    deer_antler_height: f32,
+    social_memory: sw.SocialMemory,
+}
+
+// ---- Flat Per-Creature Slot (zero inner heap allocations) ----
+
+@flat
+pub struct CreatureSlot {
+    creature_id: u32,
+    kind: sw.CreatureKind,
+    chunk_count: u8,
+    facing: i8,
+    pad0: u8,
+    personality_seed: u32,
+    personality: Personality,
+    home_den_room: u32,
+    home_den_node: u32,
+    health_state: HealthState,
+    hunger: f32,
+    in_den: bool,
+    pending_transfer: bool,
+    den_timer: u16,
+    roam_timer: u16,
+    bite_cooldown: u16,
+    transfer_origin_x: f32,
+    transfer_origin_y: f32,
+    first_chunk: u32,
+    chunk_indices: [u32; 8],
+    tier1_idx: u32,
+    tier2_idx: u32,
+    tier3_idx: u32,
+    sedation: f32,
+    held_by_player_id: u32,
+    gifted_by_player_id: u32,
+    grasp_target_type: GraspTargetType,
+    pad1: u8,
+    pad2: u16,
+    grasp_target_id: u32,
+    behavior_state: CreatureBehaviorState,
+    pad3: u8,
+    pad4: u16,
+    ai_tracker: trackers_mod.Tracker,
+    prey_tracker: trackers_mod.PreyTracker,
+    threat_tracker: trackers_mod.ThreatTracker,
+    noise_tracker: trackers_mod.NoiseTracker,
+    stuck_tracker: trackers_mod.StuckTracker,
+    rain_tracker: trackers_mod.RainTracker,
+    social_memory: sw.SocialMemory,
+    pather: aimap_mod.StandardPather,
+}
+
+pub fn empty_chunk_indices() -> [u32; 8] {
+    [
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+        pchunks.INVALID_CHUNK,
+    ]
+}
+
+pub fn next_creature_gen(g: u32) -> u32 {
+    let n = g +% 1u32
+    if n == 0u32 { 1u32 } else { n }
+}

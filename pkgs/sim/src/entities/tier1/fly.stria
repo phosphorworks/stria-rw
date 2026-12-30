@@ -1,0 +1,462 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Batfly (Fly) boid flocking, ceiling/hive perching, and panic scatter AI.
+
+module entities/tier1/fly
+
+import ai/world as sw
+import entities/tier1/cicada as cicada_mod
+import math/custom as rwc
+import pack/atlases as pa_cf
+import pack/audio as pau_cf
+import pack/images as pi_cf
+import pack/screens as ps_cf
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/cmd as rcmd
+
+// ---- Batfly (Fly): Boid Flocking + Ceiling/TILE_FLAG_HIVE Perching + Panic Scatter ----
+
+@flat
+pub struct FlyState {
+    alive: bool,
+    perched: bool,
+    has_perch_goal: bool,
+    pad0: u8,
+    panic_timer: u16,
+    perch_cooldown: u16,
+    perch_x: f32,
+    perch_y: f32,
+    wing_phase: f32,
+    wander_angle: f32,
+}
+
+impl FlyState {
+    @no_drop_alloc
+    pub fn new(x: f32, y: f32, seed: u32) -> Self {
+        let p = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        Self.{
+            alive: true,
+            perched: false,
+            has_perch_goal: false,
+            pad0: 0u8,
+            panic_timer: 0u16,
+            perch_cooldown: 0u16,
+            perch_x: x,
+            perch_y: y,
+            wing_phase: p,
+            wander_angle: p,
+        }
+    }
+
+    // Finds a nearby ceiling tile (below TERRAIN_SOLID) or TILE_FLAG_HIVE tile for perching.
+    pub fn find_perch_spot(
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        from_pos: rwc.Vec2,
+    ) -> (bool, f32, f32) {
+        let t = rwc.pos_to_tile(from_pos)
+        let rw = i32.trunc(rm.width)
+        let rh = i32.trunc(rm.height)
+        var best_found = false
+        var best_score: f32 = 1.0e12f32
+        var best_x: f32 = from_pos.x
+        var best_y: f32 = from_pos.y
+
+        var dy = -2i32
+        loop {
+            if dy > 7i32 {
+                break
+            }
+            var dx = -5i32
+            loop {
+                if dx > 5i32 {
+                    break
+                }
+                let tx = t.x + dx
+                let ty = t.y + dy
+                if (tx >= 1i32) and (ty >= 1i32) and (tx < (rw - 1i32)) and (ty < (rh - 1i32)) {
+                    let cell = rwc.query_room_tile(in scenario, in rm, tx, ty)
+                    if cell.terrain == pworld.TERRAIN_AIR {
+                        let is_hive = (cell.flags & pworld.TILE_FLAG_HIVE) != 0u8
+                        let above = rwc.query_room_tile(in scenario, in rm, tx, ty + 1i32)
+                        let is_ceiling = above.terrain == pworld.TERRAIN_SOLID
+                        if is_hive or is_ceiling {
+                            let tc = rwc.tile_center(tx, ty)
+                            let py = if is_ceiling { (f32.from(ty + 1i32) * rwc.TILE_SIZE) - 5.0f32 } else { tc.y }
+                            let d2 = rwc.dist_sq(from_pos, rwc.Vec2.new(tc.x, py))
+                            // Prefer hive tiles strongly!
+                            let score = if is_hive { d2 * 0.25f32 } else { d2 }
+                            if score < best_score {
+                                best_score = score
+                                best_x = tc.x
+                                best_y = py
+                                best_found = true
+                            }
+                        }
+                    }
+                }
+                dx = dx + 1i32
+            }
+            dy = dy + 1i32
+        }
+        (best_found, best_x, best_y)
+    }
+
+    // Steps a single Batfly using precomputed boid flocking vectors (sep, align, coh), ceiling/hive perching, and predator panic scatter!
+    pub fn step_fly(
+        inout self: Self,
+        head_chunk: u32,
+        water_y: f32,
+        boid_steer: rwc.Vec2,
+        has_threat: bool,
+        threat_pos: rwc.Vec2,
+        tick: u32,
+        room_idx: u32,
+        cid: u32,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+    ) {
+        if self.perch_cooldown > 0u16 {
+            self.perch_cooldown = self.perch_cooldown - 1u16
+        }
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return
+        }
+        let pos = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+
+        // Predator proximity scatters perched Batflies in panic!
+        if has_threat and rwc.dist_less(pos, threat_pos, 150.0f32) {
+            if self.perched {
+                self.perched = false
+                self.has_perch_goal = false
+                self.perch_cooldown = 90u16
+                let away = rwc.Vec2.normalized(rwc.Vec2.sub(pos, threat_pos))
+                chunks.vel_x[hu] = (away.x * 6.5f32) + ((rwc.rng_f32(tick, room_idx, cid, 91u32) - 0.5f32) * 2.5f32)
+                chunks.vel_y[hu] = math.max_f32(away.y * 5.5f32, 2.5f32)
+            }
+            self.panic_timer = 85u16
+        } else if self.panic_timer > 0u16 {
+            self.panic_timer = self.panic_timer - 1u16
+        }
+
+        // Perched quietly on ceiling or hive tile (break perch if knocked away by >36px)!
+        if self.perched {
+            if !rwc.dist_less(pos, rwc.Vec2.new(self.perch_x, self.perch_y), 36.0f32) {
+                self.perched = false
+                self.has_perch_goal = false
+                self.perch_cooldown = 90u16
+            } else {
+                chunks.pos_x[hu] = rwc.lerp(chunks.pos_x[hu], self.perch_x, 0.45f32)
+                chunks.pos_y[hu] = rwc.lerp(chunks.pos_y[hu], self.perch_y, 0.45f32)
+                chunks.vel_x[hu] = 0.0f32
+                chunks.vel_y[hu] = 0.9f32
+                return
+            }
+        }
+
+        self.wing_phase = self.wing_phase + 0.85f32
+        if self.wing_phase > 6.283185f32 {
+            self.wing_phase = self.wing_phase - 6.283185f32
+        }
+
+        // Anti-gravity + flutter.
+        var steer_x = boid_steer.x
+        var steer_y = boid_steer.y + (math.sin_f32(self.wing_phase) * 0.25f32)
+
+        // Avoid water surface strongly.
+        if pos.y < (water_y + 36.0f32) {
+            steer_y = steer_y + 1.8f32
+        }
+
+        if self.panic_timer > 0u16 {
+            if has_threat {
+                let away = rwc.Vec2.normalized(rwc.Vec2.sub(pos, threat_pos))
+                steer_x = steer_x + (away.x * 2.4f32)
+                steer_y = steer_y + (away.y * 2.2f32) + 0.4f32
+            }
+        } else if self.perch_cooldown == 0u16 {
+            // Seek ceiling or TILE_FLAG_HIVE perch when calm!
+            if (!self.has_perch_goal) and (((tick +% cid) % 24u32) == 0u32) {
+                let (found, px, py) = Self.find_perch_spot(in scenario, in rm, pos)
+                if found {
+                    self.has_perch_goal = true
+                    self.perch_x = px
+                    self.perch_y = py
+                }
+            }
+            if self.has_perch_goal {
+                let to_p = rwc.Vec2.sub(rwc.Vec2.new(self.perch_x, self.perch_y), pos)
+                let d = rwc.Vec2.len(to_p)
+                if d <= 14.0f32 {
+                    self.perched = true
+                    chunks.vel_x[hu] = 0.0f32
+                    chunks.vel_y[hu] = 0.9f32
+                    return
+                }
+                let dir = rwc.Vec2.normalized(to_p)
+                steer_x = steer_x + (dir.x * 1.1f32)
+                steer_y = steer_y + (dir.y * 1.25f32)
+            }
+        }
+
+        // Gentle deterministic wander impulse.
+        self.wander_angle = self.wander_angle + ((rwc.rng_f32(tick, room_idx, cid, 92u32) - 0.5f32) * 0.35f32)
+        steer_x = steer_x + (math.cos_f32(self.wander_angle) * 0.25f32)
+        steer_y = steer_y + (math.sin_f32(self.wander_angle) * 0.2f32)
+
+        let max_spd = if self.panic_timer > 0u16 { 6.2f32 } else { 4.2f32 }
+        var nvx = (chunks.vel_x[hu] * 0.88f32) + steer_x
+        var nvy = (chunks.vel_y[hu] * 0.88f32) + steer_y
+        let spd = math.sqrt_f32((nvx * nvx) + (nvy * nvy))
+        if spd > max_spd {
+            let s = max_spd / spd
+            nvx = nvx * s
+            nvy = nvy * s
+        }
+        chunks.vel_x[hu] = nvx
+        chunks.vel_y[hu] = nvy + 0.9f32
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.perched)
+        rwc.StateHasher.write_bool(inout h, self.has_perch_goal)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.panic_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.perch_cooldown))
+        rwc.StateHasher.write_f32(inout h, self.perch_x)
+        rwc.StateHasher.write_f32(inout h, self.perch_y)
+        rwc.StateHasher.write_f32(inout h, self.wing_phase)
+        rwc.StateHasher.write_f32(inout h, self.wander_angle)
+    }
+}
+
+pub struct FlyPool {
+    states: Vec[FlyState],
+}
+
+impl FlyPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[FlyState].new() }
+    }
+
+    pub fn alloc(inout self: Self, x: f32, y: f32, seed: u32) -> u32 needs Alloc {
+        let st = FlyState.new(x, y, seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            FlyState.hash_into(in self.states[i], inout h)
+        }
+    }
+}
+
+// Pure deterministic boid flocking accumulator helper (separation + alignment + cohesion).
+@no_drop_alloc
+pub fn compute_boid_force(
+    self_pos: rwc.Vec2,
+    self_vel: rwc.Vec2,
+    sep_sum: rwc.Vec2,
+    sep_cnt: u32,
+    align_sum: rwc.Vec2,
+    coh_sum: rwc.Vec2,
+    neighbor_cnt: u32,
+) -> rwc.Vec2 {
+    var fx: f32 = 0.0f32
+    var fy: f32 = 0.0f32
+    if sep_cnt > 0u32 {
+        let inv = 1.0f32 / f32.from(sep_cnt)
+        fx = fx + (sep_sum.x * inv * 1.45f32)
+        fy = fy + (sep_sum.y * inv * 1.45f32)
+    }
+    if neighbor_cnt > 0u32 {
+        let inv = 1.0f32 / f32.from(neighbor_cnt)
+        let avg_vx = align_sum.x * inv
+        let avg_vy = align_sum.y * inv
+        fx = fx + ((avg_vx - self_vel.x) * 0.14f32)
+        fy = fy + ((avg_vy - self_vel.y) * 0.14f32)
+
+        let center_x = coh_sum.x * inv
+        let center_y = coh_sum.y * inv
+        let to_c = rwc.Vec2.normalized(rwc.Vec2.new(center_x - self_pos.x, center_y - self_pos.y))
+        fx = fx + (to_c.x * 0.35f32)
+        fy = fy + (to_c.y * 0.35f32)
+    }
+    rwc.Vec2.new(math.clamp_f32(fx, -2.5f32, 2.5f32), math.clamp_f32(fy, -2.5f32, 2.5f32))
+}
+
+// ---- Unit Tests ----
+
+fn empty_atlas_cf() -> Vec[u8] needs Alloc {
+    let b = pa_cf.AtlasPackBuilder.new()
+    pa_cf.AtlasPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_audio_cf() -> Vec[u8] needs Alloc {
+    let b = pau_cf.AudioPackBuilder.new()
+    pau_cf.AudioPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_images_cf() -> Vec[u8] needs Alloc {
+    let b = pi_cf.ImagePackBuilder.new()
+    pi_cf.ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_screens_cf() -> Vec[u8] needs Alloc {
+    let b = ps_cf.ScreenPackBuilder.new()
+    ps_cf.ScreenPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn make_cf_scenario() -> scen.Scenario needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 16u32
+    let h: u32 = 10u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var cell = pworld.TileCell.air()
+            if (sy == 0i32) or (py == 0u32) or (x == 0u32) or (x == (w - 1u32)) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            } else if (x == 8u32) and (sy == 8i32) {
+                cell.flags = pworld.TILE_FLAG_HIVE
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "CF_TEST", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32, flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_cf(), empty_audio_cf(), empty_images_cf(), empty_screens_cf(),
+    ) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+test "cicada hover stamina perch charge ram and batfly boids hive perch panic scatter" {
+    var sc = make_cf_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    var chunks = pchunks.BodyChunkTable.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+
+    // 1. CicadaB hovers, charges Slugcat, delivers non-lethal knockback & emits SOUND_HINT_CICADA_BUZZ!
+    let cic_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 100.0f32, 95.0f32, 6.8f32, 0.35f32, pchunks.OWNER_CREATURE, 0u32, 0u8)
+    let slug_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 190.0f32, 95.0f32, 8.0f32, 0.7f32, pchunks.OWNER_PLAYER, 0u32, 1u8)
+    var cic = cicada_mod.CicadaState.new(sw.CreatureKind.CicadaB, 95.0f32, 11u32)
+    var rammed = false
+    for _ in 0u32..30u32 {
+        let hit = cicada_mod.CicadaState.step(inout cic, 0u32, cic_c, -1000.0f32, true, slug_c, false, inout chunks, in sc, in rm, inout cmds)
+        pchunks.step_chunk_terrain(inout chunks, usize.from(cic_c), in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        if hit {
+            rammed = true
+            break
+        }
+    }
+    assert(rammed)
+    assert(chunks.vel_x[usize.from(slug_c)] > 6.0f32)
+    var saw_buzz = false
+    for ci in 0usize..Vec.len(cmds) {
+        match cmds[ci] {
+            .EmitSoundHint(sh) => {
+                if sh.sound_kind == rcmd.SOUND_HINT_CICADA_BUZZ { saw_buzz = true }
+            }
+            _ => {},
+        }
+    }
+    assert(saw_buzz)
+
+    // Stamina depletion enters perch rest and recovers stamina!
+    cic.stamina = 0.1f32
+    cic.charge_counter = 0u16
+    let _ = cicada_mod.CicadaState.step(inout cic, 0u32, cic_c, -1000.0f32, false, pchunks.INVALID_CHUNK, false, inout chunks, in sc, in rm, inout cmds)
+    assert(cic.resting_on_perch)
+    for _ in 0u32..10u32 {
+        let _ = cicada_mod.CicadaState.step(inout cic, 0u32, cic_c, -1000.0f32, false, pchunks.INVALID_CHUNK, false, inout chunks, in sc, in rm, inout cmds)
+    }
+    assert(cic.stamina > 0.2f32)
+
+    // 2. Batfly prefers TILE_FLAG_HIVE perch at (8, 8), perches calmly, and scatters in panic when predator nears!
+    let fly_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 170.0f32, 130.0f32, 4.0f32, 0.08f32, pchunks.OWNER_CREATURE, 1u32, 0u8)
+    var fly = FlyState.new(170.0f32, 130.0f32, 22u32)
+    let (found_p, px, py) = FlyState.find_perch_spot(in sc, in rm, rwc.Vec2.new(170.0f32, 130.0f32))
+    assert(found_p and math.approx_eq_f32(px, 170.0f32, 20.0f32) and (py >= 150.0f32))
+    for t in 0u32..60u32 {
+        FlyState.step_fly(inout fly, fly_c, -1000.0f32, rwc.Vec2.zero(), false, rwc.Vec2.zero(), t, 0u32, 0u32, inout chunks, in sc, in rm)
+        pchunks.step_chunk_terrain(inout chunks, usize.from(fly_c), in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        if fly.perched { break }
+    }
+    assert(fly.perched)
+    // Predator approaches -> scatters in panic!
+    FlyState.step_fly(inout fly, fly_c, -1000.0f32, rwc.Vec2.zero(), true, rwc.Vec2.new(170.0f32, 120.0f32), 61u32, 0u32, 0u32, inout chunks, in sc, in rm)
+    assert((!fly.perched) and (fly.panic_timer > 0u16))
+
+    // 3. Boid flocking computes deterministic separation + alignment + cohesion!
+    let boid_sep = compute_boid_force(
+        rwc.Vec2.new(100.0f32, 100.0f32),
+        rwc.Vec2.new(0.0f32, 0.0f32),
+        rwc.Vec2.new(-1.0f32, 0.0f32),
+        1u32,
+        rwc.Vec2.new(2.0f32, 0.0f32),
+        rwc.Vec2.new(140.0f32, 100.0f32),
+        1u32,
+    )
+    assert(boid_sep.x < 0.0f32)
+
+    // Finding 11 & 15: kinematic rival resets Cicada charge_counter; knocked-away perched Fly breaks perch!
+    cic.resting_on_perch = false
+    cic.stamina = 1.0f32
+    cic.charge_counter = 8u16
+    chunks.kinematic[usize.from(slug_c)] = true
+    let _ = cicada_mod.CicadaState.step(inout cic, 0u32, cic_c, -1000.0f32, true, slug_c, false, inout chunks, in sc, in rm, inout cmds)
+    assert(cic.charge_counter == 0u16)
+
+    fly.perched = true
+    fly.perch_x = 170.0f32
+    fly.perch_y = 170.0f32
+    pchunks.BodyChunkTable.set_pos(inout chunks, fly_c, 170.0f32, 80.0f32)
+    FlyState.step_fly(inout fly, fly_c, -1000.0f32, rwc.Vec2.zero(), false, rwc.Vec2.zero(), 70u32, 0u32, 0u32, inout chunks, in sc, in rm)
+    assert((!fly.perched) and (fly.perch_cooldown > 0u16))
+
+    scen.Scenario.close(inout sc)
+}

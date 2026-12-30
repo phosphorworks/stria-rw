@@ -1,0 +1,291 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Leviathan deep-water segmented swimming and hydraulic chomp jaw telegraph AI.
+
+module entities/tier3/apex/leviathan
+
+import entities/items as items_mod
+import entities/tier3/apex/deer as deer_mod
+import entities/tier3/apex/miros as miros_mod
+import entities/tier3/apex/vulture as vulture_mod
+import math/custom as rwc
+import physics/chunks as pchunks
+import std/math as math
+import story/effects as effects_mod
+import world/cmd as rcmd
+
+// ---- Leviathan / BigEel (Deep-Water Segmented Swimming & Hydraulic Chomp Jaw Telegraph) ----
+
+@flat
+pub enum LeviathanJawState {
+    Idle,
+    Charging,
+    Snapping,
+    Cooldown,
+}
+
+@no_drop_alloc
+pub fn leviathan_jaw_state_to_u8(s: LeviathanJawState) -> u8 {
+    match s {
+        .Idle => 0u8,
+        .Charging => 1u8,
+        .Snapping => 2u8,
+        .Cooldown => 3u8,
+    }
+}
+
+@flat
+pub struct LeviathanState {
+    alive: bool,
+    jaw_state: LeviathanJawState,
+    has_target: bool,
+    pad0: u8,
+    jaw_timer: u16,
+    pad1: u16,
+    chomp_charge: f32,
+    swim_phase: f32,
+    target_x: f32,
+    target_y: f32,
+}
+
+impl LeviathanState {
+    @no_drop_alloc
+    pub fn new(seed: u32) -> Self {
+        let ph = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        Self.{
+            alive: true,
+            jaw_state: LeviathanJawState.Idle,
+            has_target: false,
+            pad0: 0u8,
+            jaw_timer: 0u16,
+            pad1: 0u16,
+            chomp_charge: 0.0f32,
+            swim_phase: ph,
+            target_x: 0.0f32,
+            target_y: 0.0f32,
+        }
+    }
+
+    // Steps deep-water segmented swimming and hydraulic chomp jaw telegraph (Charging -> Snapping -> Cooldown).
+    // Returns true on the lethal snap frame when target is within chomp range!
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        water_y: f32,
+        has_target: bool,
+        target_pos: rwc.Vec2,
+        inout chunks: pchunks.BodyChunkTable,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        let hu = usize.from(chunk_indices[0usize])
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return false
+        }
+        let hx = chunks.pos_x[hu]
+        let hy = chunks.pos_y[hu]
+        if !math.is_finite_f32(hx) or !math.is_finite_f32(hy) {
+            return false
+        }
+        let head = rwc.Vec2.new(hx, hy)
+        self.swim_phase = self.swim_phase + 0.14f32
+        if self.swim_phase > 6.283185f32 {
+            self.swim_phase = self.swim_phase - 6.283185f32
+        }
+
+        let safe_target = has_target and math.is_finite_f32(target_pos.x) and math.is_finite_f32(target_pos.y)
+        self.has_target = safe_target
+        if safe_target {
+            self.target_x = target_pos.x
+            self.target_y = target_pos.y
+        }
+
+        // Segmented underwater propulsion!
+        let in_water = (chunks.submersion[hu] > 0.2f32) or (math.is_finite_f32(water_y) and (hy < water_y))
+        let nc = if usize.from(chunk_count) > 8usize { 8usize } else { usize.from(chunk_count) }
+        if in_water {
+            if safe_target {
+                let dir = rwc.Vec2.normalized(rwc.Vec2.sub(target_pos, head))
+                let spd = if leviathan_jaw_state_to_u8(self.jaw_state) == leviathan_jaw_state_to_u8(LeviathanJawState.Charging) {
+                    5.6f32
+                } else {
+                    4.2f32
+                }
+                chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * spd, 0.22f32)
+                chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], dir.y * spd, 0.22f32)
+            } else {
+                chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], math.cos_f32(self.swim_phase * 0.35f32) * 3.0f32, 0.12f32)
+                chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], math.sin_f32(self.swim_phase * 0.5f32) * 1.4f32, 0.12f32)
+            }
+            // Sinusoidal body wave along trailing spine segments!
+            for ci in 1usize..nc {
+                let cu = usize.from(chunk_indices[ci])
+                if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                    let wave = math.sin_f32(self.swim_phase - (f32.from(u32.trunc(ci)) * 0.65f32)) * 0.8f32
+                    chunks.vel_y[cu] = chunks.vel_y[cu] + wave + 0.22f32
+                }
+            }
+        }
+
+        // Hydraulic Chomp Jaw state machine: Idle -> Charging -> Snapping -> Cooldown!
+        match self.jaw_state {
+            .Idle => {
+                self.chomp_charge = 0.0f32
+                if in_water and safe_target and rwc.dist_less(head, target_pos, 125.0f32) {
+                    self.jaw_state = LeviathanJawState.Charging
+                    self.jaw_timer = 20u16
+                }
+            }
+            .Charging => {
+                self.chomp_charge = math.min_f32(1.0f32, self.chomp_charge + 0.05f32)
+                if self.jaw_timer > 1u16 {
+                    self.jaw_timer = self.jaw_timer - 1u16
+                } else {
+                    self.jaw_state = LeviathanJawState.Snapping
+                    self.jaw_timer = 6u16
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_LEVIATHAN_CHOMP,
+                        pad0: 0u16,
+                        pos_x: head.x,
+                        pos_y: head.y,
+                        volume: 1.0f32,
+                    }))
+                }
+            }
+            .Snapping => {
+                let hit = safe_target and rwc.dist_less(head, target_pos, 52.0f32)
+                if hit {
+                    self.jaw_state = LeviathanJawState.Cooldown
+                    self.jaw_timer = 60u16
+                    self.chomp_charge = 0.0f32
+                    return true
+                }
+                if self.jaw_timer > 1u16 {
+                    self.jaw_timer = self.jaw_timer - 1u16
+                } else {
+                    self.jaw_state = LeviathanJawState.Cooldown
+                    self.jaw_timer = 60u16
+                    self.chomp_charge = 0.0f32
+                }
+            }
+            .Cooldown => {
+                if self.jaw_timer > 1u16 {
+                    self.jaw_timer = self.jaw_timer - 1u16
+                } else {
+                    self.jaw_state = LeviathanJawState.Idle
+                }
+            }
+        }
+        false
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_u8(inout h, leviathan_jaw_state_to_u8(self.jaw_state))
+        rwc.StateHasher.write_bool(inout h, self.has_target)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.jaw_timer))
+        rwc.StateHasher.write_f32(inout h, self.chomp_charge)
+        rwc.StateHasher.write_f32(inout h, self.swim_phase)
+        rwc.StateHasher.write_f32(inout h, self.target_x)
+        rwc.StateHasher.write_f32(inout h, self.target_y)
+    }
+}
+
+pub struct LeviathanPool {
+    states: Vec[LeviathanState],
+}
+
+impl LeviathanPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[LeviathanState].new() }
+    }
+
+    pub fn alloc(inout self: Self, seed: u32) -> u32 needs Alloc {
+        let st = LeviathanState.new(seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            LeviathanState.hash_into(in self.states[i], inout h)
+        }
+    }
+}
+
+test "vulture mask detach miros flashbang blindness rain deer spore kneeling and leviathan chomp" {
+    var chunks = pchunks.BodyChunkTable.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    var smoke = effects_mod.SmokePool.new()
+
+    // 1. KingVulture mask detach on head spear hit!
+    var kv = vulture_mod.VultureState.new(true, 150.0f32, 200.0f32, 7u32)
+    assert(kv.has_mask)
+    assert(!vulture_mod.VultureState.try_detach_mask(inout kv, 1u8, items_mod.ItemKind.Spear, 0u32, 150.0f32, 200.0f32, inout cmds))
+    assert(vulture_mod.VultureState.try_detach_mask(inout kv, 0u8, items_mod.ItemKind.Spear, 0u32, 150.0f32, 200.0f32, inout cmds))
+    assert(!kv.has_mask)
+
+    // 2. MirosBird blinded & stunned by active FlashBang in SmokePool!
+    let mc = pchunks.BodyChunkTable.add_chunk(inout chunks, 140.0f32, 40.0f32, 10.0f32, 3.0f32, pchunks.OWNER_CREATURE, 0u32, 0u8)
+    var mb = miros_mod.MirosBirdState.new(3u32)
+    let _ = effects_mod.SmokePool.spawn_flash_bang(inout smoke, 0u32, 160.0f32, 45.0f32, inout cmds)
+    let (newly_blind, snapped) = miros_mod.MirosBirdState.step(inout mb, 0u32, mc, true, rwc.Vec2.new(150.0f32, 40.0f32), in smoke, inout chunks, inout cmds)
+    assert(newly_blind and mb.blinded and (!snapped))
+
+    // 3. RainDeer walks to SporeCloud, kneels (lowers antler height), eats, then stands up!
+    var smoke_sp = effects_mod.SmokePool.new()
+    let _ = effects_mod.SmokePool.spawn_spore_cloud(inout smoke_sp, 0u32, 220.0f32, 40.0f32, inout cmds)
+    let dc = pchunks.BodyChunkTable.add_chunk(inout chunks, 200.0f32, 40.0f32, 14.0f32, 8.0f32, pchunks.OWNER_CREATURE, 1u32, 0u8)
+    var deer = deer_mod.RainDeerState.new(11u32)
+    var saw_kneel = false
+    var saw_eat = false
+    var saw_stand = false
+    for _ in 0u32..110u32 {
+        let _ = deer_mod.RainDeerState.step(inout deer, dc, in smoke_sp, 0i8, inout chunks)
+        let pid = deer_mod.rain_deer_posture_to_u8(deer.posture)
+        if pid == deer_mod.rain_deer_posture_to_u8(deer_mod.RainDeerPosture.Kneeling) { saw_kneel = true }
+        if pid == deer_mod.rain_deer_posture_to_u8(deer_mod.RainDeerPosture.Eating) { saw_eat = true }
+        if pid == deer_mod.rain_deer_posture_to_u8(deer_mod.RainDeerPosture.StandingUp) { saw_stand = true }
+    }
+    assert(saw_kneel and saw_eat and saw_stand)
+    assert(deer.antler_height > 85.0f32)
+
+    // 4. Leviathan deep-water hydraulic chomp jaw telegraph -> Snapping lethal bite!
+    let lc = pchunks.BodyChunkTable.add_chunk(inout chunks, 100.0f32, 40.0f32, 16.0f32, 12.0f32, pchunks.OWNER_CREATURE, 2u32, 0u8)
+    chunks.submersion[usize.from(lc)] = 1.0f32
+    var lev = LeviathanState.new(19u32)
+    let c_arr: [u32; 8] = [lc, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK, pchunks.INVALID_CHUNK]
+    var saw_charge = false
+    var saw_chomp = false
+    for _ in 0u32..35u32 {
+        if LeviathanState.step(inout lev, 0u32, c_arr, 1u8, 120.0f32, true, rwc.Vec2.new(118.0f32, 40.0f32), inout chunks, inout cmds) {
+            saw_chomp = true
+        }
+        if leviathan_jaw_state_to_u8(lev.jaw_state) == leviathan_jaw_state_to_u8(LeviathanJawState.Charging) {
+            saw_charge = true
+        }
+    }
+    assert(saw_charge and saw_chomp)
+}

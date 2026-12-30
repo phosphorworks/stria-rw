@@ -1,0 +1,369 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Zero-copy read-only mmap blob with owned Vec[u8] fallback for in-memory tests.
+
+module mmap/blob
+
+import error as perr
+import std/fs/ops as fs_ops
+import std/hash/crc32 as crc32
+import std/sys/mmap as mmap
+
+const STACK_CHUNK_SIZE: usize = 64usize
+const CRC_CHUNK_SIZE: usize = 4096usize
+
+@flat
+struct CompareChunk {
+    bytes: [u8; 64],
+}
+
+@flat
+struct CrcChunk {
+    bytes: [u8; 4096],
+}
+
+pub struct MmapBlob {
+    is_mapped: bool,
+    mapping: mmap.Mapping,
+    owned: Vec[u8],
+    byte_len: usize,
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8) and (b <= 90u8) {
+        return b + 32u8
+    }
+    b
+}
+
+impl MmapBlob {
+    pub fn empty() -> Self {
+        Self.{
+            is_mapped: false,
+            mapping: mmap.Mapping.empty(),
+            owned: Vec.[u8].new(),
+            byte_len: 0usize,
+        }
+    }
+
+    // Wraps an owned byte buffer without OS mmap (used for in-memory tests and synthetic fixtures).
+    pub fn from_vec(move data: Vec[u8], in limits: perr.PackLimits) -> Self fails perr.PackError {
+        let n = Vec.len(data)
+        let _ = perr.PackLimits.validate_blob_bytes(in limits, u64.from(n))?
+        Self.{
+            is_mapped: false,
+            mapping: mmap.Mapping.empty(),
+            owned: move data,
+            byte_len: n,
+        }
+    }
+
+    // Maps an existing file on disk read-only via OS mmap without allocating heap memory for file contents.
+    pub fn open_file(path: Str, in limits: perr.PackLimits) -> Self needs Alloc fails perr.PackError {
+        let f = fs_ops.File.open(path) catch |_| {
+            fail perr.PackError.IoError
+        }
+        let meta = fs_ops.File.metadata(in f) catch |_| {
+            let _ = fs_ops.File.close(move f) catch |_| {}
+            fail perr.PackError.IoError
+        }
+        let size = perr.PackLimits.validate_blob_bytes(in limits, meta.size) catch |e| {
+            let _ = fs_ops.File.close(move f) catch |_| {}
+            fail e
+        }
+        if size == 0usize {
+            let _ = fs_ops.File.close(move f) catch |_| {}
+            return Self.empty()
+        }
+        let fd = fs_ops.File.raw_fd(in f)
+        let m = mmap.Mapping.map_file(fd, size, mmap.PROT_READ, mmap.MAP_PRIVATE, 0i64) catch |_| {
+            let _ = fs_ops.File.close(move f) catch |_| {}
+            fail perr.PackError.MmapError
+        }
+        let _ = fs_ops.File.close(move f) catch |_| {}
+        Self.{
+            is_mapped: true,
+            mapping: m,
+            owned: Vec.[u8].new(),
+            byte_len: size,
+        }
+    }
+
+    // Unmaps an OS-backed mapping cleanly. Safe to call multiple times or on Owned blobs.
+    pub fn close(inout self: Self) {
+        if self.is_mapped {
+            let _ = mmap.Mapping.unmap(inout self.mapping)
+            self.is_mapped = false
+            self.byte_len = 0usize
+        } else {
+            Vec.clear(inout self.owned)
+            self.byte_len = 0usize
+        }
+    }
+
+    pub fn len(in self: Self) -> usize {
+        self.byte_len
+    }
+
+    pub fn is_empty(in self: Self) -> bool {
+        self.byte_len == 0usize
+    }
+
+    pub fn is_mmap(in self: Self) -> bool {
+        self.is_mapped
+    }
+
+    pub fn read_u8(in self: Self, off: usize) -> u8 fails perr.PackError {
+        if off >= self.byte_len {
+            fail perr.PackError.UnexpectedEof
+        }
+        if self.is_mapped {
+            return mmap.Mapping.read_byte(in self.mapping, off)
+        }
+        let s = Vec.as_slice(self.owned)
+        s[off]
+    }
+
+    pub fn read_u16_le(in self: Self, off: usize) -> u16 fails perr.PackError {
+        if (off > self.byte_len) or (2usize > (self.byte_len - off)) {
+            fail perr.PackError.UnexpectedEof
+        }
+        let b0 = MmapBlob.read_u8(in self, off)?
+        let b1 = MmapBlob.read_u8(in self, off + 1usize)?
+        u16.from(b0) | (u16.from(b1) << 8u16)
+    }
+
+    pub fn read_i16_le(in self: Self, off: usize) -> i16 fails perr.PackError {
+        let v = MmapBlob.read_u16_le(in self, off)?
+        bitcast.[i16](v)
+    }
+
+    pub fn read_u32_le(in self: Self, off: usize) -> u32 fails perr.PackError {
+        if (off > self.byte_len) or (4usize > (self.byte_len - off)) {
+            fail perr.PackError.UnexpectedEof
+        }
+        if self.is_mapped {
+            return mmap.Mapping.read_u32(in self.mapping, off)
+        }
+        let s = Vec.as_slice(self.owned)
+        u32.from(s[off]) |
+        (u32.from(s[off + 1usize]) << 8u32) |
+        (u32.from(s[off + 2usize]) << 16u32) |
+        (u32.from(s[off + 3usize]) << 24u32)
+    }
+
+    pub fn read_i32_le(in self: Self, off: usize) -> i32 fails perr.PackError {
+        let v = MmapBlob.read_u32_le(in self, off)?
+        bitcast.[i32](v)
+    }
+
+    pub fn read_u64_le(in self: Self, off: usize) -> u64 fails perr.PackError {
+        if (off > self.byte_len) or (8usize > (self.byte_len - off)) {
+            fail perr.PackError.UnexpectedEof
+        }
+        if self.is_mapped {
+            return mmap.Mapping.read_u64(in self.mapping, off)
+        }
+        let s = Vec.as_slice(self.owned)
+        u64.from(s[off]) |
+        (u64.from(s[off + 1usize]) << 8u64) |
+        (u64.from(s[off + 2usize]) << 16u64) |
+        (u64.from(s[off + 3usize]) << 24u64) |
+        (u64.from(s[off + 4usize]) << 32u64) |
+        (u64.from(s[off + 5usize]) << 40u64) |
+        (u64.from(s[off + 6usize]) << 48u64) |
+        (u64.from(s[off + 7usize]) << 56u64)
+    }
+
+    pub fn read_i64_le(in self: Self, off: usize) -> i64 fails perr.PackError {
+        let v = MmapBlob.read_u64_le(in self, off)?
+        bitcast.[i64](v)
+    }
+
+    pub fn read_f32_le(in self: Self, off: usize) -> f32 fails perr.PackError {
+        let bits = MmapBlob.read_u32_le(in self, off)?
+        bitcast.[f32](bits)
+    }
+
+    // Copies bytes [off, off + len) into dst slice.
+    pub fn copy_into(in self: Self, off: usize, inout dst: view mut [u8]) fails perr.PackError {
+        let n = Slice.len(dst)
+        if (off > self.byte_len) or (n > (self.byte_len - off)) {
+            fail perr.PackError.UnexpectedEof
+        }
+        if n == 0usize {
+            return
+        }
+        if self.is_mapped {
+            mmap.Mapping.copy_out(in self.mapping, off, inout dst)
+            return
+        }
+        let s = Vec.as_slice(self.owned)
+        for i in 0usize..n {
+            dst[i] = s[off + i]
+        }
+    }
+
+    // Copies a requested byte range out of the blob into a newly allocated Vec[u8].
+    pub fn copy_range(in self: Self, off: usize, len: usize) -> Vec[u8] needs Alloc fails perr.PackError {
+        if (off > self.byte_len) or (len > (self.byte_len - off)) {
+            fail perr.PackError.UnexpectedEof
+        }
+        var out = Vec.[u8].new()
+        if len == 0usize {
+            return move out
+        }
+        Vec.resize(inout out, len, 0u8)
+        var dst = Vec.as_mut_slice(inout out)
+        MmapBlob.copy_into(in self, off, inout dst)?
+        move out
+    }
+
+    // Materializes a UTF-8 string from [off, off + len) in the blob.
+    pub fn read_string(in self: Self, off: usize, len: usize) -> String needs Alloc fails perr.PackError {
+        if (off > self.byte_len) or (len > (self.byte_len - off)) {
+            fail perr.PackError.UnexpectedEof
+        }
+        var out = String.with_capacity(len)
+        if len == 0usize {
+            return move out
+        }
+        if !self.is_mapped {
+            let s = Vec.as_slice(self.owned)
+            String.push_str(inout out, Slice.sub(s, off, off + len))
+            return move out
+        }
+        var chunk = CompareChunk.{ ..zeroed }
+        var pos = off
+        var rem = len
+        loop {
+            if rem == 0usize {
+                break
+            }
+            let step = if rem > STACK_CHUNK_SIZE { STACK_CHUNK_SIZE } else { rem }
+            var dst = Slice.sub(Slice.as_mut(inout chunk.bytes), 0usize, step)
+            mmap.Mapping.copy_out(in self.mapping, pos, inout dst)
+            String.push_str(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, step))
+            pos = pos + step
+            rem = rem - step
+        }
+        move out
+    }
+
+    // Zero-allocation exact byte comparison against [off, off + len) in the blob.
+    pub fn eq_bytes(in self: Self, off: usize, len: usize, needle: view [u8]) -> bool {
+        if len != Slice.len(needle) {
+            return false
+        }
+        if (off > self.byte_len) or (len > (self.byte_len - off)) {
+            return false
+        }
+        if !self.is_mapped {
+            let s = Vec.as_slice(self.owned)
+            return Slice.sub(s, off, off + len) == needle
+        }
+        var chunk = CompareChunk.{ ..zeroed }
+        var done: usize = 0usize
+        loop {
+            if done >= len {
+                break
+            }
+            let rem = len - done
+            let step = if rem > STACK_CHUNK_SIZE { STACK_CHUNK_SIZE } else { rem }
+            var dst = Slice.sub(Slice.as_mut(inout chunk.bytes), 0usize, step)
+            mmap.Mapping.copy_out(in self.mapping, off + done, inout dst)
+            for i in 0usize..step {
+                if chunk.bytes[i] != needle[done + i] {
+                    return false
+                }
+            }
+            done = done + step
+        }
+        true
+    }
+
+    // Zero-allocation ASCII case-insensitive byte comparison against [off, off + len).
+    pub fn eq_bytes_ascii_ci(in self: Self, off: usize, len: usize, needle: view [u8]) -> bool {
+        if len != Slice.len(needle) {
+            return false
+        }
+        if (off > self.byte_len) or (len > (self.byte_len - off)) {
+            return false
+        }
+        if !self.is_mapped {
+            let s = Vec.as_slice(self.owned)
+            for i in 0usize..len {
+                if ascii_lower_byte(s[off + i]) != ascii_lower_byte(needle[i]) {
+                    return false
+                }
+            }
+            return true
+        }
+        var chunk = CompareChunk.{ ..zeroed }
+        var done: usize = 0usize
+        loop {
+            if done >= len {
+                break
+            }
+            let rem = len - done
+            let step = if rem > STACK_CHUNK_SIZE { STACK_CHUNK_SIZE } else { rem }
+            var dst = Slice.sub(Slice.as_mut(inout chunk.bytes), 0usize, step)
+            mmap.Mapping.copy_out(in self.mapping, off + done, inout dst)
+            for i in 0usize..step {
+                if ascii_lower_byte(chunk.bytes[i]) != ascii_lower_byte(needle[done + i]) {
+                    return false
+                }
+            }
+            done = done + step
+        }
+        true
+    }
+
+    // Computes IEEE CRC32 over [off, off + len) using a fixed stack buffer (zero heap allocations).
+    pub fn crc32_range(in self: Self, off: usize, len: usize) -> u32 fails perr.PackError {
+        if (off > self.byte_len) or (len > (self.byte_len - off)) {
+            fail perr.PackError.UnexpectedEof
+        }
+        if !self.is_mapped {
+            let s = Vec.as_slice(self.owned)
+            return crc32.ieee(Slice.sub(s, off, off + len))
+        }
+        var hasher = crc32.Crc32.new()
+        var chunk = CrcChunk.{ ..zeroed }
+        var done: usize = 0usize
+        loop {
+            if done >= len {
+                break
+            }
+            let rem = len - done
+            let step = if rem > CRC_CHUNK_SIZE { CRC_CHUNK_SIZE } else { rem }
+            var dst = Slice.sub(Slice.as_mut(inout chunk.bytes), 0usize, step)
+            mmap.Mapping.copy_out(in self.mapping, off + done, inout dst)
+            crc32.Crc32.update(inout hasher, Slice.sub(Slice.as_view(chunk.bytes), 0usize, step))
+            done = done + step
+        }
+        crc32.Crc32.finish(in hasher)
+    }
+}
+
+test "mmap blob owned and file mapping roundtrip" {
+    let lim = perr.PackLimits.default_limits()
+    var raw = Vec.[u8].new()
+    Vec.extend_from_slice(inout raw, "RWTestBlob123456")
+    var owned = MmapBlob.from_vec(move raw, in lim) catch |_| {
+        assert(false)
+        MmapBlob.empty()
+    }
+    assert(!MmapBlob.is_mmap(in owned))
+    assert(MmapBlob.len(in owned) == 16usize)
+    assert(MmapBlob.eq_bytes(in owned, 0usize, 6usize, "RWTest"))
+    assert(MmapBlob.eq_bytes_ascii_ci(in owned, 0usize, 6usize, "rwtest"))
+    let c1 = MmapBlob.crc32_range(in owned, 0usize, 16usize) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(c1 == crc32.ieee("RWTestBlob123456"))
+    MmapBlob.close(inout owned)
+    assert(MmapBlob.is_empty(in owned))
+}
