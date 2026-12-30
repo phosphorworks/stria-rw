@@ -22,6 +22,11 @@ pub const IMG_CAT_ILLUSTRATION: u8 = 3u8
 pub const IMG_CAT_SCENE: u8 = 4u8
 pub const IMG_CAT_PROJECTION: u8 = 5u8
 pub const IMG_CAT_TERRAIN_PALETTE: u8 = 6u8
+pub const IMG_CAT_SCENE_META: u8 = 7u8
+pub const IMG_CAT_FONT_META: u8 = 8u8
+pub const IMG_CAT_FONT_PAGE: u8 = 9u8
+
+pub const IMG_FLAG_RAW_BLOB: u8 = 1u8
 
 @flat
 pub struct ImageEntry {
@@ -37,6 +42,12 @@ pub struct ImageEntry {
     payload_len: u32,
     payload_crc32: u32,
     reserved: u32,
+}
+
+impl ImageEntry {
+    pub fn is_raw_blob(in self: Self) -> bool {
+        (self.flags & IMG_FLAG_RAW_BLOB) != 0u8
+    }
 }
 
 @flat
@@ -95,6 +106,7 @@ struct PendingImage {
     category: u8,
     color_type: u8,
     bit_depth: u8,
+    flags: u8,
     width: u32,
     height: u32,
     payload_crc32: u32,
@@ -136,10 +148,36 @@ impl ImagePackBuilder {
             category: category,
             color_type: info.color_type,
             bit_depth: info.bit_depth,
+            flags: 0u8,
             width: info.width,
             height: info.height,
             payload_crc32: bcrc,
             payload: move png_bytes,
+        })
+    }
+
+    // Stores an arbitrary UTF-8 or binary metadata blob (such as scene positions.txt or BMFont text)
+    // alongside PNG entries with full CRC32 verification and case-insensitive O(1) lookup.
+    pub fn add_raw_blob(
+        inout self: Self,
+        name: Str,
+        category: u8,
+        move raw_bytes: Vec[u8],
+    ) needs Alloc fails perr.PackError {
+        let name_ref = pio.StringPoolBuilder.intern(inout self.pool, name)?
+        let idx = u32.trunc(Vec.len(self.items))
+        pio.NameHashBuilder.add(inout self.hash, name, name_ref, idx)
+        let bcrc = crc32.ieee(Vec.as_slice(raw_bytes))
+        Vec.push(inout self.items, PendingImage.{
+            name_ref: name_ref,
+            category: category,
+            color_type: 0u8,
+            bit_depth: 0u8,
+            flags: IMG_FLAG_RAW_BLOB,
+            width: 0u32,
+            height: 0u32,
+            payload_crc32: bcrc,
+            payload: move raw_bytes,
         })
     }
 
@@ -175,7 +213,8 @@ impl ImagePackBuilder {
             let e_off = entries_start + (i * IMAGE_ENTRY_SIZE)
             let packed_meta = u32.from(self.items[i].category) |
             (u32.from(self.items[i].color_type) << 8u32) |
-            (u32.from(self.items[i].bit_depth) << 16u32)
+            (u32.from(self.items[i].bit_depth) << 16u32) |
+            (u32.from(self.items[i].flags) << 24u32)
             pio.PackWriter.patch_u32(inout w, e_off, self.items[i].name_ref.off)?
             pio.PackWriter.patch_u32(inout w, e_off + 4usize, self.items[i].name_ref.len)?
             pio.PackWriter.patch_u32(inout w, e_off + 8usize, packed_meta)?
@@ -379,11 +418,8 @@ impl ImagePack {
         pio.NameHashIndex.find(in self.name_index, in self.blob, name)
     }
 
-    pub fn read_png_bytes(in self: Self, idx: u32) -> Vec[u8] needs Alloc fails perr.PackError {
+    pub fn read_raw_bytes(in self: Self, idx: u32) -> Vec[u8] needs Alloc fails perr.PackError {
         let e = Self.entry(in self, idx)?
-        if (e.width > self.limits.max_image_dim) or (e.height > self.limits.max_image_dim) {
-            fail perr.PackError.LimitExceeded
-        }
         let plen = perr.PackLimits.validate_payload_bytes(in self.limits, u64.from(e.payload_len))?
         let total = mblob.MmapBlob.len(in self.blob)
         let p_off = perr.validate_range(total, e.payload_off, u64.from(e.payload_len))?
@@ -392,6 +428,17 @@ impl ImagePack {
             fail perr.PackError.ChecksumMismatch
         }
         move raw
+    }
+
+    pub fn read_png_bytes(in self: Self, idx: u32) -> Vec[u8] needs Alloc fails perr.PackError {
+        let e = Self.entry(in self, idx)?
+        if ImageEntry.is_raw_blob(in e) {
+            fail perr.PackError.InvalidData
+        }
+        if (e.width > self.limits.max_image_dim) or (e.height > self.limits.max_image_dim) {
+            fail perr.PackError.LimitExceeded
+        }
+        Self.read_raw_bytes(in self, idx)?
     }
 
     pub fn decode_rgba8(in self: Self, idx: u32) -> codecs.ImageRgba8 needs Alloc fails perr.PackError {
@@ -521,4 +568,81 @@ test "image pack roundtrip and on-demand png decode" {
     }
     assert(spoof_rejected)
     ImagePack.close(inout ip3)
+}
+
+test "image pack raw metadata and bmfont blob roundtrip" {
+    var b = ImagePackBuilder.new()
+    var pos_bytes = Vec.[u8].new()
+    Vec.extend_from_slice(inout pos_bytes, "-183, -22\n-175, -33\n")
+    let _ = ImagePackBuilder.add_raw_blob(inout b, "scenes/main menu/positions", IMG_CAT_SCENE_META, move pos_bytes) catch |_| assert(false)
+
+    var fnt_bytes = Vec.[u8].new()
+    Vec.extend_from_slice(inout fnt_bytes, "info face=\"Test\" size=15\ncommon lineHeight=15 base=12 scaleW=256 scaleH=256 pages=1\npage id=0 file=\"font.png\"\nchars count=0\n")
+    let _ = ImagePackBuilder.add_raw_blob(inout b, "fonts/font", IMG_CAT_FONT_META, move fnt_bytes) catch |_| assert(false)
+
+    var px = Vec.[u8].new()
+    Vec.resize(inout px, 4usize * 4usize * 4usize, 200u8)
+    let png = codecs.encode_png_rgba8(4u32, 4u32, Vec.as_slice(px)) catch |_| Vec.[u8].new()
+    let _ = ImagePackBuilder.add_png(inout b, "fonts/page/font", IMG_CAT_FONT_PAGE, move png) catch |_| assert(false)
+
+    let raw = ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+    let lim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in lim) catch |_| mblob.MmapBlob.empty()
+    var ip = ImagePack.open_blob(move blob, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(ImagePack.count(in ip) == 3u32)
+    let pos_idx = match ImagePack.find(in ip, "SCENES/MAIN MENU/POSITIONS") {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let pos_e = ImagePack.entry(in ip, pos_idx) catch |_| {
+        assert(false)
+        return
+    }
+    assert((pos_e.category == IMG_CAT_SCENE_META) and ImageEntry.is_raw_blob(in pos_e) and (pos_e.width == 0u32))
+    let got_pos = ImagePack.read_raw_bytes(in ip, pos_idx) catch |_| Vec.[u8].new()
+    assert(Vec.as_slice(got_pos) == "-183, -22\n-175, -33\n")
+
+    // Raw blob cannot be decoded as PNG.
+    var raw_as_png_rejected = false
+    let _ = ImagePack.decode_rgba8(in ip, pos_idx) catch |e| {
+        raw_as_png_rejected = perr.PackError.eq(in e, in perr.PackError.InvalidData)
+        codecs.ImageRgba8.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+    }
+    assert(raw_as_png_rejected)
+
+    let fnt_idx = match ImagePack.find(in ip, "fonts/font") {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let fnt_e = ImagePack.entry(in ip, fnt_idx) catch |_| {
+        assert(false)
+        return
+    }
+    assert((fnt_e.category == IMG_CAT_FONT_META) and ImageEntry.is_raw_blob(in fnt_e))
+    let got_fnt = ImagePack.read_raw_bytes(in ip, fnt_idx) catch |_| Vec.[u8].new()
+    assert(Vec.len(got_fnt) > 40usize)
+
+    let pg_idx = match ImagePack.find(in ip, "fonts/page/font") {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let pg_e = ImagePack.entry(in ip, pg_idx) catch |_| {
+        assert(false)
+        return
+    }
+    assert((pg_e.category == IMG_CAT_FONT_PAGE) and (!ImageEntry.is_raw_blob(in pg_e)) and (pg_e.width == 4u32))
+    let _ = ImagePack.verify_all_payloads(in ip) catch |_| assert(false)
+    ImagePack.close(inout ip)
 }

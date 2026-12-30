@@ -18,9 +18,13 @@ import shaders/rw_shaders as rwsh
 import stage/stage as stg
 import std/core as core
 import std/encoding/bin as bin
+import stria2d/gpu/renderer as s2gpu
 import vulkan/commands/recorder as vk_rec
+import vulkan/loader/dispatch as vk_disp
 import vulkan/pipeline/descriptor as vk_desc
+import vulkan/pipeline/pipeline as vk_pipe
 import vulkan/raw/enums as raw_en
+import vulkan/raw/structs as raw_st
 import vulkan/resources/image as vk_img
 
 pub const PALETTE_WIDTH: u32 = 32u32
@@ -30,7 +34,7 @@ pub const NOISE_DIM: u32 = 64u32
 
 const INITIAL_VERTEX_CAP: usize = 8192usize
 const INITIAL_INDEX_CAP: usize = 16384usize
-const MAX_ATLAS_TEXTURES: usize = 32usize
+const MAX_ATLAS_TEXTURES: usize = 128usize
 
 // Builds a deterministic 64x64 seamless RGBA8 tileable noise texture for water, smoke, grime, and rain shaders.
 pub fn generate_tiling_noise_rgba8() -> Vec[u8] needs Alloc {
@@ -188,6 +192,63 @@ fn make_stage_pipeline_config(fmt: pgt.TextureFormat, blend: pgt.BlendMode) -> p
     Vec.push(inout cfg.vertex_attributes, pgt.VertexAttribute.{ location: 2u32, binding: 0u32, format: pgt.VertexFormat.Float4, offset: 16u32 })
     Vec.push(inout cfg.vertex_attributes, pgt.VertexAttribute.{ location: 3u32, binding: 0u32, format: pgt.VertexFormat.Float4, offset: 32u32 })
     move cfg
+}
+
+fn create_stage_pipeline(
+    in dev: pgpu.GpuDevice,
+    in layout: pgpu.GpuPipelineLayout,
+    in vert: pgpu.GpuShader,
+    in frag: pgpu.GpuShader,
+    fmt: pgt.TextureFormat,
+    blend: ct.BlendKind,
+) -> pgpu.GpuGraphicsPipeline needs Alloc fails rerr.RenderError {
+    match blend {
+        .Multiply => {
+            let color_fmts: [i32; 1] = [pgt.TextureFormat.to_vk(fmt)]
+            let blends: [raw_st.VkPipelineColorBlendAttachmentState; 1] = [s2gpu.blend_state_2d(ct.BlendKind.to_s2d_blend(blend))]
+            let raw_vb: [raw_st.VkVertexInputBindingDescription; 1] = [raw_st.VkVertexInputBindingDescription.{
+                binding: 0u32,
+                stride: ct.VERTEX_STRIDE_BYTES,
+                inputRate: raw_en.VK_VERTEX_INPUT_RATE_VERTEX,
+            }]
+            let raw_va: [raw_st.VkVertexInputAttributeDescription; 4] = [
+                raw_st.VkVertexInputAttributeDescription.{ location: 0u32, binding: 0u32, format: raw_en.VK_FORMAT_R32G32_SFLOAT, offset: 0u32 },
+                raw_st.VkVertexInputAttributeDescription.{ location: 1u32, binding: 0u32, format: raw_en.VK_FORMAT_R32G32_SFLOAT, offset: 8u32 },
+                raw_st.VkVertexInputAttributeDescription.{ location: 2u32, binding: 0u32, format: raw_en.VK_FORMAT_R32G32B32A32_SFLOAT, offset: 16u32 },
+                raw_st.VkVertexInputAttributeDescription.{ location: 3u32, binding: 0u32, format: raw_en.VK_FORMAT_R32G32B32A32_SFLOAT, offset: 32u32 },
+            ]
+            let handle = vk_disp.DeviceDispatch.create_graphics_pipeline(
+                in dev.vk_device.dispatch,
+                dev.vk_device.handle,
+                layout.inner.handle,
+                vert.inner.handle,
+                "main",
+                frag.inner.handle,
+                "main",
+                Slice.as_view(color_fmts),
+                raw_en.VK_FORMAT_UNDEFINED,
+                Slice.as_view(raw_vb),
+                Slice.as_view(raw_va),
+                raw_en.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                raw_en.VK_POLYGON_MODE_FILL,
+                raw_en.VK_CULL_MODE_NONE,
+                raw_en.VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                false,
+                false,
+                raw_en.VK_COMPARE_OP_ALWAYS,
+                Slice.as_view(blends),
+            ) catch |e| {
+                fail rerr.RenderError.from_vulkan(move e)
+            }
+            pgpu.GpuGraphicsPipeline.{ inner: vk_pipe.GraphicsPipeline.{ handle: handle } }
+        }
+        _ => {
+            let gp_cfg = make_stage_pipeline_config(fmt, ct.BlendKind.to_gpu_blend(blend))
+            pgpu.GpuDevice.create_graphics_pipeline(in dev, in layout, in vert, in frag, in gp_cfg) catch |e| {
+                fail rerr.RenderError.from_platform(move e)
+            }
+        }
+    }
 }
 
 // Full Vulkan 1.3 dynamic-rendering stage renderer with real Sampler2DArray palettes and vkCmdCopyImage grabs.
@@ -438,13 +499,12 @@ impl VulkanStageRenderer {
                 pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
                 fail rerr.RenderError.from_platform(move e)
             }
-            let gp_cfg = make_stage_pipeline_config(pgt.TextureFormat.Rgba8Unorm, ct.BlendKind.to_gpu_blend(ct.ShaderId.blend_kind(sid)))
-            let gp = pgpu.GpuDevice.create_graphics_pipeline(in dev, in pl, in vert_sh, in frag_sh, in gp_cfg) catch |e| {
+            let gp = create_stage_pipeline(in dev, in pl, in vert_sh, in frag_sh, pgt.TextureFormat.Rgba8Unorm, ct.ShaderId.blend_kind(sid)) catch |e| {
                 pgpu.GpuShader.destroy(inout frag_sh, in dev)
                 destroy_pipelines(inout pipelines, in dev)
                 pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
                 pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
-                fail rerr.RenderError.from_platform(move e)
+                fail e
             }
             pgpu.GpuShader.destroy(inout frag_sh, in dev)
             Vec.push(inout pipelines, move gp)
@@ -1588,6 +1648,7 @@ impl VulkanStageRenderer {
         }
 
         // Step 2: Blit scene_tex cleanly onto Platform's Wayland DMA-BUF / wl_shm / headless swapchain image!
+        let saved_target = target
         let (target2, rp) = papp.FrameContext.begin_render_pass(
             papp.FrameContext.from_parts(target, move cmd0),
             pgt.ClearColor.black(),
@@ -1595,18 +1656,48 @@ impl VulkanStageRenderer {
             self.scene_tex.current_layout = prev_scene_layout
             self.grab_tex.current_layout = prev_grab_layout
             self.grab_copy_count = prev_grabs
+            papp.Platform.cancel_aborted_target(inout plat, saved_target)
             fail rerr.RenderError.from_platform(move e)
         }
         ppass.RenderPass.bind_graphics_pipeline(in rp, in self.present_pipeline)
-        ppass.RenderPass.set_full_viewport_and_scissor(in rp) catch |_| {}
-        ppass.RenderPass.bind_vertex_buffer(in rp, 0u32, in self.present_vb, 0u64) catch |_| {}
-        ppass.RenderPass.bind_index_buffer(in rp, in self.present_ib, 0u64, pgt.IndexType.Uint32) catch |_| {}
-        ppass.RenderPass.bind_descriptor_set(in rp, in self.pipeline_layout, 0u32, in self.present_bg) catch |_| {}
+        ppass.RenderPass.set_full_viewport_and_scissor(in rp) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            ppass.RenderPass.discard(move rp)
+            papp.Platform.cancel_aborted_target(inout plat, target2)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        ppass.RenderPass.bind_vertex_buffer(in rp, 0u32, in self.present_vb, 0u64) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            ppass.RenderPass.discard(move rp)
+            papp.Platform.cancel_aborted_target(inout plat, target2)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        ppass.RenderPass.bind_index_buffer(in rp, in self.present_ib, 0u64, pgt.IndexType.Uint32) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            ppass.RenderPass.discard(move rp)
+            papp.Platform.cancel_aborted_target(inout plat, target2)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        ppass.RenderPass.bind_descriptor_set(in rp, in self.pipeline_layout, 0u32, in self.present_bg) catch |e| {
+            self.scene_tex.current_layout = prev_scene_layout
+            self.grab_tex.current_layout = prev_grab_layout
+            self.grab_copy_count = prev_grabs
+            ppass.RenderPass.discard(move rp)
+            papp.Platform.cancel_aborted_target(inout plat, target2)
+            fail rerr.RenderError.from_platform(move e)
+        }
         ppass.RenderPass.draw_indexed(in rp, 6u32, 1u32, 0u32, 0, 0u32)
         let cmd_done = ppass.RenderPass.end(move rp) catch |e| {
             self.scene_tex.current_layout = prev_scene_layout
             self.grab_tex.current_layout = prev_grab_layout
             self.grab_copy_count = prev_grabs
+            papp.Platform.cancel_aborted_target(inout plat, target2)
             fail rerr.RenderError.from_platform(move e)
         }
         self.frame_count = self.frame_count + 1u64
