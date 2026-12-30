@@ -1,0 +1,740 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Futile sprite atlas binary pack (atlases.rwbin) with O(1) sprite and page lookups.
+
+module atlases
+
+import codecs as codecs
+import error as perr
+import images as pimg
+import io as pio
+import mmap_blob as mblob
+import std/fs/ops as fs_ops
+import std/hash/crc32 as crc32
+
+pub const ATLAS_HEADER_SIZE: usize = 96usize
+pub const ATLAS_PAGE_SIZE: usize = 48usize
+pub const ATLAS_ELEMENT_SIZE: usize = 80usize
+
+pub const ATLAS_FMT_PNG: u8 = 0u8
+pub const ATLAS_FMT_RGBA8: u8 = 1u8
+pub const ATLAS_FMT_BC1: u8 = 2u8
+pub const ATLAS_FMT_BC3: u8 = 3u8
+pub const ATLAS_FMT_BC7: u8 = 4u8
+
+pub const ATLAS_ELEM_ROTATED: u32 = 1u32
+pub const ATLAS_ELEM_TRIMMED: u32 = 2u32
+
+@flat
+pub struct AtlasPageEntry {
+    name_off: u32,
+    name_len: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u8,
+    flags: u8,
+    pad: u16,
+    first_element: u32,
+    element_count: u32,
+    payload_off: u64,
+    payload_len: u32,
+    payload_crc32: u32,
+    reserved: u32,
+}
+
+@flat
+pub struct AtlasElement {
+    name_off: u32,
+    name_len: u32,
+    atlas_idx: u32,
+    flags: u32,
+    uv_x: f32,
+    uv_y: f32,
+    uv_w: f32,
+    uv_h: f32,
+    frame_x: u32,
+    frame_y: u32,
+    frame_w: u32,
+    frame_h: u32,
+    source_x: u32,
+    source_y: u32,
+    source_w: u32,
+    source_h: u32,
+    source_size_w: u32,
+    source_size_h: u32,
+    pivot_x: f32,
+    pivot_y: f32,
+}
+
+impl AtlasElement {
+    pub fn is_rotated(in self: Self) -> bool {
+        (self.flags & ATLAS_ELEM_ROTATED) != 0u32
+    }
+
+    pub fn is_trimmed(in self: Self) -> bool {
+        (self.flags & ATLAS_ELEM_TRIMMED) != 0u32
+    }
+}
+
+struct PendingPage {
+    name_ref: pio.StrRef,
+    width: u32,
+    height: u32,
+    pixel_format: u8,
+    first_element: u32,
+    element_count: u32,
+    payload_crc32: u32,
+    payload: Vec[u8],
+}
+
+pub struct AtlasPackBuilder {
+    pool: pio.StringPoolBuilder,
+    page_hash: pio.NameHashBuilder,
+    elem_hash: pio.NameHashBuilder,
+    pages: Vec[PendingPage],
+    elements: Vec[AtlasElement],
+}
+
+impl AtlasPackBuilder {
+    pub fn new() -> Self {
+        Self.{
+            pool: pio.StringPoolBuilder.new(),
+            page_hash: pio.NameHashBuilder.new(true),
+            elem_hash: pio.NameHashBuilder.new(true),
+            pages: Vec.[PendingPage].new(),
+            elements: Vec.[AtlasElement].new(),
+        }
+    }
+
+    pub fn page_count(in self: Self) -> u32 {
+        u32.trunc(Vec.len(self.pages))
+    }
+
+    pub fn element_count(in self: Self) -> u32 {
+        u32.trunc(Vec.len(self.elements))
+    }
+
+    pub fn add_page(
+        inout self: Self,
+        name: Str,
+        width: u32,
+        height: u32,
+        pixel_format: u8,
+        move payload: Vec[u8],
+    ) -> u32 needs Alloc fails perr.PackError {
+        let name_ref = pio.StringPoolBuilder.intern(inout self.pool, name)?
+        let page_idx = u32.trunc(Vec.len(self.pages))
+        pio.NameHashBuilder.add(inout self.page_hash, name, name_ref, page_idx)
+        let pcrc = crc32.ieee(Vec.as_slice(payload))
+        let first_elem = u32.trunc(Vec.len(self.elements))
+        Vec.push(inout self.pages, PendingPage.{
+            name_ref: name_ref,
+            width: width,
+            height: height,
+            pixel_format: pixel_format,
+            first_element: first_elem,
+            element_count: 0u32,
+            payload_crc32: pcrc,
+            payload: move payload,
+        })
+        page_idx
+    }
+
+    pub fn add_element(
+        inout self: Self,
+        name: Str,
+        atlas_idx: u32,
+        frame_x: u32,
+        frame_y: u32,
+        frame_w: u32,
+        frame_h: u32,
+        source_x: u32,
+        source_y: u32,
+        source_w: u32,
+        source_h: u32,
+        source_size_w: u32,
+        source_size_h: u32,
+        pivot_x: f32,
+        pivot_y: f32,
+        rotated: bool,
+        trimmed: bool,
+    ) needs Alloc fails perr.PackError {
+        if (Vec.len(self.pages) == 0usize) or ((usize.from(atlas_idx) + 1usize) != Vec.len(self.pages)) {
+            fail perr.PackError.InvalidData
+        }
+        let pw = self.pages[usize.from(atlas_idx)].width
+        let ph = self.pages[usize.from(atlas_idx)].height
+        let inv_w: f32 = if pw > 0u32 { 1.0f32 / f32.from(pw) } else { 0.0f32 }
+        let inv_h: f32 = if ph > 0u32 { 1.0f32 / f32.from(ph) } else { 0.0f32 }
+        let tex_w = if rotated { frame_h } else { frame_w }
+        let tex_h = if rotated { frame_w } else { frame_h }
+        let name_ref = pio.StringPoolBuilder.intern(inout self.pool, name)?
+        let elem_idx = u32.trunc(Vec.len(self.elements))
+        pio.NameHashBuilder.add(inout self.elem_hash, name, name_ref, elem_idx)
+        var flags: u32 = 0u32
+        if rotated {
+            flags = flags | ATLAS_ELEM_ROTATED
+        }
+        if trimmed {
+            flags = flags | ATLAS_ELEM_TRIMMED
+        }
+        Vec.push(inout self.elements, AtlasElement.{
+            name_off: name_ref.off,
+            name_len: name_ref.len,
+            atlas_idx: atlas_idx,
+            flags: flags,
+            uv_x: f32.from(frame_x) * inv_w,
+            uv_y: f32.from(frame_y) * inv_h,
+            uv_w: f32.from(tex_w) * inv_w,
+            uv_h: f32.from(tex_h) * inv_h,
+            frame_x: frame_x,
+            frame_y: frame_y,
+            frame_w: frame_w,
+            frame_h: frame_h,
+            source_x: source_x,
+            source_y: source_y,
+            source_w: source_w,
+            source_h: source_h,
+            source_size_w: source_size_w,
+            source_size_h: source_size_h,
+            pivot_x: pivot_x,
+            pivot_y: pivot_y,
+        })
+        var pmut = Vec.as_mut_slice(inout self.pages)
+        pmut[usize.from(atlas_idx)].element_count = pmut[usize.from(atlas_idx)].element_count + 1u32
+    }
+
+    pub fn build(in self: Self) -> Vec[u8] needs Alloc fails perr.PackError {
+        let pcount = Vec.len(self.pages)
+        let ecount = Vec.len(self.elements)
+        var w = pio.PackWriter.with_capacity(
+            ATLAS_HEADER_SIZE + (pcount * ATLAS_PAGE_SIZE) + (ecount * ATLAS_ELEMENT_SIZE) + 1024usize,
+        )
+        pio.PackWriter.write_zeros(inout w, ATLAS_HEADER_SIZE)
+
+        let pages_off = u64.from(pio.PackWriter.len(in w))
+        let pages_start = pio.PackWriter.len(in w)
+        pio.PackWriter.write_zeros(inout w, pcount * ATLAS_PAGE_SIZE)
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let elements_off = u64.from(pio.PackWriter.len(in w))
+        for i in 0usize..ecount {
+            let e = self.elements[i]
+            pio.PackWriter.write_u32(inout w, e.name_off)
+            pio.PackWriter.write_u32(inout w, e.name_len)
+            pio.PackWriter.write_u32(inout w, e.atlas_idx)
+            pio.PackWriter.write_u32(inout w, e.flags)
+            pio.PackWriter.write_f32(inout w, e.uv_x)
+            pio.PackWriter.write_f32(inout w, e.uv_y)
+            pio.PackWriter.write_f32(inout w, e.uv_w)
+            pio.PackWriter.write_f32(inout w, e.uv_h)
+            pio.PackWriter.write_u32(inout w, e.frame_x)
+            pio.PackWriter.write_u32(inout w, e.frame_y)
+            pio.PackWriter.write_u32(inout w, e.frame_w)
+            pio.PackWriter.write_u32(inout w, e.frame_h)
+            pio.PackWriter.write_u32(inout w, e.source_x)
+            pio.PackWriter.write_u32(inout w, e.source_y)
+            pio.PackWriter.write_u32(inout w, e.source_w)
+            pio.PackWriter.write_u32(inout w, e.source_h)
+            pio.PackWriter.write_u32(inout w, e.source_size_w)
+            pio.PackWriter.write_u32(inout w, e.source_size_h)
+            pio.PackWriter.write_f32(inout w, e.pivot_x)
+            pio.PackWriter.write_f32(inout w, e.pivot_y)
+        }
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let page_hash_off = u64.from(pio.PackWriter.len(in w))
+        pio.NameHashBuilder.write_into(in self.page_hash, inout w)?
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let elem_hash_off = u64.from(pio.PackWriter.len(in w))
+        pio.NameHashBuilder.write_into(in self.elem_hash, inout w)?
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let strings_off = u64.from(pio.PackWriter.len(in w))
+        let strings_len = u64.from(pio.StringPoolBuilder.len(in self.pool))
+        pio.PackWriter.write_bytes(inout w, pio.StringPoolBuilder.as_slice(in self.pool))
+        pio.PackWriter.align(inout w, 8usize)?
+
+        let payloads_off = u64.from(pio.PackWriter.len(in w))
+        var cur_off = payloads_off
+        for i in 0usize..pcount {
+            let plen = Vec.len(self.pages[i].payload)
+            if u64.from(plen) > 0xFFFF_FFFFu64 {
+                fail perr.PackError.LimitExceeded
+            }
+            let p_off = pages_start + (i * ATLAS_PAGE_SIZE)
+            pio.PackWriter.patch_u32(inout w, p_off, self.pages[i].name_ref.off)?
+            pio.PackWriter.patch_u32(inout w, p_off + 4usize, self.pages[i].name_ref.len)?
+            pio.PackWriter.patch_u32(inout w, p_off + 8usize, self.pages[i].width)?
+            pio.PackWriter.patch_u32(inout w, p_off + 12usize, self.pages[i].height)?
+            pio.PackWriter.patch_u32(inout w, p_off + 16usize, u32.from(self.pages[i].pixel_format))?
+            pio.PackWriter.patch_u32(inout w, p_off + 20usize, self.pages[i].first_element)?
+            pio.PackWriter.patch_u32(inout w, p_off + 24usize, self.pages[i].element_count)?
+            pio.PackWriter.patch_u32(inout w, p_off + 28usize, u32.trunc(plen))?
+            pio.PackWriter.patch_u64(inout w, p_off + 32usize, cur_off)?
+            pio.PackWriter.patch_u32(inout w, p_off + 40usize, self.pages[i].payload_crc32)?
+            pio.PackWriter.patch_u32(inout w, p_off + 44usize, 0u32)?
+            cur_off = perr.checked_add_u64(cur_off, u64.from(plen))?
+            cur_off = perr.checked_add_u64(cur_off, 7u64)? & ~7u64
+        }
+
+        let index_crc = crc32.ieee(Slice.sub(
+            pio.PackWriter.as_slice(in w),
+            usize.trunc(pages_off),
+            usize.trunc(payloads_off),
+        ))
+
+        for i in 0usize..pcount {
+            pio.PackWriter.write_bytes(inout w, Vec.as_slice(self.pages[i].payload))
+            pio.PackWriter.align(inout w, 8usize)?
+        }
+
+        let total_size = u64.from(pio.PackWriter.len(in w))
+        pio.PackWriter.patch_u32(inout w, 0usize, perr.ATLAS_MAGIC)?
+        pio.PackWriter.patch_u32(inout w, 4usize, perr.PACK_FORMAT_VERSION)?
+        pio.PackWriter.patch_u32(inout w, 8usize, u32.trunc(pcount))?
+        pio.PackWriter.patch_u32(inout w, 12usize, u32.trunc(ecount))?
+        pio.PackWriter.patch_u64(inout w, 16usize, pages_off)?
+        pio.PackWriter.patch_u64(inout w, 24usize, elements_off)?
+        pio.PackWriter.patch_u64(inout w, 32usize, page_hash_off)?
+        pio.PackWriter.patch_u64(inout w, 40usize, elem_hash_off)?
+        pio.PackWriter.patch_u64(inout w, 48usize, strings_off)?
+        pio.PackWriter.patch_u64(inout w, 56usize, strings_len)?
+        pio.PackWriter.patch_u64(inout w, 64usize, payloads_off)?
+        pio.PackWriter.patch_u32(inout w, 72usize, index_crc)?
+        pio.PackWriter.patch_u32(inout w, 76usize, 0u32)?
+        pio.PackWriter.patch_u64(inout w, 80usize, total_size)?
+
+        pio.PackWriter.into_vec(move w)
+    }
+
+    pub fn write_to_file(in self: Self, path: Str) needs Alloc fails perr.PackError {
+        let bytes = Self.build(in self)?
+        fs_ops.write_file(path, Vec.as_slice(bytes)) catch |_| {
+            fail perr.PackError.IoError
+        }
+    }
+}
+
+@flat
+struct ParsedAtlasHeader {
+    page_count: u32,
+    element_count: u32,
+    pages_off: usize,
+    elements_off: usize,
+    strings_off: usize,
+    strings_len: usize,
+    index_crc32: u32,
+    page_index: pio.NameHashIndex,
+    elem_index: pio.NameHashIndex,
+}
+
+fn parse_atlas_header(in blob: mblob.MmapBlob, in limits: perr.PackLimits) -> ParsedAtlasHeader fails perr.PackError {
+    let total = mblob.MmapBlob.len(in blob)
+    if total < ATLAS_HEADER_SIZE {
+        fail perr.PackError.UnexpectedEof
+    }
+    let magic = mblob.MmapBlob.read_u32_le(in blob, 0usize)?
+    if magic != perr.ATLAS_MAGIC {
+        fail perr.PackError.InvalidMagic
+    }
+    let ver = mblob.MmapBlob.read_u32_le(in blob, 4usize)?
+    if ver != perr.PACK_FORMAT_VERSION {
+        fail perr.PackError.UnsupportedVersion
+    }
+    let pcount = perr.PackLimits.validate_entry_count(in limits, mblob.MmapBlob.read_u32_le(in blob, 8usize)?)?
+    let ecount = perr.PackLimits.validate_entry_count(in limits, mblob.MmapBlob.read_u32_le(in blob, 12usize)?)?
+    let pages_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 16usize)?
+    let elements_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 24usize)?
+    let page_hash_off = mblob.MmapBlob.read_u64_le(in blob, 32usize)?
+    let elem_hash_off = mblob.MmapBlob.read_u64_le(in blob, 40usize)?
+    let strings_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 48usize)?
+    let strings_len_u64 = mblob.MmapBlob.read_u64_le(in blob, 56usize)?
+    if strings_len_u64 > u64.from(limits.max_string_bytes) {
+        fail perr.PackError.LimitExceeded
+    }
+    let payloads_off_u64 = mblob.MmapBlob.read_u64_le(in blob, 64usize)?
+    let expected_crc = mblob.MmapBlob.read_u32_le(in blob, 72usize)?
+    let total_size = mblob.MmapBlob.read_u64_le(in blob, 80usize)?
+    if total_size != u64.from(total) {
+        fail perr.PackError.InvalidHeader
+    }
+    let pages_off = perr.validate_table_range(total, pages_off_u64, pcount, ATLAS_PAGE_SIZE)?
+    let elements_off = perr.validate_table_range(total, elements_off_u64, ecount, ATLAS_ELEMENT_SIZE)?
+    let strings_off = perr.validate_range(total, strings_off_u64, strings_len_u64)?
+    let strings_len = usize.trunc(strings_len_u64)
+    let payloads_off = perr.validate_range(total, payloads_off_u64, 0u64)?
+    if payloads_off < pages_off {
+        fail perr.PackError.InvalidHeader
+    }
+    let actual_crc = mblob.MmapBlob.crc32_range(in blob, pages_off, payloads_off - pages_off)?
+    if actual_crc != expected_crc {
+        fail perr.PackError.ChecksumMismatch
+    }
+    let page_index = pio.NameHashIndex.open(
+        in blob,
+        page_hash_off,
+        strings_off,
+        strings_len,
+        true,
+        in limits,
+    )?
+    let elem_index = pio.NameHashIndex.open(
+        in blob,
+        elem_hash_off,
+        strings_off,
+        strings_len,
+        true,
+        in limits,
+    )?
+    ParsedAtlasHeader.{
+        page_count: pcount,
+        element_count: ecount,
+        pages_off: pages_off,
+        elements_off: elements_off,
+        strings_off: strings_off,
+        strings_len: strings_len,
+        index_crc32: expected_crc,
+        page_index: page_index,
+        elem_index: elem_index,
+    }
+}
+
+pub struct AtlasPack {
+    blob: mblob.MmapBlob,
+    limits: perr.PackLimits,
+    page_count: u32,
+    element_count: u32,
+    pages_off: usize,
+    elements_off: usize,
+    strings_off: usize,
+    strings_len: usize,
+    index_crc32: u32,
+    page_index: pio.NameHashIndex,
+    elem_index: pio.NameHashIndex,
+}
+
+impl AtlasPack {
+    pub fn open_blob(move blob: mblob.MmapBlob, in limits: perr.PackLimits) -> Self fails perr.PackError {
+        var b = move blob
+        let hdr = parse_atlas_header(in b, in limits) catch |e| {
+            mblob.MmapBlob.close(inout b)
+            fail e
+        }
+        Self.{
+            blob: move b,
+            limits: limits,
+            page_count: hdr.page_count,
+            element_count: hdr.element_count,
+            pages_off: hdr.pages_off,
+            elements_off: hdr.elements_off,
+            strings_off: hdr.strings_off,
+            strings_len: hdr.strings_len,
+            index_crc32: hdr.index_crc32,
+            page_index: hdr.page_index,
+            elem_index: hdr.elem_index,
+        }
+    }
+
+    pub fn open_file(path: Str, in limits: perr.PackLimits) -> Self needs Alloc fails perr.PackError {
+        let blob = mblob.MmapBlob.open_file(path, in limits)?
+        Self.open_blob(move blob, in limits)?
+    }
+
+    pub fn close(inout self: Self) {
+        mblob.MmapBlob.close(inout self.blob)
+        self.page_count = 0u32
+        self.element_count = 0u32
+    }
+
+    pub fn page_count(in self: Self) -> u32 {
+        self.page_count
+    }
+
+    pub fn element_count(in self: Self) -> u32 {
+        self.element_count
+    }
+
+    pub fn byte_len(in self: Self) -> usize {
+        mblob.MmapBlob.len(in self.blob)
+    }
+
+    pub fn index_crc32(in self: Self) -> u32 {
+        self.index_crc32
+    }
+
+    pub fn page(in self: Self, idx: u32) -> AtlasPageEntry fails perr.PackError {
+        if idx >= self.page_count {
+            fail perr.PackError.OutOfBounds
+        }
+        let off = self.pages_off + (usize.from(idx) * ATLAS_PAGE_SIZE)
+        let fmt_word = mblob.MmapBlob.read_u32_le(in self.blob, off + 16usize)?
+        AtlasPageEntry.{
+            name_off: mblob.MmapBlob.read_u32_le(in self.blob, off)?,
+            name_len: mblob.MmapBlob.read_u32_le(in self.blob, off + 4usize)?,
+            width: mblob.MmapBlob.read_u32_le(in self.blob, off + 8usize)?,
+            height: mblob.MmapBlob.read_u32_le(in self.blob, off + 12usize)?,
+            pixel_format: u8.trunc(fmt_word & 0xFFu32),
+            flags: u8.trunc((fmt_word >> 8u32) & 0xFFu32),
+            pad: 0u16,
+            first_element: mblob.MmapBlob.read_u32_le(in self.blob, off + 20usize)?,
+            element_count: mblob.MmapBlob.read_u32_le(in self.blob, off + 24usize)?,
+            payload_len: mblob.MmapBlob.read_u32_le(in self.blob, off + 28usize)?,
+            payload_off: mblob.MmapBlob.read_u64_le(in self.blob, off + 32usize)?,
+            payload_crc32: mblob.MmapBlob.read_u32_le(in self.blob, off + 40usize)?,
+            reserved: mblob.MmapBlob.read_u32_le(in self.blob, off + 44usize)?,
+        }
+    }
+
+    pub fn element(in self: Self, idx: u32) -> AtlasElement fails perr.PackError {
+        if idx >= self.element_count {
+            fail perr.PackError.OutOfBounds
+        }
+        let off = self.elements_off + (usize.from(idx) * ATLAS_ELEMENT_SIZE)
+        AtlasElement.{
+            name_off: mblob.MmapBlob.read_u32_le(in self.blob, off)?,
+            name_len: mblob.MmapBlob.read_u32_le(in self.blob, off + 4usize)?,
+            atlas_idx: mblob.MmapBlob.read_u32_le(in self.blob, off + 8usize)?,
+            flags: mblob.MmapBlob.read_u32_le(in self.blob, off + 12usize)?,
+            uv_x: mblob.MmapBlob.read_f32_le(in self.blob, off + 16usize)?,
+            uv_y: mblob.MmapBlob.read_f32_le(in self.blob, off + 20usize)?,
+            uv_w: mblob.MmapBlob.read_f32_le(in self.blob, off + 24usize)?,
+            uv_h: mblob.MmapBlob.read_f32_le(in self.blob, off + 28usize)?,
+            frame_x: mblob.MmapBlob.read_u32_le(in self.blob, off + 32usize)?,
+            frame_y: mblob.MmapBlob.read_u32_le(in self.blob, off + 36usize)?,
+            frame_w: mblob.MmapBlob.read_u32_le(in self.blob, off + 40usize)?,
+            frame_h: mblob.MmapBlob.read_u32_le(in self.blob, off + 44usize)?,
+            source_x: mblob.MmapBlob.read_u32_le(in self.blob, off + 48usize)?,
+            source_y: mblob.MmapBlob.read_u32_le(in self.blob, off + 52usize)?,
+            source_w: mblob.MmapBlob.read_u32_le(in self.blob, off + 56usize)?,
+            source_h: mblob.MmapBlob.read_u32_le(in self.blob, off + 60usize)?,
+            source_size_w: mblob.MmapBlob.read_u32_le(in self.blob, off + 64usize)?,
+            source_size_h: mblob.MmapBlob.read_u32_le(in self.blob, off + 68usize)?,
+            pivot_x: mblob.MmapBlob.read_f32_le(in self.blob, off + 72usize)?,
+            pivot_y: mblob.MmapBlob.read_f32_le(in self.blob, off + 76usize)?,
+        }
+    }
+
+    pub fn page_name(in self: Self, idx: u32) -> String needs Alloc fails perr.PackError {
+        let p = Self.page(in self, idx)?
+        let off = usize.from(p.name_off)
+        let len = usize.from(p.name_len)
+        if (off > self.strings_len) or (len > (self.strings_len - off)) {
+            fail perr.PackError.OutOfBounds
+        }
+        mblob.MmapBlob.read_string(in self.blob, self.strings_off + off, len)?
+    }
+
+    pub fn element_name(in self: Self, idx: u32) -> String needs Alloc fails perr.PackError {
+        let e = Self.element(in self, idx)?
+        let off = usize.from(e.name_off)
+        let len = usize.from(e.name_len)
+        if (off > self.strings_len) or (len > (self.strings_len - off)) {
+            fail perr.PackError.OutOfBounds
+        }
+        mblob.MmapBlob.read_string(in self.blob, self.strings_off + off, len)?
+    }
+
+    pub fn find_page(in self: Self, name: Str) -> Option[u32] {
+        pio.NameHashIndex.find(in self.page_index, in self.blob, name)
+    }
+
+    pub fn find_element(in self: Self, name: Str) -> Option[u32] {
+        pio.NameHashIndex.find(in self.elem_index, in self.blob, name)
+    }
+
+    pub fn read_page_payload(in self: Self, idx: u32) -> Vec[u8] needs Alloc fails perr.PackError {
+        let p = Self.page(in self, idx)?
+        if (p.width > self.limits.max_image_dim) or (p.height > self.limits.max_image_dim) {
+            fail perr.PackError.LimitExceeded
+        }
+        let plen = perr.PackLimits.validate_payload_bytes(in self.limits, u64.from(p.payload_len))?
+        let total = mblob.MmapBlob.len(in self.blob)
+        let p_off = perr.validate_range(total, p.payload_off, u64.from(p.payload_len))?
+        let raw = mblob.MmapBlob.copy_range(in self.blob, p_off, plen)?
+        if crc32.ieee(Vec.as_slice(raw)) != p.payload_crc32 {
+            fail perr.PackError.ChecksumMismatch
+        }
+        move raw
+    }
+
+    pub fn decode_page_rgba8(in self: Self, idx: u32) -> codecs.ImageRgba8 needs Alloc fails perr.PackError {
+        let p = Self.page(in self, idx)?
+        let raw = Self.read_page_payload(in self, idx)?
+        if p.pixel_format == ATLAS_FMT_PNG {
+            let info = pimg.probe_png_header(Vec.as_slice(raw))?
+            if (info.width > self.limits.max_image_dim) or (info.height > self.limits.max_image_dim) {
+                fail perr.PackError.LimitExceeded
+            }
+            return codecs.decode_png_rgba8(Vec.as_slice(raw)) catch |_| {
+                fail perr.PackError.CodecError
+            }
+        }
+        if p.pixel_format == ATLAS_FMT_RGBA8 {
+            return codecs.ImageRgba8.from_pixels(p.width, p.height, move raw) catch |_| {
+                fail perr.PackError.CodecError
+            }
+        }
+        fail perr.PackError.InvalidData
+    }
+
+    pub fn verify_all_payloads(in self: Self) fails perr.PackError {
+        let total = mblob.MmapBlob.len(in self.blob)
+        for i in 0u32..self.page_count {
+            let p = Self.page(in self, i)?
+            let p_off = perr.validate_range(total, p.payload_off, u64.from(p.payload_len))?
+            let actual = mblob.MmapBlob.crc32_range(in self.blob, p_off, usize.from(p.payload_len))?
+            if actual != p.payload_crc32 {
+                fail perr.PackError.ChecksumMismatch
+            }
+        }
+    }
+}
+
+test "atlas pack roundtrip and uv lookup" {
+    var b = AtlasPackBuilder.new()
+    var rgba = Vec.[u8].new()
+    Vec.resize(inout rgba, 16usize * 16usize * 4usize, 255u8)
+    let page_idx = AtlasPackBuilder.add_page(
+        inout b,
+        "rainWorld",
+        16u32,
+        16u32,
+        ATLAS_FMT_RGBA8,
+        move rgba,
+    ) catch |_| {
+        assert(false)
+        0u32
+    }
+    let _ = AtlasPackBuilder.add_element(
+        inout b,
+        "HeadA0",
+        page_idx,
+        4u32,
+        8u32,
+        8u32,
+        4u32,
+        0u32,
+        0u32,
+        8u32,
+        4u32,
+        8u32,
+        4u32,
+        0.5f32,
+        0.5f32,
+        false,
+        true,
+    ) catch |_| assert(false)
+
+    let raw = AtlasPackBuilder.build(in b) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let lim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in lim) catch |_| {
+        assert(false)
+        mblob.MmapBlob.empty()
+    }
+    var ap = AtlasPack.open_blob(move blob, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(AtlasPack.page_count(in ap) == 1u32)
+    assert(AtlasPack.element_count(in ap) == 1u32)
+    let eidx = match AtlasPack.find_element(in ap, "HeadA0") {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let el = AtlasPack.element(in ap, eidx) catch |_| {
+        assert(false)
+        return
+    }
+    assert((el.atlas_idx == 0u32) and (el.frame_x == 4u32) and AtlasElement.is_trimmed(in el))
+    assert((el.uv_x > 0.24f32) and (el.uv_x < 0.26f32))
+    let _ = AtlasPack.verify_all_payloads(in ap) catch |_| assert(false)
+    AtlasPack.close(inout ap)
+
+    // Regression: rotated sprite swaps uv_w/uv_h and non-latest parent add_element fails InvalidData.
+    var b2 = AtlasPackBuilder.new()
+    var rgba64 = Vec.[u8].new()
+    Vec.resize(inout rgba64, 64usize * 64usize * 4usize, 255u8)
+    let p0 = AtlasPackBuilder.add_page(inout b2, "p0", 64u32, 64u32, ATLAS_FMT_RGBA8, move rgba64) catch |_| {
+        assert(false)
+        0u32
+    }
+    let _ = AtlasPackBuilder.add_element(
+        inout b2,
+        "RotSprite",
+        p0,
+        0u32,
+        0u32,
+        16u32,
+        8u32,
+        0u32,
+        0u32,
+        16u32,
+        8u32,
+        16u32,
+        8u32,
+        0.5f32,
+        0.5f32,
+        true,
+        false,
+    ) catch |_| assert(false)
+    var rgba4 = Vec.[u8].new()
+    Vec.resize(inout rgba4, 64usize, 255u8)
+    let _ = AtlasPackBuilder.add_page(inout b2, "p1", 4u32, 4u32, ATLAS_FMT_RGBA8, move rgba4) catch |_| {
+        assert(false)
+        0u32
+    }
+    var stale_parent_rejected = false
+    let _ = AtlasPackBuilder.add_element(
+        inout b2,
+        "LateChild",
+        p0,
+        0u32,
+        0u32,
+        4u32,
+        4u32,
+        0u32,
+        0u32,
+        4u32,
+        4u32,
+        4u32,
+        4u32,
+        0.5f32,
+        0.5f32,
+        false,
+        false,
+    ) catch |e| {
+        stale_parent_rejected = perr.PackError.eq(in e, in perr.PackError.InvalidData)
+    }
+    assert(stale_parent_rejected)
+
+    let raw2 = AtlasPackBuilder.build(in b2) catch |_| Vec.[u8].new()
+    let blob2 = mblob.MmapBlob.from_vec(move raw2, in lim) catch |_| mblob.MmapBlob.empty()
+    var ap2 = AtlasPack.open_blob(move blob2, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    let rot_idx = match AtlasPack.find_element(in ap2, "RotSprite") {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let rot_el = AtlasPack.element(in ap2, rot_idx) catch |_| {
+        assert(false)
+        return
+    }
+    assert(AtlasElement.is_rotated(in rot_el))
+    assert((rot_el.uv_w > 0.12f32) and (rot_el.uv_w < 0.13f32))
+    assert((rot_el.uv_h > 0.24f32) and (rot_el.uv_h < 0.26f32))
+    AtlasPack.close(inout ap2)
+}

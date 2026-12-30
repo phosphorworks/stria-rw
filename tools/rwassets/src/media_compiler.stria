@@ -1,0 +1,889 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Unity resources.assets / AssetBundles + loose PNG / M77 / audio / atlas compiler.
+
+module media_compiler
+
+import codecs as codecs
+import error as cerr
+import pack/atlases as patlas
+import pack/audio as paudio
+import pack/images as pimg
+import pack/screens as pscr
+import std/collections/str_map as strmap
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/json as json
+import std/json/doc as jdoc
+import std/strconv as strconv
+import std/text/parse as tparse
+import std/text/str as str_mod
+import unity as unity
+import unity/assets/audioclip as uaudio
+import unity/assets/text_sprite as uts
+import unity/assets/texture2d as utex
+import unity/bundle/types as ubtypes
+import unity/bundle/unityfs as ufs
+import unity/core/error as uerr
+import unity/serialized/class_ids as ucids
+import unity/serialized/file as usf
+import vfs as vfs_mod
+import world_parser as wparse
+
+fn make_large_unity_limits() -> uerr.UnityLimits {
+    var lim = uerr.UnityLimits.default_limits()
+    lim.max_file_bytes = 2147483648usize
+    lim.max_uncompressed_bytes = 536870912usize
+    lim.max_objects = 2097152usize
+    lim.max_blocks = 262144usize
+    lim
+}
+
+fn parse_f32_opt(s: Str, fallback: f32) -> f32 {
+    let t = str_mod.trim(s)
+    if Slice.len(t) == 0usize {
+        return fallback
+    }
+    let v = tparse.parse_f64(t) catch |_| {
+        return fallback
+    }
+    f32.trunc(v)
+}
+
+fn json_u32_field(in doc: jdoc.JsonDoc, obj: u32, key: Str, fallback: u32) -> u32 {
+    match jdoc.JsonDoc.get_u32(in doc, obj, key) {
+        .Some(v) => v,
+        .None => match jdoc.JsonDoc.object_get(in doc, obj, key) {
+            .Some(nid) => match jdoc.JsonDoc.as_number(in doc, nid) {
+                .Some(f) => if f >= 0.0 { u32.trunc(f64.to_i64_sat(f)) } else { fallback },
+                .None => fallback,
+            },
+            .None => fallback,
+        },
+    }
+}
+
+fn json_f32_field(in doc: jdoc.JsonDoc, obj: u32, key: Str, fallback: f32) -> f32 {
+    match jdoc.JsonDoc.object_get(in doc, obj, key) {
+        .Some(nid) => match jdoc.JsonDoc.as_number(in doc, nid) {
+            .Some(f) => f32.trunc(f),
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+// Parses a Futile JSON atlas descriptor and appends all sprite elements for page_idx.
+pub fn parse_futile_atlas_json(
+    json_text: Str,
+    page_idx: u32,
+    inout ab: patlas.AtlasPackBuilder,
+) -> u32 needs Alloc fails cerr.CompilerError {
+    let clean = vfs_mod.strip_bom(json_text)
+    let doc = json.parse(clean) catch |_| { fail cerr.CompilerError.ParseError }
+    let root = jdoc.JsonDoc.root(in doc)
+    let frames_id = match jdoc.JsonDoc.object_get(in doc, root, "frames") {
+        .Some(id) => id,
+        .None => { return 0u32 }
+    }
+    var added: u32 = 0u32
+    var cur = jdoc.JsonDoc.object_head(in doc, frames_id)
+    loop {
+        if cur == jdoc.JSON_NONE {
+            break
+        }
+        let raw_key = jdoc.JsonDoc.object_entry_key(in doc, cur)
+        let val_id = jdoc.JsonDoc.object_entry_val(in doc, cur)
+        // Strip optional .png suffix matching Futile FAtlas conventions.
+        var elem_name = raw_key
+        if str_mod.ends_with(raw_key, ".png") or str_mod.ends_with(raw_key, ".PNG") {
+            elem_name = Slice.sub(raw_key, 0usize, Slice.len(raw_key) - 4usize)
+        }
+        var fx: u32 = 0u32
+        var fy: u32 = 0u32
+        var fw: u32 = 0u32
+        var fh: u32 = 0u32
+        match jdoc.JsonDoc.object_get(in doc, val_id, "frame") {
+            .Some(fr) => {
+                fx = json_u32_field(in doc, fr, "x", 0u32)
+                fy = json_u32_field(in doc, fr, "y", 0u32)
+                fw = json_u32_field(in doc, fr, "w", 0u32)
+                fh = json_u32_field(in doc, fr, "h", 0u32)
+            }
+            .None => {},
+        }
+        var sx = fx
+        var sy = fy
+        var sw = fw
+        var sh = fh
+        match jdoc.JsonDoc.object_get(in doc, val_id, "spriteSourceSize") {
+            .Some(ss) => {
+                sx = json_u32_field(in doc, ss, "x", 0u32)
+                sy = json_u32_field(in doc, ss, "y", 0u32)
+                sw = json_u32_field(in doc, ss, "w", fw)
+                sh = json_u32_field(in doc, ss, "h", fh)
+            }
+            .None => {},
+        }
+        var ssw = sw
+        var ssh = sh
+        match jdoc.JsonDoc.object_get(in doc, val_id, "sourceSize") {
+            .Some(sz) => {
+                ssw = json_u32_field(in doc, sz, "w", sw)
+                ssh = json_u32_field(in doc, sz, "h", sh)
+            }
+            .None => {},
+        }
+        var px: f32 = 0.5f32
+        var py: f32 = 0.5f32
+        match jdoc.JsonDoc.object_get(in doc, val_id, "pivot") {
+            .Some(pv) => {
+                px = json_f32_field(in doc, pv, "x", 0.5f32)
+                py = json_f32_field(in doc, pv, "y", 0.5f32)
+            }
+            .None => {},
+        }
+        let rotated = match jdoc.JsonDoc.get_bool(in doc, val_id, "rotated") {
+            .Some(v) => v,
+            .None => false,
+        }
+        let trimmed = match jdoc.JsonDoc.get_bool(in doc, val_id, "trimmed") {
+            .Some(v) => v,
+            .None => false,
+        }
+        patlas.AtlasPackBuilder.add_element(
+            inout ab,
+            elem_name,
+            page_idx,
+            fx,
+            fy,
+            fw,
+            fh,
+            sx,
+            sy,
+            sw,
+            sh,
+            ssw,
+            ssh,
+            px,
+            py,
+            rotated,
+            trimmed,
+        ) catch |_| { fail cerr.CompilerError.PackError }
+        added = added + 1u32
+        cur = jdoc.JsonDoc.object_entry_next(in doc, cur)
+    }
+    added
+}
+
+// Extracts Futile atlases from RainWorld_Data/resources.assets (+ .resS) AND loose StreamingAssets/mod atlases/.
+pub fn compile_atlases(in vfs: vfs_mod.LayeredVfs, inout ab: patlas.AtlasPackBuilder) needs Alloc fails cerr.CompilerError {
+    var seen_pages = strmap.StrMap.[bool].new()
+
+    // 1. Loose atlases/ across base + enabled mods (higher priority overrides).
+    let loose_txts = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, "atlases", ".txt")
+    for i in 0usize..Vec.len(loose_txts) {
+        let rel_txt = String.as_str(loose_txts[i])
+        let stem = match fs_path.file_stem(rel_txt) {
+            .Some(s) => s,
+            .None => { continue }
+        }
+        let low_stem = str_mod.to_ascii_lower(stem)
+        if strmap.StrMap.contains(in seen_pages, String.as_str(low_stem)) {
+            continue
+        }
+        let rel_png = fs_path.with_extension(rel_txt, "png")
+        let txt_abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, rel_txt) {
+            .Some(p) => move p,
+            .None => { continue }
+        }
+        let png_abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel_png)) {
+            .Some(p) => move p,
+            .None => { continue }
+        }
+        let txt_content = fs_ops.read_to_string(String.as_str(txt_abs)) catch |_| { continue }
+        if !str_mod.contains(String.as_str(txt_content), "\"frames\"") {
+            continue
+        }
+        let png_bytes = fs_ops.read_file(String.as_str(png_abs)) catch |_| { continue }
+        let info = pimg.probe_png_header(Vec.as_slice(png_bytes)) catch |_| { continue }
+        let page_idx = patlas.AtlasPackBuilder.add_page(
+            inout ab,
+            stem,
+            info.width,
+            info.height,
+            patlas.ATLAS_FMT_PNG,
+            move png_bytes,
+        ) catch |_| { fail cerr.CompilerError.PackError }
+        let _ = parse_futile_atlas_json(String.as_str(txt_content), page_idx, inout ab) catch |_| 0u32
+        let _ = strmap.StrMap.insert(inout seen_pages, String.as_str(low_stem), true)
+    }
+
+    // 2. Unity resources.assets + resources.assets.resS (vanilla Futile atlases).
+    let res_path = match vfs_mod.resolve_case_insensitive(vfs_mod.LayeredVfs.data_dir(in vfs), "resources.assets") {
+        .Some(p) => move p,
+        .None => { return }
+    }
+    let res_bytes = fs_ops.read_file(String.as_str(res_path)) catch |_| { fail cerr.CompilerError.IoError }
+    let ulim = make_large_unity_limits()
+    let sf = unity.parse_serialized_file_with_limits(Vec.as_slice(res_bytes), in ulim) catch |_| {
+        fail cerr.CompilerError.UnityError
+    }
+    let uver = ubtypes.UnityVersion.parse(String.as_str(sf.unity_version))
+
+    let ress_bytes = match vfs_mod.resolve_case_insensitive(
+        vfs_mod.LayeredVfs.data_dir(in vfs),
+        "resources.assets.resS",
+    ) {
+        .Some(rp) => fs_ops.read_file(String.as_str(rp)) catch |_| Vec.[u8].new(),
+        .None => Vec.[u8].new(),
+    }
+
+    // Index all Texture2D objects by lowercased name.
+    var tex_by_name = strmap.StrMap.[usize].new()
+    let obj_count = usf.SerializedFile.object_count(in sf)
+    for i in 0usize..obj_count {
+        if sf.objects[i].class_id != ucids.CLASS_TEXTURE2D {
+            continue
+        }
+        let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
+        let tex = utex.Texture2DAsset.parse(ob, sf.big_endian, in uver, in ulim) catch |_| { continue }
+        let low = str_mod.to_ascii_lower(String.as_str(tex.name))
+        if !strmap.StrMap.contains(in tex_by_name, String.as_str(low)) {
+            let _ = strmap.StrMap.insert(inout tex_by_name, String.as_str(low), i)
+        }
+    }
+
+    // Match every Futile JSON TextAsset with its Texture2D page.
+    for i in 0usize..obj_count {
+        if sf.objects[i].class_id != ucids.CLASS_TEXT_ASSET {
+            continue
+        }
+        let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
+        let ta = uts.TextAsset.parse(ob, sf.big_endian, in ulim) catch |_| { continue }
+        let script = Vec.as_slice(ta.script)
+        if !str_mod.contains(script, "\"frames\"") {
+            continue
+        }
+        let low = str_mod.to_ascii_lower(String.as_str(ta.name))
+        if strmap.StrMap.contains(in seen_pages, String.as_str(low)) {
+            continue
+        }
+        let tex_idx = match strmap.StrMap.get(in tex_by_name, String.as_str(low)) {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        let tob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), tex_idx) catch |_| { continue }
+        let tex = utex.Texture2DAsset.parse(tob, sf.big_endian, in uver, in ulim) catch |_| { continue }
+        let rgba = if Vec.len(tex.image_data) > 0usize {
+            utex.Texture2DAsset.decode_rgba8(in tex, true, in ulim) catch |_| { continue }
+        } else {
+            utex.Texture2DAsset.decode_rgba8_from_external(in tex, Vec.as_slice(ress_bytes), true, in ulim) catch |_| {
+                continue
+            }
+        }
+        let png = codecs.encode_png_rgba8(tex.width, tex.height, Vec.as_slice(rgba)) catch |_| { continue }
+        let page_idx = patlas.AtlasPackBuilder.add_page(
+            inout ab,
+            String.as_str(ta.name),
+            tex.width,
+            tex.height,
+            patlas.ATLAS_FMT_PNG,
+            move png,
+        ) catch |_| { fail cerr.CompilerError.PackError }
+        let _ = parse_futile_atlas_json(script, page_idx, inout ab) catch |_| 0u32
+        let _ = strmap.StrMap.insert(inout seen_pages, String.as_str(low), true)
+    }
+}
+
+fn detect_audio_format(payload: view [u8], unity_fmt: i32) -> u8 {
+    let n = Slice.len(payload)
+    if (n >= 4usize) and (payload[0usize] == 70u8) and (payload[1usize] == 83u8) and (payload[2usize] == 66u8) and (payload[3usize] == 53u8) {
+        return paudio.AUDIO_FMT_FSB5_VORBIS
+    }
+    if (n >= 4usize) and (payload[0usize] == 82u8) and (payload[1usize] == 73u8) and (payload[2usize] == 70u8) and (payload[3usize] == 70u8) {
+        return paudio.AUDIO_FMT_WAV
+    }
+    if (n >= 4usize) and (payload[0usize] == 79u8) and (payload[1usize] == 103u8) and (payload[2usize] == 103u8) and (payload[3usize] == 83u8) {
+        return paudio.AUDIO_FMT_OGG_VORBIS
+    }
+    if (n >= 3usize) and (payload[0usize] == 73u8) and (payload[1usize] == 68u8) and (payload[2usize] == 51u8) {
+        return paudio.AUDIO_FMT_MP3
+    }
+    if unity_fmt == uaudio.AUDIO_FMT_PCM { return paudio.AUDIO_FMT_PCM16 }
+    if unity_fmt == uaudio.AUDIO_FMT_VORBIS { return paudio.AUDIO_FMT_FSB5_VORBIS }
+    if unity_fmt == uaudio.AUDIO_FMT_ADPCM { return paudio.AUDIO_FMT_ADPCM }
+    if unity_fmt == uaudio.AUDIO_FMT_MP3 { return paudio.AUDIO_FMT_MP3 }
+    paudio.AUDIO_FMT_UNKNOWN
+}
+
+fn extract_audio_bundle(
+    in vfs: vfs_mod.LayeredVfs,
+    bundle_rel: Str,
+    category: u8,
+    inout aub: paudio.AudioPackBuilder,
+) needs Alloc fails cerr.CompilerError {
+    let bpath = match vfs_mod.LayeredVfs.resolve_file(in vfs, bundle_rel) {
+        .Some(p) => move p,
+        .None => { return }
+    }
+    let raw = fs_ops.read_file(String.as_str(bpath)) catch |_| { fail cerr.CompilerError.IoError }
+    let ulim = make_large_unity_limits()
+    let bundle = unity.parse_bundle_with_limits(Vec.as_slice(raw), in ulim) catch |_| {
+        fail cerr.CompilerError.UnityError
+    }
+
+    let ncount = ufs.UnityBundle.node_count(in bundle)
+    for ni in 0usize..ncount {
+        let npath = String.as_str(bundle.nodes[ni].path)
+        if str_mod.ends_with(npath, ".resS") or str_mod.ends_with(npath, ".resource") {
+            continue
+        }
+        let sf_bytes = ufs.UnityBundle.read_node(in bundle, Vec.as_slice(raw), ni, in ulim) catch |_| { continue }
+        let sf = unity.parse_serialized_file_with_limits(Vec.as_slice(sf_bytes), in ulim) catch |_| { continue }
+        let ocount = usf.SerializedFile.object_count(in sf)
+        for oi in 0usize..ocount {
+            if sf.objects[oi].class_id != ucids.CLASS_AUDIO_CLIP {
+                continue
+            }
+            let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(sf_bytes), oi) catch |_| { continue }
+            let clip = uaudio.AudioClipAsset.parse(ob, sf.big_endian, in ulim) catch |_| { continue }
+            let payload = uaudio.AudioClipAsset.extract_audio_bytes(in clip, in bundle, Vec.as_slice(raw), in ulim) catch |_| {
+                continue
+            }
+            let fmt = detect_audio_format(Vec.as_slice(payload), clip.compression_format)
+            let ch = if clip.channels > 255i32 {
+                255u8
+            } else if clip.channels > 0i32 {
+                u8.trunc(clip.channels)
+            } else {
+                1u8
+            }
+            let bps = if clip.bits_per_sample > 255i32 {
+                255u8
+            } else if clip.bits_per_sample > 0i32 {
+                u8.trunc(clip.bits_per_sample)
+            } else {
+                16u8
+            }
+            let sr = if clip.frequency > 0i32 { u32.trunc(clip.frequency) } else { 44100u32 }
+            let ms = if clip.length_sec > 0.0f32 {
+                u32.trunc(f32.to_i32_sat(clip.length_sec * 1000.0f32))
+            } else {
+                0u32
+            }
+            let _ = paudio.AudioPackBuilder.add_clip(
+                inout aub,
+                String.as_str(clip.name),
+                fmt,
+                category,
+                ch,
+                bps,
+                sr,
+                ms,
+                move payload,
+            ) catch |_| { fail cerr.CompilerError.PackError }
+        }
+    }
+}
+
+struct ParsedSoundVariant {
+    clip_name: String,
+    weight: f32,
+    min_vol: f32,
+    max_vol: f32,
+    min_pitch: f32,
+    max_pitch: f32,
+    doppler_fac: f32,
+}
+
+struct ParsedSoundDef {
+    name: String,
+    flags: u32,
+    doppler: f32,
+    min_dist: f32,
+    max_dist: f32,
+    variants: Vec[ParsedSoundVariant],
+}
+
+// Parses Rain World soundeffects/sounds.txt into AudioPackBuilder SoundIDs and variants (last duplicate wins).
+pub fn parse_sounds_txt(text: Str, inout aub: paudio.AudioPackBuilder) needs Alloc fails cerr.CompilerError {
+    let clean = vfs_mod.strip_bom(text)
+    let lines = str_mod.split_lines(clean)
+    var gvol: f32 = 6.0f32
+    var gexp: f32 = 1.8f32
+    var defs = Vec.[ParsedSoundDef].new()
+    var def_map = strmap.StrMap.[usize].new()
+
+    for i in 0usize..Vec.len(lines) {
+        let line = str_mod.trim(vfs_mod.strip_cr(str_mod.span_slice(clean, lines[i])))
+        if (Slice.len(line) == 0usize) or str_mod.starts_with(line, "//") {
+            continue
+        }
+        let colon = match str_mod.find(line, ":") {
+            .Some(p) => p,
+            .None => { continue }
+        }
+        let lhs = str_mod.trim(Slice.sub(line, 0usize, colon))
+        let rhs = str_mod.trim(Slice.sub(line, colon + 1usize, Slice.len(line)))
+        if lhs == "Volume" {
+            gvol = parse_f32_opt(rhs, gvol)
+            continue
+        }
+        if lhs == "Volume exponent" {
+            gexp = parse_f32_opt(rhs, gexp)
+            continue
+        }
+
+        // LHS format: "Sound_Name[/PLAYALL][/dopplerFac=...]"
+        let lparts = str_mod.split(lhs, "/")
+        let sname = str_mod.trim(str_mod.span_slice(lhs, lparts[0usize]))
+        if Slice.len(sname) == 0usize {
+            continue
+        }
+        var sflags: u32 = 0u32
+        var doppler: f32 = 1.0f32
+        var min_dist: f32 = 0.0f32
+        var max_dist: f32 = 1000.0f32
+        for k in 1usize..Vec.len(lparts) {
+            let mod_tok = str_mod.trim(str_mod.span_slice(lhs, lparts[k]))
+            if str_mod.eq_ignore_ascii_case(mod_tok, "PLAYALL") {
+                sflags = sflags | paudio.SOUND_FLAG_PLAY_ALL
+            } else if str_mod.starts_with(mod_tok, "dopplerFac=") {
+                doppler = parse_f32_opt(Slice.sub(mod_tok, 11usize, Slice.len(mod_tok)), doppler)
+            } else if str_mod.starts_with(mod_tok, "minDist=") {
+                min_dist = parse_f32_opt(Slice.sub(mod_tok, 8usize, Slice.len(mod_tok)), min_dist)
+            } else if str_mod.starts_with(mod_tok, "maxDist=") {
+                max_dist = parse_f32_opt(Slice.sub(mod_tok, 8usize, Slice.len(mod_tok)), max_dist)
+            }
+        }
+
+        // RHS format: "clipA/vol=0.3/minPitch=0.8/maxPitch=1.2, clipB/vol=0.4"
+        var parsed_vars = Vec.[ParsedSoundVariant].new()
+        let vars = str_mod.split(rhs, ",")
+        for vi in 0usize..Vec.len(vars) {
+            let vraw = str_mod.trim(str_mod.span_slice(rhs, vars[vi]))
+            if Slice.len(vraw) == 0usize {
+                continue
+            }
+            let vparts = str_mod.split(vraw, "/")
+            let cname = str_mod.trim(str_mod.span_slice(vraw, vparts[0usize]))
+            if Slice.len(cname) == 0usize {
+                continue
+            }
+            var min_v: f32 = 1.0f32
+            var max_v: f32 = 1.0f32
+            var min_p: f32 = 1.0f32
+            var max_p: f32 = 1.0f32
+            var dfac: f32 = doppler
+            var weight: f32 = 1.0f32
+            for pi in 1usize..Vec.len(vparts) {
+                let ptok = str_mod.trim(str_mod.span_slice(vraw, vparts[pi]))
+                if str_mod.starts_with(ptok, "vol=") {
+                    let v = parse_f32_opt(Slice.sub(ptok, 4usize, Slice.len(ptok)), 1.0f32)
+                    min_v = v
+                    max_v = v
+                } else if str_mod.starts_with(ptok, "minVol=") {
+                    min_v = parse_f32_opt(Slice.sub(ptok, 7usize, Slice.len(ptok)), min_v)
+                } else if str_mod.starts_with(ptok, "maxVol=") {
+                    max_v = parse_f32_opt(Slice.sub(ptok, 7usize, Slice.len(ptok)), max_v)
+                } else if str_mod.starts_with(ptok, "pitch=") {
+                    let p = parse_f32_opt(Slice.sub(ptok, 6usize, Slice.len(ptok)), 1.0f32)
+                    min_p = p
+                    max_p = p
+                } else if str_mod.starts_with(ptok, "minPitch=") {
+                    min_p = parse_f32_opt(Slice.sub(ptok, 9usize, Slice.len(ptok)), min_p)
+                } else if str_mod.starts_with(ptok, "maxPitch=") {
+                    max_p = parse_f32_opt(Slice.sub(ptok, 9usize, Slice.len(ptok)), max_p)
+                } else if str_mod.starts_with(ptok, "dopplerFac=") {
+                    dfac = parse_f32_opt(Slice.sub(ptok, 11usize, Slice.len(ptok)), dfac)
+                } else if str_mod.starts_with(ptok, "weight=") {
+                    weight = parse_f32_opt(Slice.sub(ptok, 7usize, Slice.len(ptok)), weight)
+                }
+            }
+            Vec.push(inout parsed_vars, ParsedSoundVariant.{
+                clip_name: String.from_str(cname),
+                weight: weight,
+                min_vol: min_v,
+                max_vol: max_v,
+                min_pitch: min_p,
+                max_pitch: max_p,
+                doppler_fac: dfac,
+            })
+        }
+        let low = str_mod.to_ascii_lower(sname)
+        let def = ParsedSoundDef.{
+            name: String.from_str(sname),
+            flags: sflags,
+            doppler: doppler,
+            min_dist: min_dist,
+            max_dist: max_dist,
+            variants: move parsed_vars,
+        }
+        match strmap.StrMap.get(in def_map, String.as_str(low)) {
+            .Some(existing_idx) => {
+                var dm = Vec.as_mut_slice(inout defs)
+                dm[existing_idx] = move def
+            }
+            .None => {
+                let idx = Vec.len(defs)
+                let _ = strmap.StrMap.insert(inout def_map, String.as_str(low), idx)
+                Vec.push(inout defs, move def)
+            }
+        }
+    }
+
+    for di in 0usize..Vec.len(defs) {
+        let sid_idx = paudio.AudioPackBuilder.begin_sound_id(
+            inout aub,
+            String.as_str(defs[di].name),
+            defs[di].flags,
+            defs[di].doppler,
+            1.0f32,
+            1.0f32,
+            0.0f32,
+            defs[di].min_dist,
+            defs[di].max_dist,
+        ) catch |_| { fail cerr.CompilerError.PackError }
+        for vi in 0usize..Vec.len(defs[di].variants) {
+            paudio.AudioPackBuilder.add_sound_variant(
+                inout aub,
+                sid_idx,
+                String.as_str(defs[di].variants[vi].clip_name),
+                defs[di].variants[vi].weight,
+                defs[di].variants[vi].min_vol,
+                defs[di].variants[vi].max_vol,
+                defs[di].variants[vi].min_pitch,
+                defs[di].variants[vi].max_pitch,
+                defs[di].variants[vi].doppler_fac,
+            ) catch |_| { fail cerr.CompilerError.PackError }
+        }
+    }
+    paudio.AudioPackBuilder.set_globals(inout aub, gvol, gexp)
+}
+
+// Parses a procedural music definition file (music/procedural/<reg>.txt).
+pub fn parse_proc_music_txt(
+    region_code: Str,
+    text: Str,
+    inout aub: paudio.AudioPackBuilder,
+) needs Alloc fails cerr.CompilerError {
+    let ridx = paudio.AudioPackBuilder.begin_proc_music_region(inout aub, region_code) catch |_| {
+        fail cerr.CompilerError.PackError
+    }
+    let clean = vfs_mod.strip_bom(text)
+    let lines = str_mod.split_lines(clean)
+    var track_name_to_idx = strmap.StrMap.[u32].new()
+    var layer_num: u32 = 0u32
+
+    for i in 0usize..Vec.len(lines) {
+        let line = str_mod.trim(vfs_mod.strip_cr(str_mod.span_slice(clean, lines[i])))
+        if (Slice.len(line) == 0usize) or str_mod.starts_with(line, "//") {
+            continue
+        }
+        let colon = match str_mod.find(line, ":") {
+            .Some(p) => p,
+            .None => { continue }
+        }
+        let lhs = str_mod.trim(Slice.sub(line, 0usize, colon))
+        let rhs = str_mod.trim(Slice.sub(line, colon + 1usize, Slice.len(line)))
+        if str_mod.eq_ignore_ascii_case(lhs, "Layer") {
+            let items = str_mod.split(rhs, ",")
+            var refs = Vec.[u32].new()
+            for k in 0usize..Vec.len(items) {
+                let tn = str_mod.trim(str_mod.span_slice(rhs, items[k]))
+                let low = str_mod.to_ascii_lower(tn)
+                match strmap.StrMap.get(in track_name_to_idx, String.as_str(low)) {
+                    .Some(tidx) => Vec.push(inout refs, tidx),
+                    .None => {},
+                }
+            }
+            let threshold = f32.from(layer_num) * 0.25f32
+            paudio.AudioPackBuilder.add_proc_layer(inout aub, ridx, layer_num, threshold, Vec.as_slice(refs)) catch |_| {
+                fail cerr.CompilerError.PackError
+            }
+            layer_num = layer_num + 1u32
+        } else {
+            var flags: u32 = 0u32
+            if str_mod.contains(rhs, "NEUTRAL") { flags = flags | paudio.PROC_TAG_NEUTRAL }
+            if str_mod.contains(rhs, "DANGER") { flags = flags | paudio.PROC_TAG_DANGER }
+            if str_mod.contains(rhs, "HIGHKARMA") { flags = flags | paudio.PROC_TAG_HIGHKARMA }
+            if str_mod.contains(rhs, "DAY") { flags = flags | paudio.PROC_TAG_DAY }
+            if str_mod.contains(rhs, "NIGHT") { flags = flags | paudio.PROC_TAG_NIGHT }
+            let tidx = paudio.AudioPackBuilder.add_proc_track(inout aub, ridx, lhs, rhs, flags) catch |_| {
+                fail cerr.CompilerError.PackError
+            }
+            let low = str_mod.to_ascii_lower(lhs)
+            let _ = strmap.StrMap.insert(inout track_name_to_idx, String.as_str(low), tidx)
+        }
+    }
+}
+
+fn scan_loose_audio_dir(
+    in vfs: vfs_mod.LayeredVfs,
+    rel_dir: Str,
+    ext: Str,
+    fmt: u8,
+    cat: u8,
+    inout aub: paudio.AudioPackBuilder,
+) needs Alloc fails cerr.CompilerError {
+    let files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, rel_dir, ext)
+    for i in 0usize..Vec.len(files) {
+        let rel = String.as_str(files[i])
+        let abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, rel) {
+            .Some(p) => move p,
+            .None => { continue }
+        }
+        let meta = fs_ops.stat(String.as_str(abs)) catch |_| { continue }
+        // Skip 0-byte stubs whose actual audio lives inside AssetBundles.
+        if meta.size == 0u64 {
+            continue
+        }
+        let bytes = fs_ops.read_file(String.as_str(abs)) catch |_| { continue }
+        let stem = match fs_path.file_stem(rel) {
+            .Some(s) => s,
+            .None => { continue }
+        }
+        let _ = paudio.AudioPackBuilder.add_clip(
+            inout aub,
+            stem,
+            fmt,
+            cat,
+            1u8,
+            16u8,
+            44100u32,
+            0u32,
+            move bytes,
+        ) catch |_| { fail cerr.CompilerError.PackError }
+    }
+}
+
+pub fn compile_audio(
+    in vfs: vfs_mod.LayeredVfs,
+    skip_audio_payloads: bool,
+    inout aub: paudio.AudioPackBuilder,
+) needs Alloc fails cerr.CompilerError {
+    if !skip_audio_payloads {
+        // 1. Scan non-zero loose mod/override audio files first so mod overrides win over vanilla AssetBundles.
+        scan_loose_audio_dir(in vfs, "loadedsoundeffects", ".wav", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, inout aub)?
+        scan_loose_audio_dir(in vfs, "loadedsoundeffects", ".ogg", paudio.AUDIO_FMT_OGG_VORBIS, paudio.AUDIO_CAT_SFX, inout aub)?
+        scan_loose_audio_dir(in vfs, "music/procedural", ".ogg", paudio.AUDIO_FMT_OGG_VORBIS, paudio.AUDIO_CAT_MUSIC_PROC, inout aub)?
+        scan_loose_audio_dir(in vfs, "music/songs", ".mp3", paudio.AUDIO_FMT_MP3, paudio.AUDIO_CAT_MUSIC_SONG, inout aub)?
+        scan_loose_audio_dir(in vfs, "music/songs", ".ogg", paudio.AUDIO_FMT_OGG_VORBIS, paudio.AUDIO_CAT_MUSIC_SONG, inout aub)?
+
+        // 2. Extract AssetBundle AudioClips (loadedsoundeffects, ambient, procedural music, songs).
+        extract_audio_bundle(in vfs, "AssetBundles/loadedsoundeffects", paudio.AUDIO_CAT_SFX, inout aub)?
+        extract_audio_bundle(in vfs, "AssetBundles/loadedsoundeffects_ambient", paudio.AUDIO_CAT_AMBIENT, inout aub)?
+        extract_audio_bundle(in vfs, "AssetBundles/music_procedural", paudio.AUDIO_CAT_MUSIC_PROC, inout aub)?
+        extract_audio_bundle(in vfs, "AssetBundles/music_songs", paudio.AUDIO_CAT_MUSIC_SONG, inout aub)?
+    }
+
+    // 3. Parse soundeffects/sounds.txt (always parsed, even when --skip-audio skips raw audio payloads).
+    match vfs_mod.LayeredVfs.read_merged_text(in vfs, "soundeffects/sounds.txt") {
+        .Some(stxt) => parse_sounds_txt(String.as_str(stxt), inout aub)?,
+        .None => {},
+    }
+
+    // 4. Parse music/procedural/*.txt.
+    let pm_files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, "music/procedural", ".txt")
+    for i in 0usize..Vec.len(pm_files) {
+        let rel = String.as_str(pm_files[i])
+        let reg = match fs_path.file_stem(rel) {
+            .Some(s) => s,
+            .None => { continue }
+        }
+        match vfs_mod.LayeredVfs.read_merged_text(in vfs, rel) {
+            .Some(txt) => parse_proc_music_txt(reg, String.as_str(txt), inout aub)?,
+            .None => {},
+        }
+    }
+}
+
+fn pack_image_category(
+    in vfs: vfs_mod.LayeredVfs,
+    rel_dir: Str,
+    category: u8,
+    inout ib: pimg.ImagePackBuilder,
+) needs Alloc fails cerr.CompilerError {
+    let files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, rel_dir, ".png")
+    for i in 0usize..Vec.len(files) {
+        let rel = String.as_str(files[i])
+        let abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, rel) {
+            .Some(p) => move p,
+            .None => { continue }
+        }
+        let png_bytes = fs_ops.read_file(String.as_str(abs)) catch |_| { continue }
+        // Normalize key by removing trailing .png.
+        let key = if (Slice.len(rel) > 4usize) and (str_mod.ends_with(rel, ".png") or str_mod.ends_with(rel, ".PNG")) {
+            Slice.sub(rel, 0usize, Slice.len(rel) - 4usize)
+        } else {
+            rel
+        }
+        pimg.ImagePackBuilder.add_png(inout ib, key, category, move png_bytes) catch |_| { continue }
+    }
+}
+
+pub fn compile_images(in vfs: vfs_mod.LayeredVfs, inout ib: pimg.ImagePackBuilder) needs Alloc fails cerr.CompilerError {
+    pack_image_category(in vfs, "palettes", pimg.IMG_CAT_PALETTE, inout ib)?
+    pack_image_category(in vfs, "decals", pimg.IMG_CAT_DECAL, inout ib)?
+    pack_image_category(in vfs, "illustrations", pimg.IMG_CAT_ILLUSTRATION, inout ib)?
+    pack_image_category(in vfs, "scenes", pimg.IMG_CAT_SCENE, inout ib)?
+    pack_image_category(in vfs, "projections", pimg.IMG_CAT_PROJECTION, inout ib)?
+    pack_image_category(in vfs, "terrainpalettes", pimg.IMG_CAT_TERRAIN_PALETTE, inout ib)?
+}
+
+fn find_room_screen_png(
+    in vfs: vfs_mod.LayeredVfs,
+    reg_lower: Str,
+    room_name: Str,
+    cam_one_based: u32,
+) -> Option[String] needs Alloc {
+    var suffix = String.from_str(room_name)
+    String.push_str(inout suffix, "_")
+    strconv.append_u64_radix(inout suffix, u64.from(cam_one_based), 10u32, false)
+    String.push_str(inout suffix, ".png")
+    let suf = String.as_str(suffix)
+
+    var rel1 = String.from_str("world/")
+    String.push_str(inout rel1, reg_lower)
+    String.push_str(inout rel1, "-rooms/")
+    String.push_str(inout rel1, suf)
+    match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel1)) {
+        .Some(p) => { return Option.[String].Some(move p) }
+        .None => {},
+    }
+    var rel2 = String.from_str("world/gates/")
+    String.push_str(inout rel2, suf)
+    match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel2)) {
+        .Some(p) => { return Option.[String].Some(move p) }
+        .None => {},
+    }
+    var rel3 = String.from_str("world/gate shelters/")
+    String.push_str(inout rel3, suf)
+    vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel3))
+}
+
+pub fn compile_screens(
+    in vfs: vfs_mod.LayeredVfs,
+    in rooms: Vec[wparse.CompiledRoomRef],
+    skip_screens: bool,
+    inout sb: pscr.ScreenPackBuilder,
+) needs Alloc fails cerr.CompilerError {
+    if skip_screens {
+        return
+    }
+    var next_screen_id: u32 = 1u32
+    for i in 0usize..Vec.len(rooms) {
+        let rname = String.as_str(rooms[i].name)
+        let reg = String.as_str(rooms[i].region_code)
+        for cam in 0u32..rooms[i].camera_count {
+            let png_path = match find_room_screen_png(in vfs, reg, rname, cam + 1u32) {
+                .Some(p) => move p,
+                .None => { continue }
+            }
+            let png_bytes = fs_ops.read_file(String.as_str(png_path)) catch |_| { continue }
+            let img = codecs.decode_png_rgba8(Vec.as_slice(png_bytes)) catch |_| { continue }
+            pscr.ScreenPackBuilder.add_rgba8_screen(
+                inout sb,
+                rname,
+                cam,
+                next_screen_id,
+                img.width,
+                img.height,
+                Vec.as_slice(img.pixels),
+                codecs.M77Compression.DeltaRle,
+            ) catch |_| { fail cerr.CompilerError.PackError }
+            next_screen_id = next_screen_id + 1u32
+        }
+    }
+}
+
+test "futile atlas json sounds txt and procedural music parsers" {
+    var ab = patlas.AtlasPackBuilder.new()
+    var px = Vec.[u8].new()
+    Vec.resize(inout px, 64usize * 64usize * 4usize, 255u8)
+    let page_idx = patlas.AtlasPackBuilder.add_page(inout ab, "synAtlas", 64u32, 64u32, patlas.ATLAS_FMT_RGBA8, move px) catch |_| {
+        assert(false)
+        0u32
+    }
+    let atlas_json = "{\"frames\": {\"SpriteA.png\": {\"frame\": {\"x\": 8, \"y\": 16, \"w\": 16, \"h\": 8}, \"rotated\": false, \"trimmed\": true, \"spriteSourceSize\": {\"x\": 1, \"y\": 2, \"w\": 16, \"h\": 8}, \"sourceSize\": {\"w\": 32, \"h\": 32}, \"pivot\": {\"x\": 0.5, \"y\": 0.5}}}}"
+    let added = parse_futile_atlas_json(atlas_json, page_idx, inout ab) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(added == 1u32)
+
+    var aub = paudio.AudioPackBuilder.new()
+    // Regression: duplicate SoundID overrides resolve to the later definition.
+    let sounds_txt = "Volume: 6.0\nVolume exponent: 1.8\nSlugcat_Super_Jump : oldClip/vol=0.1\nSlugcat_Super_Jump/PLAYALL : superJump/vol=0.15/dopplerFac=0.7, jumpAir1B/vol=0.4\n"
+    let _ = parse_sounds_txt(sounds_txt, inout aub) catch |_| assert(false)
+    assert(paudio.AudioPackBuilder.sound_id_count(in aub) == 1u32)
+    assert(Vec.len(aub.variants) == 2usize)
+
+    let pm_txt = "TH_SU - KICK : NEUTRAL\nTH_SU - BASS : DANGER\nLayer : TH_SU - KICK, TH_SU - BASS\n"
+    let _ = parse_proc_music_txt("SU", pm_txt, inout aub) catch |_| assert(false)
+    assert(Vec.len(aub.proc_regions) == 1usize)
+    assert(Vec.len(aub.proc_tracks) == 2usize)
+    assert(Vec.len(aub.proc_layers) == 1usize)
+}
+
+test "media compiler corrupt unity errors and loose mod audio override precedence" {
+    let base = "/tmp/stria_rw_media_test_dir"
+    let _ = fs_ops.remove_dir_all(base) catch |_| {}
+    let sa = fs_path.join(base, "StreamingAssets")
+    let sfx_dir = fs_path.join(String.as_str(sa), "loadedsoundeffects")
+    let ab_dir = fs_path.join(String.as_str(sa), "AssetBundles")
+    let _ = fs_ops.mkdir_all(String.as_str(sfx_dir)) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(ab_dir)) catch |_| assert(false)
+
+    // Corrupt resources.assets -> compile_atlases returns CompilerError.UnityError.
+    let bad_res = fs_path.join(base, "resources.assets")
+    let _ = fs_ops.write_file(String.as_str(bad_res), "NOT_A_SERIALIZED_FILE") catch |_| assert(false)
+    let empty_mods = Vec.[String].new()
+    let vfs = vfs_mod.LayeredVfs.open(base, in empty_mods) catch |_| {
+        assert(false)
+        return
+    }
+    var ab = patlas.AtlasPackBuilder.new()
+    var res_err = false
+    let _ = compile_atlases(in vfs, inout ab) catch |e| {
+        res_err = cerr.CompilerError.eq(in e, in cerr.CompilerError.UnityError)
+    }
+    assert(res_err)
+
+    // Loose mod .wav overrides same clip name before AssetBundle extraction.
+    let wav_path = fs_path.join(String.as_str(sfx_dir), "walk3A.wav")
+    let _ = fs_ops.write_file(String.as_str(wav_path), "RIFFoverride") catch |_| assert(false)
+    var aub_ok = paudio.AudioPackBuilder.new()
+    let _ = compile_audio(in vfs, false, inout aub_ok) catch |_| assert(false)
+    assert(paudio.AudioPackBuilder.clip_count(in aub_ok) == 1u32)
+    var bundle_clip = Vec.[u8].new()
+    Vec.extend_from_slice(inout bundle_clip, "FSB5vanilla")
+    let cidx = paudio.AudioPackBuilder.add_clip(
+        inout aub_ok,
+        "walk3A",
+        paudio.AUDIO_FMT_FSB5_VORBIS,
+        paudio.AUDIO_CAT_SFX,
+        1u8,
+        16u8,
+        44100u32,
+        10u32,
+        move bundle_clip,
+    ) catch |_| {
+        assert(false)
+        99u32
+    }
+    assert(cidx == 0u32)
+
+    // Corrupt AssetBundles/loadedsoundeffects -> compile_audio returns CompilerError.UnityError.
+    let bad_ab = fs_path.join(String.as_str(ab_dir), "loadedsoundeffects")
+    let _ = fs_ops.write_file(String.as_str(bad_ab), "NOT_A_UNITY_BUNDLE") catch |_| assert(false)
+    var aub_bad = paudio.AudioPackBuilder.new()
+    var ab_err = false
+    let _ = compile_audio(in vfs, false, inout aub_bad) catch |e| {
+        ab_err = cerr.CompilerError.eq(in e, in cerr.CompilerError.UnityError)
+    }
+    assert(ab_err)
+    let _ = fs_ops.remove_dir_all(base) catch |_| {}
+}

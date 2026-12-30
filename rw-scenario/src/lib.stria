@@ -1,0 +1,803 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Immutable zero-copy mmap frozen Scenario loader and O(1) query API.
+
+module rw_scenario
+
+import codecs as codecs
+import pack/atlases as pack_atlases
+import pack/audio as pack_audio
+import pack/error as perr
+import pack/images as pack_images
+import pack/io as pio
+import pack/mmap_blob as mblob
+import pack/screens as pack_screens
+import pack/world as pack_world
+import std/fs/path as fs_path
+import std/mem as mem
+
+pub const WORLD_FILE_NAME: Str = "world.rwbin"
+pub const ATLASES_FILE_NAME: Str = "atlases.rwbin"
+pub const AUDIO_FILE_NAME: Str = "audio.rwbin"
+pub const IMAGES_FILE_NAME: Str = "images.pngpack"
+pub const SCREENS_FILE_NAME: Str = "screens.m77pack"
+
+@flat
+pub struct ScenarioStats {
+    region_count: u32,
+    room_count: u32,
+    tile_count: u32,
+    camera_count: u32,
+    exit_count: u32,
+    shortcut_count: u32,
+    node_count: u32,
+    placed_object_count: u32,
+    effect_count: u32,
+    ambient_sound_count: u32,
+    settings_count: u32,
+    gate_count: u32,
+    spawn_count: u32,
+    dialogue_count: u32,
+    static_creature_count: u32,
+    shelter_count: u32,
+    atlas_page_count: u32,
+    atlas_element_count: u32,
+    audio_clip_count: u32,
+    sound_id_count: u32,
+    sound_variant_count: u32,
+    proc_music_region_count: u32,
+    image_count: u32,
+    screen_count: u32,
+    world_bytes: usize,
+    atlas_bytes: usize,
+    audio_bytes: usize,
+    image_bytes: usize,
+    screen_bytes: usize,
+    total_bytes: usize,
+}
+
+// Immutable frozen Scenario owning all five zero-copy memory-mapped packs.
+pub struct Scenario {
+    world: pack_world.WorldPack,
+    atlases: pack_atlases.AtlasPack,
+    audio: pack_audio.AudioPack,
+    images: pack_images.ImagePack,
+    screens: pack_screens.ScreenPack,
+}
+
+impl Scenario {
+    pub fn open_dir_with_limits(
+        pack_dir: Str,
+        in limits: perr.PackLimits,
+    ) -> Self needs Alloc fails perr.PackError {
+        let wp_path = fs_path.join(pack_dir, WORLD_FILE_NAME)
+        let ap_path = fs_path.join(pack_dir, ATLASES_FILE_NAME)
+        let au_path = fs_path.join(pack_dir, AUDIO_FILE_NAME)
+        let ip_path = fs_path.join(pack_dir, IMAGES_FILE_NAME)
+        let sp_path = fs_path.join(pack_dir, SCREENS_FILE_NAME)
+
+        var world = pack_world.WorldPack.open_file(String.as_str(wp_path), in limits)?
+        var atlases = pack_atlases.AtlasPack.open_file(String.as_str(ap_path), in limits) catch |e| {
+            pack_world.WorldPack.close(inout world)
+            fail e
+        }
+        var audio = pack_audio.AudioPack.open_file(String.as_str(au_path), in limits) catch |e| {
+            pack_atlases.AtlasPack.close(inout atlases)
+            pack_world.WorldPack.close(inout world)
+            fail e
+        }
+        var images = pack_images.ImagePack.open_file(String.as_str(ip_path), in limits) catch |e| {
+            pack_audio.AudioPack.close(inout audio)
+            pack_atlases.AtlasPack.close(inout atlases)
+            pack_world.WorldPack.close(inout world)
+            fail e
+        }
+        let screens = pack_screens.ScreenPack.open_file(String.as_str(sp_path), in limits) catch |e| {
+            pack_images.ImagePack.close(inout images)
+            pack_audio.AudioPack.close(inout audio)
+            pack_atlases.AtlasPack.close(inout atlases)
+            pack_world.WorldPack.close(inout world)
+            fail e
+        }
+        Self.{
+            world: move world,
+            atlases: move atlases,
+            audio: move audio,
+            images: move images,
+            screens: move screens,
+        }
+    }
+
+    pub fn open_dir(pack_dir: Str) -> Self needs Alloc fails perr.PackError {
+        let lim = perr.PackLimits.default_limits()
+        Self.open_dir_with_limits(pack_dir, in lim)?
+    }
+
+    pub fn from_buffers(
+        move world_bytes: Vec[u8],
+        move atlas_bytes: Vec[u8],
+        move audio_bytes: Vec[u8],
+        move image_bytes: Vec[u8],
+        move screen_bytes: Vec[u8],
+    ) -> Self fails perr.PackError {
+        let lim = perr.PackLimits.default_limits()
+        let wb = mblob.MmapBlob.from_vec(move world_bytes, in lim)?
+        let ab = mblob.MmapBlob.from_vec(move atlas_bytes, in lim)?
+        let aub = mblob.MmapBlob.from_vec(move audio_bytes, in lim)?
+        let ib = mblob.MmapBlob.from_vec(move image_bytes, in lim)?
+        let sb = mblob.MmapBlob.from_vec(move screen_bytes, in lim)?
+
+        let world = pack_world.WorldPack.open_blob(move wb, in lim)?
+        let atlases = pack_atlases.AtlasPack.open_blob(move ab, in lim)?
+        let audio = pack_audio.AudioPack.open_blob(move aub, in lim)?
+        let images = pack_images.ImagePack.open_blob(move ib, in lim)?
+        let screens = pack_screens.ScreenPack.open_blob(move sb, in lim)?
+
+        Self.{
+            world: move world,
+            atlases: move atlases,
+            audio: move audio,
+            images: move images,
+            screens: move screens,
+        }
+    }
+
+    pub fn close(inout self: Self) {
+        pack_screens.ScreenPack.close(inout self.screens)
+        pack_images.ImagePack.close(inout self.images)
+        pack_audio.AudioPack.close(inout self.audio)
+        pack_atlases.AtlasPack.close(inout self.atlases)
+        pack_world.WorldPack.close(inout self.world)
+    }
+
+    pub fn verify_all_checksums(in self: Self) fails perr.PackError {
+        pack_world.WorldPack.verify_checksum(in self.world)?
+        pack_atlases.AtlasPack.verify_all_payloads(in self.atlases)?
+        pack_audio.AudioPack.verify_all_payloads(in self.audio)?
+        pack_images.ImagePack.verify_all_payloads(in self.images)?
+        pack_screens.ScreenPack.verify_all_payloads(in self.screens)?
+    }
+
+    pub fn stats(in self: Self) -> ScenarioStats {
+        let wb = pack_world.WorldPack.byte_len(in self.world)
+        let ab = pack_atlases.AtlasPack.byte_len(in self.atlases)
+        let aub = pack_audio.AudioPack.byte_len(in self.audio)
+        let ib = pack_images.ImagePack.byte_len(in self.images)
+        let sb = pack_screens.ScreenPack.byte_len(in self.screens)
+        ScenarioStats.{
+            region_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_REGIONS),
+            room_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_ROOMS),
+            tile_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_TILES),
+            camera_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_CAMERAS),
+            exit_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_EXITS),
+            shortcut_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_SHORTCUTS),
+            node_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_NODES),
+            placed_object_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_PLACED_OBJECTS),
+            effect_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_EFFECTS),
+            ambient_sound_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_AMBIENT_SOUNDS),
+            settings_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_SETTINGS),
+            gate_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_GATES),
+            spawn_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_SPAWNS),
+            dialogue_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_DIALOGUES),
+            static_creature_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_STATIC_CREATURES),
+            shelter_count: pack_world.WorldPack.section_count(in self.world, pack_world.SEC_SHELTERS),
+            atlas_page_count: pack_atlases.AtlasPack.page_count(in self.atlases),
+            atlas_element_count: pack_atlases.AtlasPack.element_count(in self.atlases),
+            audio_clip_count: pack_audio.AudioPack.clip_count(in self.audio),
+            sound_id_count: pack_audio.AudioPack.sound_id_count(in self.audio),
+            sound_variant_count: pack_audio.AudioPack.variant_count(in self.audio),
+            proc_music_region_count: pack_audio.AudioPack.proc_region_count(in self.audio),
+            image_count: pack_images.ImagePack.count(in self.images),
+            screen_count: pack_screens.ScreenPack.count(in self.screens),
+            world_bytes: wb,
+            atlas_bytes: ab,
+            audio_bytes: aub,
+            image_bytes: ib,
+            screen_bytes: sb,
+            total_bytes: wb + ab + aub + ib + sb,
+        }
+    }
+
+    // World O(1) queries.
+    pub fn find_region(in self: Self, code: Str) -> Option[u32] {
+        pack_world.WorldPack.find_region(in self.world, code)
+    }
+
+    pub fn region(in self: Self, idx: u32) -> pack_world.RegionEntry fails perr.PackError {
+        pack_world.WorldPack.region(in self.world, idx)?
+    }
+
+    pub fn region_code(in self: Self, idx: u32) -> String needs Alloc fails perr.PackError {
+        let r = pack_world.WorldPack.region(in self.world, idx)?
+        pack_world.WorldPack.read_string(in self.world, r.code_off, r.code_len)?
+    }
+
+    pub fn region_display_name(in self: Self, idx: u32) -> String needs Alloc fails perr.PackError {
+        let r = pack_world.WorldPack.region(in self.world, idx)?
+        pack_world.WorldPack.read_string(in self.world, r.display_name_off, r.display_name_len)?
+    }
+
+    pub fn find_room(in self: Self, name: Str) -> Option[u32] {
+        pack_world.WorldPack.find_room(in self.world, name)
+    }
+
+    pub fn room(in self: Self, idx: u32) -> pack_world.RoomEntry fails perr.PackError {
+        pack_world.WorldPack.room(in self.world, idx)?
+    }
+
+    pub fn room_name(in self: Self, idx: u32) -> String needs Alloc fails perr.PackError {
+        let rm = pack_world.WorldPack.room(in self.world, idx)?
+        pack_world.WorldPack.read_string(in self.world, rm.name_off, rm.name_len)?
+    }
+
+    pub fn room_tile_at(in self: Self, room_idx: u32, x: u32, y: u32) -> pack_world.TileCell fails perr.PackError {
+        pack_world.WorldPack.room_tile_at(in self.world, room_idx, x, y)?
+    }
+
+    fn validate_room_slice(in self: Self, first: u32, count: u32, sec: usize) fails perr.PackError {
+        let end = perr.checked_add_u64(u64.from(first), u64.from(count))?
+        if end > u64.from(pack_world.WorldPack.section_count(in self.world, sec)) {
+            fail perr.PackError.OutOfBounds
+        }
+    }
+
+    pub fn room_tiles(in self: Self, room_idx: u32) -> Vec[pack_world.TileCell] needs Alloc fails perr.PackError {
+        let rm = pack_world.WorldPack.room(in self.world, room_idx)?
+        Self.validate_room_slice(in self, rm.tile_offset, rm.tile_len, pack_world.SEC_TILES)?
+        var out = Vec.[pack_world.TileCell].with_capacity(usize.from(rm.tile_len))
+        for i in 0u32..rm.tile_len {
+            Vec.push(inout out, pack_world.WorldPack.tile(in self.world, rm.tile_offset + i)?)
+        }
+        move out
+    }
+
+    pub fn room_terrain_proximity_at(in self: Self, room_idx: u32, x: u32, y: u32) -> u8 fails perr.PackError {
+        pack_world.WorldPack.room_terrain_proximity_at(in self.world, room_idx, x, y)?
+    }
+
+    pub fn room_terrain_proximity(in self: Self, room_idx: u32) -> Vec[u8] needs Alloc fails perr.PackError {
+        pack_world.WorldPack.room_terrain_proximity_copy(in self.world, room_idx)?
+    }
+
+    pub fn room_aimap_at(in self: Self, room_idx: u32, x: u32, y: u32) -> u8 fails perr.PackError {
+        pack_world.WorldPack.room_aimap_at(in self.world, room_idx, x, y)?
+    }
+
+    pub fn room_aimap(in self: Self, room_idx: u32) -> Vec[u8] needs Alloc fails perr.PackError {
+        pack_world.WorldPack.room_aimap_copy(in self.world, room_idx)?
+    }
+
+    pub fn room_cameras(in self: Self, room_idx: u32) -> Vec[pack_world.CameraPos] needs Alloc fails perr.PackError {
+        let rm = pack_world.WorldPack.room(in self.world, room_idx)?
+        Self.validate_room_slice(in self, rm.camera_first, rm.camera_count, pack_world.SEC_CAMERAS)?
+        var out = Vec.[pack_world.CameraPos].with_capacity(usize.from(rm.camera_count))
+        for i in 0u32..rm.camera_count {
+            Vec.push(inout out, pack_world.WorldPack.camera(in self.world, rm.camera_first + i)?)
+        }
+        move out
+    }
+
+    pub fn room_exits(in self: Self, room_idx: u32) -> Vec[pack_world.RoomExit] needs Alloc fails perr.PackError {
+        let rm = pack_world.WorldPack.room(in self.world, room_idx)?
+        Self.validate_room_slice(in self, rm.exit_first, rm.exit_count, pack_world.SEC_EXITS)?
+        var out = Vec.[pack_world.RoomExit].with_capacity(usize.from(rm.exit_count))
+        for i in 0u32..rm.exit_count {
+            Vec.push(inout out, pack_world.WorldPack.exit(in self.world, rm.exit_first + i)?)
+        }
+        move out
+    }
+
+    pub fn room_shortcuts(in self: Self, room_idx: u32) -> Vec[pack_world.ShortcutPath] needs Alloc fails perr.PackError {
+        let rm = pack_world.WorldPack.room(in self.world, room_idx)?
+        Self.validate_room_slice(in self, rm.shortcut_first, rm.shortcut_count, pack_world.SEC_SHORTCUTS)?
+        var out = Vec.[pack_world.ShortcutPath].with_capacity(usize.from(rm.shortcut_count))
+        for i in 0u32..rm.shortcut_count {
+            Vec.push(inout out, pack_world.WorldPack.shortcut(in self.world, rm.shortcut_first + i)?)
+        }
+        move out
+    }
+
+    pub fn room_nodes(in self: Self, room_idx: u32) -> Vec[pack_world.AbstractNode] needs Alloc fails perr.PackError {
+        let rm = pack_world.WorldPack.room(in self.world, room_idx)?
+        Self.validate_room_slice(in self, rm.node_first, rm.node_count, pack_world.SEC_NODES)?
+        var out = Vec.[pack_world.AbstractNode].with_capacity(usize.from(rm.node_count))
+        for i in 0u32..rm.node_count {
+            Vec.push(inout out, pack_world.WorldPack.node(in self.world, rm.node_first + i)?)
+        }
+        move out
+    }
+
+    pub fn room_placed_objects(
+        in self: Self,
+        room_idx: u32,
+    ) -> Vec[pack_world.PlacedObjectEntry] needs Alloc fails perr.PackError {
+        let rm = pack_world.WorldPack.room(in self.world, room_idx)?
+        Self.validate_room_slice(in self, rm.placed_obj_first, rm.placed_obj_count, pack_world.SEC_PLACED_OBJECTS)?
+        var out = Vec.[pack_world.PlacedObjectEntry].with_capacity(usize.from(rm.placed_obj_count))
+        for i in 0u32..rm.placed_obj_count {
+            Vec.push(inout out, pack_world.WorldPack.placed_object(in self.world, rm.placed_obj_first + i)?)
+        }
+        move out
+    }
+
+    pub fn room_effects(in self: Self, room_idx: u32) -> Vec[pack_world.RoomEffectEntry] needs Alloc fails perr.PackError {
+        let rm = pack_world.WorldPack.room(in self.world, room_idx)?
+        Self.validate_room_slice(in self, rm.effect_first, rm.effect_count, pack_world.SEC_EFFECTS)?
+        var out = Vec.[pack_world.RoomEffectEntry].with_capacity(usize.from(rm.effect_count))
+        for i in 0u32..rm.effect_count {
+            Vec.push(inout out, pack_world.WorldPack.effect(in self.world, rm.effect_first + i)?)
+        }
+        move out
+    }
+
+    pub fn room_ambient_sounds(
+        in self: Self,
+        room_idx: u32,
+    ) -> Vec[pack_world.AmbientSoundEntry] needs Alloc fails perr.PackError {
+        let rm = pack_world.WorldPack.room(in self.world, room_idx)?
+        Self.validate_room_slice(in self, rm.ambient_sound_first, rm.ambient_sound_count, pack_world.SEC_AMBIENT_SOUNDS)?
+        var out = Vec.[pack_world.AmbientSoundEntry].with_capacity(usize.from(rm.ambient_sound_count))
+        for i in 0u32..rm.ambient_sound_count {
+            Vec.push(inout out, pack_world.WorldPack.ambient_sound(in self.world, rm.ambient_sound_first + i)?)
+        }
+        move out
+    }
+
+    pub fn room_spawns(in self: Self, room_idx: u32) -> Vec[pack_world.CreatureSpawnEntry] needs Alloc fails perr.PackError {
+        let rm = pack_world.WorldPack.room(in self.world, room_idx)?
+        Self.validate_room_slice(in self, rm.spawn_first, rm.spawn_count, pack_world.SEC_SPAWNS)?
+        var out = Vec.[pack_world.CreatureSpawnEntry].with_capacity(usize.from(rm.spawn_count))
+        for i in 0u32..rm.spawn_count {
+            Vec.push(inout out, pack_world.WorldPack.spawn(in self.world, rm.spawn_first + i)?)
+        }
+        move out
+    }
+
+    pub fn room_settings(in self: Self, room_idx: u32) -> Option[pack_world.RoomSettingsEntry] fails perr.PackError {
+        let rm = pack_world.WorldPack.room(in self.world, room_idx)?
+        if rm.settings_idx == perr.INVALID_INDEX {
+            return Option.[pack_world.RoomSettingsEntry].None
+        }
+        Option.[pack_world.RoomSettingsEntry].Some(pack_world.WorldPack.settings(in self.world, rm.settings_idx)?)
+    }
+
+    pub fn gate_by_room(in self: Self, room_idx: u32) -> Option[pack_world.GateEntry] needs Alloc fails perr.PackError {
+        let rname = Self.room_name(in self, room_idx)?
+        match pack_world.WorldPack.find_gate(in self.world, String.as_str(rname)) {
+            .Some(gidx) => Option.[pack_world.GateEntry].Some(pack_world.WorldPack.gate(in self.world, gidx)?),
+            .None => Option.[pack_world.GateEntry].None,
+        }
+    }
+
+    pub fn find_gate(in self: Self, room_name: Str) -> Option[u32] {
+        pack_world.WorldPack.find_gate(in self.world, room_name)
+    }
+
+    pub fn world_string(in self: Self, off: u32, len: u32) -> String needs Alloc fails perr.PackError {
+        pack_world.WorldPack.read_string(in self.world, off, len)?
+    }
+
+    pub fn find_dialogue(in self: Self, lang: Str, id: Str) -> Option[pack_world.DialogueEntry] needs Alloc {
+        match pack_world.WorldPack.find_dialogue(in self.world, lang, id) {
+            .Some(didx) => {
+                let d = pack_world.WorldPack.dialogue(in self.world, didx) catch |_| {
+                    return Option.[pack_world.DialogueEntry].None
+                }
+                Option.[pack_world.DialogueEntry].Some(d)
+            }
+            .None => Option.[pack_world.DialogueEntry].None,
+        }
+    }
+
+    pub fn dialogue_text(in self: Self, d: pack_world.DialogueEntry) -> String needs Alloc fails perr.PackError {
+        pack_world.WorldPack.read_string(in self.world, d.text_off, d.text_len)?
+    }
+
+    // Atlas O(1) queries.
+    pub fn find_atlas_element(in self: Self, name: Str) -> Option[pack_atlases.AtlasElement] {
+        match pack_atlases.AtlasPack.find_element(in self.atlases, name) {
+            .Some(idx) => {
+                let el = pack_atlases.AtlasPack.element(in self.atlases, idx) catch |_| {
+                    return Option.[pack_atlases.AtlasElement].None
+                }
+                Option.[pack_atlases.AtlasElement].Some(el)
+            }
+            .None => Option.[pack_atlases.AtlasElement].None,
+        }
+    }
+
+    pub fn atlas_page(in self: Self, idx: u32) -> pack_atlases.AtlasPageEntry fails perr.PackError {
+        pack_atlases.AtlasPack.page(in self.atlases, idx)?
+    }
+
+    pub fn decode_atlas_page_rgba8(in self: Self, idx: u32) -> codecs.ImageRgba8 needs Alloc fails perr.PackError {
+        pack_atlases.AtlasPack.decode_page_rgba8(in self.atlases, idx)?
+    }
+
+    // Audio O(1) queries.
+    pub fn find_sound_id(in self: Self, name: Str) -> Option[pack_audio.SoundIdEntry] {
+        match pack_audio.AudioPack.find_sound_id(in self.audio, name) {
+            .Some(idx) => {
+                let s = pack_audio.AudioPack.sound_id(in self.audio, idx) catch |_| {
+                    return Option.[pack_audio.SoundIdEntry].None
+                }
+                Option.[pack_audio.SoundIdEntry].Some(s)
+            }
+            .None => Option.[pack_audio.SoundIdEntry].None,
+        }
+    }
+
+    pub fn find_audio_clip(in self: Self, name: Str) -> Option[pack_audio.AudioClipEntry] {
+        match pack_audio.AudioPack.find_clip(in self.audio, name) {
+            .Some(idx) => {
+                let c = pack_audio.AudioPack.clip(in self.audio, idx) catch |_| {
+                    return Option.[pack_audio.AudioClipEntry].None
+                }
+                Option.[pack_audio.AudioClipEntry].Some(c)
+            }
+            .None => Option.[pack_audio.AudioClipEntry].None,
+        }
+    }
+
+    pub fn read_audio_clip_payload(in self: Self, clip_idx: u32) -> Vec[u8] needs Alloc fails perr.PackError {
+        pack_audio.AudioPack.read_clip_payload(in self.audio, clip_idx)?
+    }
+
+    // Image O(1) queries.
+    pub fn find_image(in self: Self, name: Str) -> Option[pack_images.ImageEntry] {
+        match pack_images.ImagePack.find(in self.images, name) {
+            .Some(idx) => {
+                let img = pack_images.ImagePack.entry(in self.images, idx) catch |_| {
+                    return Option.[pack_images.ImageEntry].None
+                }
+                Option.[pack_images.ImageEntry].Some(img)
+            }
+            .None => Option.[pack_images.ImageEntry].None,
+        }
+    }
+
+    pub fn decode_image_rgba8(in self: Self, name: Str) -> codecs.ImageRgba8 needs Alloc fails perr.PackError {
+        let idx = match pack_images.ImagePack.find(in self.images, name) {
+            .Some(v) => v,
+            .None => { fail perr.PackError.NotFound }
+        }
+        pack_images.ImagePack.decode_rgba8(in self.images, idx)?
+    }
+
+    // Screen O(1) queries & decode.
+    pub fn find_screen(in self: Self, room_name: Str, cam_idx: u32) -> Option[u32] needs Alloc {
+        pack_screens.ScreenPack.find(in self.screens, room_name, cam_idx)
+    }
+
+    pub fn decode_screen(
+        in self: Self,
+        room_idx: u32,
+        cam_idx: u32,
+    ) -> codecs.M77Screen needs Alloc fails perr.PackError {
+        let rname = Self.room_name(in self, room_idx)?
+        let sidx = match pack_screens.ScreenPack.find(in self.screens, String.as_str(rname), cam_idx) {
+            .Some(v) => v,
+            .None => { fail perr.PackError.NotFound }
+        }
+        pack_screens.ScreenPack.decode_screen(in self.screens, sidx)?
+    }
+
+    pub fn decode_screen_rgba8(
+        in self: Self,
+        room_idx: u32,
+        cam_idx: u32,
+    ) -> codecs.ImageRgba8 needs Alloc fails perr.PackError {
+        let rname = Self.room_name(in self, room_idx)?
+        let sidx = match pack_screens.ScreenPack.find(in self.screens, String.as_str(rname), cam_idx) {
+            .Some(v) => v,
+            .None => { fail perr.PackError.NotFound }
+        }
+        pack_screens.ScreenPack.decode_rgba8(in self.screens, sidx)?
+    }
+}
+
+test "scenario from_buffers full query surface and zero memory leaks" {
+    var ta = mem.TestingAllocator.with_capacity(8388608usize, 8192usize)
+    with Alloc = ta {
+        var wb = pack_world.WorldPackBuilder.new()
+        let _ = pack_world.WorldPackBuilder.populate_default_static_world(inout wb) catch |_| assert(false)
+        let disp = pack_world.WorldPackBuilder.intern(inout wb, "Outskirts") catch |_| {
+            assert(false)
+            pio.StrRef.empty()
+        }
+        let ridx = pack_world.WorldPackBuilder.add_region(inout wb, "SU", pack_world.RegionEntry.{
+            code_off: 0u32,
+            code_len: 0u32,
+            display_name_off: disp.off,
+            display_name_len: disp.len,
+            default_palette: 0i32,
+            water_palette: 0i32,
+            first_prop: 0u32,
+            prop_count: 0u32,
+            first_room: 0u32,
+            room_count: 1u32,
+            first_gate: 0u32,
+            gate_count: 0u32,
+            first_shelter: 0u32,
+            shelter_count: 0u32,
+            first_subregion: 0u32,
+            subregion_count: 0u32,
+            first_template: 0u32,
+            template_count: 0u32,
+        }) catch |_| {
+            assert(false)
+            0u32
+        }
+        Vec.push(inout wb.tiles, pack_world.TileCell.{
+            terrain: pack_world.TERRAIN_SOLID,
+            flags: 0u8,
+            shortcut_type: 0u8,
+            slope_dir: 0u8,
+        })
+        Vec.push(inout wb.tiles, pack_world.TileCell.air())
+        Vec.push(inout wb.terrain_prox, 0u8)
+        Vec.push(inout wb.terrain_prox, 1u8)
+        Vec.push(inout wb.aimap, 0u8)
+        Vec.push(inout wb.aimap, pack_world.AIMAP_FLOOR)
+        let rmidx = pack_world.WorldPackBuilder.add_room(inout wb, "SU_A01", pack_world.RoomEntry.{
+            name_off: 0u32,
+            name_len: 0u32,
+            region_idx: ridx,
+            subregion_idx: perr.INVALID_INDEX,
+            width: 1u32,
+            height: 2u32,
+            water_level: -1i32,
+            default_water: -1i32,
+            flags: 0u32,
+            camera_first: 0u32,
+            camera_count: 0u32,
+            tile_offset: 0u32,
+            tile_len: 2u32,
+            exit_first: 0u32,
+            exit_count: 0u32,
+            shortcut_first: 0u32,
+            shortcut_count: 0u32,
+            node_first: 0u32,
+            node_count: 0u32,
+            placed_obj_first: 0u32,
+            placed_obj_count: 0u32,
+            effect_first: 0u32,
+            effect_count: 0u32,
+            ambient_sound_first: 0u32,
+            ambient_sound_count: 0u32,
+            spawn_first: 0u32,
+            spawn_count: 0u32,
+            settings_template_idx: perr.INVALID_INDEX,
+            settings_idx: perr.INVALID_INDEX,
+            terrain_prox_offset: 0u32,
+            aimap_offset: 0u32,
+            reserved: 0u32,
+        }) catch |_| {
+            assert(false)
+            0u32
+        }
+        let _ = pack_world.WorldPackBuilder.add_dialogue(inout wb, "eng", "strings", "Jump|Jump", false) catch |_| {
+            assert(false)
+            0u32
+        }
+
+        var ab = pack_atlases.AtlasPackBuilder.new()
+        var px = Vec.[u8].new()
+        Vec.resize(inout px, 64usize, 255u8)
+        let pidx = pack_atlases.AtlasPackBuilder.add_page(
+            inout ab,
+            "rainWorld",
+            4u32,
+            4u32,
+            pack_atlases.ATLAS_FMT_RGBA8,
+            move px,
+        ) catch |_| {
+            assert(false)
+            0u32
+        }
+        let _ = pack_atlases.AtlasPackBuilder.add_element(
+            inout ab,
+            "Futile_White",
+            pidx,
+            0u32,
+            0u32,
+            4u32,
+            4u32,
+            0u32,
+            0u32,
+            4u32,
+            4u32,
+            4u32,
+            4u32,
+            0.5f32,
+            0.5f32,
+            false,
+            false,
+        ) catch |_| assert(false)
+
+        var aub = pack_audio.AudioPackBuilder.new()
+        var wav = Vec.[u8].new()
+        Vec.extend_from_slice(inout wav, "RIFFdemo")
+        let _ = pack_audio.AudioPackBuilder.add_clip(
+            inout aub,
+            "walk3A",
+            pack_audio.AUDIO_FMT_WAV,
+            pack_audio.AUDIO_CAT_SFX,
+            1u8,
+            16u8,
+            44100u32,
+            50u32,
+            move wav,
+        ) catch |_| {
+            assert(false)
+            0u32
+        }
+        let sid = pack_audio.AudioPackBuilder.begin_sound_id(
+            inout aub,
+            "Slugcat_Step_A",
+            0u32,
+            1.0f32,
+            0.3f32,
+            1.0f32,
+            0.0f32,
+            0.0f32,
+            1000.0f32,
+        ) catch |_| {
+            assert(false)
+            0u32
+        }
+        let _ = pack_audio.AudioPackBuilder.add_sound_variant(
+            inout aub,
+            sid,
+            "walk3A",
+            1.0f32,
+            0.3f32,
+            0.3f32,
+            1.0f32,
+            1.0f32,
+            1.0f32,
+        ) catch |_| assert(false)
+
+        var ib = pack_images.ImagePackBuilder.new()
+        var img_px = Vec.[u8].new()
+        Vec.resize(inout img_px, 16usize, 128u8)
+        let png = codecs.encode_png_rgba8(2u32, 2u32, Vec.as_slice(img_px)) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        let _ = pack_images.ImagePackBuilder.add_png(
+            inout ib,
+            "palettes/palette0",
+            pack_images.IMG_CAT_PALETTE,
+            move png,
+        ) catch |_| assert(false)
+
+        var sb = pack_screens.ScreenPackBuilder.new()
+        let _ = pack_screens.ScreenPackBuilder.add_rgba8_screen(
+            inout sb,
+            "SU_A01",
+            0u32,
+            1u32,
+            2u32,
+            2u32,
+            Vec.as_slice(img_px),
+            codecs.M77Compression.DeltaRle,
+        ) catch |_| assert(false)
+
+        var sc = Scenario.from_buffers(
+            pack_world.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+            pack_atlases.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new(),
+            pack_audio.AudioPackBuilder.build(in aub) catch |_| Vec.[u8].new(),
+            pack_images.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new(),
+            pack_screens.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new(),
+        ) catch |_| {
+            assert(false)
+            return
+        }
+        let _ = Scenario.verify_all_checksums(in sc) catch |_| assert(false)
+        let st = Scenario.stats(in sc)
+        assert((st.region_count == 1u32) and (st.room_count == 1u32) and (st.tile_count == 2u32))
+        assert((st.atlas_element_count == 1u32) and (st.sound_id_count == 1u32))
+        assert((st.image_count == 1u32) and (st.screen_count == 1u32))
+        assert(st.total_bytes > 0usize)
+
+        match Scenario.find_room(in sc, "su_a01") {
+            .Some(v) => assert(v == rmidx),
+            .None => assert(false),
+        }
+        match Scenario.find_atlas_element(in sc, "futile_white") {
+            .Some(el) => assert(el.frame_w == 4u32),
+            .None => assert(false),
+        }
+        match Scenario.find_sound_id(in sc, "Slugcat_Step_A") {
+            .Some(s) => assert(s.variant_count == 1u32),
+            .None => assert(false),
+        }
+        match Scenario.find_image(in sc, "palettes/palette0") {
+            .Some(im) => assert(im.width == 2u32),
+            .None => assert(false),
+        }
+        let scr_img = Scenario.decode_screen_rgba8(in sc, rmidx, 0u32) catch |_| {
+            assert(false)
+            return
+        }
+        assert((scr_img.width == 2u32) and (scr_img.height == 2u32))
+        Scenario.close(inout sc)
+    }
+
+    let ast = mem.TestingAllocator.stats(in ta)
+    assert(ast.alloc_count > 0usize)
+    assert(ast.free_count == ast.alloc_count)
+    assert(ast.live_allocs == 0usize)
+    assert(ast.live_bytes == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}
+
+test "scenario room slice bounds guard prevents oom allocation on corrupt counts" {
+    var wb = pack_world.WorldPackBuilder.new()
+    let bad_room = pack_world.WorldPackBuilder.add_room(inout wb, "SYN_CORRUPT", pack_world.RoomEntry.{
+        name_off: 0u32,
+        name_len: 0u32,
+        region_idx: 0u32,
+        subregion_idx: perr.INVALID_INDEX,
+        width: 1u32,
+        height: 1u32,
+        water_level: -1i32,
+        default_water: -1i32,
+        flags: 0u32,
+        camera_first: 0u32,
+        camera_count: 0u32,
+        tile_offset: 0u32,
+        tile_len: 0xFFFF_FFFFu32,
+        exit_first: 0u32,
+        exit_count: 0u32,
+        shortcut_first: 0u32,
+        shortcut_count: 0u32,
+        node_first: 0u32,
+        node_count: 0u32,
+        placed_obj_first: 0u32,
+        placed_obj_count: 0u32,
+        effect_first: 0u32,
+        effect_count: 0u32,
+        ambient_sound_first: 0u32,
+        ambient_sound_count: 0u32,
+        spawn_first: 0xFFFF_FFFEu32,
+        spawn_count: 4u32,
+        settings_template_idx: perr.INVALID_INDEX,
+        settings_idx: perr.INVALID_INDEX,
+        terrain_prox_offset: 0u32,
+        aimap_offset: 0u32,
+        reserved: 0u32,
+    }) catch |_| {
+        assert(false)
+        0u32
+    }
+    let ab = pack_atlases.AtlasPackBuilder.new()
+    let aub = pack_audio.AudioPackBuilder.new()
+    let ib = pack_images.ImagePackBuilder.new()
+    let sb = pack_screens.ScreenPackBuilder.new()
+    var sc = Scenario.from_buffers(
+        pack_world.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        pack_atlases.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new(),
+        pack_audio.AudioPackBuilder.build(in aub) catch |_| Vec.[u8].new(),
+        pack_images.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new(),
+        pack_screens.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    var tiles_oob = false
+    let _ = Scenario.room_tiles(in sc, bad_room) catch |e| {
+        tiles_oob = perr.PackError.eq(in e, in perr.PackError.OutOfBounds)
+        Vec.[pack_world.TileCell].new()
+    }
+    assert(tiles_oob)
+    var spawns_oob = false
+    let _ = Scenario.room_spawns(in sc, bad_room) catch |e| {
+        spawns_oob = perr.PackError.eq(in e, in perr.PackError.OutOfBounds)
+        Vec.[pack_world.CreatureSpawnEntry].new()
+    }
+    assert(spawns_oob)
+    Scenario.close(inout sc)
+}

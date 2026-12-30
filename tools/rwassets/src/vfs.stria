@@ -1,0 +1,685 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Layered virtual filesystem and Rain World modify/ directive merge engine.
+
+module vfs
+
+import error as cerr
+import std/collections/str_map as strmap
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/strconv as strconv
+import std/text/str as str_mod
+
+const MAX_WALK_DEPTH: usize = 64usize
+
+// Resolves a relative path case-insensitively under root (needed on Linux for Rain World files).
+// Rejects absolute paths, Windows drive prefixes, and parent-directory ("..") traversal.
+pub fn resolve_case_insensitive(root: Str, rel_path: Str) -> Option[String] needs Alloc {
+    if fs_path.is_absolute(rel_path) or fs_path.has_windows_drive(rel_path) {
+        return Option.[String].None
+    }
+    let norm_owned = str_mod.replace(rel_path, "\\", "/")
+    let norm = String.as_str(norm_owned)
+    if (Slice.len(norm) > 0usize) and (norm[0usize] == 47u8) {
+        return Option.[String].None
+    }
+    var cur = String.from_str(root)
+    let spans = str_mod.split(norm, "/")
+    for i in 0usize..Vec.len(spans) {
+        let comp = str_mod.span_slice(norm, spans[i])
+        if (Slice.len(comp) == 0usize) or (comp == ".") {
+            continue
+        }
+        if comp == ".." {
+            return Option.[String].None
+        }
+        let cand = fs_path.join(String.as_str(cur), comp)
+        if fs_ops.exists(String.as_str(cand)) {
+            cur = move cand
+            continue
+        }
+        let entries = fs_ops.read_dir(String.as_str(cur)) catch |_| {
+            return Option.[String].None
+        }
+        var found = false
+        for j in 0usize..Vec.len(entries) {
+            let name = String.as_str(entries[j])
+            if str_mod.eq_ignore_ascii_case(name, comp) {
+                cur = fs_path.join(String.as_str(cur), name)
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Option.[String].None
+        }
+    }
+    if fs_ops.exists(String.as_str(cur)) {
+        return Option.[String].Some(move cur)
+    }
+    Option.[String].None
+}
+
+// Strips UTF-8 BOM if present at the start of text.
+pub fn strip_bom(s: Str) -> Str {
+    if (Slice.len(s) >= 3usize) and (s[0usize] == 0xEFu8) and (s[1usize] == 0xBBu8) and (s[2usize] == 0xBFu8) {
+        return Slice.sub(s, 3usize, Slice.len(s))
+    }
+    s
+}
+
+// Strips trailing CR (\r) from a line.
+pub fn strip_cr(s: Str) -> Str {
+    let n = Slice.len(s)
+    if (n > 0usize) and (s[n - 1usize] == 13u8) {
+        return Slice.sub(s, 0usize, n - 1usize)
+    }
+    s
+}
+
+fn split_clean_lines(text: Str) -> Vec[String] needs Alloc {
+    let clean = strip_bom(text)
+    let spans = str_mod.split_lines(clean)
+    var out = Vec.[String].with_capacity(Vec.len(spans))
+    for i in 0usize..Vec.len(spans) {
+        let line = strip_cr(str_mod.span_slice(clean, spans[i]))
+        Vec.push(inout out, String.from_str(line))
+    }
+    move out
+}
+
+fn join_lines(in lines: Vec[String]) -> String needs Alloc {
+    var out = String.new()
+    let n = Vec.len(lines)
+    for i in 0usize..n {
+        if i > 0usize {
+            String.push_str(inout out, "\n")
+        }
+        String.push_str(inout out, String.as_str(lines[i]))
+    }
+    move out
+}
+
+fn is_world_section_header(s: Str) -> bool {
+    (s == "ROOMS") or
+        (s == "CREATURES") or
+        (s == "BAT MIGRATION BLOCKAGES") or
+        (s == "CONDITIONAL LINKS")
+}
+
+fn section_end_marker(sec: Str) -> Str {
+    if sec == "ROOMS" { return "END ROOMS" }
+    if sec == "CREATURES" { return "END CREATURES" }
+    if sec == "BAT MIGRATION BLOCKAGES" { return "END BAT MIGRATION BLOCKAGES" }
+    if sec == "CONDITIONAL LINKS" { return "END CONDITIONAL LINKS" }
+    ""
+}
+
+fn flush_merge_section(inout base: Vec[String], sec: Str, in cur_lines: Vec[String]) needs Alloc {
+    if Slice.len(sec) == 0usize {
+        return
+    }
+    let end_tok = section_end_marker(sec)
+    var found_end = false
+    var insert_at = Vec.len(base)
+    for j in 0usize..Vec.len(base) {
+        if str_mod.trim(String.as_str(base[j])) == end_tok {
+            insert_at = j
+            found_end = true
+            break
+        }
+    }
+    if found_end {
+        var rebuilt = Vec.[String].with_capacity(Vec.len(base) + Vec.len(cur_lines))
+        for j in 0usize..insert_at {
+            Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+        }
+        for k in 0usize..Vec.len(cur_lines) {
+            Vec.push(inout rebuilt, String.from_str(String.as_str(cur_lines[k])))
+        }
+        for j in insert_at..Vec.len(base) {
+            Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+        }
+        base = move rebuilt
+    } else {
+        Vec.push(inout base, String.from_str(sec))
+        for k in 0usize..Vec.len(cur_lines) {
+            Vec.push(inout base, String.from_str(String.as_str(cur_lines[k])))
+        }
+        Vec.push(inout base, String.from_str(end_tok))
+    }
+}
+
+// Merges a Rain World [MERGE] block into base lines (handles world_*.txt sections and KV files).
+fn apply_merge_block(inout base: Vec[String], in block: Vec[String]) needs Alloc {
+    // Check if block uses world_*.txt section headers.
+    var has_sections = false
+    for i in 0usize..Vec.len(block) {
+        let t = str_mod.trim(String.as_str(block[i]))
+        if is_world_section_header(t) {
+            has_sections = true
+            break
+        }
+    }
+    if !has_sections {
+        // Key-value merge (properties.txt / settings.txt): append lines directly.
+        for i in 0usize..Vec.len(block) {
+            let line = String.as_str(block[i])
+            if Slice.len(str_mod.trim(line)) > 0usize {
+                Vec.push(inout base, String.from_str(line))
+            }
+        }
+        return
+    }
+
+    // Section-based merge for world_*.txt: insert each section's lines before its END marker (or append new section).
+    var cur_sec = String.new()
+    var cur_lines = Vec.[String].new()
+    for i in 0usize..Vec.len(block) {
+        let raw = String.as_str(block[i])
+        let trimmed = str_mod.trim(raw)
+        if is_world_section_header(trimmed) {
+            if String.len(cur_sec) > 0usize {
+                flush_merge_section(inout base, String.as_str(cur_sec), in cur_lines)
+            }
+            cur_sec = String.from_str(trimmed)
+            Vec.clear(inout cur_lines)
+            continue
+        }
+        if (String.len(cur_sec) > 0usize) and (trimmed == section_end_marker(String.as_str(cur_sec))) {
+            flush_merge_section(inout base, String.as_str(cur_sec), in cur_lines)
+            cur_sec = String.new()
+            Vec.clear(inout cur_lines)
+            continue
+        }
+        if String.len(cur_sec) > 0usize {
+            Vec.push(inout cur_lines, String.from_str(raw))
+        }
+    }
+    if String.len(cur_sec) > 0usize {
+        flush_merge_section(inout base, String.as_str(cur_sec), in cur_lines)
+    }
+}
+
+fn replace_first_substr(haystack: Str, needle: Str, replacement: Str) -> String needs Alloc {
+    match str_mod.find(haystack, needle) {
+        .Some(pos) => {
+            var out = String.with_capacity((Slice.len(haystack) - Slice.len(needle)) + Slice.len(replacement))
+            String.push_str(inout out, Slice.sub(haystack, 0usize, pos))
+            String.push_str(inout out, replacement)
+            String.push_str(inout out, Slice.sub(haystack, pos + Slice.len(needle), Slice.len(haystack)))
+            move out
+        }
+        .None => String.from_str(haystack),
+    }
+}
+
+// Applies Rain World's modify/ text file patch directives onto base_text.
+pub fn apply_modify_directives(base_text: Str, patch_text: Str) -> String needs Alloc {
+    var base = split_clean_lines(base_text)
+    let patch = split_clean_lines(patch_text)
+    var cursor: usize = 0usize
+    var has_match = false
+    var match_is_substr = false
+    var match_needle = String.new()
+    var i: usize = 0usize
+    let plen = Vec.len(patch)
+
+    loop {
+        if i >= plen {
+            break
+        }
+        let line = String.as_str(patch[i])
+        let trimmed = str_mod.trim(line)
+
+        if trimmed == "[MERGE]" {
+            var block = Vec.[String].new()
+            i = i + 1usize
+            loop {
+                if i >= plen {
+                    break
+                }
+                let bl = String.as_str(patch[i])
+                if str_mod.trim(bl) == "[ENDMERGE]" {
+                    i = i + 1usize
+                    break
+                }
+                Vec.push(inout block, String.from_str(bl))
+                i = i + 1usize
+            }
+            apply_merge_block(inout base, in block)
+            continue
+        }
+
+        if str_mod.starts_with(line, "[ADD]") {
+            let payload = Slice.sub(line, 5usize, Slice.len(line))
+            Vec.push(inout base, String.from_str(payload))
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[FINDLINESTART]") {
+            let needle = Slice.sub(line, 15usize, Slice.len(line))
+            has_match = false
+            match_is_substr = false
+            match_needle = String.new()
+            for j in 0usize..Vec.len(base) {
+                if str_mod.starts_with(String.as_str(base[j]), needle) {
+                    cursor = j
+                    has_match = true
+                    break
+                }
+            }
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[FINDLINE]") {
+            let needle = Slice.sub(line, 10usize, Slice.len(line))
+            has_match = false
+            match_is_substr = false
+            match_needle = String.new()
+            for j in 0usize..Vec.len(base) {
+                if String.as_str(base[j]) == needle {
+                    cursor = j
+                    has_match = true
+                    break
+                }
+            }
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[FIND]") {
+            let needle = Slice.sub(line, 6usize, Slice.len(line))
+            has_match = false
+            match_is_substr = false
+            match_needle = String.new()
+            for j in 0usize..Vec.len(base) {
+                if str_mod.contains(String.as_str(base[j]), needle) {
+                    cursor = j
+                    has_match = true
+                    match_is_substr = true
+                    match_needle = String.from_str(needle)
+                    break
+                }
+            }
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[REPLACE_") {
+            // Format: [REPLACE_N]new_text (replaces N lines starting at cursor; empty removes them).
+            let rest = Slice.sub(line, 9usize, Slice.len(line))
+            match str_mod.find(rest, "]") {
+                .Some(rb) => {
+                    let count_str = Slice.sub(rest, 0usize, rb)
+                    let rep_text = Slice.sub(rest, rb + 1usize, Slice.len(rest))
+                    let del_count = usize.trunc(strconv.parse_u64_radix(count_str, 10u32) catch |_| 1u64)
+                    if has_match and (cursor < Vec.len(base)) {
+                        var rebuilt = Vec.[String].with_capacity(Vec.len(base))
+                        for j in 0usize..cursor {
+                            Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+                        }
+                        if Slice.len(rep_text) > 0usize {
+                            Vec.push(inout rebuilt, String.from_str(rep_text))
+                        }
+                        let rem = Vec.len(base) - cursor
+                        let skip_end = if del_count < rem { cursor + del_count } else { Vec.len(base) }
+                        for j in skip_end..Vec.len(base) {
+                            Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+                        }
+                        base = move rebuilt
+                        has_match = false
+                        match_is_substr = false
+                    }
+                }
+                .None => {},
+            }
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[REPLACE]") {
+            let rep_text = Slice.sub(line, 9usize, Slice.len(line))
+            if has_match and (cursor < Vec.len(base)) {
+                var rebuilt = Vec.[String].with_capacity(Vec.len(base))
+                for j in 0usize..cursor {
+                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+                }
+                if match_is_substr and (String.len(match_needle) > 0usize) {
+                    let replaced_line = replace_first_substr(
+                        String.as_str(base[cursor]),
+                        String.as_str(match_needle),
+                        rep_text,
+                    )
+                    Vec.push(inout rebuilt, move replaced_line)
+                } else if Slice.len(rep_text) > 0usize {
+                    Vec.push(inout rebuilt, String.from_str(rep_text))
+                }
+                for j in (cursor + 1usize)..Vec.len(base) {
+                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+                }
+                base = move rebuilt
+                has_match = false
+                match_is_substr = false
+            }
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[ADDAFTER]") {
+            let add_text = Slice.sub(line, 10usize, Slice.len(line))
+            if has_match and (cursor < Vec.len(base)) {
+                var rebuilt = Vec.[String].with_capacity(Vec.len(base) + 1usize)
+                for j in 0usize..(cursor + 1usize) {
+                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+                }
+                Vec.push(inout rebuilt, String.from_str(add_text))
+                for j in (cursor + 1usize)..Vec.len(base) {
+                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+                }
+                base = move rebuilt
+                cursor = cursor + 1usize
+            }
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[ADDBEFORE]") {
+            let add_text = Slice.sub(line, 11usize, Slice.len(line))
+            if has_match and (cursor < Vec.len(base)) {
+                var rebuilt = Vec.[String].with_capacity(Vec.len(base) + 1usize)
+                for j in 0usize..cursor {
+                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+                }
+                Vec.push(inout rebuilt, String.from_str(add_text))
+                for j in cursor..Vec.len(base) {
+                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+                }
+                base = move rebuilt
+                cursor = cursor + 1usize
+            }
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[REMOVE]") {
+            if has_match and (cursor < Vec.len(base)) {
+                var rebuilt = Vec.[String].with_capacity(Vec.len(base))
+                for j in 0usize..Vec.len(base) {
+                    if j != cursor {
+                        Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+                    }
+                }
+                base = move rebuilt
+                has_match = false
+            }
+            i = i + 1usize
+            continue
+        }
+
+        i = i + 1usize
+    }
+    join_lines(in base)
+}
+
+pub struct LayeredVfs {
+    data_dir: String,
+    streaming_dir: String,
+    mod_roots: Vec[String],
+}
+
+impl LayeredVfs {
+    pub fn open(game_dir: Str, in mods: Vec[String]) -> Self needs Alloc fails cerr.CompilerError {
+        let data_opt = resolve_case_insensitive(game_dir, "RainWorld_Data")
+        let data_dir = match data_opt {
+            .Some(d) => move d,
+            .None => {
+                // Allow passing RainWorld_Data directly too.
+                match resolve_case_insensitive(game_dir, "StreamingAssets") {
+                    .Some(_) => String.from_str(game_dir),
+                    .None => { fail cerr.CompilerError.MissingGameDir }
+                }
+            }
+        }
+        let sa_dir = match resolve_case_insensitive(String.as_str(data_dir), "StreamingAssets") {
+            .Some(d) => move d,
+            .None => { fail cerr.CompilerError.MissingGameDir }
+        }
+        var mod_roots = Vec.[String].new()
+        for i in 0usize..Vec.len(mods) {
+            let mname = str_mod.trim(String.as_str(mods[i]))
+            if Slice.len(mname) == 0usize {
+                continue
+            }
+            let rel = fs_path.join("mods", mname)
+            match resolve_case_insensitive(String.as_str(sa_dir), String.as_str(rel)) {
+                .Some(mpath) => Vec.push(inout mod_roots, move mpath),
+                .None => {},
+            }
+        }
+        Self.{
+            data_dir: move data_dir,
+            streaming_dir: move sa_dir,
+            mod_roots: move mod_roots,
+        }
+    }
+
+    pub fn data_dir(in self: Self) -> Str {
+        String.as_str(self.data_dir)
+    }
+
+    pub fn streaming_dir(in self: Self) -> Str {
+        String.as_str(self.streaming_dir)
+    }
+
+    pub fn mod_count(in self: Self) -> usize {
+        Vec.len(self.mod_roots)
+    }
+
+    // Resolves the highest-priority concrete file path across base StreamingAssets and enabled mods.
+    pub fn resolve_file(in self: Self, rel_path: Str) -> Option[String] needs Alloc {
+        var i = Vec.len(self.mod_roots)
+        loop {
+            if i == 0usize {
+                break
+            }
+            i = i - 1usize
+            match resolve_case_insensitive(String.as_str(self.mod_roots[i]), rel_path) {
+                .Some(p) => {
+                    if fs_ops.is_file(String.as_str(p)) {
+                        return Option.[String].Some(move p)
+                    }
+                }
+                .None => {},
+            }
+        }
+        match resolve_case_insensitive(String.as_str(self.streaming_dir), rel_path) {
+            .Some(p) => {
+                if fs_ops.is_file(String.as_str(p)) {
+                    return Option.[String].Some(move p)
+                }
+            }
+            .None => {},
+        }
+        Option.[String].None
+    }
+
+    // Reads a text file with full layered replacement + mod modify/ directive merging.
+    pub fn read_merged_text(in self: Self, rel_path: Str) -> Option[String] needs Alloc {
+        var content = String.new()
+        var found = false
+        match resolve_case_insensitive(String.as_str(self.streaming_dir), rel_path) {
+            .Some(p) => {
+                if fs_ops.is_file(String.as_str(p)) {
+                    let s = fs_ops.read_to_string(String.as_str(p)) catch |_| String.new()
+                    content = move s
+                    found = true
+                }
+            }
+            .None => {},
+        }
+        let mod_rel = fs_path.join("modify", rel_path)
+        for i in 0usize..Vec.len(self.mod_roots) {
+            let mroot = String.as_str(self.mod_roots[i])
+            // Direct override file in mod root replaces base.
+            match resolve_case_insensitive(mroot, rel_path) {
+                .Some(p) => {
+                    if fs_ops.is_file(String.as_str(p)) {
+                        let s = fs_ops.read_to_string(String.as_str(p)) catch |_| String.new()
+                        content = move s
+                        found = true
+                    }
+                }
+                .None => {},
+            }
+            // modify/<rel_path> patches current content.
+            match resolve_case_insensitive(mroot, String.as_str(mod_rel)) {
+                .Some(mp) => {
+                    if fs_ops.is_file(String.as_str(mp)) {
+                        let patch = fs_ops.read_to_string(String.as_str(mp)) catch |_| String.new()
+                        content = apply_modify_directives(String.as_str(content), String.as_str(patch))
+                        found = true
+                    }
+                }
+                .None => {},
+            }
+        }
+        if !found {
+            return Option.[String].None
+        }
+        Option.[String].Some(move content)
+    }
+
+    // Lists all unique relative file paths under rel_dir across base + enabled mods (recursive).
+    pub fn collect_files_recursive(in self: Self, rel_dir: Str, ext_filter: Str) -> Vec[String] needs Alloc {
+        var seen = strmap.StrMap.[bool].new()
+        var out = Vec.[String].new()
+        collect_dir_into(String.as_str(self.streaming_dir), rel_dir, ext_filter, 0usize, inout seen, inout out)
+        for i in 0usize..Vec.len(self.mod_roots) {
+            collect_dir_into(String.as_str(self.mod_roots[i]), rel_dir, ext_filter, 0usize, inout seen, inout out)
+        }
+        move out
+    }
+}
+
+fn collect_dir_into(
+    root: Str,
+    rel_dir: Str,
+    ext_filter: Str,
+    depth: usize,
+    inout seen: strmap.StrMap[bool],
+    inout out: Vec[String],
+) needs Alloc {
+    if depth >= MAX_WALK_DEPTH {
+        return
+    }
+    let resolved = match resolve_case_insensitive(root, rel_dir) {
+        .Some(p) => move p,
+        .None => { return }
+    }
+    if !fs_ops.is_dir(String.as_str(resolved)) {
+        return
+    }
+    let entries = fs_ops.read_dir(String.as_str(resolved)) catch |_| {
+        return
+    }
+    for i in 0usize..Vec.len(entries) {
+        let name = String.as_str(entries[i])
+        let child_abs = fs_path.join(String.as_str(resolved), name)
+        let child_rel = fs_path.join(rel_dir, name)
+        let lmeta = fs_ops.lstat(String.as_str(child_abs)) catch |_| { continue }
+        let is_symlink = match lmeta.kind {
+            .Symlink => true,
+            _ => false,
+        }
+        if is_symlink {
+            continue
+        }
+        let is_real_dir = match lmeta.kind {
+            .Directory => true,
+            _ => false,
+        }
+        if is_real_dir {
+            collect_dir_into(root, String.as_str(child_rel), ext_filter, depth + 1usize, inout seen, inout out)
+        } else if fs_ops.is_file(String.as_str(child_abs)) {
+            let low = str_mod.to_ascii_lower(String.as_str(child_rel))
+            if (Slice.len(ext_filter) > 0usize) and !str_mod.ends_with(String.as_str(low), ext_filter) {
+                continue
+            }
+            if !strmap.StrMap.contains(in seen, String.as_str(low)) {
+                let _ = strmap.StrMap.insert(inout seen, String.as_str(low), true)
+                Vec.push(inout out, move child_rel)
+            }
+        }
+    }
+}
+
+test "modify directives add find replace and world section merge" {
+    let base_regions = "CC\nSU\nHI"
+    let patch_regions = "[ADD]MS\n[ADD]OE"
+    let merged_regions = apply_modify_directives(base_regions, patch_regions)
+    assert(String.as_str(merged_regions) == "CC\nSU\nHI\nMS\nOE")
+
+    let base_world = "ROOMS\nSU_A01 : SU_A02\nEND ROOMS\nCREATURES\nSU_B11 : 4-CicadaB\nSU_B12 : 1-Green\nEND CREATURES"
+    let patch_world = "[FINDLINESTART]SU_B11 :\n[REPLACE]\n[MERGE]\nCONDITIONAL LINKS\nSaint : SU_A01 : SU_A02 : DISCONNECTED\nEND CONDITIONAL LINKS\nROOMS\nSU_CAVE01 : SU_A01\nEND ROOMS\nCREATURES\n(Saint)SU_B11 : 8-Centiwing\nEND CREATURES\n[ENDMERGE]"
+    let merged_world = apply_modify_directives(base_world, patch_world)
+    let mw = String.as_str(merged_world)
+    assert(str_mod.contains(mw, "SU_CAVE01 : SU_A01"))
+    assert(str_mod.contains(mw, "CONDITIONAL LINKS"))
+    assert(str_mod.contains(mw, "(Saint)SU_B11 : 8-Centiwing"))
+    assert(!str_mod.contains(mw, "\nSU_B11 : 4-CicadaB"))
+
+    // Regression: [FIND]+[REPLACE] replaces only matched substring.
+    let sub_patched = apply_modify_directives("SU_A01 : OLD, SU_A03", "[FIND]OLD\n[REPLACE]NEW")
+    assert(String.as_str(sub_patched) == "SU_A01 : NEW, SU_A03")
+
+    // Regression: unclosed [MERGE] section flushes cleanly at [ENDMERGE].
+    let unclosed = apply_modify_directives("ROOMS\nSU_A01 : SU_A02\nEND ROOMS", "[MERGE]\nROOMS\nSU_X : SU_Y\n[ENDMERGE]")
+    assert(str_mod.contains(String.as_str(unclosed), "SU_X : SU_Y"))
+
+    // Regression: [REPLACE_N] with huge N does not overflow cursor + del_count.
+    let huge_rep = apply_modify_directives("a\nb\nc", "[FINDLINE]b\n[REPLACE_18446744073709551615]x")
+    assert(String.as_str(huge_rep) == "a\nx")
+}
+
+test "vfs path traversal rejection backslash normalization and symlink loop safety" {
+    let base = "/tmp/stria_rw_vfs_test_dir"
+    let _ = fs_ops.remove_dir_all(base) catch |_| {}
+    let sub = fs_path.join(base, "sub")
+    let _ = fs_ops.mkdir_all(String.as_str(sub)) catch |_| assert(false)
+    let fpath = fs_path.join(String.as_str(sub), "file.txt")
+    let _ = fs_ops.write_file(String.as_str(fpath), "ok") catch |_| assert(false)
+
+    match resolve_case_insensitive(base, "../outside") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match resolve_case_insensitive(base, "sub/../../outside") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match resolve_case_insensitive(base, "/etc/passwd") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match resolve_case_insensitive(base, "sub\\..\\..\\outside") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match resolve_case_insensitive(base, "sub\\File.TXT") {
+        .Some(p) => assert(str_mod.ends_with(String.as_str(p), "file.txt")),
+        .None => assert(false),
+    }
+
+    let loop_link = fs_path.join(String.as_str(sub), "loop")
+    let _ = fs_ops.symlink(".", String.as_str(loop_link)) catch |_| {}
+    var seen = strmap.StrMap.[bool].new()
+    var found = Vec.[String].new()
+    collect_dir_into(base, "sub", ".txt", 0usize, inout seen, inout found)
+    assert(Vec.len(found) == 1usize)
+    let _ = fs_ops.remove_dir_all(base) catch |_| {}
+}
