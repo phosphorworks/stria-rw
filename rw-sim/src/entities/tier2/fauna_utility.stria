@@ -1,0 +1,731 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Tier 2 Utility Fauna: JetFish (jet swim bursts, water leaps, fruit chasing/rep, Slugcat water-ride boost),
+// LanternMouse (ceiling silk hanging, bioluminescent glow, squeak-drop flee, carryable light source),
+// and Snail (amphibious crawler/swimmer, charged concussive pop shockwave stunning creatures and detaching Leeches).
+
+module entities/tier2/fauna_utility
+
+import ai/static_world as sw
+import entities/items as items_mod
+import math/rw_custom as rwc
+import pack/atlases as pa_fu
+import pack/audio as pau_fu
+import pack/images as pi_fu
+import pack/screens as ps_fu
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import world/room_cmd as rcmd
+
+// ---- JetFish ----
+
+@flat
+pub struct JetFishState {
+    alive: bool,
+    carried_by_player: bool,
+    pad0: u16,
+    jet_cooldown: u16,
+    jet_burst_ticks: u16,
+    fed_cooldown: u16,
+    leap_cooldown: u16,
+    swim_phase: f32,
+    steal_target_item: items_mod.ItemHandle,
+}
+
+impl JetFishState {
+    @no_drop_alloc
+    pub fn new(seed: u32) -> Self {
+        let ph = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        Self.{
+            alive: true,
+            carried_by_player: false,
+            pad0: 0u16,
+            jet_cooldown: 20u16,
+            jet_burst_ticks: 0u16,
+            fed_cooldown: 0u16,
+            leap_cooldown: 0u16,
+            swim_phase: ph,
+            steal_target_item: items_mod.ItemHandle.invalid(),
+        }
+    }
+
+    // Finds nearest free edible fruit (DangleFruit / SlimeMold) within 260px using generational ItemHandle!
+    fn find_nearby_fruit(in items: items_mod.ItemStore, in chunks: pchunks.BodyChunkTable, pos: rwc.Vec2) -> items_mod.ItemHandle {
+        var best = items_mod.ItemHandle.invalid()
+        var best_d2: f32 = 260.0f32 * 260.0f32
+        let n = Vec.len(items.alive)
+        for i in 0usize..n {
+            if !items.alive[i] {
+                continue
+            }
+            let is_fruit = match items.kind[i] {
+                .DangleFruit => true,
+                .SlimeMold => true,
+                _ => false,
+            }
+            if !is_fruit {
+                continue
+            }
+            let is_free = match items.mode[i] {
+                .Free => true,
+                .Thrown => true,
+                _ => false,
+            }
+            if !is_free {
+                continue
+            }
+            let ci = usize.from(items.chunk_idx[i])
+            if (ci >= Vec.len(chunks.alive)) or (!chunks.alive[ci]) {
+                continue
+            }
+            let d2 = rwc.dist_sq(pos, rwc.Vec2.new(chunks.pos_x[ci], chunks.pos_y[ci]))
+            if d2 < best_d2 {
+                best_d2 = d2
+                best = items_mod.ItemStore.handle_of(in items, u32.trunc(i))
+            }
+        }
+        best
+    }
+
+    // Steps JetFish jet bursts, water leaps, fruit chasing & COMM_JET_FISH feeding rep!
+    // Returns true if JetFish ate a fruit this tick.
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        region_idx: u32,
+        head_chunk: u32,
+        water_y: f32,
+        has_goal: bool,
+        goal_pos: rwc.Vec2,
+        inout chunks: pchunks.BodyChunkTable,
+        inout items: items_mod.ItemStore,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if self.jet_cooldown > 0u16 { self.jet_cooldown = self.jet_cooldown - 1u16 }
+        if self.jet_burst_ticks > 0u16 { self.jet_burst_ticks = self.jet_burst_ticks - 1u16 }
+        if self.fed_cooldown > 0u16 { self.fed_cooldown = self.fed_cooldown - 1u16 }
+        if self.leap_cooldown > 0u16 { self.leap_cooldown = self.leap_cooldown - 1u16 }
+
+        if self.carried_by_player {
+            self.steal_target_item = items_mod.ItemHandle.invalid()
+            return false
+        }
+
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return false
+        }
+        let pos = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+        if !math.is_finite_f32(pos.x) or !math.is_finite_f32(pos.y) {
+            return false
+        }
+
+        self.swim_phase = self.swim_phase + 0.35f32
+        if self.swim_phase > 6.283185f32 {
+            self.swim_phase = self.swim_phase - 6.283185f32
+        }
+
+        // Validate or acquire fruit target via generational ItemHandle!
+        if !items_mod.ItemStore.is_handle_valid(in items, self.steal_target_item) {
+            self.steal_target_item = items_mod.ItemHandle.invalid()
+        } else {
+            let smode = items.mode[usize.from(self.steal_target_item.idx)]
+            let still_avail = match smode {
+                .Free => true,
+                .Thrown => true,
+                _ => false,
+            }
+            if !still_avail {
+                self.steal_target_item = items_mod.ItemHandle.invalid()
+            }
+        }
+        if (!items_mod.ItemHandle.is_valid(self.steal_target_item)) and (self.fed_cooldown == 0u16) {
+            self.steal_target_item = Self.find_nearby_fruit(in items, in chunks, pos)
+        }
+
+        var steer_target = if has_goal and math.is_finite_f32(goal_pos.x) and math.is_finite_f32(goal_pos.y) {
+            goal_pos
+        } else {
+            rwc.Vec2.new(pos.x + (math.cos_f32(self.swim_phase * 0.25f32) * 80.0f32), pos.y)
+        }
+        var chasing_fruit = false
+        if items_mod.ItemHandle.is_valid(self.steal_target_item) {
+            let ii = usize.from(self.steal_target_item.idx)
+            let ici = usize.from(items.chunk_idx[ii])
+            if (ici < Vec.len(chunks.alive)) and chunks.alive[ici] {
+                let fpos = rwc.Vec2.new(chunks.pos_x[ici], chunks.pos_y[ici])
+                steer_target = fpos
+                chasing_fruit = true
+                if rwc.dist_less(pos, fpos, 22.0f32) {
+                    // Consume fruit & raise COMM_JET_FISH reputation!
+                    items_mod.ItemStore.despawn(inout items, inout chunks, self.steal_target_item.idx)
+                    self.steal_target_item = items_mod.ItemHandle.invalid()
+                    self.fed_cooldown = 80u16
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.ModifyCommunityRep(rcmd.CommunityRepCmd.{
+                        community_id: sw.COMM_JET_FISH,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                        region_idx: region_idx,
+                        delta: 0.25f32,
+                    }))
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_SLUGCAT_EAT,
+                        pad0: 0u16,
+                        pos_x: pos.x,
+                        pos_y: pos.y,
+                        volume: 0.55f32,
+                    }))
+                    return true
+                }
+            }
+        }
+
+        let sub = chunks.submersion[hu]
+        let safe_wy = if math.is_finite_f32(water_y) { water_y } else { -10000.0f32 }
+        if sub > 0.2f32 {
+            let dir = rwc.Vec2.normalized(rwc.Vec2.sub(steer_target, pos))
+            let swim_spd = if self.jet_burst_ticks > 0u16 { 9.2f32 } else { 5.4f32 }
+            chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * swim_spd, 0.3f32)
+            chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * swim_spd) + 0.2f32, 0.3f32)
+
+            // Fire periodic water jet burst!
+            if self.jet_cooldown == 0u16 {
+                self.jet_cooldown = 36u16
+                self.jet_burst_ticks = 12u16
+                let bx = if (dir.x == 0.0f32) and (dir.y == 0.0f32) { 1.0f32 } else { dir.x }
+                chunks.vel_x[hu] = chunks.vel_x[hu] + (bx * 7.5f32)
+                chunks.vel_y[hu] = chunks.vel_y[hu] + (dir.y * 5.0f32)
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_JETFISH_BOOST,
+                    pad0: 0u16,
+                    pos_x: pos.x,
+                    pos_y: pos.y,
+                    volume: 0.7f32,
+                }))
+            }
+
+            // Leap out of water when near surface and target is above water!
+            let near_surface = math.abs_f32(pos.y - safe_wy) <= 22.0f32
+            if near_surface and (self.leap_cooldown == 0u16) and (chasing_fruit or (steer_target.y > (safe_wy + 16.0f32))) {
+                self.leap_cooldown = 55u16
+                chunks.vel_y[hu] = 10.5f32
+                chunks.vel_x[hu] = chunks.vel_x[hu] + (dir.x * 5.5f32)
+            }
+        }
+        false
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.carried_by_player)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.jet_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.jet_burst_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.fed_cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.leap_cooldown))
+        rwc.StateHasher.write_f32(inout h, self.swim_phase)
+        rwc.StateHasher.write_u32(inout h, self.steal_target_item.idx)
+        rwc.StateHasher.write_u32(inout h, self.steal_target_item.gen)
+    }
+}
+
+pub struct JetFishPool {
+    states: Vec[JetFishState],
+}
+
+impl JetFishPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[JetFishState].new() }
+    }
+
+    pub fn alloc(inout self: Self, seed: u32) -> u32 needs Alloc {
+        let st = JetFishState.new(seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            JetFishState.hash_into(in self.states[i], inout h)
+        }
+    }
+}
+
+// ---- LanternMouse ----
+
+@flat
+pub struct LanternMouseState {
+    alive: bool,
+    hanging: bool,
+    has_anchor: bool,
+    pad0: u8,
+    thread_anchor_x: f32,
+    thread_anchor_y: f32,
+    glow_radius: f32,
+    glow_color_rgb: u32,
+    flee_timer: u16,
+    squeak_cooldown: u16,
+}
+
+impl LanternMouseState {
+    @no_drop_alloc
+    pub fn new(x: f32, y: f32, seed: u32) -> Self {
+        let ax = if math.is_finite_f32(x) { x } else { 0.0f32 }
+        let ay = if math.is_finite_f32(y) { y } else { 0.0f32 }
+        let h = rwc.lowbias32(seed ^ 0x4D4F_5553u32)
+        // Bright bioluminescent pastel RGB (channels in 140..255).
+        let r = 140u32 + (h % 116u32)
+        let g = 140u32 + ((h >> 8u32) % 116u32)
+        let b = 140u32 + ((h >> 16u32) % 116u32)
+        let rgb = (r << 16u32) | (g << 8u32) | b
+        Self.{
+            alive: true,
+            hanging: false,
+            has_anchor: false,
+            pad0: 0u8,
+            thread_anchor_x: ax,
+            thread_anchor_y: ay,
+            glow_radius: 155.0f32,
+            glow_color_rgb: rgb,
+            flee_timer: 0u16,
+            squeak_cooldown: 0u16,
+        }
+    }
+
+    pub fn drop_and_flee(inout self: Self) {
+        self.hanging = false
+        self.flee_timer = 110u16
+    }
+
+    // Steps LanternMouse ceiling silk hanging, squeak-drop on threat, and scampering flee!
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        head_chunk: u32,
+        has_threat: bool,
+        threat_pos: rwc.Vec2,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        if self.flee_timer > 0u16 { self.flee_timer = self.flee_timer - 1u16 }
+        if self.squeak_cooldown > 0u16 { self.squeak_cooldown = self.squeak_cooldown - 1u16 }
+
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return
+        }
+        let pos = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+        if !math.is_finite_f32(pos.x) or !math.is_finite_f32(pos.y) {
+            return
+        }
+        let threat_close = has_threat and math.is_finite_f32(threat_pos.x) and math.is_finite_f32(threat_pos.y) and rwc.dist_less(pos, threat_pos, 115.0f32)
+
+        if threat_close {
+            if self.hanging or (self.squeak_cooldown == 0u16) {
+                self.hanging = false
+                self.flee_timer = 110u16
+                self.squeak_cooldown = 45u16
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_CREATURE_VOICE,
+                    pad0: 0u16,
+                    pos_x: pos.x,
+                    pos_y: pos.y,
+                    volume: 0.65f32,
+                }))
+            }
+            let away = rwc.Vec2.normalized(rwc.Vec2.sub(pos, threat_pos))
+            let flee_x = if away.x >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+            chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], flee_x * 4.8f32, 0.35f32)
+            if chunks.contact_y[hu] == -1i8 {
+                chunks.vel_y[hu] = 5.2f32
+            }
+            return
+        }
+
+        // When calm and not fleeing, attach silk thread to nearby solid ceiling above!
+        if (self.flee_timer == 0u16) and (!self.hanging) {
+            let tile = rwc.pos_to_tile(pos)
+            let rh = i32.trunc(rm.height)
+            for dy in 1i32..6i32 {
+                let ty = tile.y + dy
+                if ty >= rh { break }
+                let cell = rwc.query_room_tile(in scenario, in rm, tile.x, ty)
+                if cell.terrain == pworld.TERRAIN_SOLID {
+                    self.hanging = true
+                    self.has_anchor = true
+                    self.thread_anchor_x = (f32.from(tile.x) * rwc.TILE_SIZE) + rwc.HALF_TILE
+                    self.thread_anchor_y = f32.from(ty) * rwc.TILE_SIZE
+                    break
+                }
+            }
+        }
+
+        if self.hanging and self.has_anchor {
+            let rest_x = self.thread_anchor_x
+            let rest_y = self.thread_anchor_y - 26.0f32
+            let dx = rest_x - pos.x
+            let dy = rest_y - pos.y
+            chunks.vel_x[hu] = (chunks.vel_x[hu] * 0.78f32) + (dx * 0.14f32)
+            chunks.vel_y[hu] = (chunks.vel_y[hu] * 0.78f32) + (dy * 0.18f32) + 0.9f32
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.hanging)
+        rwc.StateHasher.write_bool(inout h, self.has_anchor)
+        rwc.StateHasher.write_f32(inout h, self.thread_anchor_x)
+        rwc.StateHasher.write_f32(inout h, self.thread_anchor_y)
+        rwc.StateHasher.write_f32(inout h, self.glow_radius)
+        rwc.StateHasher.write_u32(inout h, self.glow_color_rgb)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.flee_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.squeak_cooldown))
+    }
+}
+
+pub struct LanternMousePool {
+    states: Vec[LanternMouseState],
+}
+
+impl LanternMousePool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[LanternMouseState].new() }
+    }
+
+    pub fn alloc(inout self: Self, x: f32, y: f32, seed: u32) -> u32 needs Alloc {
+        let st = LanternMouseState.new(x, y, seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            LanternMouseState.hash_into(in self.states[i], inout h)
+        }
+    }
+}
+
+// ---- Snail ----
+
+@flat
+pub struct SnailState {
+    alive: bool,
+    clicking: bool,
+    pop_triggered_by_throw: bool,
+    pad0: u8,
+    pop_charge: u16,
+    pop_cooldown: u16,
+    swim_phase: f32,
+}
+
+impl SnailState {
+    @no_drop_alloc
+    pub fn new(seed: u32) -> Self {
+        let ph = f32.from(rwc.lowbias32(seed) & 255u32) * (6.283185f32 / 256.0f32)
+        Self.{
+            alive: true,
+            clicking: false,
+            pop_triggered_by_throw: false,
+            pad0: 0u8,
+            pop_charge: 0u16,
+            pop_cooldown: 0u16,
+            swim_phase: ph,
+        }
+    }
+
+    pub fn trigger_throw_pop(inout self: Self) {
+        self.clicking = true
+        self.pop_triggered_by_throw = true
+        if self.pop_charge < 10u16 {
+            self.pop_charge = 10u16
+        }
+        self.pop_cooldown = 0u16
+    }
+
+    // Steps Snail amphibious movement and concussive pop charge.
+    // Returns true on the exact tick the concussive pop shockwave detonates!
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        head_chunk: u32,
+        threatened_or_touched: bool,
+        inout chunks: pchunks.BodyChunkTable,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if self.pop_cooldown > 0u16 {
+            self.pop_cooldown = self.pop_cooldown - 1u16
+        }
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return false
+        }
+        let pos = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+
+        self.swim_phase = self.swim_phase + 0.14f32
+        if self.swim_phase > 6.283185f32 {
+            self.swim_phase = self.swim_phase - 6.283185f32
+        }
+        if chunks.submersion[hu] > 0.25f32 {
+            chunks.vel_y[hu] = chunks.vel_y[hu] + 0.18f32 + (math.sin_f32(self.swim_phase) * 0.15f32)
+        }
+
+        if (self.pop_cooldown == 0u16) and (threatened_or_touched or self.pop_triggered_by_throw) {
+            self.clicking = true
+        }
+        if self.clicking {
+            self.pop_charge = self.pop_charge + 1u16
+            let target_charge: u16 = if self.pop_triggered_by_throw { 16u16 } else { 18u16 }
+            if self.pop_charge >= target_charge {
+                self.pop_charge = 0u16
+                self.clicking = false
+                self.pop_triggered_by_throw = false
+                self.pop_cooldown = 95u16
+                // Small recoil pop hop!
+                chunks.vel_y[hu] = chunks.vel_y[hu] + 5.5f32
+                let emit_x = if math.is_finite_f32(pos.x) { pos.x } else { 0.0f32 }
+                let emit_y = if math.is_finite_f32(pos.y) { pos.y } else { 0.0f32 }
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_SNAIL_POP,
+                    pad0: 0u16,
+                    pos_x: emit_x,
+                    pos_y: emit_y,
+                    volume: 1.0f32,
+                }))
+                return true
+            }
+        } else if self.pop_charge > 0u16 {
+            self.pop_charge = self.pop_charge - 1u16
+        }
+        false
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.alive)
+        if !self.alive {
+            return
+        }
+        rwc.StateHasher.write_bool(inout h, self.clicking)
+        rwc.StateHasher.write_bool(inout h, self.pop_triggered_by_throw)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.pop_charge))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.pop_cooldown))
+        rwc.StateHasher.write_f32(inout h, self.swim_phase)
+    }
+}
+
+pub struct SnailPool {
+    states: Vec[SnailState],
+}
+
+impl SnailPool {
+    pub fn new() -> Self {
+        Self.{ states: Vec.[SnailState].new() }
+    }
+
+    pub fn alloc(inout self: Self, seed: u32) -> u32 needs Alloc {
+        let st = SnailState.new(seed)
+        let n = Vec.len(self.states)
+        for i in 0usize..n {
+            if !self.states[i].alive {
+                self.states[i] = st
+                return u32.trunc(i)
+            }
+        }
+        Vec.push(inout self.states, st)
+        u32.trunc(n)
+    }
+
+    pub fn free(inout self: Self, idx: u32) {
+        let i = usize.from(idx)
+        if i < Vec.len(self.states) {
+            self.states[i].alive = false
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        let n = Vec.len(self.states)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(n))
+        for i in 0usize..n {
+            SnailState.hash_into(in self.states[i], inout h)
+        }
+    }
+}
+
+// ---- Unit Tests ----
+
+fn empty_atlas_fu() -> Vec[u8] needs Alloc {
+    let b = pa_fu.AtlasPackBuilder.new()
+    pa_fu.AtlasPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_audio_fu() -> Vec[u8] needs Alloc {
+    let b = pau_fu.AudioPackBuilder.new()
+    pau_fu.AudioPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_images_fu() -> Vec[u8] needs Alloc {
+    let b = pi_fu.ImagePackBuilder.new()
+    pi_fu.ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_screens_fu() -> Vec[u8] needs Alloc {
+    let b = ps_fu.ScreenPackBuilder.new()
+    ps_fu.ScreenPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn make_fu_scenario() -> scen.Scenario needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 16u32
+    let h: u32 = 10u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var cell = pworld.TileCell.air()
+            if (sy == 0i32) or (py == 0u32) or (x == 0u32) or (x == (w - 1u32)) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "FU_TEST", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: 4i32, default_water: 4i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID | pworld.ROOM_FLAG_HAS_WATER,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_fu(), empty_audio_fu(), empty_images_fu(), empty_screens_fu(),
+    ) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+test "jetfish burst fruit rep lantern mouse ceiling hang flee and snail concussive pop" {
+    var sc = make_fu_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    var chunks = pchunks.BodyChunkTable.new()
+    var items = items_mod.ItemStore.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+
+    // 1. JetFish chases fruit, eats it, and raises COMM_JET_FISH rep!
+    let jf_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 100.0f32, 50.0f32, 8.5f32, 0.6f32, pchunks.OWNER_CREATURE, 0u32, 0u8)
+    chunks.submersion[usize.from(jf_c)] = 1.0f32
+    let fruit = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.DangleFruit, 135.0f32, 50.0f32)
+    var jf = JetFishState.new(5u32)
+    jf.jet_cooldown = 0u16
+    var ate_fruit = false
+    for _ in 0u32..25u32 {
+        let ate = JetFishState.step(inout jf, 0u32, 0u32, jf_c, 80.0f32, false, rwc.Vec2.zero(), inout chunks, inout items, inout cmds)
+        chunks.pos_x[usize.from(jf_c)] = chunks.pos_x[usize.from(jf_c)] + chunks.vel_x[usize.from(jf_c)]
+        chunks.pos_y[usize.from(jf_c)] = chunks.pos_y[usize.from(jf_c)] + chunks.vel_y[usize.from(jf_c)]
+        if ate {
+            ate_fruit = true
+            break
+        }
+    }
+    assert(ate_fruit and (!items.alive[usize.from(fruit)]))
+    var saw_jet_rep = false
+    var saw_jet_boost = false
+    for ci in 0usize..Vec.len(cmds) {
+        match cmds[ci] {
+            .ModifyCommunityRep(cr) => {
+                if (cr.community_id == sw.COMM_JET_FISH) and (cr.delta > 0.0f32) { saw_jet_rep = true }
+            }
+            .EmitSoundHint(sh) => {
+                if sh.sound_kind == rcmd.SOUND_HINT_JETFISH_BOOST { saw_jet_boost = true }
+            }
+            _ => {},
+        }
+    }
+    assert(saw_jet_rep and saw_jet_boost)
+
+    // 2. LanternMouse hangs from solid ceiling, glows, then squeaks & drops to flee a close threat!
+    let lm_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 140.0f32, 150.0f32, 6.5f32, 0.25f32, pchunks.OWNER_CREATURE, 1u32, 0u8)
+    var lm = LanternMouseState.new(140.0f32, 150.0f32, 12u32)
+    assert((lm.glow_radius > 100.0f32) and (lm.glow_color_rgb != 0u32))
+    LanternMouseState.step(inout lm, 0u32, lm_c, false, rwc.Vec2.zero(), inout chunks, in sc, in rm, inout cmds)
+    assert(lm.hanging and lm.has_anchor)
+    LanternMouseState.step(inout lm, 0u32, lm_c, true, rwc.Vec2.new(160.0f32, 150.0f32), inout chunks, in sc, in rm, inout cmds)
+    assert((!lm.hanging) and (lm.flee_timer > 0u16) and (chunks.vel_x[usize.from(lm_c)] < 0.0f32))
+
+    // 3. Snail clicks & detonates concussive pop emitting SOUND_HINT_SNAIL_POP!
+    let sn_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 180.0f32, 30.0f32, 6.8f32, 0.6f32, pchunks.OWNER_CREATURE, 2u32, 0u8)
+    var sn = SnailState.new(21u32)
+    var popped = false
+    for _ in 0u32..25u32 {
+        if SnailState.step(inout sn, 0u32, sn_c, true, inout chunks, inout cmds) {
+            popped = true
+            break
+        }
+    }
+    assert(popped and (sn.pop_cooldown > 0u16))
+    var saw_pop = false
+    for ci in 0usize..Vec.len(cmds) {
+        match cmds[ci] {
+            .EmitSoundHint(sh) => {
+                if sh.sound_kind == rcmd.SOUND_HINT_SNAIL_POP { saw_pop = true }
+            }
+            _ => {},
+        }
+    }
+    assert(saw_pop)
+    scen.Scenario.close(inout sc)
+}
