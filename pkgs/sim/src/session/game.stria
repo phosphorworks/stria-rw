@@ -9,6 +9,9 @@ import ai/world as sw
 import dlc/mods as mods_mod
 import dlc/msc/items as msc_items
 import dlc/msc/slugcats as msc_slug
+import dlc/watcher/slugcat as watcher_slug
+import dlc/watcher/story as watcher_story
+import dlc/watcher/warp as watcher_warp
 import entities/creatures/step as creatures_step
 import entities/creatures/store as creatures_mod
 import entities/items as items_mod
@@ -124,6 +127,14 @@ pub struct TickContext {
     visited_echoes_mask: u32,
     primed_echoes_mask: u32,
     cycle_number: u32,
+    ripple_level: f32,
+    max_ripple_level: f32,
+    spinning_top_mask: u32,
+    prince_encountered: bool,
+    pad_wctx0: u8,
+    pad_wctx1: u16,
+    warp_fallback_a: u32,
+    warp_fallback_b: u32,
     slugcat_mask: u64,
     enabled_mods: mods_mod.EnabledMods,
     communities: sw.CreatureCommunities,
@@ -160,6 +171,9 @@ pub struct RoomSim {
     ss_oracle: oracle_mod.SSOracleState,
     echo: echo_mod.EchoState,
     void_sea: void_mod.VoidSeaState,
+    warp_point: watcher_warp.WarpPointState,
+    spinning_top: watcher_story.SpinningTopState,
+    throne: watcher_story.ThroneState,
     msc_objective_kind: u8, // 0=none, 1=OE_FINAL03 JourneyEnd, 2=SI_A07/DM_AI Broadcast, 3=HR_FINAL Saint Rubicon
     scratch: scratch_mod.RoomScratch,
     out_cmds: Vec[rcmd.RoomCmd],
@@ -167,6 +181,11 @@ pub struct RoomSim {
 
 impl RoomSim {
     pub fn from_scenario(in scenario: scen.Scenario, room_idx: u32) -> Self needs Alloc {
+        let vanilla = mods_mod.EnabledMods.vanilla()
+        Self.from_scenario_with_mods(in scenario, room_idx, in vanilla)
+    }
+
+    pub fn from_scenario_with_mods(in scenario: scen.Scenario, room_idx: u32, in mods: mods_mod.EnabledMods) -> Self needs Alloc {
         let constants = scen.Scenario.constants(in scenario)
         let rm = scen.Scenario.room(in scenario, room_idx) catch |_| {
             pworld.RoomEntry.{
@@ -285,6 +304,19 @@ impl RoomSim {
                 }
             }
         }
+        let spinning_top = if mods.watcher {
+            match watcher_story.spinning_top_id_from_room_name(rname) {
+                .Some(tid) => watcher_story.SpinningTopState.new(tid, mid_x, mid_y, 0xFFFF_FFFFu32, false),
+                .None => watcher_story.SpinningTopState.none(),
+            }
+        } else {
+            watcher_story.SpinningTopState.none()
+        }
+        let throne = if mods.watcher and watcher_story.is_throne_room_name(rname) {
+            watcher_story.ThroneState.new(mid_x, mid_y, false)
+        } else {
+            watcher_story.ThroneState.none()
+        }
         let msc_obj: u8 = if str_mod.eq_ignore_ascii_case(rname, "OE_FINAL03") {
             1u8
         } else if str_mod.eq_ignore_ascii_case(rname, "SI_A07") or str_mod.eq_ignore_ascii_case(rname, "DM_AI") {
@@ -324,6 +356,9 @@ impl RoomSim {
             ss_oracle: ss_oracle,
             echo: echo,
             void_sea: void_sea,
+            warp_point: watcher_warp.WarpPointState.none(),
+            spinning_top: spinning_top,
+            throne: throne,
             msc_objective_kind: msc_obj,
             scratch: scratch_mod.RoomScratch.empty(),
             out_cmds: Vec.[rcmd.RoomCmd].new(),
@@ -348,6 +383,18 @@ impl RoomSim {
 
     pub fn enable_void_sea(inout self: Self, sea_surface_y: f32, guardian_y: f32, center_x: f32) {
         self.void_sea = void_mod.VoidSeaState.new(sea_surface_y, guardian_y, center_x)
+    }
+
+    pub fn enable_warp_point(inout self: Self, pos_x: f32, pos_y: f32, target_room_idx: u32, target_tile_x: i32, target_tile_y: i32) {
+        self.warp_point = watcher_warp.WarpPointState.new(pos_x, pos_y, target_room_idx, target_tile_x, target_tile_y)
+    }
+
+    pub fn enable_spinning_top(inout self: Self, top_id: u8, pos_x: f32, pos_y: f32, exit_warp_room: u32) {
+        self.spinning_top = watcher_story.SpinningTopState.new(top_id, pos_x, pos_y, exit_warp_room, false)
+    }
+
+    pub fn enable_throne(inout self: Self, pos_x: f32, pos_y: f32) {
+        self.throne = watcher_story.ThroneState.new(pos_x, pos_y, false)
     }
 
     pub fn spawn_pearl(inout self: Self, x: f32, y: f32, pearl_id: u16) -> u32 needs Alloc {
@@ -434,6 +481,54 @@ impl RoomSim {
         inout progressed_none_groups: Vec[u32],
         inout next_creature_id: u32,
     ) -> u32 needs Alloc {
+        let mods = if msc_enabled { mods_mod.EnabledMods.downpour() } else { mods_mod.EnabledMods.vanilla() }
+        Self.spawn_creatures_from_dens_with_lineage_and_mods(
+            inout self,
+            in scenario,
+            slugcat_mask,
+            in mods,
+            world_seed,
+            lineage_groups,
+            lineage_steps,
+            inout progressed_none_groups,
+            inout next_creature_id,
+        )
+    }
+
+    pub fn spawn_creatures_from_dens_with_mods(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        slugcat_mask: u64,
+        in mods: mods_mod.EnabledMods,
+        world_seed: u32,
+        inout next_creature_id: u32,
+    ) -> u32 needs Alloc {
+        let empty_u32 = Vec.[u32].new()
+        var ignored_none = Vec.[u32].new()
+        Self.spawn_creatures_from_dens_with_lineage_and_mods(
+            inout self,
+            in scenario,
+            slugcat_mask,
+            in mods,
+            world_seed,
+            Vec.as_slice(empty_u32),
+            Vec.as_slice(empty_u32),
+            inout ignored_none,
+            inout next_creature_id,
+        )
+    }
+
+    pub fn spawn_creatures_from_dens_with_lineage_and_mods(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        slugcat_mask: u64,
+        in mods: mods_mod.EnabledMods,
+        world_seed: u32,
+        lineage_groups: view [u32],
+        lineage_steps: view [u32],
+        inout progressed_none_groups: Vec[u32],
+        inout next_creature_id: u32,
+    ) -> u32 needs Alloc {
         if self.rm.spawn_count == 0u32 {
             return 0u32
         }
@@ -441,14 +536,14 @@ impl RoomSim {
         let rm = self.rm
         var chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
         var creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
-        let cnt = creatures_mod.DenSpawner.spawn_room_creatures_with_lineage(
+        let cnt = creatures_mod.DenSpawner.spawn_room_creatures_with_lineage_and_mods(
             inout creatures,
             inout chunks,
             in scenario,
             in rm,
             ridx,
             slugcat_mask,
-            msc_enabled,
+            in mods,
             world_seed,
             lineage_groups,
             lineage_steps,
@@ -497,6 +592,31 @@ impl RoomSim {
         consumed_objs: view [u32],
         inout next_creature_id: u32,
     ) -> u32 needs Alloc {
+        let mods = if msc_enabled { mods_mod.EnabledMods.downpour() } else { mods_mod.EnabledMods.vanilla() }
+        Self.populate_placed_objects_and_random_items_with_mods(
+            inout self,
+            in scenario,
+            cls,
+            in mods,
+            world_seed,
+            consumed_rooms,
+            consumed_objs,
+            inout next_creature_id,
+        )
+    }
+
+    pub fn populate_placed_objects_and_random_items_with_mods(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        cls: player_mod.SlugcatClass,
+        in mods: mods_mod.EnabledMods,
+        world_seed: u32,
+        consumed_rooms: view [u32],
+        consumed_objs: view [u32],
+        inout next_creature_id: u32,
+    ) -> u32 needs Alloc {
+        let msc_enabled = mods.msc
+        let watcher_enabled = mods.watcher
         let ridx = self.room_idx
         let rm = self.rm
         var spawned: u32 = 0u32
@@ -707,6 +827,19 @@ impl RoomSim {
                     spawn_it = true
                     kind = items_mod.ItemKind.ElectricSpear
                     wait_cycles = 3u16
+                } else if watcher_enabled and str_mod.eq_ignore_ascii_case(tname, "Boomerang") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.Boomerang
+                    wait_cycles = 3u16
+                } else if watcher_enabled and str_mod.eq_ignore_ascii_case(tname, "Pomegranate") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.Pomegranate
+                    wait_cycles = 3u16
+                } else if watcher_enabled and str_mod.eq_ignore_ascii_case(tname, "WarpPoint") {
+                    if !self.warp_point.enabled {
+                        self.warp_point = watcher_warp.WarpPointState.new(po.x, po.y, 0xFFFF_FFFFu32, 0i32, 0i32)
+                    }
+                    continue
                 }
 
                 if spawn_it {
@@ -1094,7 +1227,7 @@ impl RoomSim {
         let has_worm_grass = self.worm_grass.patch_count > 0u8
         let has_shelter = match self.shelter { .Some(_) => true, .None => false }
         let has_gate = match self.gate { .Some(_) => true, .None => false }
-        let has_story = self.scavenger_toll.enabled or self.sl_oracle.enabled or self.ss_oracle.enabled or self.echo.enabled or self.void_sea.enabled
+        let has_story = self.scavenger_toll.enabled or self.sl_oracle.enabled or self.ss_oracle.enabled or self.echo.enabled or self.void_sea.enabled or self.warp_point.enabled or self.spinning_top.enabled or self.throne.enabled
         if (!has_chunks) and (!has_vessels) and (!has_cooldowns) and (!has_players) and (!has_items) and (!has_creatures) and (!has_worm_grass) and (!has_shelter) and (!has_gate) and (!has_story) {
             return
         }
@@ -1163,12 +1296,13 @@ impl RoomSim {
             } else {
                 player_mod.PlayerInput.neutral()
             }
-            player_mod.PlayerStore.step_with_gravity_and_msc(
+            player_mod.PlayerStore.step_with_gravity_and_mods(
                 inout players,
                 ridx,
                 ctx.tick,
                 zero_grav,
                 ctx.enabled_mods.msc,
+                ctx.enabled_mods.watcher,
                 in p_input,
                 inout chunks,
                 inout items,
@@ -1194,11 +1328,25 @@ impl RoomSim {
                     inout out_cmds,
                 )
             }
+            if ctx.enabled_mods.watcher {
+                let eff_grav_w = if zero_grav { 0.0f32 } else { grav }
+                watcher_slug.step_room_watcher_players(
+                    in ctx.enabled_mods,
+                    ridx,
+                    eff_grav_w,
+                    ctx.ripple_level,
+                    inout players,
+                    inout chunks,
+                    inout items,
+                    in shortcuts,
+                    inout out_cmds,
+                )
+            }
             // Death Rain crushing exposure kills outdoor players under open sky (RoomRain.cs).
             if (!is_shelter_room) and (rain_val.intensity > 0.5f32) and ((danger == pworld.DANGER_RAIN) or (danger == pworld.DANGER_FLOOD_AND_RAIN)) {
                 for pi_r in 0usize..Vec.len(players.players) {
                     let pid_r = players.players[pi_r].player_id
-                    if (!players.players[pi_r].alive) or players.players[pi_r].dead or players.players[pi_r].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_r) {
+                    if (!players.players[pi_r].alive) or players.players[pi_r].dead or players.players[pi_r].pending_transfer or players.players[pi_r].watcher.in_ripple_space or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_r) {
                         continue
                     }
                     let pbi_r = usize.from(players.players[pi_r].body_chunk)
@@ -1226,10 +1374,11 @@ impl RoomSim {
         }
 
         if has_items {
-            items_mod.ItemStore.step_with_msc_and_overrides(
+            items_mod.ItemStore.step_with_mods_and_overrides(
                 inout items,
                 ridx,
                 ctx.enabled_mods.msc,
+                ctx.enabled_mods.watcher,
                 inout chunks,
                 in scenario,
                 in rm,
@@ -1270,7 +1419,7 @@ impl RoomSim {
 
         if has_creatures or self.scavenger_toll.enabled {
             let water_y = if water.enabled { water.current_level } else { -10000.0f32 }
-            let smoke_snap = self.smoke
+            var smoke_tmp = self.smoke
             var toll_tmp = self.scavenger_toll
             var squad_tmp = self.scavenger_squad
             creatures_step.step_full_with_env(
@@ -1289,7 +1438,7 @@ impl RoomSim {
                 in rain_val,
                 water_y,
                 in ctx.communities,
-                in smoke_snap,
+                inout smoke_tmp,
                 inout toll_tmp,
                 inout squad_tmp,
                 inout chunks,
@@ -1300,6 +1449,7 @@ impl RoomSim {
                 in rm,
                 inout out_cmds,
             )
+            self.smoke = smoke_tmp
             self.scavenger_toll = toll_tmp
             self.scavenger_squad = squad_tmp
         }
@@ -1309,7 +1459,7 @@ impl RoomSim {
             wormgrass_mod.WormGrassStore.begin_tick(inout wg)
             for pi in 0usize..Vec.len(players.players) {
                 let pid = players.players[pi].player_id
-                if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid)) {
+                if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!players.players[pi].watcher.in_ripple_space) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid)) {
                     let pbi = usize.from(players.players[pi].body_chunk)
                     let repelled = ctx.enabled_mods.msc and (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] and msc_items.has_gooie_duck_repellent(in items, in chunks, chunks.pos_x[pbi], chunks.pos_y[pbi])
                     if (!repelled) and wormgrass_mod.WormGrassStore.step_target(inout wg, true, pid, players.players[pi].body_chunk, inout chunks) {
@@ -1555,6 +1705,93 @@ impl RoomSim {
             self.void_sea = vs
         }
 
+        // The Watcher DLC dynamic Warp creation, Warp Point transit, Spinning Top, and Throne encounters (strictly gated on enabled_mods.watcher)!
+        if ctx.enabled_mods.watcher {
+            var wp = self.warp_point
+            var player_camo_or_ripple = false
+            let watcher_p_ok = player_present and (active_pslot < Vec.len(players.players)) and (!players.players[active_pslot].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, player_id))
+            if watcher_p_ok {
+                player_camo_or_ripple = players.players[active_pslot].watcher.camo_active or players.players[active_pslot].watcher.in_ripple_space
+                if players.players[active_pslot].watcher.warp_create_triggered {
+                    let target_r = if wp.target_room_idx != 0xFFFF_FFFFu32 {
+                        wp.target_room_idx
+                    } else if (ctx.warp_fallback_a != INVALID_ROOM) and (ctx.warp_fallback_a != ridx) {
+                        ctx.warp_fallback_a
+                    } else if (ctx.warp_fallback_b != INVALID_ROOM) and (ctx.warp_fallback_b != ridx) {
+                        ctx.warp_fallback_b
+                    } else {
+                        ridx
+                    }
+                    watcher_warp.WarpPointState.activate_dynamic(inout wp, ridx, player_x, player_y + 12.0f32, target_r, 4i32, 3i32, inout out_cmds)
+                }
+            }
+            if self.spinning_top.enabled {
+                var st = self.spinning_top
+                let already_met = (st.top_id <= watcher_story.SPINNING_TOP_MAX_ID) and ((ctx.spinning_top_mask & (1u32 << u32.from(st.top_id))) != 0u32)
+                if already_met {
+                    st.encountered = true
+                    st.stage = 2u8
+                }
+                watcher_story.SpinningTopState.step(
+                    inout st,
+                    ridx,
+                    watcher_p_ok,
+                    rwc.Vec2.new(player_x, player_y),
+                    ctx.max_ripple_level,
+                    ctx.campaign_ending_u8,
+                    inout wp,
+                    inout out_cmds,
+                )
+                self.spinning_top = st
+            }
+            if wp.enabled {
+                if wp.target_room_idx == 0xFFFF_FFFFu32 {
+                    wp.target_room_idx = if (ctx.warp_fallback_a != INVALID_ROOM) and (ctx.warp_fallback_a != ridx) {
+                        ctx.warp_fallback_a
+                    } else if (ctx.warp_fallback_b != INVALID_ROOM) and (ctx.warp_fallback_b != ridx) {
+                        ctx.warp_fallback_b
+                    } else {
+                        ridx
+                    }
+                    if (wp.target_tile_x == 0i32) and (wp.target_tile_y == 0i32) {
+                        wp.target_tile_x = 4i32
+                        wp.target_tile_y = 3i32
+                    }
+                }
+                let warped = watcher_warp.WarpPointState.step(
+                    inout wp,
+                    ridx,
+                    watcher_p_ok,
+                    player_id,
+                    rwc.Vec2.new(player_x, player_y),
+                    player_camo_or_ripple,
+                    inout out_cmds,
+                )
+                if warped and watcher_p_ok {
+                    players.players[active_pslot].transfer_origin_x = player_x
+                    players.players[active_pslot].transfer_origin_y = player_y
+                }
+            }
+            self.warp_point = wp
+            if self.throne.enabled {
+                var th = self.throne
+                if ctx.prince_encountered {
+                    th.prince_met = true
+                    th.ending_triggered = true
+                    th.stage = 2u8
+                }
+                watcher_story.ThroneState.step(
+                    inout th,
+                    ridx,
+                    watcher_p_ok,
+                    rwc.Vec2.new(player_x, player_y),
+                    ctx.campaign_ending_u8,
+                    inout out_cmds,
+                )
+                self.throne = th
+            }
+        }
+
         match self.shelter {
             .Some(door_val) => {
                 var door = door_val
@@ -1686,6 +1923,9 @@ impl RoomSim {
         oracle_mod.SSOracleState.hash_into(in self.ss_oracle, inout h)
         echo_mod.EchoState.hash_into(in self.echo, inout h)
         void_mod.VoidSeaState.hash_into(in self.void_sea, inout h)
+        watcher_warp.WarpPointState.hash_into(in self.warp_point, inout h)
+        watcher_story.SpinningTopState.hash_into(in self.spinning_top, inout h)
+        watcher_story.ThroneState.hash_into(in self.throne, inout h)
     }
 }
 
@@ -2076,7 +2316,7 @@ impl SimWorld {
                     if first_room_idx == INVALID_ROOM {
                         first_room_idx = ridx
                     }
-                    Vec.push(inout rooms, RoomSim.from_scenario(in scenario, ridx))
+                    Vec.push(inout rooms, RoomSim.from_scenario_with_mods(in scenario, ridx, in mods))
                 }
             }
         }
@@ -2104,7 +2344,7 @@ impl SimWorld {
         var rooms = Vec.[RoomSim].with_capacity(usize.from(total_rooms))
         for ridx in 0u32..total_rooms {
             Vec.push(inout room_to_slot, ridx)
-            Vec.push(inout rooms, RoomSim.from_scenario(in scenario, ridx))
+            Vec.push(inout rooms, RoomSim.from_scenario_with_mods(in scenario, ridx, in mods))
         }
         let first_room = if total_rooms > 0u32 { 0u32 } else { INVALID_ROOM }
         let first_reg = if total_rooms > 0u32 { rooms[0usize].rm.region_idx } else { INVALID_REGION }
@@ -2152,7 +2392,7 @@ impl SimWorld {
                             start_room_idx = ridx
                         }
                     }
-                    Vec.push(inout rooms, RoomSim.from_scenario(in scenario, ridx))
+                    Vec.push(inout rooms, RoomSim.from_scenario_with_mods(in scenario, ridx, in save.enabled_mods))
                 }
             }
         }
@@ -2197,7 +2437,7 @@ impl SimWorld {
                     if start_room_idx == INVALID_ROOM {
                         start_room_idx = ridx
                     }
-                    Vec.push(inout rooms, RoomSim.from_scenario(in scenario, ridx))
+                    Vec.push(inout rooms, RoomSim.from_scenario_with_mods(in scenario, ridx, in mods))
                 }
             }
         }
@@ -2361,11 +2601,11 @@ impl SimWorld {
                 }
             }
             var prog_none = Vec.[u32].new()
-            let _ = RoomSim.spawn_creatures_from_dens_with_lineage(
+            let _ = RoomSim.spawn_creatures_from_dens_with_lineage_and_mods(
                 inout rms[si],
                 in scenario,
                 smask,
-                mods.msc,
+                in mods,
                 world_seed,
                 Vec.as_slice(lin_groups),
                 Vec.as_slice(lin_steps),
@@ -2378,11 +2618,11 @@ impl SimWorld {
                     save_mod.RegionState.advance_lineage(inout save.regions[reg_idx], prog_none[pni])
                 }
             }
-            let _ = RoomSim.populate_placed_objects_and_random_items(
+            let _ = RoomSim.populate_placed_objects_and_random_items_with_mods(
                 inout rms[si],
                 in scenario,
                 cls,
-                mods.msc,
+                in mods,
                 world_seed,
                 Vec.as_slice(cons_rooms),
                 Vec.as_slice(cons_objs),
@@ -2901,6 +3141,19 @@ impl SimWorld {
                             }
                         }
                     }
+                    .WatcherProgress(c) => {
+                        if self.meta.enabled_mods.watcher {
+                            if (c.event_kind == rcmd.WATCHER_EVENT_SPINNING_TOP_MET) and (c.value <= 15u32) {
+                                let _ = save_mod.SaveState.record_spinning_top(inout self.meta.save, u8.trunc(c.value))
+                            } else if (c.event_kind == rcmd.WATCHER_EVENT_RIPPLE_BOOST) and (c.value > 0u32) and (c.value <= 400u32) {
+                                save_mod.SaveState.raise_ripple(inout self.meta.save, f32.from(c.value) * 0.01f32)
+                            } else if c.event_kind == rcmd.WATCHER_EVENT_WARP_OPENED {
+                                save_mod.SaveState.record_warp_opened(inout self.meta.save)
+                            } else if c.event_kind == rcmd.WATCHER_EVENT_PRINCE_ENCOUNTERED {
+                                self.meta.save.prince_encountered = true
+                            }
+                        }
+                    }
                 }
             }
             Vec.clear(inout self.rooms[sidx].out_cmds)
@@ -3000,6 +3253,7 @@ impl SimWorld {
         var held_ckind: u8 = 0u8
         var cls = self.meta.slugcat_class
         var saved_msc = player_mod.MscPlayerState.new(cls, 0.0f32, 0.0f32)
+        var saved_watcher = player_mod.WatcherPlayerState.new()
         for pi in 0usize..Vec.len(self.rooms[from_slot].players.players) {
             if self.rooms[from_slot].players.players[pi].alive and (self.rooms[from_slot].players.players[pi].player_id == player_id) {
                 food = self.rooms[from_slot].players.players[pi].food_in_stomach
@@ -3015,9 +3269,11 @@ impl SimWorld {
                 held_ckind = self.rooms[from_slot].players.players[pi].held_creature_kind
                 cls = self.rooms[from_slot].players.players[pi].slugcat_class
                 saved_msc = self.rooms[from_slot].players.players[pi].msc
-                // Clear active MSC abilities & Yeek boost on room boundary transition.
+                saved_watcher = self.rooms[from_slot].players.players[pi].watcher
+                // Clear active MSC & Watcher abilities on room boundary transition.
                 player_mod.MscPlayerState.clear_active_abilities(inout saved_msc)
                 saved_msc.held_yeek_boost = false
+                player_mod.WatcherPlayerState.clear_active_abilities(inout saved_watcher)
                 break
             }
         }
@@ -3034,7 +3290,20 @@ impl SimWorld {
         let (g0, g1, back) = RoomSim.capture_and_despawn_player_items(inout self.rooms[from_slot], player_id)
         RoomSim.remove_player(inout self.rooms[from_slot], player_id)
         RoomSim.prewarm_buffers(inout self.rooms[to_slot])
-        let dest = rwc.tile_center(dest_tile_x, dest_tile_y)
+        let rm_to = self.rooms[to_slot].rm
+        let clamp_tx = if rm_to.width >= 3u32 {
+            let max_tx = i32.trunc(rm_to.width - 2u32)
+            if dest_tile_x < 1i32 { 1i32 } else if dest_tile_x > max_tx { max_tx } else { dest_tile_x }
+        } else {
+            dest_tile_x
+        }
+        let clamp_ty = if rm_to.height >= 3u32 {
+            let max_ty = i32.trunc(rm_to.height - 2u32)
+            if dest_tile_y < 1i32 { 1i32 } else if dest_tile_y > max_ty { max_ty } else { dest_tile_y }
+        } else {
+            dest_tile_y
+        }
+        let dest = rwc.tile_center(clamp_tx, clamp_ty)
         let new_pslot = RoomSim.spawn_player(inout self.rooms[to_slot], player_id, cls, dest.x, dest.y, food)
         if new_pslot < Vec.len(self.rooms[to_slot].players.players) {
             self.rooms[to_slot].players.players[new_pslot].food_quarters = food_q
@@ -3047,6 +3316,7 @@ impl SimWorld {
             self.rooms[to_slot].players.players[new_pslot].stomach_item_subkind = st_subkind
             self.rooms[to_slot].players.players[new_pslot].stomach_item_pearl_id = st_pearl
             self.rooms[to_slot].players.players[new_pslot].msc = saved_msc
+            self.rooms[to_slot].players.players[new_pslot].watcher = saved_watcher
             match carried_ac {
                 .Some(ac) => {
                     RoomSim.spawn_creature_from_abstract(inout self.rooms[to_slot], in ac, dest.x, dest.y)
@@ -3120,10 +3390,26 @@ impl SimWorld {
                     self.rooms[i].void_sea.stage = void_mod.VoidSeaStage.Inactive
                 }
             }
+            if self.rooms[i].spinning_top.enabled {
+                let tid = self.rooms[i].spinning_top.top_id
+                let met = (tid <= watcher_story.SPINNING_TOP_MAX_ID) and ((self.meta.save.spinning_top_mask & (1u32 << u32.from(tid))) != 0u32)
+                self.rooms[i].spinning_top.encountered = met
+                self.rooms[i].spinning_top.stage = if met { 2u8 } else { 0u8 }
+                self.rooms[i].spinning_top.spin_progress = if met { 1.0f32 } else { 0.0f32 }
+            }
+            if self.rooms[i].throne.enabled {
+                let pm = self.meta.save.prince_encountered
+                self.rooms[i].throne.prince_met = pm
+                self.rooms[i].throne.ending_triggered = pm
+                self.rooms[i].throne.stage = if pm { 2u8 } else { 0u8 }
+                self.rooms[i].throne.communion_progress = if pm { 1.0f32 } else { 0.0f32 }
+            }
         }
     }
 
     fn build_tick_context(in self: Self, tick: u32, in input: player_mod.PlayerInput) -> TickContext {
+        let wf_a = if Vec.len(self.rooms) > 0usize { self.rooms[0usize].room_idx } else { INVALID_ROOM }
+        let wf_b = if Vec.len(self.rooms) > 1usize { self.rooms[1usize].room_idx } else { INVALID_ROOM }
         TickContext.{
             tick: tick,
             global_rain: self.meta.global_rain,
@@ -3144,6 +3430,14 @@ impl SimWorld {
             visited_echoes_mask: save_mod.SaveState.visited_echoes_mask(in self.meta.save),
             primed_echoes_mask: save_mod.SaveState.primed_echoes_mask(in self.meta.save),
             cycle_number: self.meta.save.cycle_number,
+            ripple_level: self.meta.save.ripple_level,
+            max_ripple_level: self.meta.save.max_ripple_level,
+            spinning_top_mask: self.meta.save.spinning_top_mask,
+            prince_encountered: self.meta.save.prince_encountered,
+            pad_wctx0: 0u8,
+            pad_wctx1: 0u16,
+            warp_fallback_a: wf_a,
+            warp_fallback_b: wf_b,
             slugcat_mask: player_mod.slugcat_conditional_mask(self.meta.slugcat_class),
             enabled_mods: self.meta.enabled_mods,
             communities: self.meta.save.communities,
@@ -3243,6 +3537,7 @@ impl OverWorld {
         var out_held_ckind: u8 = 0u8
         var out_carried_ac = Option.[creatures_mod.AbstractCreature].None
         var out_msc = player_mod.MscPlayerState.new(world.meta.slugcat_class, 0.0f32, 0.0f32)
+        var out_watcher = player_mod.WatcherPlayerState.new()
         var g0 = CarriedItemSnapshot.none()
         var g1 = CarriedItemSnapshot.none()
         var back = CarriedItemSnapshot.none()
@@ -3262,8 +3557,10 @@ impl OverWorld {
                         out_held_cid = world.rooms[old_slot].players.players[pi].held_creature_id
                         out_held_ckind = world.rooms[old_slot].players.players[pi].held_creature_kind
                         out_msc = world.rooms[old_slot].players.players[pi].msc
+                        out_watcher = world.rooms[old_slot].players.players[pi].watcher
                         player_mod.MscPlayerState.clear_active_abilities(inout out_msc)
                         out_msc.held_yeek_boost = false
+                        player_mod.WatcherPlayerState.clear_active_abilities(inout out_watcher)
                         break
                     }
                 }
@@ -3321,6 +3618,7 @@ impl OverWorld {
                     next_world.rooms[nslot].players.players[pslot].stomach_item_subkind = out_st_subkind
                     next_world.rooms[nslot].players.players[pslot].stomach_item_pearl_id = out_st_pearl
                     next_world.rooms[nslot].players.players[pslot].msc = out_msc
+                    next_world.rooms[nslot].players.players[pslot].watcher = out_watcher
                     match out_carried_ac {
                         .Some(ac) => {
                             var ac_mut = ac

@@ -1,0 +1,423 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The Watcher DLC creature species step dispatch inside CreatureStore.
+
+module entities/creatures/watcher
+
+import ai/world as sw
+import dlc/msc/creatures as msc_cr
+import dlc/watcher/creatures as watcher_cr
+import entities/creatures/combat as ccombat
+import entities/creatures/pools as cpools
+import entities/creatures/slot as cslot
+import entities/creatures/store as cstore
+import entities/items as items_mod
+import entities/player as player_mod
+import entities/tier1/centipede as centi_mod
+import entities/tier1/cicada as cicada_mod
+import entities/tier1/leech as leech_mod
+import entities/tier1/lizard as lizard_mod
+import entities/tier1/rot as rot_mod
+import math/custom as rwc
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import std/math as math
+import story/effects as effects_mod
+import world/cmd as rcmd
+import world/environment as env_mod
+
+// Steps all 11 WatcherPools species deterministically with strict lifecycle, phasing, and finite guards!
+pub fn step_watcher_species(
+    inout store: cstore.CreatureStore,
+    i: usize,
+    n: usize,
+    room_idx: u32,
+    cid: u32,
+    cur_kind: sw.CreatureKind,
+    cur_wi: u32,
+    head_c: u32,
+    head_pos: rwc.Vec2,
+    prey_chunk: u32,
+    prey_pos_live: rwc.Vec2,
+    in pctx: ccombat.RoomPlayerSnapshot,
+    in shortcuts: env_mod.ShortcutHandler,
+    inout chunks: pchunks.BodyChunkTable,
+    inout items: items_mod.ItemStore,
+    inout players: player_mod.PlayerStore,
+    inout smoke: effects_mod.SmokePool,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    inout lizards: lizard_mod.LizardPool,
+    inout centipedes: centi_mod.CentipedePool,
+    inout cicadas: cicada_mod.CicadaPool,
+    inout leeches: leech_mod.LeechPool,
+    inout rot_pool: rot_mod.RotTentaclePool,
+    inout tier2: cpools.Tier2Pools,
+    inout tier3: cpools.Tier3Pools,
+    inout msc: msc_cr.MscPools,
+    inout watcher: watcher_cr.WatcherPools,
+    inout out_cmds: Vec[rcmd.RoomCmd],
+) needs Alloc {
+    if cur_wi == cslot.INVALID_CREATURE {
+        return
+    }
+    let wi = usize.from(cur_wi)
+    if !math.is_finite_f32(head_pos.x) or !math.is_finite_f32(head_pos.y) {
+        return
+    }
+
+    // Find nearest non-phased, alive, in-room player for Watcher species interaction.
+    var near_p_ok = false
+    var near_p_idx: usize = Vec.len(players.players)
+    var near_p_id: u32 = 0u32
+    var near_p_chunk: u32 = pchunks.INVALID_CHUNK
+    var near_p_pos = pctx.active_p_pos
+    var near_p_d2: f32 = 1.0e12f32
+    for pi in 0usize..Vec.len(players.players) {
+        let pid = players.players[pi].player_id
+        if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!players.players[pi].watcher.in_ripple_space) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid)) {
+            let pbi = usize.from(players.players[pi].body_chunk)
+            if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                let pp = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+                if math.is_finite_f32(pp.x) and math.is_finite_f32(pp.y) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head_pos, pp) {
+                    let d2 = rwc.dist_sq(head_pos, pp)
+                    if d2 < near_p_d2 {
+                        near_p_d2 = d2
+                        near_p_ok = true
+                        near_p_idx = pi
+                        near_p_id = pid
+                        near_p_chunk = players.players[pi].body_chunk
+                        near_p_pos = pp
+                    }
+                }
+            }
+        }
+    }
+
+    match cur_kind {
+        .Barnacle => {
+            if wi >= Vec.len(watcher.barnacles) { return }
+            let threat = store.slots[i].threat_tracker.has_threat or (near_p_ok and (near_p_d2 < (85.0f32 * 85.0f32)))
+            watcher_cr.BarnacleState.step(inout watcher.barnacles[wi], head_c, threat, inout chunks)
+        }
+        .DrillCrab => {
+            if wi >= Vec.len(watcher.drill_crabs) { return }
+            let has_t = (prey_chunk != pchunks.INVALID_CHUNK) or near_p_ok
+            let tpos = if prey_chunk != pchunks.INVALID_CHUNK { prey_pos_live } else { near_p_pos }
+            let charging = watcher_cr.DrillCrabState.step(inout watcher.drill_crabs[wi], room_idx, head_c, has_t, tpos, inout chunks, inout out_cmds)
+            if charging {
+                if near_p_ok {
+                    let (p_hit, hpi) = ccombat.can_strike_live_player(head_pos, 32.0f32, near_p_id, in players, in shortcuts, in chunks, in scenario, in rm)
+                    if p_hit {
+                        players.players[hpi].dead = true
+                        players.players[hpi].body_mode = player_mod.BodyModeIndex.Dead
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                            room_idx: room_idx,
+                            killer_id: cid,
+                            victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                            pad0: 0u8,
+                            pad1: 0u16,
+                        }))
+                    }
+                }
+                for oi in 0usize..n {
+                    if (oi == i) or (!store.alive[oi]) or (store.slots[oi].held_by_player_id != cslot.INVALID_CREATURE) {
+                        continue
+                    }
+                    let (c_hit, _) = ccombat.can_strike_live_creature(head_pos, 32.0f32, store.slots[oi].creature_id, in store, in shortcuts, in chunks, in scenario, in rm)
+                    if c_hit {
+                        let otpl = sw.StaticWorld.template(store.slots[oi].kind)
+                        let dk = cslot.HealthState.apply_hit(inout store.slots[oi].health_state, in otpl, 1.4f32, 55.0f32, cid)
+                        cstore.finalize_creature_victim_harm(oi, dk, true, false, cid, room_idx, inout store, in shortcuts, inout chunks, inout items, inout players, inout lizards, inout centipedes, inout cicadas, inout leeches, inout rot_pool, inout tier2, inout tier3, inout msc, inout watcher, inout out_cmds)
+                    }
+                }
+            }
+        }
+        .Tardigrade => {
+            if wi >= Vec.len(watcher.tardigrades) { return }
+            let startled = store.slots[i].threat_tracker.has_threat or (near_p_ok and (near_p_d2 < (75.0f32 * 75.0f32)))
+            watcher_cr.TardigradeState.step(inout watcher.tardigrades[wi], head_c, startled, inout chunks)
+        }
+        .SandGrub => {
+            if wi >= Vec.len(watcher.sand_grubs) { return }
+            let has_t = near_p_ok or (prey_chunk != pchunks.INVALID_CHUNK)
+            let tpos = if near_p_ok { near_p_pos } else { prey_pos_live }
+            let struck = watcher_cr.SandGrubState.step(inout watcher.sand_grubs[wi], head_c, has_t, tpos, inout chunks)
+            if struck and near_p_ok {
+                let (p_hit, hpi) = ccombat.can_strike_live_player(head_pos, 32.0f32, near_p_id, in players, in shortcuts, in chunks, in scenario, in rm)
+                if p_hit {
+                    if players.players[hpi].stun_ticks < 45i32 {
+                        players.players[hpi].stun_ticks = 45i32
+                    }
+                    let pbi = usize.from(players.players[hpi].body_chunk)
+                    if pbi < Vec.len(chunks.vel_y) {
+                        chunks.vel_y[pbi] = chunks.vel_y[pbi] - 4.0f32
+                    }
+                }
+            }
+        }
+        .Loach => {
+            if wi >= Vec.len(watcher.loaches) { return }
+            let has_t = near_p_ok or (prey_chunk != pchunks.INVALID_CHUNK)
+            let tpos = if near_p_ok { near_p_pos } else { prey_pos_live }
+            let inhaling = watcher_cr.LoachState.step(inout watcher.loaches[wi], head_c, has_t, tpos, inout chunks)
+            if inhaling {
+                // Pull nearby non-phased players & creatures toward Loach maw, crushing at close range!
+                for pi in 0usize..Vec.len(players.players) {
+                    let pid = players.players[pi].player_id
+                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!players.players[pi].watcher.in_ripple_space) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid)) {
+                        let pbi = usize.from(players.players[pi].body_chunk)
+                        if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                            let pp = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+                            let d = rwc.dist(head_pos, pp)
+                            if math.is_finite_f32(d) and (d <= 200.0f32) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head_pos, pp) {
+                                if d <= 30.0f32 {
+                                    players.players[pi].dead = true
+                                    players.players[pi].body_mode = player_mod.BodyModeIndex.Dead
+                                    Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                        room_idx: room_idx,
+                                        killer_id: cid,
+                                        victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                                        pad0: 0u8,
+                                        pad1: 0u16,
+                                    }))
+                                } else {
+                                    let dir = rwc.Vec2.normalized(rwc.Vec2.sub(head_pos, pp))
+                                    chunks.vel_x[pbi] = chunks.vel_x[pbi] + (dir.x * 1.4f32)
+                                    chunks.vel_y[pbi] = chunks.vel_y[pbi] + (dir.y * 0.9f32)
+                                }
+                            }
+                        }
+                    }
+                }
+                for oi in 0usize..n {
+                    if (oi == i) or (!store.alive[oi]) or store.slots[oi].health_state.dead or store.slots[oi].in_den or store.slots[oi].pending_transfer or (store.slots[oi].held_by_player_id != cslot.INVALID_CREATURE) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[oi].creature_id) {
+                        continue
+                    }
+                    let ohc = usize.from(store.slots[oi].chunk_indices[0usize])
+                    if (ohc < Vec.len(chunks.alive)) and chunks.alive[ohc] {
+                        let op = rwc.Vec2.new(chunks.pos_x[ohc], chunks.pos_y[ohc])
+                        let d = rwc.dist(head_pos, op)
+                        if math.is_finite_f32(d) and (d <= 190.0f32) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head_pos, op) {
+                            if d <= 30.0f32 {
+                                let otpl = sw.StaticWorld.template(store.slots[oi].kind)
+                                let lk = cslot.HealthState.apply_hit(inout store.slots[oi].health_state, in otpl, 4.0f32, 90.0f32, cid)
+                                cstore.finalize_creature_victim_harm(oi, lk, true, false, cid, room_idx, inout store, in shortcuts, inout chunks, inout items, inout players, inout lizards, inout centipedes, inout cicadas, inout leeches, inout rot_pool, inout tier2, inout tier3, inout msc, inout watcher, inout out_cmds)
+                            } else {
+                                let dir = rwc.Vec2.normalized(rwc.Vec2.sub(head_pos, op))
+                                chunks.vel_x[ohc] = chunks.vel_x[ohc] + (dir.x * 1.4f32)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .BoxWorm => {
+            if wi >= Vec.len(watcher.box_worms) { return }
+            let near = near_p_ok and (near_p_d2 <= (110.0f32 * 110.0f32))
+            let vented = watcher_cr.BoxWormState.step(inout watcher.box_worms[wi], room_idx, head_c, near, in chunks, inout smoke, inout out_cmds)
+            if vented and near_p_ok {
+                let (p_hit, hpi) = ccombat.can_strike_live_player(head_pos, 72.0f32, near_p_id, in players, in shortcuts, in chunks, in scenario, in rm)
+                if p_hit {
+                    if players.players[hpi].stun_ticks < 28i32 {
+                        players.players[hpi].stun_ticks = 28i32
+                    }
+                    let pbi = usize.from(players.players[hpi].body_chunk)
+                    if pbi < Vec.len(chunks.vel_y) {
+                        let push = rwc.Vec2.normalized(rwc.Vec2.sub(near_p_pos, head_pos))
+                        chunks.vel_x[pbi] = chunks.vel_x[pbi] + (push.x * 5.0f32)
+                        chunks.vel_y[pbi] = chunks.vel_y[pbi] + 3.5f32
+                    }
+                }
+            }
+        }
+        .Rattler => {
+            if wi >= Vec.len(watcher.rattlers) { return }
+            let has_t = (prey_chunk != pchunks.INVALID_CHUNK) or near_p_ok
+            let tpos = if prey_chunk != pchunks.INVALID_CHUNK { prey_pos_live } else { near_p_pos }
+            let lunging = watcher_cr.RattlerState.step(inout watcher.rattlers[wi], head_c, has_t, tpos, inout chunks)
+            if lunging {
+                if near_p_ok {
+                    let (p_hit, hpi) = ccombat.can_strike_live_player(head_pos, 28.0f32, near_p_id, in players, in shortcuts, in chunks, in scenario, in rm)
+                    if p_hit {
+                        players.players[hpi].dead = true
+                        players.players[hpi].body_mode = player_mod.BodyModeIndex.Dead
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                            room_idx: room_idx,
+                            killer_id: cid,
+                            victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                            pad0: 0u8,
+                            pad1: 0u16,
+                        }))
+                    }
+                }
+                for oi in 0usize..n {
+                    if (oi == i) or (!store.alive[oi]) or (store.slots[oi].held_by_player_id != cslot.INVALID_CREATURE) {
+                        continue
+                    }
+                    let (c_hit, _) = ccombat.can_strike_live_creature(head_pos, 28.0f32, store.slots[oi].creature_id, in store, in shortcuts, in chunks, in scenario, in rm)
+                    if c_hit {
+                        let otpl = sw.StaticWorld.template(store.slots[oi].kind)
+                        let rk = cslot.HealthState.apply_hit(inout store.slots[oi].health_state, in otpl, 1.3f32, 48.0f32, cid)
+                        cstore.finalize_creature_victim_harm(oi, rk, true, false, cid, room_idx, inout store, in shortcuts, inout chunks, inout items, inout players, inout lizards, inout centipedes, inout cicadas, inout leeches, inout rot_pool, inout tier2, inout tier3, inout msc, inout watcher, inout out_cmds)
+                    }
+                }
+            }
+        }
+        .Frog => {
+            if wi >= Vec.len(watcher.frogs) { return }
+            // Validate existing Frog latch against death/stun/vessel/transfer/phasing!
+            if watcher.frogs[wi].latched_type == watcher_cr.FROG_LATCH_PLAYER {
+                let lid = watcher.frogs[wi].latched_id
+                let lc = watcher.frogs[wi].latched_chunk
+                var l_ok = false
+                for pi in 0usize..Vec.len(players.players) {
+                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!players.players[pi].watcher.in_ripple_space) and (players.players[pi].stun_ticks == 0i32) and (players.players[pi].player_id == lid) and (players.players[pi].body_chunk == lc) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, lid)) {
+                        l_ok = true
+                        break
+                    }
+                }
+                if !l_ok {
+                    watcher_cr.FrogState.detach(inout watcher.frogs[wi])
+                }
+            } else if watcher.frogs[wi].latched_type == watcher_cr.FROG_LATCH_CREATURE {
+                let lid = watcher.frogs[wi].latched_id
+                let lc = watcher.frogs[wi].latched_chunk
+                var l_ok = false
+                match cstore.CreatureStore.find_slot_by_id(in store, lid) {
+                    .Some(lsi) => {
+                        if (!store.slots[lsi].health_state.dead) and (!store.slots[lsi].in_den) and (!store.slots[lsi].pending_transfer) and (store.slots[lsi].chunk_indices[0usize] == lc) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, lid)) {
+                            l_ok = true
+                        }
+                    }
+                    .None => {},
+                }
+                if !l_ok {
+                    watcher_cr.FrogState.detach(inout watcher.frogs[wi])
+                }
+            }
+
+            let frog_has_t = near_p_ok and (near_p_idx < Vec.len(players.players)) and (players.players[near_p_idx].stun_ticks == 0i32) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head_pos, near_p_pos)
+            let t_type = if frog_has_t { watcher_cr.FROG_LATCH_PLAYER } else { watcher_cr.FROG_LATCH_NONE }
+            watcher_cr.FrogState.step(inout watcher.frogs[wi], head_c, frog_has_t, t_type, near_p_id, near_p_chunk, inout chunks)
+            if watcher.frogs[wi].latched_type == watcher_cr.FROG_LATCH_PLAYER {
+                let lid = watcher.frogs[wi].latched_id
+                for pi in 0usize..Vec.len(players.players) {
+                    if players.players[pi].alive and (!players.players[pi].dead) and (players.players[pi].player_id == lid) {
+                        if players.players[pi].watcher.frog_latch_count < 8u8 {
+                            players.players[pi].watcher.frog_latch_count = players.players[pi].watcher.frog_latch_count + 1u8
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        .SkyWhale => {
+            if wi >= Vec.len(watcher.sky_whales) { return }
+            let room_w_px = f32.from(rm.width) * rwc.TILE_SIZE
+            let deck = watcher_cr.SkyWhaleState.step(inout watcher.sky_whales[wi], head_c, room_w_px, inout chunks)
+            let deck_ok = math.is_finite_f32(deck.x) and math.is_finite_f32(deck.y)
+            // Ride / dismount on SkyWhale dorsal deck!
+            if watcher.sky_whales[wi].rider_player_id != watcher_cr.INVALID_RIDER_ID {
+                let rid = watcher.sky_whales[wi].rider_player_id
+                var kept = false
+                if deck_ok {
+                    for pi in 0usize..Vec.len(players.players) {
+                        if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!players.players[pi].watcher.in_ripple_space) and (players.players[pi].stun_ticks == 0i32) and (players.players[pi].player_id == rid) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, rid)) {
+                            let jmp_edge = players.players[pi].input.jmp and (!players.players[pi].prev_input.jmp)
+                            if jmp_edge {
+                                watcher_cr.SkyWhaleState.clear_rider(inout watcher.sky_whales[wi])
+                                players.players[pi].watcher.riding_sky_whale = false
+                                let pbi = usize.from(players.players[pi].body_chunk)
+                                let phi = usize.from(players.players[pi].head_chunk)
+                                if (pbi < Vec.len(chunks.alive)) and (phi < Vec.len(chunks.alive)) {
+                                    chunks.vel_y[pbi] = 8.2f32
+                                    chunks.vel_y[phi] = 8.6f32
+                                }
+                            } else {
+                                pchunks.BodyChunkTable.set_pos(inout chunks, players.players[pi].body_chunk, deck.x, deck.y)
+                                pchunks.BodyChunkTable.set_pos(inout chunks, players.players[pi].head_chunk, deck.x, deck.y + 17.0f32)
+                                let pbi = usize.from(players.players[pi].body_chunk)
+                                let phi = usize.from(players.players[pi].head_chunk)
+                                if (pbi < Vec.len(chunks.alive)) and (phi < Vec.len(chunks.alive)) {
+                                    chunks.vel_x[pbi] = chunks.vel_x[usize.from(head_c)]
+                                    chunks.vel_y[pbi] = 0.9f32
+                                    chunks.vel_x[phi] = chunks.vel_x[usize.from(head_c)]
+                                    chunks.vel_y[phi] = 0.9f32
+                                }
+                                players.players[pi].watcher.riding_sky_whale = true
+                                kept = true
+                            }
+                            break
+                        }
+                    }
+                }
+                if !kept {
+                    watcher_cr.SkyWhaleState.clear_rider(inout watcher.sky_whales[wi])
+                }
+            } else if deck_ok and near_p_ok and (near_p_idx < Vec.len(players.players)) and (!players.players[near_p_idx].watcher.riding_sky_whale) {
+                let pbi = usize.from(players.players[near_p_idx].body_chunk)
+                if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] and (players.players[near_p_idx].stun_ticks == 0i32) {
+                    let pp = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+                    if (math.abs_f32(pp.x - deck.x) <= 44.0f32) and (math.abs_f32(pp.y - deck.y) <= 28.0f32) and (chunks.vel_y[pbi] <= 1.5f32) {
+                        watcher.sky_whales[wi].rider_player_id = near_p_id
+                        players.players[near_p_idx].watcher.riding_sky_whale = true
+                        pchunks.BodyChunkTable.set_pos(inout chunks, players.players[near_p_idx].body_chunk, deck.x, deck.y)
+                        pchunks.BodyChunkTable.set_pos(inout chunks, players.players[near_p_idx].head_chunk, deck.x, deck.y + 17.0f32)
+                    }
+                }
+            }
+        }
+        .FireSprite => {
+            if wi >= Vec.len(watcher.fire_sprites) { return }
+            let disturbed = near_p_ok and (near_p_d2 <= (70.0f32 * 70.0f32))
+            watcher_cr.FireSpriteState.step(inout watcher.fire_sprites[wi], head_c, disturbed, inout chunks)
+            // Warmth from FireSprite eases hypothermia for nearby players (e.g. when combined with MSC)!
+            if near_p_ok and (near_p_idx < Vec.len(players.players)) and (near_p_d2 <= (140.0f32 * 140.0f32)) {
+                if math.is_finite_f32(players.players[near_p_idx].msc.hypothermia) and (players.players[near_p_idx].msc.hypothermia > 0.0f32) {
+                    players.players[near_p_idx].msc.hypothermia = math.max_f32(0.0f32, players.players[near_p_idx].msc.hypothermia - 0.008f32)
+                }
+            }
+        }
+        .BigMoth => {
+            if wi >= Vec.len(watcher.big_moths) { return }
+            watcher_cr.BigMothState.step(inout watcher.big_moths[wi], head_c, inout chunks)
+            if watcher.big_moths[wi].rider_player_id != watcher_cr.INVALID_RIDER_ID {
+                let rid = watcher.big_moths[wi].rider_player_id
+                var kept = false
+                for pi in 0usize..Vec.len(players.players) {
+                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!players.players[pi].watcher.in_ripple_space) and (players.players[pi].stun_ticks == 0i32) and (players.players[pi].player_id == rid) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, rid)) {
+                        let wants_hold = players.players[pi].input.pckp and (watcher.big_moths[wi].stamina > 0.02f32)
+                        if wants_hold {
+                            let phi = usize.from(players.players[pi].head_chunk)
+                            if (phi < Vec.len(chunks.alive)) and chunks.alive[phi] {
+                                let mx = chunks.pos_x[phi]
+                                let my = chunks.pos_y[phi] + 14.0f32
+                                pchunks.BodyChunkTable.set_pos(inout chunks, head_c, mx, my)
+                                players.players[pi].watcher.riding_moth = true
+                                players.players[pi].watcher.riding_moth_id = cid
+                                kept = true
+                            }
+                        } else {
+                            players.players[pi].watcher.riding_moth = false
+                            players.players[pi].watcher.riding_moth_id = player_mod.INVALID_HELD_CREATURE
+                        }
+                        break
+                    }
+                }
+                if !kept {
+                    watcher_cr.BigMothState.release_rider(inout watcher.big_moths[wi])
+                }
+            } else if near_p_ok and (near_p_idx < Vec.len(players.players)) and (!players.players[near_p_idx].watcher.riding_moth) {
+                if players.players[near_p_idx].input.pckp and (players.players[near_p_idx].stun_ticks == 0i32) and (watcher.big_moths[wi].stamina > 0.15f32) and (near_p_d2 <= (44.0f32 * 44.0f32)) {
+                    watcher.big_moths[wi].rider_player_id = near_p_id
+                    players.players[near_p_idx].watcher.riding_moth = true
+                    players.players[near_p_idx].watcher.riding_moth_id = cid
+                }
+            }
+        }
+        _ => {},
+    }
+}
