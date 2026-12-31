@@ -16,7 +16,11 @@ import codecs/fsb5/types as fsb5_types
 import codecs/fsb5/vorbis as fsb5_vorbis
 import codecs/vorbis/decoder as vorbis_dec
 import codecs/wav/decoder as wav_dec
+import core/adpcm as adpcm_mod
 import core/error as rerr
+import core/filter as lpf_mod
+import core/math as cmath
+import core/vorbissetup as vsetup
 import pack/audio as paudio
 import pack/error as perr
 import pack/mmap/blob as mblob
@@ -316,82 +320,113 @@ pub struct ResolvedVariant {
     volume: f32,
     pitch: f32,
     doppler_fac: f32,
+    range_fac: f32,
+    ignore_effects: f32,
     min_distance: f32,
     max_distance: f32,
 }
 
+// Samples one variant matching SoundLoader.cs:206-207:
+//   vol = Lerp(rhs.minVol, rhs.maxVol, r1) * sid.volume (preserving explicit 0.0)
+//   pitch = Lerp(rhs.minPitch, rhs.maxPitch, r2) * (sid.pitch + jitter)
+//   ignore_effects = pre-lerped Lerp(rhs.ignoreEffects, 1.0, lhs.ignoreEffects)
 fn sample_variant_entry(
     in sid: paudio.SoundIdEntry,
     in v: paudio.SoundVariantEntry,
+    in extra: paudio.SoundVariantExtra,
     inout rng: AudioRng,
 ) -> ResolvedVariant {
     let v_lo = if v.min_vol <= v.max_vol { v.min_vol } else { v.max_vol }
     let v_hi = if v.max_vol >= v.min_vol { v.max_vol } else { v.min_vol }
     let p_lo = if v.min_pitch <= v.max_pitch { v.min_pitch } else { v.max_pitch }
     let p_hi = if v.max_pitch >= v.min_pitch { v.max_pitch } else { v.min_pitch }
-    let base_v = AudioRng.range_f32(inout rng, v_lo, v_hi) * (if sid.volume > 0.0f32 { sid.volume } else { 1.0f32 })
-    var base_p = AudioRng.range_f32(inout rng, p_lo, p_hi) * (if sid.pitch > 0.0f32 { sid.pitch } else { 1.0f32 })
-    if sid.pitch_range > 0.0f32 {
-        let jitter = AudioRng.range_f32(inout rng, -sid.pitch_range, sid.pitch_range)
-        base_p = base_p + jitter
+
+    let sid_vol = if cmath.is_finite_f32(sid.volume) and (sid.volume >= 0.0f32) {
+        sid.volume
+    } else {
+        1.0f32
     }
-    if base_p < 0.05f32 {
+    let rhs_vol = AudioRng.range_f32(inout rng, v_lo, v_hi)
+    let base_v = rhs_vol * sid_vol
+
+    let rhs_pitch = AudioRng.range_f32(inout rng, p_lo, p_hi)
+    let sid_pitch = if cmath.is_finite_f32(sid.pitch) and (sid.pitch > 0.0f32) {
+        sid.pitch
+    } else {
+        1.0f32
+    }
+    let jitter = if cmath.is_finite_f32(sid.pitch_range) and (sid.pitch_range > 0.0f32) {
+        AudioRng.range_f32(inout rng, -sid.pitch_range, sid.pitch_range)
+    } else {
+        0.0f32
+    }
+    var base_p = rhs_pitch * (sid_pitch + jitter)
+    if (!cmath.is_finite_f32(base_p)) or (base_p < 0.05f32) {
         base_p = 0.05f32
     }
-    let dfac = if v.doppler_fac >= 0.0f32 { v.doppler_fac } else { sid.doppler }
+
+    let dfac = if cmath.is_finite_f32(v.doppler_fac) and (v.doppler_fac >= 0.0f32) {
+        v.doppler_fac
+    } else if cmath.is_finite_f32(sid.doppler) and (sid.doppler >= 0.0f32) {
+        sid.doppler
+    } else {
+        1.0f32
+    }
+    let rfac = if cmath.is_finite_f32(sid.range_fac) and (sid.range_fac > 0.0f32) {
+        sid.range_fac
+    } else {
+        1.0f32
+    }
+    let ie = math.max_f32(cmath.clamp01_f32(extra.ignore_effects), cmath.clamp01_f32(sid.ignore_effects))
+    let max_d = if cmath.is_finite_f32(sid.max_distance) and (sid.max_distance > 0.0f32) {
+        sid.max_distance
+    } else {
+        1000.0f32 * rfac
+    }
+
     ResolvedVariant.{
         clip_idx: v.clip_idx,
-        volume: if base_v < 0.0f32 { 0.0f32 } else { base_v },
+        volume: if (!cmath.is_finite_f32(base_v)) or (base_v < 0.0f32) { 0.0f32 } else { base_v },
         pitch: base_p,
         doppler_fac: dfac,
-        min_distance: sid.min_distance,
-        max_distance: if sid.max_distance > 0.0f32 { sid.max_distance } else { 1000.0f32 },
+        range_fac: rfac,
+        ignore_effects: ie,
+        min_distance: cmath.sanitize_f32(sid.min_distance, 0.0f32),
+        max_distance: max_d,
     }
 }
 
-// Resolves a SoundID entry into one weighted random variant or all variants when SOUND_FLAG_PLAY_ALL is set.
-pub fn resolve_sound_variants(
+fn pick_weighted_variant_in_group(
     in pack: paudio.AudioPack,
-    sound_idx: u32,
+    in sid: paudio.SoundIdEntry,
+    filter_group: bool,
+    target_group: u16,
     inout rng: AudioRng,
-    inout out: Vec[ResolvedVariant],
-) -> usize needs Alloc fails rerr.RwAudioError {
-    Vec.clear(inout out)
-    let sid = paudio.AudioPack.sound_id(in pack, sound_idx) catch |e| {
-        fail rerr.RwAudioError.PackError(e)
-    }
-    if sid.variant_count == 0u32 {
-        return 0usize
-    }
-
-    let play_all = (sid.flags & paudio.SOUND_FLAG_PLAY_ALL) != 0u32
-    if play_all {
-        for i in 0u32..sid.variant_count {
-            let v = paudio.AudioPack.sound_variant(in pack, sid.first_variant + i) catch |e| {
-                fail rerr.RwAudioError.PackError(e)
-            }
-            if v.clip_idx != perr.INVALID_INDEX {
-                Vec.push(inout out, sample_variant_entry(in sid, in v, inout rng))
-            }
-        }
-        return Vec.len(out)
-    }
-
-    // Weighted random choice across variants that point to a valid clip_idx.
+) -> Option[ResolvedVariant] fails rerr.RwAudioError {
     var total_weight: f32 = 0.0f32
     var valid_count: u32 = 0u32
     for i in 0u32..sid.variant_count {
-        let v = paudio.AudioPack.sound_variant(in pack, sid.first_variant + i) catch |e| {
+        let vidx = sid.first_variant + i
+        let v = paudio.AudioPack.sound_variant(in pack, vidx) catch |e| {
             fail rerr.RwAudioError.PackError(e)
         }
-        if v.clip_idx != perr.INVALID_INDEX {
-            let w = if v.weight > 0.0f32 { v.weight } else { 1.0f32 }
-            total_weight = total_weight + w
-            valid_count = valid_count + 1u32
+        if v.clip_idx == perr.INVALID_INDEX {
+            continue
         }
+        if filter_group {
+            let ex = paudio.AudioPack.sound_variant_extra(in pack, vidx) catch |e| {
+                fail rerr.RwAudioError.PackError(e)
+            }
+            if ex.group_id != target_group {
+                continue
+            }
+        }
+        let w = if cmath.is_finite_f32(v.weight) and (v.weight > 0.0f32) { v.weight } else { 1.0f32 }
+        total_weight = total_weight + w
+        valid_count = valid_count + 1u32
     }
     if valid_count == 0u32 {
-        return 0usize
+        return Option.[ResolvedVariant].None
     }
 
     let pick = AudioRng.next_f32_01(inout rng) * total_weight
@@ -407,22 +442,107 @@ pub fn resolve_sound_variants(
         max_pitch: 1.0f32,
         doppler_fac: 1.0f32,
     }
+    var chosen_ex = paudio.SoundVariantExtra.{
+        ignore_effects: 0.0f32,
+        group_id: 0u16,
+        pad: 0u16,
+    }
     for i in 0u32..sid.variant_count {
-        let v = paudio.AudioPack.sound_variant(in pack, sid.first_variant + i) catch |e| {
+        let vidx = sid.first_variant + i
+        let v = paudio.AudioPack.sound_variant(in pack, vidx) catch |e| {
             fail rerr.RwAudioError.PackError(e)
         }
         if v.clip_idx == perr.INVALID_INDEX {
             continue
         }
+        let ex = paudio.AudioPack.sound_variant_extra(in pack, vidx) catch |e| {
+            fail rerr.RwAudioError.PackError(e)
+        }
+        if filter_group and (ex.group_id != target_group) {
+            continue
+        }
         chosen_v = v
-        let w = if v.weight > 0.0f32 { v.weight } else { 1.0f32 }
+        chosen_ex = ex
+        let w = if cmath.is_finite_f32(v.weight) and (v.weight > 0.0f32) { v.weight } else { 1.0f32 }
         accum = accum + w
         if pick < accum {
             break
         }
     }
-    if chosen_v.clip_idx != perr.INVALID_INDEX {
-        Vec.push(inout out, sample_variant_entry(in sid, in chosen_v, inout rng))
+    if chosen_v.clip_idx == perr.INVALID_INDEX {
+        return Option.[ResolvedVariant].None
+    }
+    Option.[ResolvedVariant].Some(sample_variant_entry(in sid, in chosen_v, in chosen_ex, inout rng))
+}
+
+// Resolves a SoundID entry matching SoundLoader.cs:
+// - Respects silent_chance (SoundLoader.cs:949-962).
+// - When SOUND_FLAG_PLAY_ALL is set, picks ONE random variation per distinct RHS group_id.
+// - Otherwise picks ONE weighted-random variant across all valid variants.
+pub fn resolve_sound_variants(
+    in pack: paudio.AudioPack,
+    sound_idx: u32,
+    inout rng: AudioRng,
+    inout out: Vec[ResolvedVariant],
+) -> usize needs Alloc fails rerr.RwAudioError {
+    Vec.clear(inout out)
+    let sid = paudio.AudioPack.sound_id(in pack, sound_idx) catch |e| {
+        fail rerr.RwAudioError.PackError(e)
+    }
+    if sid.variant_count == 0u32 {
+        return 0usize
+    }
+
+    // SoundLoader.ShouldSoundPlay: skip when silent_chance triggers.
+    if cmath.is_finite_f32(sid.silent_chance) and (sid.silent_chance > 0.0f32) {
+        if (sid.silent_chance >= 1.0f32) or (AudioRng.next_f32_01(inout rng) < sid.silent_chance) {
+            return 0usize
+        }
+    }
+
+    let play_all = (sid.flags & paudio.SOUND_FLAG_PLAY_ALL) != 0u32
+    if play_all {
+        for i in 0u32..sid.variant_count {
+            let vidx = sid.first_variant + i
+            let v = paudio.AudioPack.sound_variant(in pack, vidx) catch |e| {
+                fail rerr.RwAudioError.PackError(e)
+            }
+            if v.clip_idx == perr.INVALID_INDEX {
+                continue
+            }
+            let ex = paudio.AudioPack.sound_variant_extra(in pack, vidx) catch |e| {
+                fail rerr.RwAudioError.PackError(e)
+            }
+            var already_seen = false
+            for j in 0u32..i {
+                let pvidx = sid.first_variant + j
+                let pv = paudio.AudioPack.sound_variant(in pack, pvidx) catch |e| {
+                    fail rerr.RwAudioError.PackError(e)
+                }
+                if pv.clip_idx == perr.INVALID_INDEX {
+                    continue
+                }
+                let pex = paudio.AudioPack.sound_variant_extra(in pack, pvidx) catch |e| {
+                    fail rerr.RwAudioError.PackError(e)
+                }
+                if pex.group_id == ex.group_id {
+                    already_seen = true
+                    break
+                }
+            }
+            if !already_seen {
+                match pick_weighted_variant_in_group(in pack, in sid, true, ex.group_id, inout rng)? {
+                    .Some(rv) => Vec.push(inout out, rv),
+                    .None => {},
+                }
+            }
+        }
+        return Vec.len(out)
+    }
+
+    match pick_weighted_variant_in_group(in pack, in sid, false, 0u16, inout rng)? {
+        .Some(rv) => Vec.push(inout out, rv),
+        .None => {},
     }
     Vec.len(out)
 }
@@ -509,7 +629,75 @@ fn build_audio_clip(
     }
 }
 
-// Multi-format decoder for pkgs/pack AudioPack clips (WAV, Ogg Vorbis, PCM16, FSB5-PCM, FSB5-Vorbis).
+// Builds an FSB5 Vorbis setup registry pre-populated with all standard Vorbis I codebook tables.
+pub fn default_vorbis_registry() -> codecs.Fsb5VorbisSetupRegistry needs Alloc {
+    var reg = codecs.Fsb5VorbisSetupRegistry.new()
+    vsetup.register_standard_vorbis_setups(inout reg)
+    move reg
+}
+
+fn is_fsb5_header(data: view [u8]) -> bool {
+    (Slice.len(data) >= 4usize) and
+        (data[0usize] == 70u8) and
+        (data[1usize] == 83u8) and
+        (data[2usize] == 66u8) and
+        (data[3usize] == 53u8)
+}
+
+fn decode_fsb5_payload(
+    data: view [u8],
+    fallback_fmt: u8,
+    in vorbis_registry: codecs.Fsb5VorbisSetupRegistry,
+    in limits: codecs.DecodeLimits,
+) -> saudio.AudioClip needs Alloc fails rerr.RwAudioError {
+    let bank = fsb5_parser.parse_fsb5_with_limits(data, in limits) catch |e| {
+        fail rerr.RwAudioError.CodecError(e)
+    }
+    if Vec.len(bank.samples) == 0usize {
+        fail rerr.RwAudioError.InvalidConfig(String.from_str("FSB5 bank contains zero samples"))
+    }
+    let (has_loop, loop_start, loop_end) = match bank.samples[0usize].loop_points {
+        .Some(lp) => (true, lp.start, lp.end),
+        .None => (false, 0u32, 0u32),
+    }
+    let pcm: cmedia.AudioPcmF32 = match bank.header.mode {
+        .Pcm8 | .Pcm16 | .Pcm24 | .Pcm32 | .PcmFloat => fsb5_parser.decode_fsb5_pcm_sample_with_limits(in bank, data, 0usize, in limits) catch |e| {
+            fail rerr.RwAudioError.CodecError(e)
+        },
+        .ImaAdpcm => adpcm_mod.decode_fsb5_ima_adpcm_sample(in bank, data, 0usize, in limits) catch |e| {
+            fail rerr.RwAudioError.CodecError(e)
+        },
+        .Vorbis => fsb5_vorbis.decode_fsb5_vorbis_with_registry(
+            in bank,
+            data,
+            0usize,
+            in vorbis_registry,
+            in limits,
+        ) catch |e| {
+            if cerr.CodecError.eq(in e, in cerr.CodecError.MissingSetupHeader) {
+                let crc = match bank.samples[0usize].vorbis_crc32 {
+                    .Some(c) => c,
+                    .None => 0u32,
+                }
+                fail rerr.RwAudioError.MissingVorbisSetup(crc)
+            }
+            fail rerr.RwAudioError.CodecError(e)
+        },
+        _ => {
+            fail rerr.RwAudioError.UnsupportedFormat(fallback_fmt)
+        }
+    }
+    build_audio_clip(
+        Vec.as_slice(pcm.samples),
+        pcm.sample_rate,
+        pcm.channels,
+        has_loop,
+        loop_start,
+        loop_end,
+    )?
+}
+
+// Multi-format decoder for pkgs/pack AudioPack clips (WAV, Ogg Vorbis, PCM16, ADPCM, FSB5-PCM, FSB5-ADPCM, FSB5-Vorbis).
 pub fn decode_clip_from_pack(
     in pack: paudio.AudioPack,
     clip_idx: u32,
@@ -572,60 +760,19 @@ pub fn decode_clip_from_pack(
     }
 
     if entry.format == paudio.AUDIO_FMT_FSB5_VORBIS {
-        let bank = fsb5_parser.parse_fsb5_with_limits(data, in limits) catch |e| {
+        return decode_fsb5_payload(data, entry.format, in vorbis_registry, in limits)?
+    }
+
+    if entry.format == paudio.AUDIO_FMT_ADPCM {
+        if is_fsb5_header(data) {
+            return decode_fsb5_payload(data, entry.format, in vorbis_registry, in limits)?
+        }
+        let ch = if entry.channels > 0u8 { u16.from(entry.channels) } else { 1u16 }
+        let sr = if entry.sample_rate > 0u32 { entry.sample_rate } else { 44100u32 }
+        let pcm = adpcm_mod.decode_fsb5_ima_adpcm_bytes(data, ch, sr, 0u32, in limits) catch |e| {
             fail rerr.RwAudioError.CodecError(e)
         }
-        if Vec.len(bank.samples) == 0usize {
-            fail rerr.RwAudioError.InvalidConfig(String.from_str("FSB5 bank contains zero samples"))
-        }
-        let (has_loop, loop_start, loop_end) = match bank.samples[0usize].loop_points {
-            .Some(lp) => (true, lp.start, lp.end),
-            .None => (false, 0u32, 0u32),
-        }
-        let pcm: cmedia.AudioPcmF32 = match bank.header.mode {
-            .Pcm8 => fsb5_parser.decode_fsb5_pcm_sample_with_limits(in bank, data, 0usize, in limits) catch |e| {
-                fail rerr.RwAudioError.CodecError(e)
-            },
-            .Pcm16 => fsb5_parser.decode_fsb5_pcm_sample_with_limits(in bank, data, 0usize, in limits) catch |e| {
-                fail rerr.RwAudioError.CodecError(e)
-            },
-            .Pcm24 => fsb5_parser.decode_fsb5_pcm_sample_with_limits(in bank, data, 0usize, in limits) catch |e| {
-                fail rerr.RwAudioError.CodecError(e)
-            },
-            .Pcm32 => fsb5_parser.decode_fsb5_pcm_sample_with_limits(in bank, data, 0usize, in limits) catch |e| {
-                fail rerr.RwAudioError.CodecError(e)
-            },
-            .PcmFloat => fsb5_parser.decode_fsb5_pcm_sample_with_limits(in bank, data, 0usize, in limits) catch |e| {
-                fail rerr.RwAudioError.CodecError(e)
-            },
-            .Vorbis => fsb5_vorbis.decode_fsb5_vorbis_with_registry(
-                in bank,
-                data,
-                0usize,
-                in vorbis_registry,
-                in limits,
-            ) catch |e| {
-                if cerr.CodecError.eq(in e, in cerr.CodecError.MissingSetupHeader) {
-                    let crc = match bank.samples[0usize].vorbis_crc32 {
-                        .Some(c) => c,
-                        .None => 0u32,
-                    }
-                    fail rerr.RwAudioError.MissingVorbisSetup(crc)
-                }
-                fail rerr.RwAudioError.CodecError(e)
-            },
-            _ => {
-                fail rerr.RwAudioError.UnsupportedFormat(entry.format)
-            }
-        }
-        return build_audio_clip(
-            Vec.as_slice(pcm.samples),
-            pcm.sample_rate,
-            pcm.channels,
-            has_loop,
-            loop_start,
-            loop_end,
-        )?
+        return build_audio_clip(Vec.as_slice(pcm.samples), pcm.sample_rate, pcm.channels, false, 0u32, 0u32)?
     }
 
     fail rerr.RwAudioError.UnsupportedFormat(entry.format)
@@ -634,13 +781,14 @@ pub fn decode_clip_from_pack(
 @flat
 struct CachedClipSlot {
     active: bool,
+    lpf_bucket: u8,
     pin_count: u32,
     clip_idx: u32,
     clip_id: saudio.ClipId,
     last_used_tick: u64,
 }
 
-// Generation-safe clip decoder & ClipBank slot cache with refcounted pins and LRU eviction for unpinned clips.
+// Generation-safe clip decoder & ClipBank slot cache with refcounted pins, LPF bucket variants, and LRU eviction.
 pub struct SoundLoader {
     vorbis_registry: codecs.Fsb5VorbisSetupRegistry,
     limits: codecs.DecodeLimits,
@@ -672,6 +820,7 @@ impl SoundLoader {
         for _ in 0usize..slot_cap {
             Vec.push(inout cache, CachedClipSlot.{
                 active: false,
+                lpf_bucket: lpf_mod.LPF_BUCKET_DRY,
                 pin_count: 0u32,
                 clip_idx: perr.INVALID_INDEX,
                 clip_id: saudio.ClipId.invalid(),
@@ -679,7 +828,7 @@ impl SoundLoader {
             })
         }
         Self.{
-            vorbis_registry: codecs.Fsb5VorbisSetupRegistry.new(),
+            vorbis_registry: default_vorbis_registry(),
             limits: limits,
             cache: move cache,
             active_cached: 0usize,
@@ -722,30 +871,44 @@ impl SoundLoader {
         self.active_cached
     }
 
-    pub fn find_cached(in self: Self, clip_idx: u32) -> Option[saudio.ClipId] {
+    pub fn find_cached_bucket(in self: Self, clip_idx: u32, lpf_bucket: u8) -> Option[saudio.ClipId] {
         for i in 0usize..Vec.len(self.cache) {
-            if self.cache[i].active and (self.cache[i].clip_idx == clip_idx) {
+            if self.cache[i].active and (self.cache[i].clip_idx == clip_idx) and (self.cache[i].lpf_bucket == lpf_bucket) {
                 return Option.[saudio.ClipId].Some(self.cache[i].clip_id)
             }
         }
         Option.[saudio.ClipId].None
     }
 
-    pub fn pin_count(in self: Self, clip_idx: u32) -> u32 {
+    pub fn find_cached(in self: Self, clip_idx: u32) -> Option[saudio.ClipId] {
+        Self.find_cached_bucket(in self, clip_idx, lpf_mod.LPF_BUCKET_DRY)
+    }
+
+    pub fn pin_count_bucket(in self: Self, clip_idx: u32, lpf_bucket: u8) -> u32 {
         for i in 0usize..Vec.len(self.cache) {
-            if self.cache[i].active and (self.cache[i].clip_idx == clip_idx) {
+            if self.cache[i].active and (self.cache[i].clip_idx == clip_idx) and (self.cache[i].lpf_bucket == lpf_bucket) {
                 return self.cache[i].pin_count
             }
         }
         0u32
     }
 
-    pub fn pin_clip(inout self: Self, clip_idx: u32) {
+    pub fn pin_count(in self: Self, clip_idx: u32) -> u32 {
+        var sum: u32 = 0u32
+        for i in 0usize..Vec.len(self.cache) {
+            if self.cache[i].active and (self.cache[i].clip_idx == clip_idx) {
+                sum = sum + self.cache[i].pin_count
+            }
+        }
+        sum
+    }
+
+    pub fn pin_clip_bucket(inout self: Self, clip_idx: u32, lpf_bucket: u8) {
         if clip_idx == perr.INVALID_INDEX {
             return
         }
         for i in 0usize..Vec.len(self.cache) {
-            if self.cache[i].active and (self.cache[i].clip_idx == clip_idx) {
+            if self.cache[i].active and (self.cache[i].clip_idx == clip_idx) and (self.cache[i].lpf_bucket == lpf_bucket) {
                 if self.cache[i].pin_count < u32.MAX {
                     self.cache[i].pin_count = self.cache[i].pin_count + 1u32
                 }
@@ -754,18 +917,26 @@ impl SoundLoader {
         }
     }
 
-    pub fn unpin_clip(inout self: Self, clip_idx: u32) {
+    pub fn pin_clip(inout self: Self, clip_idx: u32) {
+        Self.pin_clip_bucket(inout self, clip_idx, lpf_mod.LPF_BUCKET_DRY)
+    }
+
+    pub fn unpin_clip_bucket(inout self: Self, clip_idx: u32, lpf_bucket: u8) {
         if clip_idx == perr.INVALID_INDEX {
             return
         }
         for i in 0usize..Vec.len(self.cache) {
-            if self.cache[i].active and (self.cache[i].clip_idx == clip_idx) {
+            if self.cache[i].active and (self.cache[i].clip_idx == clip_idx) and (self.cache[i].lpf_bucket == lpf_bucket) {
                 if self.cache[i].pin_count > 0u32 {
                     self.cache[i].pin_count = self.cache[i].pin_count - 1u32
                 }
                 return
             }
         }
+    }
+
+    pub fn unpin_clip(inout self: Self, clip_idx: u32) {
+        Self.unpin_clip_bucket(inout self, clip_idx, lpf_mod.LPF_BUCKET_DRY)
     }
 
     // Evicts the least-recently-used unpinned (pin_count == 0) clip slot and requests RT retirement.
@@ -787,6 +958,7 @@ impl SoundLoader {
             return false
         }
         self.cache[best_slot].active = false
+        self.cache[best_slot].lpf_bucket = lpf_mod.LPF_BUCKET_DRY
         self.cache[best_slot].pin_count = 0u32
         self.cache[best_slot].clip_idx = perr.INVALID_INDEX
         self.cache[best_slot].clip_id = saudio.ClipId.invalid()
@@ -796,18 +968,18 @@ impl SoundLoader {
         true
     }
 
-    // Ensures clip_idx is decoded and registered in mixer, returning its generation-safe ClipId.
-    // Decodes BEFORE evicting so decode errors never disturb valid cached clips, and never registers untracked ClipIds.
-    pub fn ensure_clip(
+    // Ensures (clip_idx, lpf_bucket) is decoded, optionally biquad-LPF filtered, and registered in mixer.
+    pub fn ensure_clip_with_lpf(
         inout self: Self,
         inout mixer: saudio.MixerControl,
         in pack: paudio.AudioPack,
         clip_idx: u32,
+        lpf_bucket: u8,
         pin: bool,
     ) -> saudio.ClipId needs Alloc fails rerr.RwAudioError {
         let _ = saudio.MixerControl.reclaim_retired_clips(inout mixer)
         for i in 0usize..Vec.len(self.cache) {
-            if self.cache[i].active and (self.cache[i].clip_idx == clip_idx) {
+            if self.cache[i].active and (self.cache[i].clip_idx == clip_idx) and (self.cache[i].lpf_bucket == lpf_bucket) {
                 self.cache[i].last_used_tick = self.tick
                 if pin and (self.cache[i].pin_count < u32.MAX) {
                     self.cache[i].pin_count = self.cache[i].pin_count + 1u32
@@ -821,9 +993,17 @@ impl SoundLoader {
         }
 
         // Decode first so invalid/unsupported clips never evict a working cached clip.
-        let decoded = decode_clip_from_pack(in pack, clip_idx, in self.vorbis_registry, in self.limits)?
+        let raw_decoded = decode_clip_from_pack(in pack, clip_idx, in self.vorbis_registry, in self.limits)?
+        let decoded = if lpf_bucket == lpf_mod.LPF_BUCKET_DRY {
+            move raw_decoded
+        } else {
+            lpf_mod.filter_audio_clip(in raw_decoded, lpf_mod.bucket_cutoff_hz(lpf_bucket))?
+        }
 
-        if self.active_cached >= self.max_cached {
+        loop {
+            if self.active_cached < self.max_cached {
+                break
+            }
             if !Self.evict_oldest_unpinned(inout self, inout mixer) {
                 fail rerr.RwAudioError.MixerError(saudio.AudioError.ClipTableFull)
             }
@@ -842,13 +1022,13 @@ impl SoundLoader {
         }
 
         let cid = saudio.MixerControl.register_clip(inout mixer, in decoded) catch |e| {
-            // Best-effort LRU eviction so the RT thread can reclaim slab space on the next block.
             let _ = Self.evict_oldest_unpinned(inout self, inout mixer)
             fail rerr.RwAudioError.MixerError(move e)
         }
 
         self.cache[free_slot] = CachedClipSlot.{
             active: true,
+            lpf_bucket: lpf_bucket,
             pin_count: if pin { 1u32 } else { 0u32 },
             clip_idx: clip_idx,
             clip_id: cid,
@@ -856,6 +1036,17 @@ impl SoundLoader {
         }
         self.active_cached = self.active_cached + 1usize
         cid
+    }
+
+    // Ensures dry (unfiltered) clip_idx is decoded and registered in mixer, returning its generation-safe ClipId.
+    pub fn ensure_clip(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        in pack: paudio.AudioPack,
+        clip_idx: u32,
+        pin: bool,
+    ) -> saudio.ClipId needs Alloc fails rerr.RwAudioError {
+        Self.ensure_clip_with_lpf(inout self, inout mixer, in pack, clip_idx, lpf_mod.LPF_BUCKET_DRY, pin)?
     }
 }
 
@@ -1034,7 +1225,9 @@ test "sound_hint mapping audio rng and variant resolution" {
         0u32
     }
     let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_all, "step_wav", 1.0f32, 0.5f32, 0.8f32, 0.9f32, 1.1f32, 1.0f32) catch |_| assert(false)
+    let _ = paudio.AudioPackBuilder.set_last_variant_extra(inout pb, 0.0f32, 0u16) catch |_| assert(false)
     let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_all, "raw_pcm", 1.0f32, 0.4f32, 0.6f32, 1.0f32, 1.0f32, 1.0f32) catch |_| assert(false)
+    let _ = paudio.AudioPackBuilder.set_last_variant_extra(inout pb, 0.0f32, 1u16) catch |_| assert(false)
 
     let pack_raw = paudio.AudioPackBuilder.build(in pb) catch |_| {
         assert(false)
@@ -1200,4 +1393,158 @@ test "sound_hint mapping audio rng and variant resolution" {
             .None => assert(false),
         }
     }
+}
+
+test "sound trigger v2 parity playall groups silent_chance zero_vol pitch_jitter range_fac ignore_effects and adpcm" {
+    var pb = paudio.AudioPackBuilder.new()
+    var sine_pcm = cmedia.AudioPcmF32.new(48000u32, 1u16)
+    for i in 0usize..256usize {
+        let ph = (math.TAU * 440.0 * f64.from(i)) / 48000.0
+        Vec.push(inout sine_pcm.samples, f32.trunc(math.sin(ph)) * 0.5f32)
+    }
+    let wav0 = codecs.encode_wav_pcm16(in sine_pcm) catch |_| Vec.[u8].new()
+    let wav1 = codecs.encode_wav_pcm16(in sine_pcm) catch |_| Vec.[u8].new()
+    let wav2 = codecs.encode_wav_pcm16(in sine_pcm) catch |_| Vec.[u8].new()
+    let wav3 = codecs.encode_wav_pcm16(in sine_pcm) catch |_| Vec.[u8].new()
+    let c0 = paudio.AudioPackBuilder.add_clip(inout pb, "grpA_1", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 5u32, move wav0) catch |_| 0u32
+    let c1 = paudio.AudioPackBuilder.add_clip(inout pb, "grpA_2", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 5u32, move wav1) catch |_| 0u32
+    let c2 = paudio.AudioPackBuilder.add_clip(inout pb, "grpB_1", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 5u32, move wav2) catch |_| 0u32
+    let c3 = paudio.AudioPackBuilder.add_clip(inout pb, "grpB_2", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 5u32, move wav3) catch |_| 0u32
+
+    // Synthetic FSB5 IMA-ADPCM clip (mono, 36 bytes = 64 samples).
+    var ima_data = Vec.[u8].new()
+    Vec.resize(inout ima_data, 36usize, 0u8)
+    ima_data[0usize] = 0x00u8
+    ima_data[1usize] = 0x30u8
+    ima_data[2usize] = 16u8
+    for i in 4usize..36usize {
+        ima_data[i] = 0x80u8
+    }
+    var ima_sh = Vec.[u8].new()
+    test_push_u64_le(inout ima_sh, (9u64 << 1u64) | (64u64 << 34u64))
+    var ima_fsb = Vec.[u8].new()
+    Vec.extend_from_slice(inout ima_fsb, "FSB5")
+    test_push_u32_le(inout ima_fsb, 1u32)
+    test_push_u32_le(inout ima_fsb, 1u32)
+    test_push_u32_le(inout ima_fsb, u32.trunc(Vec.len(ima_sh)))
+    test_push_u32_le(inout ima_fsb, 0u32)
+    test_push_u32_le(inout ima_fsb, u32.trunc(Vec.len(ima_data)))
+    test_push_u32_le(inout ima_fsb, fsb5_types.Fsb5Mode.to_u32(in fsb5_types.Fsb5Mode.ImaAdpcm))
+    for _ in 0usize..32usize {
+        Vec.push(inout ima_fsb, 0u8)
+    }
+    Vec.extend_from_slice(inout ima_fsb, Vec.as_slice(ima_sh))
+    Vec.extend_from_slice(inout ima_fsb, Vec.as_slice(ima_data))
+    let c_ima = paudio.AudioPackBuilder.add_clip(inout pb, "fsb_ima", paudio.AUDIO_FMT_FSB5_VORBIS, paudio.AUDIO_CAT_SFX, 1u8, 4u8, 48000u32, 1u32, move ima_fsb) catch |_| 0u32
+
+    // 1. PLAYALL with 2 distinct RHS group_ids, each having 2 numbered variations -> must pick 1 per group (2 total, not 4).
+    let s_pa = paudio.AudioPackBuilder.begin_sound_id(inout pb, "PlayAll_Groups", paudio.SOUND_FLAG_PLAY_ALL, 0.7f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 2000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.set_sound_id_extras(inout pb, s_pa, 2.5f32, 0.2f32, 0.0f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_pa, "grpA_1", 0.5f32, 0.8f32, 0.8f32, 1.0f32, 1.0f32, 0.7f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.set_last_variant_extra(inout pb, 0.6f32, 0u16) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_pa, "grpA_2", 0.5f32, 0.8f32, 0.8f32, 1.0f32, 1.0f32, 0.7f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.set_last_variant_extra(inout pb, 0.6f32, 0u16) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_pa, "grpB_1", 0.5f32, 0.5f32, 0.5f32, 1.0f32, 1.0f32, 0.7f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.set_last_variant_extra(inout pb, 0.9f32, 1u16) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_pa, "grpB_2", 0.5f32, 0.5f32, 0.5f32, 1.0f32, 1.0f32, 0.7f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.set_last_variant_extra(inout pb, 0.9f32, 1u16) catch |_| {}
+
+    // 2. silent_chance = 1.0 -> always skipped.
+    let s_sil = paudio.AudioPackBuilder.begin_sound_id(inout pb, "Always_Silent", 0u32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.set_sound_id_extras(inout pb, s_sil, 1.0f32, 0.0f32, 1.0f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_sil, "grpA_1", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32) catch |_| {}
+
+    // 3. Explicit vol == 0.0 preserved (not turned into 1.0).
+    let s_zero = paudio.AudioPackBuilder.begin_sound_id(inout pb, "Zero_Vol", 0u32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_zero, "grpA_1", 1.0f32, 0.8f32, 0.8f32, 1.0f32, 1.0f32, 1.0f32) catch |_| {}
+
+    // 4. Multiplicative pitch jitter: rhs_pitch = 2.0, sid.pitch = 1.0, pitch_range = 0.2 -> [1.6, 2.4].
+    let s_pit = paudio.AudioPackBuilder.begin_sound_id(inout pb, "Mult_Pitch", 0u32, 1.0f32, 1.0f32, 1.0f32, 0.2f32, 0.0f32, 1000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_pit, "grpA_1", 1.0f32, 1.0f32, 1.0f32, 2.0f32, 2.0f32, 1.0f32) catch |_| {}
+
+    let raw = paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
+    let plim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in plim) catch |_| mblob.MmapBlob.empty()
+    var pack = paudio.AudioPack.open_blob(move blob, in plim) catch |_| {
+        assert(false)
+        return
+    }
+
+    var rng = AudioRng.new(12345u64)
+    var out = Vec.[ResolvedVariant].new()
+    let npa = resolve_sound_variants(in pack, s_pa, inout rng, inout out) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(npa == 2usize)
+    assert((out[0usize].clip_idx == c0) or (out[0usize].clip_idx == c1))
+    assert((out[1usize].clip_idx == c2) or (out[1usize].clip_idx == c3))
+    assert(math.approx_eq_f32(out[0usize].range_fac, 2.5f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(out[0usize].ignore_effects, 0.6f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(out[1usize].ignore_effects, 0.9f32, 1.0e-4f32))
+
+    // silent_chance = 1.0 always returns 0 variants.
+    for _ in 0..16 {
+        let ns = resolve_sound_variants(in pack, s_sil, inout rng, inout out) catch |_| 99usize
+        assert(ns == 0usize)
+    }
+
+    // Explicit vol = 0.0 resolves to 0.0 volume.
+    let nz = resolve_sound_variants(in pack, s_zero, inout rng, inout out) catch |_| 0usize
+    assert((nz == 1usize) and (out[0usize].volume == 0.0f32))
+
+    // Multiplicative pitch jitter reaches outside additive [1.8, 2.2] into [1.6, 2.4].
+    var min_p: f32 = 10.0f32
+    var max_p: f32 = 0.0f32
+    for _ in 0..128 {
+        let np = resolve_sound_variants(in pack, s_pit, inout rng, inout out) catch |_| 0usize
+        assert(np == 1usize)
+        if out[0usize].pitch < min_p { min_p = out[0usize].pitch }
+        if out[0usize].pitch > max_p { max_p = out[0usize].pitch }
+    }
+    assert((min_p >= 1.59f32) and (min_p < 1.75f32))
+    assert((max_p <= 2.41f32) and (max_p > 2.25f32))
+
+    // FSB5 IMA-ADPCM clip decodes cleanly through decode_clip_from_pack.
+    let reg = default_vorbis_registry()
+    let dlim = codecs.DecodeLimits.default_limits()
+    let dec_ima = decode_clip_from_pack(in pack, c_ima, in reg, in dlim) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    assert((saudio.AudioClip.sample_rate(in dec_ima) == 48000u32) and (saudio.AudioClip.frame_count(in dec_ima) == 64u32))
+
+    // Shrinking max_cached below active_cached evicts multiple unpinned clips in one ensure_clip_with_lpf call.
+    let (mc_raw, _me) = saudio.create_mixer(saudio.MixerConfig.default()) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var mixer = move mc_raw
+    var loader = SoundLoader.new()
+    let _ = SoundLoader.ensure_clip(inout loader, inout mixer, in pack, c0, false) catch |_| {
+        assert(false)
+        saudio.ClipId.invalid()
+    }
+    SoundLoader.advance_tick(inout loader)
+    let _ = SoundLoader.ensure_clip(inout loader, inout mixer, in pack, c1, false) catch |_| {
+        assert(false)
+        saudio.ClipId.invalid()
+    }
+    SoundLoader.advance_tick(inout loader)
+    let _ = SoundLoader.ensure_clip(inout loader, inout mixer, in pack, c2, false) catch |_| {
+        assert(false)
+        saudio.ClipId.invalid()
+    }
+    assert(SoundLoader.cached_count(in loader) == 3usize)
+    SoundLoader.set_max_cached(inout loader, 2usize)
+    SoundLoader.advance_tick(inout loader)
+    let _ = SoundLoader.ensure_clip(inout loader, inout mixer, in pack, c3, false) catch |_| {
+        assert(false)
+        saudio.ClipId.invalid()
+    }
+    assert(SoundLoader.cached_count(in loader) <= 2usize)
+
+    paudio.AudioPack.close(inout pack)
 }

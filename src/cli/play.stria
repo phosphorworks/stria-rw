@@ -5,6 +5,7 @@
 
 module cli/play
 
+import audio as saudio
 import codecs as codecs
 import pack/world as pworld
 import platform/app/platform as papp
@@ -639,6 +640,13 @@ fn compose_frame(
     rwren.Stage.compile_batches(inout stage)
 }
 
+fn try_push_offline_audio(inout slot: Vec[rwa.RwAudioSystem], cfg: rwa.RwAudioConfig) needs Alloc {
+    let sys_val = rwa.RwAudioSystem.new_offline(cfg) catch |_| {
+        return
+    }
+    Vec.push(inout slot, move sys_val)
+}
+
 fn run_headless_once(in opts: ViewCliOptions) -> (Vec[u8], u64, f64, u64, String) needs Alloc fails rwren.RenderError {
     let (sc_in, is_real) = load_scenario_for_opts(in opts)?
     var sc = move sc_in
@@ -676,6 +684,23 @@ fn run_headless_once(in opts: ViewCliOptions) -> (Vec[u8], u64, f64, u64, String
     var stage = rwren.Stage.new()
     let frames = if opts.frames == 0u32 { 1u32 } else { opts.frames }
 
+    // In non-benchmark headless runs, step offline RwAudioSystem alongside the 40 Hz sim so real packs mix SFX, ambients, and music.
+    let run_audio = !opts.bench
+    var audio_sys_slot = Vec.[rwa.RwAudioSystem].new()
+    if run_audio {
+        let audio_cfg = if is_real {
+            rwa.RwAudioConfig.default()
+        } else {
+            rwa.RwAudioConfig.offline_compact(48000u32)
+        }
+        try_push_offline_audio(inout audio_sys_slot, audio_cfg)
+    }
+    defer {
+        if !Vec.is_empty(audio_sys_slot) {
+            rwa.RwAudioSystem.shutdown(inout audio_sys_slot[0usize])
+        }
+    }
+
     let t0 = instant.Instant.now()
     for fi in 0u32..frames {
         let prev_r = world.meta.player_room_idx
@@ -684,6 +709,18 @@ fn run_headless_once(in opts: ViewCliOptions) -> (Vec[u8], u64, f64, u64, String
             sync_active_rooms(inout world, in sc, false)
         }
         rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
+        if !Vec.is_empty(audio_sys_slot) {
+            let _ = rwa.RwAudioSystem.step_from_sim_full(
+                inout audio_sys_slot[0usize],
+                in world,
+                in sc,
+                cam.cam_x,
+                cam.cam_y,
+                cam.cam_x + 683.0f32,
+                cam.cam_y + 384.0f32,
+            ) catch |_| 0u32
+            let _ = rwa.RwAudioSystem.render_tick_f32(inout audio_sys_slot[0usize]) catch |_| Vec.[f32].new()
+        }
         rwren.RoomCamera.sync_gpu_assets(inout cam, in sc, inout renderer, in plat.gpu)?
         rwren.MenuManager.sync_gpu_assets(inout menus, in sc, inout renderer, in plat.gpu, inout stage)
         rwren.HudState.sync_scenario(inout hud, in world, in sc)
@@ -869,9 +906,16 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
 
     var stage = rwren.Stage.new()
     var fixed = ptime.FixedStep.new(0.025, 4u32) // 40 Hz Rain World fixed timestep!
-    var audio_sys = rwa.RwAudioSystem.new_offline(rwa.RwAudioConfig.offline_compact(48000u32)) catch |_| {
-        io.eprintln("stria-rw play: audio engine init failed")
-        return 1
+    let live_audio_cfg = if is_real {
+        rwa.RwAudioConfig.default()
+    } else {
+        rwa.RwAudioConfig.offline_compact(48000u32)
+    }
+    var audio_sys = rwa.RwAudioSystem.new_live(live_audio_cfg, saudio.BackendKind.Auto) catch |_| {
+        rwa.RwAudioSystem.new_offline(live_audio_cfg) catch |_| {
+            io.eprintln("stria-rw play: audio engine init failed")
+            return 1
+        }
     }
     defer rwa.RwAudioSystem.shutdown(inout audio_sys)
     let _ = rwa.RwAudioSystem.set_bus_volumes(inout audio_sys, menus.options.volumes) catch |_| {}
@@ -913,6 +957,7 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
             .StartStory(cls, _) => {
                 world = rwsim.SimWorld.load_region_with_mods(in sc, 0u32, cls, 1200i32, in opts.enabled_mods)
                 sync_active_rooms(inout world, in sc, true)
+                rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
                 hud = rwren.HudState.new(cls)
                 rwren.HudState.set_force_visible(inout hud, opts.showcase)
                 rwsim.ProcessManager.start_game_with_mods(inout pm, in sc, 0u32, cls, 1200i32, in opts.enabled_mods)
@@ -920,10 +965,12 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
             }
             .ContinueAfterSleep => {
                 rwsim.SimWorld.complete_hibernation(inout world)
+                rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
             .ContinueAfterDeath => {
                 world = setup_world_for_opts(in sc, in opts, is_real)
+                rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
             .ResumeGame => {
@@ -960,7 +1007,19 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                 rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
                 rwren.HudState.sync_scenario(inout hud, in world, in sc)
                 rwren.HudState.update(inout hud, in world, p_inp.mp, 1u32)
-                let _ = rwa.RwAudioSystem.step_from_sim(inout audio_sys, in world, in sc.audio, cam.cam_x + 683.0f32, cam.cam_y + 384.0f32, 0.0f32) catch |_| 0u32
+                let _ = rwa.RwAudioSystem.step_from_sim_full(
+                    inout audio_sys,
+                    in world,
+                    in sc,
+                    cam.cam_x,
+                    cam.cam_y,
+                    cam.cam_x + 683.0f32,
+                    cam.cam_y + 384.0f32,
+                ) catch |_| 0u32
+                // Drain offline MixerEngine on live-device fallback so SPSC ring and voice retirement stay bounded.
+                if !rwa.RwAudioSystem.is_live(in audio_sys) {
+                    let _ = rwa.RwAudioSystem.render_tick_f32(inout audio_sys) catch |_| Vec.[f32].new()
+                }
             }
         } else {
             // Drain any stale sound hints while paused or in menus so resume does not replay old cues.

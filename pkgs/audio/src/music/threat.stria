@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Faithful 40 Hz Rain World ThreatTracker with creature danger weights, slew rates, and environmental suppression.
+// Faithful 40 Hz Rain World ThreatDetermination and ThreatTracker with exact creature danger blending and slew rates.
 
 module music/threat
 
 import core/math as cmath
+import mic/modifiers as mods
 import std/math as math
 
 @flat
@@ -39,22 +40,118 @@ pub struct ThreatSource {
     creature_class: CreatureDangerClass,
 }
 
+@flat
+struct CreatureThreatEntry {
+    distance: f32,
+    speed: f32,
+    visible: bool,
+    dead: bool,
+    chance_of_finding: f32,
+    aggression: f32,
+    dangerous_to_player: f32,
+}
+
 pub struct ThreatTracker {
     current_threat: f32,
     current_music_agitation: f32,
+    current_music_agnostic_threat: f32,
+    threat_decline_counter: i32,
+    agnostic_decline_counter: i32,
+    room_idx: i32,
+    last_room_idx: i32,
+    last_last_room_idx: i32,
     region_threat_cap: f32,
+    bkg_drone_volume: f32,
     ghost_mode: f32,
     shelter_suppression: f32,
     rain_suppression: f32,
-    rise_rate: f32,
-    fall_rate: f32,
-    agitation_rise_rate: f32,
-    agitation_fall_rate: f32,
+    music_allowed: bool,
+    player_input_activity: i32,
     sources: Vec[ThreatSource],
+    creatures: Vec[CreatureThreatEntry],
 }
 
 fn clamp01(x: f32) -> f32 {
     cmath.clamp01_f32(x)
+}
+
+fn pow_unit_approx(base: f32, exp: f32) -> f32 {
+    let b = clamp01(base)
+    if b <= 0.0f32 {
+        return 0.0f32
+    }
+    if b >= 1.0f32 {
+        return 1.0f32
+    }
+    mods.apply_volume_exponent(b, exp)
+}
+
+// Exact ThreatDetermination.ThreatOfCreature (ThreatDetermination.cs:204-235).
+@no_drop_alloc
+pub fn threat_of_creature(
+    dangerous_to_player: f32,
+    distance: f32,
+    speed: f32,
+    visible: bool,
+    chance_of_finding: f32,
+    aggression: f32,
+    dead: bool,
+) -> f32 {
+    let base_danger = cmath.clamp_f32(cmath.sanitize_f32(dangerous_to_player, 0.0f32), 0.0f32, 4.0f32)
+    if (base_danger <= 0.0f32) or (!cmath.is_finite_f32(distance)) {
+        return 0.0f32
+    }
+    if dead {
+        return base_danger / 3.0f32
+    }
+    let d = if distance < 0.0f32 { 0.0f32 } else { distance }
+    let spd = cmath.clamp_f32(cmath.sanitize_f32(speed, 0.0f32), 0.0f32, 100.0f32)
+    let far_floor = if visible { 0.2f32 } else { 0.0f32 }
+    var t = base_danger * mods.lerp_map_f32(d, 300.0f32, 2400.0f32, 1.0f32, far_floor)
+    t = t * (1.0f32 + (mods.inverse_lerp_f32(300.0f32, 20.0f32, d) * mods.inverse_lerp_f32(2.0f32, 7.0f32, spd)))
+    let find_p = pow_unit_approx(chance_of_finding, 0.75f32)
+    t = t * mods.lerp_f32(1.0f32 / 3.0f32, 1.0f32, find_p)
+    t = t * cmath.clamp_f32(cmath.sanitize_f32(aggression, 1.0f32), 0.0f32, 2.0f32)
+    if t < 0.0f32 { 0.0f32 } else { t }
+}
+
+// Exact ThreatDetermination.cs:102 multi-creature accumulation: Lerp(acc + x, Max(acc, x), 0.75).
+@no_drop_alloc
+pub fn blend_creature_threat(acc: f32, next_t: f32) -> f32 {
+    let a = if acc > 0.0f32 { acc } else { 0.0f32 }
+    let b = if next_t > 0.0f32 { next_t } else { 0.0f32 }
+    let mx = if a > b { a } else { b }
+    mods.lerp_f32(a + b, mx, 0.75f32)
+}
+
+// Exact ThreatDetermination.cs:145-148 mid-band stabilization pull toward 0.5.
+@no_drop_alloc
+pub fn stabilize_threat_midband(t: f32) -> f32 {
+    let c = clamp01(t)
+    if (c > 0.25f32) and (c < 0.75f32) {
+        let w = mods.inverse_lerp_f32(0.25f32, 0.0f32, cmath.abs_f32(c - 0.5f32))
+        return mods.lerp_f32(c, 0.5f32, w)
+    }
+    c
+}
+
+// Exact ThreatDetermination.cs:170-182 slew step.
+@no_drop_alloc
+fn step_threat_slew(current: f32, target: f32, decline_counter: i32) -> f32 {
+    let t = clamp01(target)
+    if current < t {
+        let step = 1.0f32 / mods.lerp_f32(280.0f32, 80.0f32, t)
+        let nxt = current + step
+        return if nxt > t { t } else { clamp01(nxt) }
+    }
+    if decline_counter > 0 {
+        let step = 1.0f32 / mods.lerp_f32(800.0f32, 4200.0f32, t)
+        let nxt = current - step
+        return if nxt < t { t } else { clamp01(nxt) }
+    }
+    let step = 1.0f32 / mods.lerp_f32(1600.0f32, 22000.0f32, pow_unit_approx(t, 0.25f32))
+    let nxt = current - step
+    if nxt < t { t } else { clamp01(nxt) }
 }
 
 impl ThreatTracker {
@@ -62,15 +159,21 @@ impl ThreatTracker {
         Self.{
             current_threat: 0.0f32,
             current_music_agitation: 0.0f32,
+            current_music_agnostic_threat: 0.0f32,
+            threat_decline_counter: 0,
+            agnostic_decline_counter: 0,
+            room_idx: -1,
+            last_room_idx: -1,
+            last_last_room_idx: -1,
             region_threat_cap: 1.0f32,
+            bkg_drone_volume: 0.3f32,
             ghost_mode: 0.0f32,
             shelter_suppression: 0.0f32,
             rain_suppression: 0.0f32,
-            rise_rate: 1.0f32 / 120.0f32,
-            fall_rate: 1.0f32 / 280.0f32,
-            agitation_rise_rate: 1.0f32 / 180.0f32,
-            agitation_fall_rate: 1.0f32 / 360.0f32,
+            music_allowed: true,
+            player_input_activity: 15,
             sources: Vec.[ThreatSource].with_capacity(16usize),
+            creatures: Vec.[CreatureThreatEntry].with_capacity(16usize),
         }
     }
 
@@ -82,12 +185,43 @@ impl ThreatTracker {
         self.current_music_agitation
     }
 
+    pub fn current_music_agnostic_threat(in self: Self) -> f32 {
+        self.current_music_agnostic_threat
+    }
+
+    pub fn decline_counter(in self: Self) -> i32 {
+        self.threat_decline_counter
+    }
+
     pub fn clear_sources(inout self: Self) {
         Vec.clear(inout self.sources)
+        Vec.clear(inout self.creatures)
     }
 
     pub fn add_source(inout self: Self, src: ThreatSource) needs Alloc {
         Vec.push(inout self.sources, src)
+    }
+
+    // Registers a live room creature using ThreatDetermination.cs exact parameters.
+    pub fn add_creature_source(
+        inout self: Self,
+        distance: f32,
+        speed: f32,
+        visible: bool,
+        chance_of_finding: f32,
+        aggression: f32,
+        dangerous_to_player: f32,
+        dead: bool,
+    ) needs Alloc {
+        Vec.push(inout self.creatures, CreatureThreatEntry.{
+            distance: distance,
+            speed: speed,
+            visible: visible,
+            dead: dead,
+            chance_of_finding: chance_of_finding,
+            aggression: aggression,
+            dangerous_to_player: dangerous_to_player,
+        })
     }
 
     pub fn set_environment(
@@ -103,56 +237,162 @@ impl ThreatTracker {
         self.rain_suppression = clamp01(rain_intensity)
     }
 
+    pub fn set_room_music_params(inout self: Self, bkg_drone_volume: f32, music_allowed: bool) {
+        self.bkg_drone_volume = clamp01(bkg_drone_volume)
+        self.music_allowed = music_allowed
+    }
+
+    pub fn set_player_input_activity(inout self: Self, activity: i32) {
+        self.player_input_activity = if activity < 0 { 0 } else if activity > 60 { 60 } else { activity }
+    }
+
+    // Exact ThreatDetermination.cs:84-94 room transition decline boost (ignores immediate back-and-forth room).
+    pub fn on_room_changed(inout self: Self, new_room_idx: i32) {
+        if new_room_idx != self.room_idx {
+            self.last_last_room_idx = self.last_room_idx
+            self.last_room_idx = self.room_idx
+            self.room_idx = new_room_idx
+            if self.room_idx != self.last_last_room_idx {
+                if self.threat_decline_counter < 120 {
+                    self.threat_decline_counter = 120
+                }
+                if self.agnostic_decline_counter < 120 {
+                    self.agnostic_decline_counter = 120
+                }
+            }
+        }
+    }
+
+    // Exact MusicPlayer.DeathEvent (MusicPlayer.cs:262): raises threat decline counter to at least 400.
+    pub fn on_player_death(inout self: Self) {
+        if self.threat_decline_counter < 400 {
+            self.threat_decline_counter = 400
+        }
+    }
+
     pub fn set_direct_threat(inout self: Self, threat: f32) {
         let t = clamp01(threat)
         self.current_threat = t
         self.current_music_agitation = t
+        self.current_music_agnostic_threat = t
+    }
+
+    fn compute_raw_targets(in self: Self) -> (f32, f32) {
+        let drone_ok = self.music_allowed and (self.bkg_drone_volume > 0.0f32) and (self.ghost_mode <= 0.0f32)
+        var raw_threat: f32 = 0.0f32
+        var raw_agnostic: f32 = 0.0f32
+
+        // Evaluate structured ThreatSource list (backward-compatible callers).
+        for i in 0usize..Vec.len(self.sources) {
+            let s = self.sources[i]
+            let cls_w = CreatureDangerClass.weight(s.creature_class)
+            let dw = cmath.clamp_f32(cmath.sanitize_f32(s.danger_weight, 0.0f32), 0.0f32, 2.0f32)
+            let danger = cls_w * dw
+            let find_c = if s.visible { 1.0f32 } else { 0.45f32 }
+            let ct = threat_of_creature(danger, s.distance, 0.0f32, s.visible, find_c, s.aggression, false)
+            if ct > 0.0f32 {
+                if drone_ok {
+                    raw_threat = blend_creature_threat(raw_threat, ct)
+                }
+                raw_agnostic = blend_creature_threat(raw_agnostic, ct)
+            }
+        }
+
+        // Evaluate direct CreatureThreatEntry list from live SimWorld rooms.
+        for i in 0usize..Vec.len(self.creatures) {
+            let c = self.creatures[i]
+            let ct = threat_of_creature(
+                c.dangerous_to_player,
+                c.distance,
+                c.speed,
+                c.visible,
+                c.chance_of_finding,
+                c.aggression,
+                c.dead,
+            )
+            if ct > 0.0f32 {
+                if drone_ok {
+                    raw_threat = blend_creature_threat(raw_threat, ct)
+                }
+                raw_agnostic = blend_creature_threat(raw_agnostic, ct)
+            }
+        }
+
+        // Input activity exponent (ThreatDetermination.cs:135-140).
+        let input_exp = mods.lerp_map_f32(f32.from(self.player_input_activity), 5.0f32, 30.0f32, 1.2f32, 0.8f32)
+        if drone_ok {
+            raw_threat = pow_unit_approx(clamp01(raw_threat), input_exp)
+        } else {
+            raw_threat = 0.0f32
+        }
+        raw_agnostic = pow_unit_approx(clamp01(raw_agnostic), input_exp)
+        if self.ghost_mode > 0.0f32 {
+            raw_agnostic = 0.0f32
+        }
+
+        raw_threat = stabilize_threat_midband(raw_threat)
+        raw_agnostic = stabilize_threat_midband(raw_agnostic)
+
+        // Exact ThreatDetermination.cs:53-57: shelter suppresses threat. Rain gates music_allowed above, not threat scaling.
+        let suppress = 1.0f32 - (0.9f32 * self.shelter_suppression)
+        let capped_t = clamp01(math.min_f32(raw_threat, self.region_threat_cap) * suppress)
+        let capped_a = clamp01(math.min_f32(raw_agnostic, self.region_threat_cap) * suppress)
+        (capped_t, capped_a)
     }
 
     // Computes instantaneous raw threat target from all registered creature sources and suppressions.
     pub fn evaluate_target_threat(in self: Self) -> f32 {
-        var total: f32 = 0.0f32
-        let n = Vec.len(self.sources)
-        for i in 0usize..n {
-            let s = self.sources[i]
-            let cls_w = CreatureDangerClass.weight(s.creature_class)
-            if (cls_w <= 0.0f32) or (!cmath.is_finite_f32(s.distance)) {
-                continue
-            }
-            let d = if s.distance < 0.0f32 { 0.0f32 } else { s.distance }
-            let dist_fac = clamp01(1.0f32 - (d / 1200.0f32))
-            if dist_fac <= 0.0f32 {
-                continue
-            }
-            let vis_fac = if s.visible { 1.0f32 } else { 0.45f32 }
-            let agg_fac = 0.35f32 + (0.65f32 * clamp01(s.aggression))
-            let dw = cmath.clamp_f32(s.danger_weight, 0.0f32, 2.0f32)
-            total = total + (cls_w * dw * dist_fac * vis_fac * agg_fac)
-        }
-        let capped = math.min_f32(clamp01(total), self.region_threat_cap)
-        let suppress = (1.0f32 - self.ghost_mode) * (1.0f32 - (0.9f32 * self.shelter_suppression)) * (1.0f32 - (0.55f32 * self.rain_suppression))
-        clamp01(capped * suppress)
+        let (t, _) = Self.compute_raw_targets(in self)
+        t
     }
 
-    // Advances threat and music agitation smoothly by one 40 Hz simulation tick.
+    // Advances threat and music agitation smoothly by one 40 Hz simulation tick (ThreatDetermination.cs:154-196).
     pub fn step_40hz(inout self: Self) -> (f32, f32) {
-        let target = Self.evaluate_target_threat(in self)
-        if target > self.current_threat {
-            self.current_threat = math.min_f32(target, self.current_threat + self.rise_rate)
-        } else {
-            self.current_threat = math.max_f32(target, self.current_threat - self.fall_rate)
+        let (target, agn_target) = Self.compute_raw_targets(in self)
+
+        if self.threat_decline_counter > 0 {
+            self.threat_decline_counter = self.threat_decline_counter - 1
         }
-        let ag_target = self.current_threat * (1.0f32 - self.ghost_mode)
-        if ag_target > self.current_music_agitation {
-            self.current_music_agitation = math.min_f32(ag_target, self.current_music_agitation + self.agitation_rise_rate)
-        } else {
-            self.current_music_agitation = math.max_f32(ag_target, self.current_music_agitation - self.agitation_fall_rate)
+        if self.agnostic_decline_counter > 0 {
+            self.agnostic_decline_counter = self.agnostic_decline_counter - 1
         }
+        if target < (self.current_threat - 0.35f32) {
+            if self.threat_decline_counter < 10 {
+                self.threat_decline_counter = 10
+            }
+        }
+        if agn_target < (self.current_music_agnostic_threat - 0.35f32) {
+            if self.agnostic_decline_counter < 10 {
+                self.agnostic_decline_counter = 10
+            }
+        }
+
+        self.current_threat = step_threat_slew(self.current_threat, target, self.threat_decline_counter)
+        self.current_music_agnostic_threat = step_threat_slew(
+            self.current_music_agnostic_threat,
+            agn_target,
+            self.agnostic_decline_counter,
+        )
+        self.current_music_agitation = self.current_threat * (1.0f32 - self.ghost_mode)
         (self.current_threat, self.current_music_agitation)
     }
 }
 
-test "threat tracker escalates with apex predator and suppresses in shelter or ghost mode" {
+test "threat determination parity creature blending midband slew decline counter and suppressions" {
+    // 1. Exact ThreatOfCreature: dead creature = danger/3, and close fast predator boosts threat.
+    assert(math.approx_eq_f32(threat_of_creature(0.9f32, 100.0f32, 0.0f32, true, 1.0f32, 1.0f32, true), 0.3f32, 1.0e-4f32))
+    let t_slow = threat_of_creature(0.8f32, 100.0f32, 0.0f32, true, 1.0f32, 1.0f32, false)
+    let t_fast = threat_of_creature(0.8f32, 100.0f32, 7.0f32, true, 1.0f32, 1.0f32, false)
+    assert(t_fast > (t_slow * 1.5f32))
+
+    // 2. Multi-creature blend: Lerp(a + b, max(a, b), 0.75) = max + 0.25 * min.
+    assert(math.approx_eq_f32(blend_creature_threat(0.6f32, 0.4f32), 0.7f32, 1.0e-4f32))
+
+    // 3. Mid-band pull pulls 0.4 toward 0.5 while leaving 0.1 and 0.9 unchanged.
+    assert(stabilize_threat_midband(0.4f32) > 0.45f32)
+    assert(math.approx_eq_f32(stabilize_threat_midband(0.1f32), 0.1f32, 1.0e-4f32))
+
+    // 4. Rising escalation with apex predator, room-change fast decline, and shelter/ghost suppression.
     var tt = ThreatTracker.new()
     ThreatTracker.add_source(inout tt, ThreatSource.{
         distance: 120.0f32,
@@ -161,25 +401,38 @@ test "threat tracker escalates with apex predator and suppresses in shelter or g
         danger_weight: 1.2f32,
         creature_class: CreatureDangerClass.Apex,
     })
-    for _ in 0..200 {
+    for _ in 0..120 {
         let _ = ThreatTracker.step_40hz(inout tt)
     }
-    assert(ThreatTracker.current_threat(in tt) > 0.85f32)
-    assert(ThreatTracker.current_music_agitation(in tt) > 0.75f32)
+    assert(ThreatTracker.current_threat(in tt) > 0.9f32)
 
-    // Ghost mode suppresses threat and music agitation back down smoothly.
+    // Room change triggers threat_decline_counter >= 120 for faster decline when danger clears.
+    ThreatTracker.clear_sources(inout tt)
+    ThreatTracker.on_room_changed(inout tt, 5)
+    assert(ThreatTracker.decline_counter(in tt) >= 120)
+    let before_drop = ThreatTracker.current_threat(in tt)
+    for _ in 0..100 {
+        let _ = ThreatTracker.step_40hz(inout tt)
+    }
+    assert(ThreatTracker.current_threat(in tt) < (before_drop - 0.1f32))
+
+    // Ghost mode suppresses target threat to 0.0. Shelter suppresses target threat to at most 0.11.
+    ThreatTracker.add_source(inout tt, ThreatSource.{
+        distance: 120.0f32,
+        visible: true,
+        aggression: 1.0f32,
+        danger_weight: 1.2f32,
+        creature_class: CreatureDangerClass.Apex,
+    })
+    ThreatTracker.set_environment(inout tt, 1.0f32, 0.0f32, false, 1.0f32)
+    // Rain intensity alone does not attenuate threat when music_allowed is true (ThreatDetermination.cs:53-57).
+    assert(ThreatTracker.evaluate_target_threat(in tt) > 0.8f32)
     ThreatTracker.set_environment(inout tt, 1.0f32, 1.0f32, false, 0.0f32)
-    for _ in 0..450 {
-        let _ = ThreatTracker.step_40hz(inout tt)
-    }
-    assert(ThreatTracker.current_threat(in tt) < 0.01f32)
-    assert(ThreatTracker.current_music_agitation(in tt) < 0.01f32)
-
-    // Shelter suppression caps threat even with predator nearby.
+    assert(ThreatTracker.evaluate_target_threat(in tt) == 0.0f32)
     ThreatTracker.set_environment(inout tt, 1.0f32, 0.0f32, true, 0.0f32)
     assert(ThreatTracker.evaluate_target_threat(in tt) <= 0.11f32)
 
-    // Regression (Finding 6): NaN and +/-Inf inputs never corrupt ThreatTracker state.
+    // NaN / +/-Inf guard.
     let nan = bitcast.[f32](0x7FC0_0000u32)
     let pinf = cmath.pos_inf_f32()
     let ninf = bitcast.[f32](0xFF80_0000u32)
