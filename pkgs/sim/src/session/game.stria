@@ -6,6 +6,13 @@
 module session/game
 
 import ai/world as sw
+import dlc/arena/behaviors as abeh
+import dlc/arena/sandbox as asand
+import dlc/arena/session as asess
+import dlc/expedition/challenges as echal
+import dlc/expedition/core as ecore
+import dlc/expedition/expedition as eexp
+import dlc/jolly/coop as jcoop
 import dlc/mods as mods_mod
 import dlc/msc/items as msc_items
 import dlc/msc/slugcats as msc_slug
@@ -64,6 +71,9 @@ pub enum ProcessState {
     DeathScreen,
     StarveScreen,
     Paused,
+    ArenaResults,
+    ExpeditionWin,
+    ExpeditionGameOver,
 }
 
 pub fn process_state_id(s: ProcessState) -> u8 {
@@ -74,6 +84,9 @@ pub fn process_state_id(s: ProcessState) -> u8 {
         .DeathScreen => 3u8,
         .StarveScreen => 4u8,
         .Paused => 5u8,
+        .ArenaResults => 6u8,
+        .ExpeditionWin => 7u8,
+        .ExpeditionGameOver => 8u8,
     }
 }
 
@@ -112,6 +125,22 @@ pub struct TickContext {
     global_rain: env_mod.GlobalRain,
     broken_anti_grav_factor: f32,
     player_input: player_mod.PlayerInput,
+    player_inputs: [player_mod.PlayerInput; 4],
+    player_count: u8,
+    camera_focus_player: u8,
+    session_mode: mods_mod.SessionMode,
+    jolly_friendly_fire: bool,
+    jolly_friendly_steal: bool,
+    jolly_camera_cycling: bool,
+    jolly_camera_input_delay: u8,
+    arena_spears_hit_players: bool,
+    arena_evil_ai: bool,
+    arena_exits_open: bool,
+    exp_burdens_mask: u8,
+    exp_hunted_active: bool,
+    jolly_required_players: u32,
+    exp_perks_mask: u32,
+    exp_pursuer_creature_id: u32,
     player_room_idx: u32,
     player_karma: i32,
     player_karma_cap: i32,
@@ -1290,35 +1319,76 @@ impl RoomSim {
 
         items.neurons_eaten_this_tick = 0u8
         let is_shelter_room = pworld.RoomEntry.is_shelter(in rm)
+        let is_arena_mode = mods_mod.session_mode_is_arena(ctx.session_mode)
+        let is_exp_mode = mods_mod.session_mode_to_u8(ctx.session_mode) == mods_mod.session_mode_to_u8(mods_mod.SessionMode.Expedition)
+        let is_coop_mode = ctx.enabled_mods.jolly and (!is_arena_mode)
+        let use_multiplayer_step = is_coop_mode or is_arena_mode or is_exp_mode or (ctx.player_count > 1u8)
         if has_players {
-            let p_input = if ridx == ctx.player_room_idx {
-                ctx.player_input
+            if use_multiplayer_step {
+                let p_inputs: [player_mod.PlayerInput; 4] = if (ridx == ctx.player_room_idx) or is_coop_mode or is_arena_mode {
+                    ctx.player_inputs
+                } else {
+                    [player_mod.PlayerInput.neutral(), player_mod.PlayerInput.neutral(), player_mod.PlayerInput.neutral(), player_mod.PlayerInput.neutral()]
+                }
+                let perk_bs = is_exp_mode and ((ctx.exp_perks_mask & eexp.PERK_BACKSPEAR) != 0u32)
+                let perk_ag = is_exp_mode and ctx.enabled_mods.msc and ((ctx.exp_perks_mask & eexp.PERK_AGILITY) != 0u32)
+                let perk_dw = is_exp_mode and ctx.enabled_mods.msc and ((ctx.exp_perks_mask & eexp.PERK_DUAL_WIELD) != 0u32)
+                player_mod.PlayerStore.step_multiplayer(
+                    inout players,
+                    ridx,
+                    ctx.tick,
+                    zero_grav,
+                    ctx.enabled_mods.msc,
+                    ctx.enabled_mods.watcher,
+                    is_coop_mode,
+                    ctx.jolly_friendly_steal,
+                    ctx.jolly_camera_input_delay,
+                    perk_bs,
+                    perk_ag,
+                    perk_dw,
+                    in p_inputs,
+                    ctx.player_count,
+                    inout chunks,
+                    inout items,
+                    inout shortcuts,
+                    in scenario,
+                    in rm,
+                    inout out_cmds,
+                )
             } else {
-                player_mod.PlayerInput.neutral()
+                let p_input = if ridx == ctx.player_room_idx {
+                    ctx.player_input
+                } else {
+                    player_mod.PlayerInput.neutral()
+                }
+                player_mod.PlayerStore.step_with_gravity_and_mods(
+                    inout players,
+                    ridx,
+                    ctx.tick,
+                    zero_grav,
+                    ctx.enabled_mods.msc,
+                    ctx.enabled_mods.watcher,
+                    in p_input,
+                    inout chunks,
+                    inout items,
+                    inout shortcuts,
+                    in scenario,
+                    in rm,
+                    inout out_cmds,
+                )
             }
-            player_mod.PlayerStore.step_with_gravity_and_mods(
-                inout players,
-                ridx,
-                ctx.tick,
-                zero_grav,
-                ctx.enabled_mods.msc,
-                ctx.enabled_mods.watcher,
-                in p_input,
-                inout chunks,
-                inout items,
-                inout shortcuts,
-                in scenario,
-                in rm,
-                inout out_cmds,
-            )
             if ctx.enabled_mods.msc {
-                msc_slug.step_room_msc_players(
+                let perk_ej = is_exp_mode and ((ctx.exp_perks_mask & eexp.PERK_EXPLOSIVE_JUMP) != 0u32)
+                let perk_cr = is_exp_mode and ((ctx.exp_perks_mask & eexp.PERK_CRAFTING) != 0u32)
+                msc_slug.step_room_msc_players_with_perks(
                     in ctx.enabled_mods,
                     ridx,
                     ctx.tick,
                     danger,
                     is_shelter_room,
                     ctx.player_karma_cap >= 9i32,
+                    perk_ej,
+                    perk_cr,
                     inout players,
                     inout chunks,
                     inout items,
@@ -1327,6 +1397,102 @@ impl RoomSim {
                     in rm,
                     inout out_cmds,
                 )
+            }
+            // JollyCoop and Arena friendly fire checks: thrown spears, Artificer blast, Gourmand slam/roll.
+            if (is_coop_mode or is_arena_mode) and (Vec.len(players.players) > 1usize) {
+                let can_spear_hit_p = jcoop.weapon_can_hit_player(is_coop_mode, ctx.jolly_friendly_fire, is_arena_mode, ctx.arena_spears_hit_players)
+                if can_spear_hit_p {
+                    for ii_ff in 0usize..Vec.len(items.alive) {
+                        if !items.alive[ii_ff] { continue }
+                        let is_thrown = match items.mode[ii_ff] { .Thrown => true, _ => false }
+                        if !is_thrown { continue }
+                        let is_sp = match items.kind[ii_ff] {
+                            .Spear | .ExplosiveSpear | .ElectricSpear => true,
+                            _ => false,
+                        }
+                        if !is_sp { continue }
+                        if items.thrower_is_creature[ii_ff] { continue }
+                        let thrower = items.thrower_id[ii_ff]
+                        let ici = usize.from(items.chunk_idx[ii_ff])
+                        if (ici >= Vec.len(chunks.alive)) or (!chunks.alive[ici]) { continue }
+                        let sx = chunks.pos_x[ici]
+                        let sy = chunks.pos_y[ici]
+                        for pi_ff in 0usize..Vec.len(players.players) {
+                            if (!players.players[pi_ff].alive) or players.players[pi_ff].dead or (players.players[pi_ff].player_id == thrower) {
+                                continue
+                            }
+                            if players.players[pi_ff].jolly.on_back_player_id != player_mod.INVALID_HELD_CREATURE {
+                                continue
+                            }
+                            let pbi = usize.from(players.players[pi_ff].body_chunk)
+                            let dx = chunks.pos_x[pbi] - sx
+                            let dy = chunks.pos_y[pbi] - sy
+                            if ((dx * dx) + (dy * dy)) <= (16.0f32 * 16.0f32) {
+                                players.players[pi_ff].dead = true
+                                players.players[pi_ff].body_mode = player_mod.BodyModeIndex.Dead
+                                items_mod.ItemStore.set_free(inout items, inout chunks, u32.trunc(ii_ff), 0.0f32, 0.0f32)
+                                Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                    room_idx: ridx,
+                                    killer_id: thrower,
+                                    victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                                    pad0: 0u8,
+                                    pad1: 0u16,
+                                }))
+                                break
+                            }
+                        }
+                    }
+                }
+                if (!is_coop_mode) or ctx.jolly_friendly_fire {
+                    for pi_a in 0usize..Vec.len(players.players) {
+                        if (!players.players[pi_a].alive) or players.players[pi_a].dead { continue }
+                        let has_blast = players.players[pi_a].msc.blast_triggered
+                        let has_slam = players.players[pi_a].msc.slam_triggered or players.players[pi_a].msc.roll_impact_active
+                        if (!has_blast) and (!has_slam) { continue }
+                        let ax = if has_blast { players.players[pi_a].msc.blast_x } else { players.players[pi_a].msc.slam_impact_x }
+                        let ay = if has_blast { players.players[pi_a].msc.blast_y } else { players.players[pi_a].msc.slam_impact_y }
+                        let rad = if has_blast { msc_slug.ARTIFICER_BLAST_RADIUS } else { msc_slug.GOURMAND_SLAM_RADIUS }
+                        let r2 = rad * rad
+                        for pi_b in 0usize..Vec.len(players.players) {
+                            if (pi_b == pi_a) or (!players.players[pi_b].alive) or players.players[pi_b].dead { continue }
+                            let bi_b = usize.from(players.players[pi_b].body_chunk)
+                            let dx = chunks.pos_x[bi_b] - ax
+                            let dy = chunks.pos_y[bi_b] - ay
+                            let d2 = (dx * dx) + (dy * dy)
+                            if (d2 <= r2) and (d2 > 0.001f32) {
+                                let d = math.sqrt_f32(d2)
+                                let exp_imm = is_exp_mode and ctx.enabled_mods.msc and ((ctx.exp_perks_mask & eexp.PERK_EXPLOSION_IMMUNITY) != 0u32)
+                                let kb_scale = if has_blast and exp_imm { eexp.EXPLOSION_IMMUNITY_KB_MULT } else { 1.0f32 }
+                                chunks.vel_x[bi_b] = chunks.vel_x[bi_b] + ((dx / d) * 8.0f32 * kb_scale)
+                                chunks.vel_y[bi_b] = chunks.vel_y[bi_b] + (((dy / d) * 8.0f32 + 3.0f32) * kb_scale)
+                                if !(has_blast and exp_imm) {
+                                    if players.players[pi_b].stun_ticks < 24i32 {
+                                        players.players[pi_b].stun_ticks = 24i32
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // JollyCoop death pit -> perma_dead when falling below open bottom border.
+            if is_coop_mode and ((rm.flags & pworld.ROOM_FLAG_BORDER_SOLID) == 0u32) {
+                for pi_dp in 0usize..Vec.len(players.players) {
+                    if (!players.players[pi_dp].alive) or players.players[pi_dp].jolly.perma_dead { continue }
+                    let pbi_dp = usize.from(players.players[pi_dp].body_chunk)
+                    if (pbi_dp < Vec.len(chunks.alive)) and chunks.alive[pbi_dp] and (chunks.pos_y[pbi_dp] < -40.0f32) {
+                        players.players[pi_dp].dead = true
+                        players.players[pi_dp].jolly.perma_dead = true
+                        players.players[pi_dp].body_mode = player_mod.BodyModeIndex.Dead
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                            room_idx: ridx,
+                            killer_id: 0xFFFF_FFF9u32,
+                            victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                            pad0: 0u8,
+                            pad1: 0u16,
+                        }))
+                    }
+                }
             }
             if ctx.enabled_mods.watcher {
                 let eff_grav_w = if zero_grav { 0.0f32 } else { grav }
@@ -1417,12 +1583,62 @@ impl RoomSim {
             }
         }
 
-        if has_creatures or self.scavenger_toll.enabled {
+        let has_item_impacts = items_mod.ItemStore.impact_event_count(in items) > 0usize
+        if has_creatures or self.scavenger_toll.enabled or has_item_impacts {
+            // Arena Evilifier: per-tick random creature social memory set to -1.0 against all players (Evilifier.cs).
+            if ctx.arena_evil_ai and (Vec.len(creatures.alive) > 0usize) {
+                let cn_ev = Vec.len(creatures.alive)
+                let pick_ev = usize.from(rwc.rng_u32(ctx.tick, ridx, u32.trunc(cn_ev), 877u32) % u32.trunc(cn_ev))
+                if creatures.alive[pick_ev] and (!creatures.slots[pick_ev].health_state.dead) {
+                    let pc_ev = if ctx.player_count == 0u8 { 1u32 } else { u32.from(ctx.player_count) }
+                    for pi_ev in 0u32..pc_ev {
+                        sw.SocialMemory.modify_like(inout creatures.slots[pick_ev].social_memory, pi_ev, -2.0f32, 0.0f32)
+                    }
+                }
+            }
+            // Expedition bur-hunted: creatures continuously track and pursue alive players after cycleProgression > 0.05.
+            if ctx.exp_hunted_active and has_players {
+                var hunt_px: f32 = 0.0f32
+                var hunt_py: f32 = 0.0f32
+                var hunt_pid: u32 = 0u32
+                var hunt_found = false
+                for pi_h in 0usize..Vec.len(players.players) {
+                    if players.players[pi_h].alive and (!players.players[pi_h].dead) {
+                        let pbi_h = usize.from(players.players[pi_h].body_chunk)
+                        if (pbi_h < Vec.len(chunks.alive)) and chunks.alive[pbi_h] {
+                            hunt_px = chunks.pos_x[pbi_h]
+                            hunt_py = chunks.pos_y[pbi_h]
+                            hunt_pid = players.players[pi_h].player_id
+                            hunt_found = true
+                            break
+                        }
+                    }
+                }
+                if hunt_found {
+                    for ci_h in 0usize..Vec.len(creatures.alive) {
+                        if (!creatures.alive[ci_h]) or creatures.slots[ci_h].health_state.dead or creatures.slots[ci_h].in_den {
+                            continue
+                        }
+                        sw.SocialMemory.modify_like(inout creatures.slots[ci_h].social_memory, hunt_pid, -2.0f32, 0.0f32)
+                        let c_hc = usize.from(creatures.slots[ci_h].first_chunk)
+                        if (c_hc < Vec.len(chunks.alive)) and chunks.alive[c_hc] {
+                            let dx = hunt_px - chunks.pos_x[c_hc]
+                            let dy = hunt_py - chunks.pos_y[c_hc]
+                            let d2 = (dx * dx) + (dy * dy)
+                            if (d2 > 400.0f32) and (d2 < (800.0f32 * 800.0f32)) {
+                                let d = math.sqrt_f32(d2)
+                                chunks.vel_x[c_hc] = chunks.vel_x[c_hc] + ((dx / d) * 0.12f32)
+                            }
+                        }
+                    }
+                }
+            }
             let water_y = if water.enabled { water.current_level } else { -10000.0f32 }
             var smoke_tmp = self.smoke
             var toll_tmp = self.scavenger_toll
             var squad_tmp = self.scavenger_squad
-            creatures_step.step_full_with_env(
+            let exp_imm_blast = is_exp_mode and ctx.enabled_mods.msc and ((ctx.exp_perks_mask & eexp.PERK_EXPLOSION_IMMUNITY) != 0u32)
+            creatures_step.step_full_with_env_and_perks(
                 inout creatures,
                 ridx,
                 ctx.tick,
@@ -1430,6 +1646,8 @@ impl RoomSim {
                 ctx.slugcat_class,
                 ctx.has_mark_of_communication,
                 in ctx.enabled_mods,
+                exp_imm_blast,
+                ctx.exp_pursuer_creature_id,
                 is_shelter_room,
                 items.neurons_eaten_this_tick > 0u8,
                 self.room_darkness,
@@ -1452,6 +1670,13 @@ impl RoomSim {
             self.smoke = smoke_tmp
             self.scavenger_toll = toll_tmp
             self.scavenger_squad = squad_tmp
+            if is_coop_mode and (items.neurons_eaten_this_tick > 0u8) {
+                for pi_ng in 0usize..Vec.len(players.players) {
+                    if players.players[pi_ng].alive and (!players.players[pi_ng].dead) {
+                        players.players[pi_ng].jolly.has_neuron_glow = true
+                    }
+                }
+            }
         }
 
         if has_worm_grass {
@@ -1534,8 +1759,16 @@ impl RoomSim {
                 player_present = true
                 player_id = players.players[pi].player_id
                 player_food = players.players[pi].food_in_stomach
-                food_req = player_mod.slugcat_food_to_hibernate(players.players[pi].slugcat_class)
-                max_food = player_mod.slugcat_max_food(players.players[pi].slugcat_class)
+                food_req = if players.players[pi].jolly.override_campaign_stats {
+                    players.players[pi].jolly.campaign_food_to_hibernate
+                } else {
+                    player_mod.slugcat_food_to_hibernate(players.players[pi].slugcat_class)
+                }
+                max_food = if players.players[pi].jolly.override_campaign_stats {
+                    players.players[pi].jolly.campaign_max_food
+                } else {
+                    player_mod.slugcat_max_food(players.players[pi].slugcat_class)
+                }
                 player_no_input_ticks = players.players[pi].no_input_ticks
                 player_still_in_start = players.players[pi].still_in_start_shelter
                 player_malnourished = ctx.malnourished or players.players[pi].malnourished
@@ -1795,6 +2028,19 @@ impl RoomSim {
         match self.shelter {
             .Some(door_val) => {
                 var door = door_val
+                // JollyCoop ShelterDoor check (ShelterDoor.cs:1340-1384): require PlayersToProgressOrWin inside shelter.
+                var shelter_players_ok = player_present
+                if is_coop_mode and player_present {
+                    var in_sh_cnt: u32 = 0u32
+                    for pi_sh in 0usize..Vec.len(players.players) {
+                        if players.players[pi_sh].alive and (!players.players[pi_sh].jolly.perma_dead) {
+                            in_sh_cnt = in_sh_cnt + 1u32
+                        }
+                    }
+                    if in_sh_cnt < ctx.jolly_required_players {
+                        shelter_players_ok = false
+                    }
+                }
                 // Check for live hostile creatures inside this shelter (ShelterDoor.cs).
                 var hostile_present = false
                 for ci_s in 0usize..Vec.len(creatures.alive) {
@@ -1813,7 +2059,7 @@ impl RoomSim {
                 doors_mod.ShelterDoor.step_full(
                     inout door,
                     ridx,
-                    player_present,
+                    shelter_players_ok,
                     player_id,
                     holding_down,
                     player_no_input_ticks > 0u16,
@@ -1952,6 +2198,13 @@ pub struct WorldMeta {
     pending_gate_from_left: bool,
     process_state: ProcessState,
     enabled_mods: mods_mod.EnabledMods,
+    session_mode: mods_mod.SessionMode,
+    player_count: u8,
+    camera_focus_player: u8,
+    jolly_shared_quarters: i32,
+    jolly_options: jcoop.JollyOptions,
+    arena_state: Vec[asess.ArenaSessionState],
+    expedition_state: Option[eexp.ExpeditionSessionState],
 }
 
 impl WorldMeta {
@@ -1977,6 +2230,31 @@ impl WorldMeta {
         rwc.StateHasher.write_u8(inout h, process_state_id(self.process_state))
         if mods_mod.EnabledMods.any_enabled(in self.enabled_mods) {
             mods_mod.EnabledMods.hash_into(in self.enabled_mods, inout h)
+        }
+        // Strict isolation: hash M6c fields ONLY when JollyCoop, Arena, Expedition, or multiplayer is active.
+        let m6c_active = (mods_mod.session_mode_to_u8(self.session_mode) != 0u8) or
+            self.enabled_mods.jolly or
+            self.enabled_mods.expedition or
+            (self.player_count > 1u8)
+        if m6c_active {
+            rwc.StateHasher.write_u8(inout h, mods_mod.session_mode_to_u8(self.session_mode))
+            rwc.StateHasher.write_u8(inout h, self.player_count)
+            rwc.StateHasher.write_u8(inout h, self.camera_focus_player)
+            rwc.StateHasher.write_i32(inout h, self.jolly_shared_quarters)
+            jcoop.JollyOptions.hash_into(in self.jolly_options, inout h)
+            if Vec.len(self.arena_state) > 0usize {
+                rwc.StateHasher.write_u8(inout h, 1u8)
+                asess.ArenaSessionState.hash_into(in self.arena_state[0usize], inout h)
+            } else {
+                rwc.StateHasher.write_u8(inout h, 0u8)
+            }
+            match self.expedition_state {
+                .Some(e_st) => {
+                    rwc.StateHasher.write_u8(inout h, 1u8)
+                    eexp.ExpeditionSessionState.hash_into(in e_st, inout h)
+                }
+                .None => rwc.StateHasher.write_u8(inout h, 0u8),
+            }
         }
     }
 }
@@ -2678,6 +2956,13 @@ impl SimWorld {
                 pending_gate_from_left: true,
                 process_state: ProcessState.Game,
                 enabled_mods: mods,
+                session_mode: mods_mod.SessionMode.Story,
+                player_count: 1u8,
+                camera_focus_player: 0u8,
+                jolly_shared_quarters: 0i32,
+                jolly_options: jcoop.JollyOptions.default_with_players(1u8, cls),
+                arena_state: Vec.[asess.ArenaSessionState].new(),
+                expedition_state: Option.[eexp.ExpeditionSessionState].None,
             },
             rooms: move rms,
             room_to_slot: move room_to_slot,
@@ -2688,6 +2973,530 @@ impl SimWorld {
             Self.sync_rooms_from_save(inout w_out)
         }
         move w_out
+    }
+
+    // Loads a region in JollyCoop shared-screen local co-op mode (1 to 4 players).
+    pub fn load_region_jolly(
+        in scenario: scen.Scenario,
+        region_idx: u32,
+        cls: player_mod.SlugcatClass,
+        cycle_length: i32,
+        in mods: mods_mod.EnabledMods,
+        in jolly_opts: jcoop.JollyOptions,
+    ) -> Self needs Alloc {
+        var eff_mods = mods
+        eff_mods.jolly = true
+        var w = Self.load_region_with_mods(in scenario, region_idx, cls, cycle_length, in eff_mods)
+        let p_cnt = jcoop.JollyOptions.joined_count(in jolly_opts)
+        w.meta.jolly_options = jolly_opts
+        w.meta.player_count = p_cnt
+        w.meta.camera_focus_player = 0u8
+        w.meta.jolly_shared_quarters = (w.meta.save.food * 4i32) + i32.from(w.meta.save.food_quarters)
+        let colors = jcoop.populate_jolly_colors(cls, in jolly_opts)
+        let camp_stats = player_mod.SlugcatStats.for_class(cls, false)
+        let start_r = w.meta.player_room_idx
+        match Self.room_slot(in w, start_r) {
+            .Some(sidx) => {
+                // Configure Player 0 colors, pup physics, and back spear.
+                if Vec.len(w.rooms[sidx].players.players) > 0usize {
+                    let p0_cls = jcoop.effective_player_class(0usize, cls, in jolly_opts, in eff_mods)
+                    w.rooms[sidx].players.players[0usize].slugcat_class = p0_cls
+                    w.rooms[sidx].players.players[0usize].jolly.is_pup = jolly_opts.players[0usize].is_pup
+                    w.rooms[sidx].players.players[0usize].jolly.back_spear_enabled = jolly_opts.players[0usize].back_spear
+                    w.rooms[sidx].players.players[0usize].jolly.custom_color_active = true
+                    w.rooms[sidx].players.players[0usize].jolly.body_r = colors[0usize].body.r
+                    w.rooms[sidx].players.players[0usize].jolly.body_g = colors[0usize].body.g
+                    w.rooms[sidx].players.players[0usize].jolly.body_b = colors[0usize].body.b
+                    w.rooms[sidx].players.players[0usize].jolly.face_r = colors[0usize].face.r
+                    w.rooms[sidx].players.players[0usize].jolly.face_g = colors[0usize].face.g
+                    w.rooms[sidx].players.players[0usize].jolly.face_b = colors[0usize].face.b
+                    let m0 = jcoop.jolly_chunk_mass(camp_stats.body_weight_fac, jolly_opts.players[0usize].is_pup)
+                    let hc0 = usize.from(w.rooms[sidx].players.players[0usize].head_chunk)
+                    let bc0 = usize.from(w.rooms[sidx].players.players[0usize].body_chunk)
+                    if hc0 < Vec.len(w.rooms[sidx].chunks.mass) { w.rooms[sidx].chunks.mass[hc0] = m0 }
+                    if bc0 < Vec.len(w.rooms[sidx].chunks.mass) { w.rooms[sidx].chunks.mass[bc0] = m0 }
+                    let base_x = if bc0 < Vec.len(w.rooms[sidx].chunks.pos_x) { w.rooms[sidx].chunks.pos_x[bc0] } else { 80.0f32 }
+                    let base_y = if bc0 < Vec.len(w.rooms[sidx].chunks.pos_y) { w.rooms[sidx].chunks.pos_y[bc0] } else { 40.0f32 }
+                    let is_sh = pworld.RoomEntry.is_shelter(in w.rooms[sidx].rm)
+
+                    // Spawn P1..P(N-1) with campaign food/weight overrides (StoryGameSession.cs:217-281).
+                    var spawned_id: u32 = 1u32
+                    for pi in 1usize..4usize {
+                        if !jolly_opts.players[pi].joined {
+                            continue
+                        }
+                        let p_cls = jcoop.effective_player_class(pi, cls, in jolly_opts, in eff_mods)
+                        let ox = base_x + (f32.from(spawned_id) * 14.0f32)
+                        let pslot = RoomSim.spawn_player(inout w.rooms[sidx], spawned_id, p_cls, ox, base_y, 0i32)
+                        if pslot < Vec.len(w.rooms[sidx].players.players) {
+                            w.rooms[sidx].players.players[pslot].still_in_start_shelter = is_sh
+                            w.rooms[sidx].players.players[pslot].jolly.is_pup = jolly_opts.players[pi].is_pup
+                            w.rooms[sidx].players.players[pslot].jolly.back_spear_enabled = jolly_opts.players[pi].back_spear
+                            w.rooms[sidx].players.players[pslot].jolly.override_campaign_stats = true
+                            w.rooms[sidx].players.players[pslot].jolly.campaign_body_weight_fac = camp_stats.body_weight_fac
+                            w.rooms[sidx].players.players[pslot].jolly.campaign_food_to_hibernate = camp_stats.food_to_hibernate
+                            w.rooms[sidx].players.players[pslot].jolly.campaign_max_food = camp_stats.max_food
+                            w.rooms[sidx].players.players[pslot].jolly.custom_color_active = true
+                            w.rooms[sidx].players.players[pslot].jolly.body_r = colors[pi].body.r
+                            w.rooms[sidx].players.players[pslot].jolly.body_g = colors[pi].body.g
+                            w.rooms[sidx].players.players[pslot].jolly.body_b = colors[pi].body.b
+                            w.rooms[sidx].players.players[pslot].jolly.face_r = colors[pi].face.r
+                            w.rooms[sidx].players.players[pslot].jolly.face_g = colors[pi].face.g
+                            w.rooms[sidx].players.players[pslot].jolly.face_b = colors[pi].face.b
+                            let mp = jcoop.jolly_chunk_mass(camp_stats.body_weight_fac, jolly_opts.players[pi].is_pup)
+                            let hci = usize.from(w.rooms[sidx].players.players[pslot].head_chunk)
+                            let bci = usize.from(w.rooms[sidx].players.players[pslot].body_chunk)
+                            if hci < Vec.len(w.rooms[sidx].chunks.mass) { w.rooms[sidx].chunks.mass[hci] = mp }
+                            if bci < Vec.len(w.rooms[sidx].chunks.mass) { w.rooms[sidx].chunks.mass[bci] = mp }
+                        }
+                        spawned_id = spawned_id + 1u32
+                    }
+                }
+            }
+            .None => {},
+        }
+        move w
+    }
+
+    // Loads an Arena (Competitive or Sandbox Edit/Play) single-room session with deterministic exit selection.
+    pub fn load_arena(
+        in scenario: scen.Scenario,
+        arena_room_idx: u32,
+        in setup: abeh.GameTypeSetup,
+        player_count: u8,
+        cls: player_mod.SlugcatClass,
+        sandbox_play_mode: bool,
+        editor_icons: view [asand.PlacedIconData],
+        seed: u32,
+        in mods: mods_mod.EnabledMods,
+    ) -> Self needs Alloc {
+        let total_rooms = scen.Scenario.room_count(in scenario)
+        let target_ridx = if arena_room_idx < total_rooms {
+            arena_room_idx
+        } else if total_rooms > 0u32 {
+            0u32
+        } else {
+            INVALID_ROOM
+        }
+        var room_to_slot = Vec.[u32].with_capacity(usize.from(total_rooms))
+        Vec.resize(inout room_to_slot, usize.from(total_rooms), INVALID_ROOM)
+        var rooms = Vec.[RoomSim].new()
+        var lvl_name = String.from_str("ARENA")
+        var reg_idx = INVALID_REGION
+        if target_ridx != INVALID_ROOM {
+            room_to_slot[usize.from(target_ridx)] = 0u32
+            let rs = RoomSim.from_scenario_with_mods(in scenario, target_ridx, in mods)
+            reg_idx = rs.rm.region_idx
+            Vec.push(inout rooms, move rs)
+            lvl_name = scen.Scenario.room_name(in scenario, target_ridx) catch |_| String.from_str("ARENA")
+        }
+
+        let is_sandbox = abeh.arena_game_type_to_u8(setup.game_type) == abeh.arena_game_type_to_u8(abeh.ArenaGameType.Sandbox)
+        let s_mode = if is_sandbox { mods_mod.SessionMode.ArenaSandbox } else { mods_mod.SessionMode.ArenaCompetitive }
+        let p_cnt = if player_count > 4u8 { 4u8 } else { player_count }
+        let eff_cycle_len = abeh.GameTypeSetup.rain_cycle_ticks(in setup)
+        var save = save_mod.SaveState.new_with_mods(player_mod.slugcat_class_to_u8(cls), String.as_str(lvl_name), in mods)
+        if setup.evil_ai {
+            for ci in 0usize..sw.COMMUNITY_COUNT {
+                save.communities.global_like[ci] = -1.0f32
+                for rj in 0usize..sw.MAX_COMM_REGIONS {
+                    save.communities.regional_like[(ci * sw.MAX_COMM_REGIONS) + rj] = -1.0f32
+                }
+            }
+        }
+        var arena_st = asess.ArenaSessionState.new(in setup, p_cnt, cls, String.as_str(lvl_name), sandbox_play_mode, seed)
+        let j_opts = jcoop.JollyOptions.default_with_players(if p_cnt == 0u8 { 1u8 } else { p_cnt }, cls)
+        let colors = jcoop.populate_jolly_colors(cls, in j_opts)
+
+        // Copy sandbox placed icons into editor and spawn them in play mode.
+        var next_cid: u32 = 1u32
+        let icon_n = Slice.len(editor_icons)
+        for ii in 0usize..icon_n {
+            asand.SandboxEditorState.add_icon(inout arena_st.sandbox_editor, editor_icons[ii])
+        }
+        var exit_tiles = Vec.[rwc.IntVec2].new()
+        if (Vec.len(rooms) > 0usize) and ((!is_sandbox) or sandbox_play_mode) {
+            RoomSim.prewarm_buffers(inout rooms[0usize])
+            let rm0 = rooms[0usize].rm
+            // Collect exit tiles for deterministic spawn exit assignment.
+            for ei in 0u32..rm0.exit_count {
+                let ex = scen.Scenario.exit(in scenario, rm0.exit_first + ei) catch |_| { continue }
+                Vec.push(inout exit_tiles, rwc.IntVec2.{ x: ex.tile_x, y: rwc.pack_y_to_sim_ty(ex.tile_y, rm0.height) })
+            }
+            // Spawn Sandbox play items and creatures (5x swarm for Fly/Spider/Leech/SeaLeech, Slugcat -> player_spawn_dens).
+            if is_sandbox and sandbox_play_mode {
+                for ii in 0usize..icon_n {
+                    let ic = editor_icons[ii]
+                    if ic.is_creature {
+                        let ck = sw.creature_kind_from_u8(ic.creature_kind)
+                        if sw.creature_kind_to_u8(ck) == sw.creature_kind_to_u8(sw.CreatureKind.Slugcat) {
+                            if Vec.len(exit_tiles) > 0usize {
+                                var best_ei: i32 = 0i32
+                                var best_d2: f32 = 1.0e30f32
+                                for exi in 0usize..Vec.len(exit_tiles) {
+                                    let ep = rwc.tile_center(exit_tiles[exi].x, exit_tiles[exi].y)
+                                    let dx = ic.pos_x - ep.x
+                                    let dy = ic.pos_y - ep.y
+                                    let d2 = (dx * dx) + (dy * dy)
+                                    if d2 < best_d2 {
+                                        best_d2 = d2
+                                        best_ei = i32.trunc(exi)
+                                    }
+                                }
+                                Vec.push(inout arena_st.player_spawn_dens, best_ei)
+                            }
+                        } else {
+                            let swarm_n: u32 = if asand.is_sandbox_swarm_creature(ck) { 5u32 } else { 1u32 }
+                            for sk in 0u32..swarm_n {
+                                let cid = next_cid
+                                next_cid = next_cid + 1u32
+                                let ox = ic.pos_x + (f32.from(sk) * 4.0f32)
+                                let _ = RoomSim.spawn_creature(inout rooms[0usize], ck, cid, ox, ic.pos_y, target_ridx, 0u32)
+                            }
+                        }
+                    } else {
+                        let ik = items_mod.item_kind_from_u8(ic.item_kind)
+                        let _ = RoomSim.spawn_item(inout rooms[0usize], ik, ic.pos_x, ic.pos_y)
+                    }
+                }
+            }
+        }
+
+        var arena_slot = Vec.[asess.ArenaSessionState].with_capacity(1usize)
+        Vec.push(inout arena_slot, move arena_st)
+        var w_arena = Self.{
+            meta: WorldMeta.{
+                mode: SimMode.ActiveRegion,
+                loaded_region_idx: reg_idx,
+                save: move save,
+                global_rain: env_mod.GlobalRain.new(eff_cycle_len),
+                broken_anti_grav: env_mod.BrokenAntiGravity.new(seed),
+                tick: 0u32,
+                cycle_number: 0u32,
+                player_room_idx: target_ridx,
+                player_id: 0u32,
+                slugcat_class: cls,
+                kill_count: 0u32,
+                sound_hint_count: 0u64,
+                next_creature_id: next_cid,
+                hibernation_pending: false,
+                gate_transition_pending: false,
+                pending_target_region: INVALID_REGION,
+                pending_gate_room: INVALID_ROOM,
+                pending_gate_from_left: true,
+                process_state: ProcessState.Game,
+                enabled_mods: mods,
+                session_mode: s_mode,
+                player_count: p_cnt,
+                camera_focus_player: 0u8,
+                jolly_shared_quarters: 0i32,
+                jolly_options: j_opts,
+                arena_state: move arena_slot,
+                expedition_state: Option.[eexp.ExpeditionSessionState].None,
+            },
+            rooms: move rooms,
+            room_to_slot: move room_to_slot,
+            sound_hints: Vec.[rcmd.SoundHintCmd].with_capacity(256usize),
+        }
+        // Sandbox play mode: run 30-frame creature/item settle pre-tick BEFORE spawning players (SandboxGameSession.cs:160-170).
+        if is_sandbox and sandbox_play_mode {
+            if Vec.len(w_arena.meta.arena_state) > 0usize {
+                w_arena.meta.arena_state[0usize].players_spawned = false
+            }
+            let neutral = player_mod.PlayerInput.neutral()
+            for _ in 0u32..30u32 {
+                Self.step_sequential(inout w_arena, in scenario, in neutral)
+                if Vec.len(w_arena.meta.arena_state) > 0usize {
+                    w_arena.meta.arena_state[0usize].counter = 0i32
+                }
+            }
+            w_arena.meta.tick = 0u32
+            w_arena.meta.global_rain.cycle.timer = 0i32
+            if Vec.len(w_arena.meta.arena_state) > 0usize {
+                w_arena.meta.arena_state[0usize].counter = 0i32
+                w_arena.meta.arena_state[0usize].players_spawned = true
+                w_arena.meta.arena_state[0usize].start_bump.start_game_counter = 30i32
+                w_arena.meta.arena_state[0usize].sandbox_pretick_remaining = 0u16
+                w_arena.meta.arena_state[0usize].session_ended = false
+                w_arena.meta.arena_state[0usize].end_session_counter = -1i32
+                w_arena.meta.arena_state[0usize].win_lose_game_over = false
+                w_arena.meta.arena_state[0usize].outside_players_count_as_dead = true
+                w_arena.meta.arena_state[0usize].check_win_lose = setup.custom_win_condition
+            }
+            w_arena.meta.process_state = ProcessState.Game
+        }
+        // Spawn 1..p_cnt players at deterministically assigned arena exits (after Sandbox pre-tick if any).
+        if (Vec.len(w_arena.rooms) > 0usize) and ((!is_sandbox) or sandbox_play_mode) and (Vec.len(w_arena.meta.arena_state) > 0usize) {
+            let (_, assigned_exits) = asess.select_spawn_exits(
+                seed,
+                usize.from(p_cnt),
+                Vec.as_slice(exit_tiles),
+                Vec.as_slice(w_arena.meta.arena_state[0usize].player_spawn_dens),
+            )
+            let rm0 = w_arena.rooms[0usize].rm
+            let base_sp = find_spawn_pos(in scenario, in rm0)
+            for pi in 0usize..usize.from(p_cnt) {
+                var sx = base_sp.x + (f32.from(pi) * 20.0f32)
+                var sy = base_sp.y
+                if Vec.len(exit_tiles) > 0usize {
+                    let exi = usize.from(assigned_exits[pi])
+                    if exi < Vec.len(exit_tiles) {
+                        let ep = rwc.tile_center(exit_tiles[exi].x, exit_tiles[exi].y)
+                        sx = ep.x
+                        sy = ep.y
+                    }
+                }
+                let pslot = RoomSim.spawn_player(inout w_arena.rooms[0usize], u32.trunc(pi), cls, sx, sy, 0i32)
+                if pslot < Vec.len(w_arena.rooms[0usize].players.players) {
+                    w_arena.rooms[0usize].players.players[pslot].jolly.custom_color_active = true
+                    w_arena.rooms[0usize].players.players[pslot].jolly.body_r = colors[pi].body.r
+                    w_arena.rooms[0usize].players.players[pslot].jolly.body_g = colors[pi].body.g
+                    w_arena.rooms[0usize].players.players[pslot].jolly.body_b = colors[pi].body.b
+                    w_arena.rooms[0usize].players.players[pslot].jolly.face_r = colors[pi].face.r
+                    w_arena.rooms[0usize].players.players[pslot].jolly.face_g = colors[pi].face.g
+                    w_arena.rooms[0usize].players.players[pslot].jolly.face_b = colors[pi].face.b
+                }
+                if pi < Vec.len(w_arena.meta.arena_state[0usize].players) {
+                    w_arena.meta.arena_state[0usize].players[pi].has_entered_game_area = true
+                }
+            }
+        }
+        move w_arena
+    }
+
+    // Loads an Expedition session (karma=1, karma_cap=4, Mark=true, Moon=5, weighted shelter, perk spawns).
+    pub fn load_expedition(
+        in scenario: scen.Scenario,
+        region_idx: u32,
+        cls: player_mod.SlugcatClass,
+        cycle_length: i32,
+        in mods: mods_mod.EnabledMods,
+        perks_mask: u32,
+        burdens_mask: u8,
+        difficulty: f32,
+        seed: u32,
+    ) -> Self needs Alloc {
+        let j_default = jcoop.JollyOptions.default_with_players(1u8, cls)
+        Self.load_expedition_jolly(in scenario, region_idx, cls, cycle_length, in mods, in j_default, perks_mask, burdens_mask, difficulty, seed)
+    }
+
+    // Loads an Expedition session with optional JollyCoop multi-player setup (1 to 4 players).
+    pub fn load_expedition_jolly(
+        in scenario: scen.Scenario,
+        region_idx: u32,
+        cls: player_mod.SlugcatClass,
+        cycle_length: i32,
+        in mods: mods_mod.EnabledMods,
+        in jolly_opts: jcoop.JollyOptions,
+        perks_mask: u32,
+        burdens_mask: u8,
+        difficulty: f32,
+        seed: u32,
+    ) -> Self needs Alloc {
+        var eff_mods = mods
+        eff_mods.expedition = true
+        let total_rooms = scen.Scenario.room_count(in scenario)
+        var room_to_slot = Vec.[u32].with_capacity(usize.from(total_rooms))
+        Vec.resize(inout room_to_slot, usize.from(total_rooms), INVALID_ROOM)
+        var rooms = Vec.[RoomSim].new()
+        var shelter_candidates = Vec.[u32].new()
+        var shelter_weights = Vec.[u32].new()
+        var fallback_room = INVALID_ROOM
+        var chosen_region_code = String.from_str("SU")
+
+        if region_idx < scen.Scenario.region_count(in scenario) {
+            let reg = scen.Scenario.region(in scenario, region_idx) catch |_| {
+                pworld.RegionEntry.{
+                    code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+                    default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+                    first_room: 0u32, room_count: 0u32, first_gate: 0u32, gate_count: 0u32,
+                    first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+                    first_template: 0u32, template_count: 0u32,
+                }
+            }
+            chosen_region_code = scen.Scenario.region_code(in scenario, region_idx) catch |_| String.from_str("SU")
+            let rw = eexp.region_start_weight(String.as_str(chosen_region_code))
+            if reg.first_room < total_rooms {
+                let end_u64 = u64.from(reg.first_room) + u64.from(reg.room_count)
+                let total_u64 = u64.from(total_rooms)
+                let clamped_end = u32.trunc(if end_u64 > total_u64 { total_u64 } else { end_u64 })
+                rooms = Vec.[RoomSim].with_capacity(usize.from(clamped_end - reg.first_room))
+                for ridx in reg.first_room..clamped_end {
+                    let slot = u32.trunc(Vec.len(rooms))
+                    room_to_slot[usize.from(ridx)] = slot
+                    if fallback_room == INVALID_ROOM {
+                        fallback_room = ridx
+                    }
+                    let rs = RoomSim.from_scenario_with_mods(in scenario, ridx, in eff_mods)
+                    if pworld.RoomEntry.is_shelter(in rs.rm) {
+                        Vec.push(inout shelter_candidates, ridx)
+                        Vec.push(inout shelter_weights, rw)
+                    }
+                    Vec.push(inout rooms, move rs)
+                }
+            }
+        }
+        let start_room_idx = if Vec.len(shelter_candidates) > 0usize {
+            let pick = eexp.pick_weighted_shelter_index(seed, Vec.as_slice(shelter_weights))
+            shelter_candidates[pick]
+        } else {
+            fallback_room
+        }
+        let den_name = if start_room_idx != INVALID_ROOM {
+            scen.Scenario.room_name(in scenario, start_room_idx) catch |_| String.from_str("SU_S01")
+        } else {
+            String.from_str("SU_S01")
+        }
+
+        // Exact Expedition starting SaveState: karma=1, karmaCap=4, theMark=true, Moon=5 neurons, reinforcedKarma if unl-karma.
+        var save = save_mod.SaveState.new_with_mods(player_mod.slugcat_class_to_u8(cls), String.as_str(den_name), in eff_mods)
+        save.karma = 1i32
+        save.karma_cap = 4i32
+        save.has_mark_of_communication = true
+        save.moon_neurons_remaining = 5u8
+        if (perks_mask & eexp.PERK_KARMA) != 0u32 {
+            save.karma_reinforced = true
+        }
+
+        var w_exp = Self.finalize_init_with_save(
+            in scenario,
+            SimMode.ActiveRegion,
+            region_idx,
+            start_room_idx,
+            cls,
+            cycle_length,
+            in eff_mods,
+            move save,
+            true,
+            false,
+            move rooms,
+            move room_to_slot,
+        )
+        var exp_st = eexp.ExpeditionSessionState.new(
+            cls,
+            String.as_str(chosen_region_code),
+            perks_mask,
+            burdens_mask,
+            difficulty,
+            eff_mods.msc,
+            seed,
+        )
+        // Spawn starting perk items in starting shelter and apply unl-glow.
+        match Self.room_slot(in w_exp, start_room_idx) {
+            .Some(sidx) => {
+                var sx: f32 = 80.0f32
+                var sy: f32 = 40.0f32
+                if Vec.len(w_exp.rooms[sidx].players.players) > 0usize {
+                    if eexp.ExpeditionSessionState.has_perk(in exp_st, eexp.PERK_GLOW) {
+                        w_exp.rooms[sidx].players.players[0usize].jolly.has_neuron_glow = true
+                    }
+                    let bc = usize.from(w_exp.rooms[sidx].players.players[0usize].body_chunk)
+                    if bc < Vec.len(w_exp.rooms[sidx].chunks.pos_x) {
+                        sx = w_exp.rooms[sidx].chunks.pos_x[bc]
+                        sy = w_exp.rooms[sidx].chunks.pos_y[bc]
+                    }
+                }
+                if eexp.ExpeditionSessionState.has_perk(in exp_st, eexp.PERK_LANTERN) {
+                    let _ = RoomSim.spawn_item(inout w_exp.rooms[sidx], items_mod.ItemKind.Lantern, sx + 8.0f32, sy + 4.0f32)
+                }
+                if eexp.ExpeditionSessionState.has_perk(in exp_st, eexp.PERK_VULTURE) {
+                    let m_id = RoomSim.spawn_item(inout w_exp.rooms[sidx], items_mod.ItemKind.VultureMask, sx - 8.0f32, sy + 4.0f32)
+                    // 5% chance for King Vulture Mask matching ExpeditionGame.cs.
+                    let is_king = rwc.rng_f32(seed, start_room_idx, 1u32, 921u32) < 0.05f32
+                    if is_king and (usize.from(m_id) < Vec.len(w_exp.rooms[sidx].items.subkind)) {
+                        w_exp.rooms[sidx].items.subkind[usize.from(m_id)] = 1u8
+                    }
+                }
+                if eexp.ExpeditionSessionState.has_perk(in exp_st, eexp.PERK_BOMB) {
+                    let _ = RoomSim.spawn_item(inout w_exp.rooms[sidx], items_mod.ItemKind.ScavengerBomb, sx + 14.0f32, sy + 4.0f32)
+                }
+                if eff_mods.msc {
+                    if eexp.ExpeditionSessionState.has_perk(in exp_st, eexp.PERK_ELECTRIC) {
+                        let _ = RoomSim.spawn_item(inout w_exp.rooms[sidx], items_mod.ItemKind.ElectricSpear, sx - 14.0f32, sy + 4.0f32)
+                    }
+                    if eexp.ExpeditionSessionState.has_perk(in exp_st, eexp.PERK_SING) {
+                        let _ = RoomSim.spawn_item(inout w_exp.rooms[sidx], items_mod.ItemKind.SingularityBomb, sx + 18.0f32, sy + 4.0f32)
+                    }
+                    if eexp.ExpeditionSessionState.has_perk(in exp_st, eexp.PERK_GUN) {
+                        let g_id = RoomSim.spawn_item(inout w_exp.rooms[sidx], items_mod.ItemKind.Rock, sx - 18.0f32, sy + 4.0f32)
+                        if usize.from(g_id) < Vec.len(w_exp.rooms[sidx].items.subkind) {
+                            w_exp.rooms[sidx].items.subkind[usize.from(g_id)] = items_mod.SUBKIND_JOKE_RIFLE
+                        }
+                    }
+                }
+                exp_st.starting_items_spawned = true
+            }
+            .None => {},
+        }
+        w_exp.meta.session_mode = mods_mod.SessionMode.Expedition
+        w_exp.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(exp_st)
+        // Spawn co-op Expedition players when JollyCoop is enabled alongside Expedition.
+        let exp_p_cnt = if eff_mods.jolly { jcoop.JollyOptions.joined_count(in jolly_opts) } else { 1u8 }
+        if eff_mods.jolly {
+            w_exp.meta.jolly_options = jolly_opts
+            w_exp.meta.player_count = exp_p_cnt
+            w_exp.meta.camera_focus_player = 0u8
+            w_exp.meta.jolly_shared_quarters = (w_exp.meta.save.food * 4i32) + i32.from(w_exp.meta.save.food_quarters)
+            let colors_e = jcoop.populate_jolly_colors(cls, in jolly_opts)
+            let camp_stats_e = player_mod.SlugcatStats.for_class(cls, false)
+            match Self.room_slot(in w_exp, start_room_idx) {
+                .Some(sidx) => {
+                    if Vec.len(w_exp.rooms[sidx].players.players) > 0usize {
+                        let p0_cls = jcoop.effective_player_class(0usize, cls, in jolly_opts, in eff_mods)
+                        w_exp.rooms[sidx].players.players[0usize].slugcat_class = p0_cls
+                        w_exp.rooms[sidx].players.players[0usize].jolly.is_pup = jolly_opts.players[0usize].is_pup
+                        w_exp.rooms[sidx].players.players[0usize].jolly.back_spear_enabled = jolly_opts.players[0usize].back_spear
+                        w_exp.rooms[sidx].players.players[0usize].jolly.custom_color_active = true
+                        w_exp.rooms[sidx].players.players[0usize].jolly.body_r = colors_e[0usize].body.r
+                        w_exp.rooms[sidx].players.players[0usize].jolly.body_g = colors_e[0usize].body.g
+                        w_exp.rooms[sidx].players.players[0usize].jolly.body_b = colors_e[0usize].body.b
+                        w_exp.rooms[sidx].players.players[0usize].jolly.face_r = colors_e[0usize].face.r
+                        w_exp.rooms[sidx].players.players[0usize].jolly.face_g = colors_e[0usize].face.g
+                        w_exp.rooms[sidx].players.players[0usize].jolly.face_b = colors_e[0usize].face.b
+                        let m0 = jcoop.jolly_chunk_mass(camp_stats_e.body_weight_fac, jolly_opts.players[0usize].is_pup)
+                        let hc0 = usize.from(w_exp.rooms[sidx].players.players[0usize].head_chunk)
+                        let bc0 = usize.from(w_exp.rooms[sidx].players.players[0usize].body_chunk)
+                        if hc0 < Vec.len(w_exp.rooms[sidx].chunks.mass) { w_exp.rooms[sidx].chunks.mass[hc0] = m0 }
+                        if bc0 < Vec.len(w_exp.rooms[sidx].chunks.mass) { w_exp.rooms[sidx].chunks.mass[bc0] = m0 }
+                        let base_x = if bc0 < Vec.len(w_exp.rooms[sidx].chunks.pos_x) { w_exp.rooms[sidx].chunks.pos_x[bc0] } else { 80.0f32 }
+                        let base_y = if bc0 < Vec.len(w_exp.rooms[sidx].chunks.pos_y) { w_exp.rooms[sidx].chunks.pos_y[bc0] } else { 40.0f32 }
+                        let is_sh = pworld.RoomEntry.is_shelter(in w_exp.rooms[sidx].rm)
+                        let glow_on = (perks_mask & eexp.PERK_GLOW) != 0u32
+                        var spawned_id: u32 = 1u32
+                        for pi in 1usize..4usize {
+                            if !jolly_opts.players[pi].joined { continue }
+                            let p_cls = jcoop.effective_player_class(pi, cls, in jolly_opts, in eff_mods)
+                            let pslot = RoomSim.spawn_player(inout w_exp.rooms[sidx], spawned_id, p_cls, base_x + (f32.from(spawned_id) * 14.0f32), base_y, 0i32)
+                            if pslot < Vec.len(w_exp.rooms[sidx].players.players) {
+                                w_exp.rooms[sidx].players.players[pslot].still_in_start_shelter = is_sh
+                                w_exp.rooms[sidx].players.players[pslot].jolly.has_neuron_glow = glow_on
+                                w_exp.rooms[sidx].players.players[pslot].jolly.is_pup = jolly_opts.players[pi].is_pup
+                                w_exp.rooms[sidx].players.players[pslot].jolly.back_spear_enabled = jolly_opts.players[pi].back_spear
+                                w_exp.rooms[sidx].players.players[pslot].jolly.override_campaign_stats = true
+                                w_exp.rooms[sidx].players.players[pslot].jolly.campaign_body_weight_fac = camp_stats_e.body_weight_fac
+                                w_exp.rooms[sidx].players.players[pslot].jolly.campaign_food_to_hibernate = camp_stats_e.food_to_hibernate
+                                w_exp.rooms[sidx].players.players[pslot].jolly.campaign_max_food = camp_stats_e.max_food
+                                w_exp.rooms[sidx].players.players[pslot].jolly.custom_color_active = true
+                                w_exp.rooms[sidx].players.players[pslot].jolly.body_r = colors_e[pi].body.r
+                                w_exp.rooms[sidx].players.players[pslot].jolly.body_g = colors_e[pi].body.g
+                                w_exp.rooms[sidx].players.players[pslot].jolly.body_b = colors_e[pi].body.b
+                                w_exp.rooms[sidx].players.players[pslot].jolly.face_r = colors_e[pi].face.r
+                                w_exp.rooms[sidx].players.players[pslot].jolly.face_g = colors_e[pi].face.g
+                                w_exp.rooms[sidx].players.players[pslot].jolly.face_b = colors_e[pi].face.b
+                                let mp = jcoop.jolly_chunk_mass(camp_stats_e.body_weight_fac, jolly_opts.players[pi].is_pup)
+                                let hci = usize.from(w_exp.rooms[sidx].players.players[pslot].head_chunk)
+                                let bci = usize.from(w_exp.rooms[sidx].players.players[pslot].body_chunk)
+                                if hci < Vec.len(w_exp.rooms[sidx].chunks.mass) { w_exp.rooms[sidx].chunks.mass[hci] = mp }
+                                if bci < Vec.len(w_exp.rooms[sidx].chunks.mass) { w_exp.rooms[sidx].chunks.mass[bci] = mp }
+                            }
+                            spawned_id = spawned_id + 1u32
+                        }
+                    }
+                }
+                .None => {},
+            }
+        }
+        move w_exp
     }
 
     pub fn sound_hints(in self: Self) -> view [rcmd.SoundHintCmd] {
@@ -2908,7 +3717,120 @@ impl SimWorld {
                                         self.meta.save.stomach_item_bites = self.rooms[sh_slot].players.players[pi].stomach_item_bites
                                         self.meta.save.stomach_item_subkind = self.rooms[sh_slot].players.players[pi].stomach_item_subkind
                                         self.meta.save.stomach_item_pearl_id = self.rooms[sh_slot].players.players[pi].stomach_item_pearl_id
+                                    } else if self.meta.enabled_mods.jolly and self.rooms[sh_slot].players.players[pi].alive {
+                                        // JollyCoop shelter hibernation revives carried dead teammates (ShelterDoor.cs:1740-1774).
+                                        self.rooms[sh_slot].players.players[pi].dead = false
+                                        self.rooms[sh_slot].players.players[pi].jolly.perma_dead = false
+                                        self.rooms[sh_slot].players.players[pi].body_mode = player_mod.BodyModeIndex.Stand
+                                        self.rooms[sh_slot].players.players[pi].food_in_stomach = rem_food
+                                        self.rooms[sh_slot].players.players[pi].malnourished = false
+                                        self.rooms[sh_slot].players.players[pi].still_in_start_shelter = true
                                     }
+                                }
+                                // JollyCoop: warp and revive teammates still in other rooms into the shelter (ShelterDoor.cs:1758-1771).
+                                if self.meta.enabled_mods.jolly {
+                                    let sh_pos = find_spawn_pos(in scenario, in self.rooms[sh_slot].rm)
+                                    let camp_bw = player_mod.SlugcatStats.for_class(self.meta.slugcat_class, false).body_weight_fac
+                                    for ri_w in 0usize..Vec.len(self.rooms) {
+                                        if ri_w == sh_slot { continue }
+                                        var warp_pids = Vec.[u32].new()
+                                        for pi_w in 0usize..Vec.len(self.rooms[ri_w].players.players) {
+                                            if self.rooms[ri_w].players.players[pi_w].alive {
+                                                Vec.push(inout warp_pids, self.rooms[ri_w].players.players[pi_w].player_id)
+                                            }
+                                        }
+                                        for wi in 0usize..Vec.len(warp_pids) {
+                                            let wpid = warp_pids[wi]
+                                            var wcls = self.meta.slugcat_class
+                                            var wjolly = player_mod.JollyPlayerState.new()
+                                            var wmsc = player_mod.MscPlayerState.new(wcls, 0.0f32, 0.0f32)
+                                            var wwat = player_mod.WatcherPlayerState.new()
+                                            for pi_w in 0usize..Vec.len(self.rooms[ri_w].players.players) {
+                                                if self.rooms[ri_w].players.players[pi_w].alive and (self.rooms[ri_w].players.players[pi_w].player_id == wpid) {
+                                                    wcls = self.rooms[ri_w].players.players[pi_w].slugcat_class
+                                                    wjolly = self.rooms[ri_w].players.players[pi_w].jolly
+                                                    wmsc = self.rooms[ri_w].players.players[pi_w].msc
+                                                    wwat = self.rooms[ri_w].players.players[pi_w].watcher
+                                                    break
+                                                }
+                                            }
+                                            wjolly.perma_dead = false
+                                            wjolly.on_back_player_id = player_mod.INVALID_HELD_CREATURE
+                                            wjolly.piggyback_rider_id = player_mod.INVALID_HELD_CREATURE
+                                            wjolly.held_player_id = player_mod.INVALID_HELD_CREATURE
+                                            let (wg0, wg1, wback) = RoomSim.capture_and_despawn_player_items(inout self.rooms[ri_w], wpid)
+                                            RoomSim.remove_player(inout self.rooms[ri_w], wpid)
+                                            let nps = RoomSim.spawn_player(inout self.rooms[sh_slot], wpid, wcls, sh_pos.x, sh_pos.y, rem_food)
+                                            if nps < Vec.len(self.rooms[sh_slot].players.players) {
+                                                self.rooms[sh_slot].players.players[nps].dead = false
+                                                self.rooms[sh_slot].players.players[nps].body_mode = player_mod.BodyModeIndex.Stand
+                                                self.rooms[sh_slot].players.players[nps].food_quarters = self.meta.save.food_quarters
+                                                self.rooms[sh_slot].players.players[nps].malnourished = false
+                                                self.rooms[sh_slot].players.players[nps].still_in_start_shelter = true
+                                                self.rooms[sh_slot].players.players[nps].jolly = wjolly
+                                                self.rooms[sh_slot].players.players[nps].msc = wmsc
+                                                self.rooms[sh_slot].players.players[nps].watcher = wwat
+                                                let wm = jcoop.jolly_chunk_mass(if wjolly.override_campaign_stats { wjolly.campaign_body_weight_fac } else { camp_bw }, wjolly.is_pup)
+                                                let whc = usize.from(self.rooms[sh_slot].players.players[nps].head_chunk)
+                                                let wbc = usize.from(self.rooms[sh_slot].players.players[nps].body_chunk)
+                                                if whc < Vec.len(self.rooms[sh_slot].chunks.mass) { self.rooms[sh_slot].chunks.mass[whc] = wm }
+                                                if wbc < Vec.len(self.rooms[sh_slot].chunks.mass) { self.rooms[sh_slot].chunks.mass[wbc] = wm }
+                                                RoomSim.restore_player_items(inout self.rooms[sh_slot], nps, sh_pos.x, sh_pos.y, wg0, wg1, wback)
+                                            }
+                                        }
+                                    }
+                                    self.meta.jolly_shared_quarters = (rem_food * 4i32) + i32.from(self.meta.save.food_quarters)
+                                }
+                                // Expedition hibernation hooks: reset CycleScore, check Achievement, ItemHoard, PearlHoard.
+                                match self.meta.expedition_state {
+                                    .Some(exp_val) => {
+                                        var exp = exp_val
+                                        let sh_rcode_s = scen.Scenario.region_code(in scenario, self.rooms[sh_slot].rm.region_idx) catch |_| String.from_str("SU")
+                                        let sh_rcode = String.as_str(sh_rcode_s)
+                                        var common_p: i32 = 0i32
+                                        var colored_p: i32 = 0i32
+                                        for ii_eh in 0usize..Vec.len(self.rooms[sh_slot].items.alive) {
+                                            if self.rooms[sh_slot].items.alive[ii_eh] {
+                                                match self.rooms[sh_slot].items.kind[ii_eh] {
+                                                    .Pearl => {
+                                                        if self.rooms[sh_slot].items.pearl_id[ii_eh] == 0u16 {
+                                                            common_p = common_p + 1i32
+                                                        } else {
+                                                            colored_p = colored_p + 1i32
+                                                        }
+                                                    }
+                                                    _ => {},
+                                                }
+                                            }
+                                        }
+                                        for ci_eh in 0usize..usize.from(exp.challenge_count) {
+                                            if ci_eh >= echal.MAX_EXPEDITION_CHALLENGES { break }
+                                            echal.ExpeditionChallenge.on_shelter_closing(inout exp.challenges[ci_eh])
+                                            var done_now = echal.ExpeditionChallenge.check_achievement_passages(inout exp.challenges[ci_eh], in self.meta.save.passages)
+                                            if echal.ExpeditionChallenge.check_pearl_hoard(inout exp.challenges[ci_eh], true, sh_rcode, common_p, colored_p) {
+                                                done_now = true
+                                            }
+                                            match exp.challenges[ci_eh].kind {
+                                                .ItemHoard => {
+                                                    var match_cnt: i32 = 0i32
+                                                    for ii_ih in 0usize..Vec.len(self.rooms[sh_slot].items.alive) {
+                                                        if self.rooms[sh_slot].items.alive[ii_ih] and (items_mod.item_kind_to_u8(self.rooms[sh_slot].items.kind[ii_ih]) == exp.challenges[ci_eh].target_item_kind) {
+                                                            match_cnt = match_cnt + 1i32
+                                                        }
+                                                    }
+                                                    if echal.ExpeditionChallenge.check_item_hoard(inout exp.challenges[ci_eh], true, match_cnt) {
+                                                        done_now = true
+                                                    }
+                                                }
+                                                _ => {},
+                                            }
+                                            if done_now {
+                                                eexp.ExpeditionSessionState.on_challenge_completed(inout exp, self.meta.slugcat_class, self.meta.enabled_mods.msc)
+                                            }
+                                        }
+                                        self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(exp)
+                                    }
+                                    .None => {},
                                 }
                                 match self.rooms[sh_slot].shelter {
                                     .Some(d_val) => {
@@ -2923,7 +3845,11 @@ impl SimWorld {
                         }
                         Self.reset_cycle_rain(inout self)
                         self.meta.hibernation_pending = true
-                        self.meta.process_state = ProcessState.SleepScreen
+                        let exp_won = match self.meta.expedition_state {
+                            .Some(e_v) => e_v.expedition_complete,
+                            .None => false,
+                        }
+                        self.meta.process_state = if exp_won { ProcessState.ExpeditionWin } else { ProcessState.SleepScreen }
                     }
                     .TriggerStarveHibernate(c) => {
                         let den_name = scen.Scenario.room_name(in scenario, c.shelter_room_idx) catch |_| String.from_str("SHELTER")
@@ -2956,17 +3882,22 @@ impl SimWorld {
                                         )
                                     }
                                 }
+                                if self.meta.enabled_mods.jolly {
+                                    self.meta.jolly_shared_quarters = 0i32
+                                }
                                 for pi in 0usize..Vec.len(self.rooms[sh_slot].players.players) {
-                                    if self.rooms[sh_slot].players.players[pi].alive and (self.rooms[sh_slot].players.players[pi].player_id == c.player_id) {
+                                    if self.rooms[sh_slot].players.players[pi].alive and ((self.rooms[sh_slot].players.players[pi].player_id == c.player_id) or self.meta.enabled_mods.jolly) {
                                         self.rooms[sh_slot].players.players[pi].food_in_stomach = 0i32
                                         self.rooms[sh_slot].players.players[pi].food_quarters = 0u8
                                         self.rooms[sh_slot].players.players[pi].malnourished = true
                                         self.rooms[sh_slot].players.players[pi].still_in_start_shelter = true
-                                        self.meta.save.stomach_item_valid = self.rooms[sh_slot].players.players[pi].stomach_item_valid
-                                        self.meta.save.stomach_item_kind = self.rooms[sh_slot].players.players[pi].stomach_item_kind
-                                        self.meta.save.stomach_item_bites = self.rooms[sh_slot].players.players[pi].stomach_item_bites
-                                        self.meta.save.stomach_item_subkind = self.rooms[sh_slot].players.players[pi].stomach_item_subkind
-                                        self.meta.save.stomach_item_pearl_id = self.rooms[sh_slot].players.players[pi].stomach_item_pearl_id
+                                        if self.rooms[sh_slot].players.players[pi].player_id == c.player_id {
+                                            self.meta.save.stomach_item_valid = self.rooms[sh_slot].players.players[pi].stomach_item_valid
+                                            self.meta.save.stomach_item_kind = self.rooms[sh_slot].players.players[pi].stomach_item_kind
+                                            self.meta.save.stomach_item_bites = self.rooms[sh_slot].players.players[pi].stomach_item_bites
+                                            self.meta.save.stomach_item_subkind = self.rooms[sh_slot].players.players[pi].stomach_item_subkind
+                                            self.meta.save.stomach_item_pearl_id = self.rooms[sh_slot].players.players[pi].stomach_item_pearl_id
+                                        }
                                     }
                                 }
                                 match self.rooms[sh_slot].shelter {
@@ -3044,15 +3975,57 @@ impl SimWorld {
                         self.meta.pending_gate_from_left = c.from_left
                     }
                     .RecordKill(c) => {
-                        if c.victim_kind == sw.creature_kind_to_u8(sw.CreatureKind.Slugcat) {
-                            if self.meta.save.karma_reinforced {
-                                let pid_k = self.meta.player_id
-                                Self.record_death_karma_flower(inout self, in scenario, c.room_idx, pid_k)
+                        let is_arena_rk = mods_mod.session_mode_is_arena(self.meta.session_mode)
+                        let is_exp_rk = mods_mod.session_mode_to_u8(self.meta.session_mode) == mods_mod.session_mode_to_u8(mods_mod.SessionMode.Expedition)
+                        if is_arena_rk {
+                            if (c.killer_id < 4u32) and (Vec.len(self.meta.arena_state) > 0usize) {
+                                let msc_on = self.meta.enabled_mods.msc
+                                asess.ArenaSessionState.record_kill(inout self.meta.arena_state[0usize], u8.trunc(c.killer_id), sw.creature_kind_from_u8(c.victim_kind), msc_on)
                             }
-                            save_mod.SaveState.on_death(inout self.meta.save)
-                        } else if c.killer_id == self.meta.player_id {
+                        } else if c.victim_kind == sw.creature_kind_to_u8(sw.CreatureKind.Slugcat) {
+                            // In Co-op Expedition, defer permadeath & karma decrement until evaluate_jolly_game_over triggers GameOver.
+                            if !self.meta.enabled_mods.jolly {
+                                if is_exp_rk {
+                                    match self.meta.expedition_state {
+                                        .Some(e_val) => {
+                                            var e_st = e_val
+                                            if eexp.evaluate_expedition_permadeath(e_st.active_burdens_mask, self.meta.save.karma, self.meta.save.karma_reinforced) {
+                                                e_st.expedition_failed = true
+                                                self.meta.process_state = ProcessState.ExpeditionGameOver
+                                            }
+                                            self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
+                                        }
+                                        .None => {},
+                                    }
+                                }
+                                if self.meta.save.karma_reinforced {
+                                    let pid_k = self.meta.player_id
+                                    Self.record_death_karma_flower(inout self, in scenario, c.room_idx, pid_k)
+                                }
+                                save_mod.SaveState.on_death(inout self.meta.save)
+                            }
+                        } else if (c.killer_id == self.meta.player_id) or (self.meta.enabled_mods.jolly and (c.killer_id < u32.from(self.meta.player_count))) {
                             self.meta.kill_count = self.meta.kill_count + 1u32
                             self.meta.save.passages[save_mod.PASSAGE_OUTLAW] = self.meta.save.passages[save_mod.PASSAGE_OUTLAW] + 1i32
+                            if is_exp_rk {
+                                match self.meta.expedition_state {
+                                    .Some(e_val) => {
+                                        var e_st = e_val
+                                        let vk_c = sw.creature_kind_from_u8(c.victim_kind)
+                                        for ci_rk in 0usize..usize.from(e_st.challenge_count) {
+                                            if ci_rk >= echal.MAX_EXPEDITION_CHALLENGES { break }
+                                            if echal.ExpeditionChallenge.on_creature_killed(inout e_st.challenges[ci_rk], vk_c, self.meta.enabled_mods.msc) {
+                                                eexp.ExpeditionSessionState.on_challenge_completed(inout e_st, self.meta.slugcat_class, self.meta.enabled_mods.msc)
+                                            }
+                                        }
+                                        if e_st.expedition_complete {
+                                            self.meta.process_state = ProcessState.ExpeditionWin
+                                        }
+                                        self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
+                                    }
+                                    .None => {},
+                                }
+                            }
                         }
                     }
                     .AddKarma(delta) => {
@@ -3091,6 +4064,26 @@ impl SimWorld {
                         if c.pearl_id > 0u16 {
                             save_mod.SaveState.mark_pearl_read(inout self.meta.save, c.pearl_id)
                         }
+                        if c.neurons_delta > 0i32 {
+                            match self.meta.expedition_state {
+                                .Some(e_val) => {
+                                    var e_st = e_val
+                                    e_st.tot_neurons_given = e_st.tot_neurons_given + c.neurons_delta
+                                    let tot_ng = e_st.tot_neurons_given
+                                    for ci_nd in 0usize..usize.from(e_st.challenge_count) {
+                                        if ci_nd >= echal.MAX_EXPEDITION_CHALLENGES { break }
+                                        if echal.ExpeditionChallenge.check_neuron_delivery(inout e_st.challenges[ci_nd], tot_ng) {
+                                            eexp.ExpeditionSessionState.on_challenge_completed(inout e_st, self.meta.slugcat_class, self.meta.enabled_mods.msc)
+                                        }
+                                    }
+                                    if e_st.expedition_complete {
+                                        self.meta.process_state = ProcessState.ExpeditionWin
+                                    }
+                                    self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
+                                }
+                                .None => {},
+                            }
+                        }
                     }
                     .EchoPrimed(c) => {
                         save_mod.SaveState.mark_echo_primed(inout self.meta.save, c.echo_id)
@@ -3100,6 +4093,22 @@ impl SimWorld {
                         if (Slice.len(ename) > 0usize) and (!save_mod.SaveState.has_visited_echo(in self.meta.save, ename)) {
                             save_mod.SaveState.mark_echo_visited(inout self.meta.save, ename)
                             save_mod.SaveState.raise_karma_cap(inout self.meta.save, c.karma_cap_bonus)
+                        }
+                        match self.meta.expedition_state {
+                            .Some(e_val) => {
+                                var e_st = e_val
+                                for ci_ec in 0usize..usize.from(e_st.challenge_count) {
+                                    if ci_ec >= echal.MAX_EXPEDITION_CHALLENGES { break }
+                                    if echal.ExpeditionChallenge.check_echo_visited(inout e_st.challenges[ci_ec], c.echo_id) {
+                                        eexp.ExpeditionSessionState.on_challenge_completed(inout e_st, self.meta.slugcat_class, self.meta.enabled_mods.msc)
+                                    }
+                                }
+                                if e_st.expedition_complete {
+                                    self.meta.process_state = ProcessState.ExpeditionWin
+                                }
+                                self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
+                            }
+                            .None => {},
                         }
                         if c.reset_cycle {
                             Self.reset_cycle_rain(inout self)
@@ -3254,8 +4263,13 @@ impl SimWorld {
         var cls = self.meta.slugcat_class
         var saved_msc = player_mod.MscPlayerState.new(cls, 0.0f32, 0.0f32)
         var saved_watcher = player_mod.WatcherPlayerState.new()
+        var saved_jolly = player_mod.JollyPlayerState.new()
+        var saved_mushroom: u16 = 0u16
+        var was_dead = false
+        var rider_to_bring: u32 = player_mod.INVALID_HELD_CREATURE
         for pi in 0usize..Vec.len(self.rooms[from_slot].players.players) {
             if self.rooms[from_slot].players.players[pi].alive and (self.rooms[from_slot].players.players[pi].player_id == player_id) {
+                was_dead = self.rooms[from_slot].players.players[pi].dead
                 food = self.rooms[from_slot].players.players[pi].food_in_stomach
                 food_q = self.rooms[from_slot].players.players[pi].food_quarters
                 maln = self.rooms[from_slot].players.players[pi].malnourished
@@ -3270,6 +4284,29 @@ impl SimWorld {
                 cls = self.rooms[from_slot].players.players[pi].slugcat_class
                 saved_msc = self.rooms[from_slot].players.players[pi].msc
                 saved_watcher = self.rooms[from_slot].players.players[pi].watcher
+                saved_jolly = self.rooms[from_slot].players.players[pi].jolly
+                saved_mushroom = self.rooms[from_slot].players.players[pi].mushroom_counter
+                rider_to_bring = saved_jolly.piggyback_rider_id
+                // Detach any rider cleanly in from_slot (restoring chunk flags) before room transfer.
+                if saved_jolly.piggyback_rider_id != player_mod.INVALID_HELD_CREATURE {
+                    let cur_tick_t = self.meta.tick
+                    var tmp_ch_t = core.replace(inout self.rooms[from_slot].chunks, pchunks.BodyChunkTable.new())
+                    player_mod.drop_piggyback_rider(
+                        inout self.rooms[from_slot].players.players,
+                        inout tmp_ch_t,
+                        pi,
+                        false,
+                        cur_tick_t,
+                        from_room,
+                    )
+                    self.rooms[from_slot].chunks = move tmp_ch_t
+                }
+                saved_jolly.on_back_player_id = player_mod.INVALID_HELD_CREATURE
+                saved_jolly.piggyback_rider_id = player_mod.INVALID_HELD_CREATURE
+                saved_jolly.held_player_id = player_mod.INVALID_HELD_CREATURE
+                saved_jolly.camera_switch_requested = false
+                saved_jolly.piggyback_counter = 0u16
+                saved_jolly.piggyback_locked = false
                 // Clear active MSC & Watcher abilities on room boundary transition.
                 player_mod.MscPlayerState.clear_active_abilities(inout saved_msc)
                 saved_msc.held_yeek_boost = false
@@ -3317,6 +4354,24 @@ impl SimWorld {
             self.rooms[to_slot].players.players[new_pslot].stomach_item_pearl_id = st_pearl
             self.rooms[to_slot].players.players[new_pslot].msc = saved_msc
             self.rooms[to_slot].players.players[new_pslot].watcher = saved_watcher
+            self.rooms[to_slot].players.players[new_pslot].jolly = saved_jolly
+            self.rooms[to_slot].players.players[new_pslot].mushroom_counter = saved_mushroom
+            if was_dead {
+                self.rooms[to_slot].players.players[new_pslot].dead = true
+                self.rooms[to_slot].players.players[new_pslot].body_mode = player_mod.BodyModeIndex.Dead
+            }
+            if self.meta.enabled_mods.jolly {
+                let camp_bw_t = if saved_jolly.override_campaign_stats {
+                    saved_jolly.campaign_body_weight_fac
+                } else {
+                    player_mod.SlugcatStats.for_class(self.meta.slugcat_class, maln).body_weight_fac
+                }
+                let tm = jcoop.jolly_chunk_mass(camp_bw_t, saved_jolly.is_pup)
+                let thc = usize.from(self.rooms[to_slot].players.players[new_pslot].head_chunk)
+                let tbc = usize.from(self.rooms[to_slot].players.players[new_pslot].body_chunk)
+                if thc < Vec.len(self.rooms[to_slot].chunks.mass) { self.rooms[to_slot].chunks.mass[thc] = tm }
+                if tbc < Vec.len(self.rooms[to_slot].chunks.mass) { self.rooms[to_slot].chunks.mass[tbc] = tm }
+            }
             match carried_ac {
                 .Some(ac) => {
                     RoomSim.spawn_creature_from_abstract(inout self.rooms[to_slot], in ac, dest.x, dest.y)
@@ -3334,10 +4389,38 @@ impl SimWorld {
         }
         RoomSim.restore_player_items(inout self.rooms[to_slot], new_pslot, dest.x, dest.y, g0, g1, back)
         env_mod.ShortcutHandler.set_cooldown(inout self.rooms[to_slot].shortcuts, env_mod.VESSEL_ENTITY_PLAYER, player_id, 24u16)
-        self.meta.player_room_idx = to_room
+        // Carry piggybacked rider across room boundary with the carrier and re-mount in to_slot.
+        if (rider_to_bring != player_mod.INVALID_HELD_CREATURE) and (rider_to_bring != player_id) {
+            Self.apply_player_transfer(inout self, in scenario, rider_to_bring, from_room, to_room, clamp_tx, clamp_ty)
+            for ri_m in 0usize..Vec.len(self.rooms[to_slot].players.players) {
+                if self.rooms[to_slot].players.players[ri_m].alive and (self.rooms[to_slot].players.players[ri_m].player_id == rider_to_bring) {
+                    if new_pslot < Vec.len(self.rooms[to_slot].players.players) {
+                        self.rooms[to_slot].players.players[new_pslot].jolly.piggyback_rider_id = rider_to_bring
+                        self.rooms[to_slot].players.players[ri_m].jolly.on_back_player_id = player_id
+                    }
+                    break
+                }
+            }
+        }
+        let is_coop_t = self.meta.enabled_mods.jolly and (!mods_mod.session_mode_is_arena(self.meta.session_mode))
+        if (!is_coop_t) or (player_id == u32.from(self.meta.camera_focus_player)) {
+            self.meta.player_room_idx = to_room
+        }
         let rcode = scen.Scenario.region_code(in scenario, self.rooms[to_slot].rm.region_idx) catch |_| String.from_str("SU")
         let ri = save_mod.SaveState.find_or_add_region(inout self.meta.save, String.as_str(rcode))
         save_mod.RegionState.mark_room_visited(inout self.meta.save.regions[ri], to_room)
+    }
+
+    pub fn transfer_player_room(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        player_id: u32,
+        from_room: u32,
+        to_room: u32,
+        dest_tile_x: i32,
+        dest_tile_y: i32,
+    ) needs Alloc {
+        Self.apply_player_transfer(inout self, in scenario, player_id, from_room, to_room, dest_tile_x, dest_tile_y)
     }
 
     pub fn sync_rooms_from_save(inout self: Self) {
@@ -3408,13 +4491,80 @@ impl SimWorld {
     }
 
     fn build_tick_context(in self: Self, tick: u32, in input: player_mod.PlayerInput) -> TickContext {
+        let inputs: [player_mod.PlayerInput; 4] = [
+            input,
+            player_mod.PlayerInput.neutral(),
+            player_mod.PlayerInput.neutral(),
+            player_mod.PlayerInput.neutral(),
+        ]
+        Self.build_tick_context_multi(in self, tick, in inputs)
+    }
+
+    fn build_tick_context_multi(in self: Self, tick: u32, in inputs: [player_mod.PlayerInput; 4]) -> TickContext {
         let wf_a = if Vec.len(self.rooms) > 0usize { self.rooms[0usize].room_idx } else { INVALID_ROOM }
         let wf_b = if Vec.len(self.rooms) > 1usize { self.rooms[1usize].room_idx } else { INVALID_ROOM }
+        let is_arena = mods_mod.session_mode_is_arena(self.meta.session_mode)
+        let is_coop = self.meta.enabled_mods.jolly and (!is_arena)
+        var jolly_req: u32 = 1u32
+        if is_coop {
+            var alive_cnt: u32 = 0u32
+            for ri in 0usize..Vec.len(self.rooms) {
+                for pi in 0usize..Vec.len(self.rooms[ri].players.players) {
+                    if self.rooms[ri].players.players[pi].alive and (!self.rooms[ri].players.players[pi].dead) {
+                        alive_cnt = alive_cnt + 1u32
+                    }
+                }
+            }
+            jolly_req = jcoop.jolly_required_players_to_progress(
+                self.meta.jolly_options.difficulty,
+                u32.from(self.meta.player_count),
+                alive_cnt,
+            )
+        }
+        var arena_spears = false
+        var arena_evil = false
+        var arena_exits = false
+        if Vec.len(self.meta.arena_state) > 0usize {
+            arena_spears = self.meta.arena_state[0usize].setup.spears_hit_players
+            arena_evil = self.meta.arena_state[0usize].evilifier.enabled
+            arena_exits = self.meta.arena_state[0usize].exit_manager.show_exits_open
+        }
+        var exp_perks: u32 = 0u32
+        var exp_burdens: u8 = 0u8
+        var exp_hunted = false
+        var exp_pursuer_cid: u32 = creatures_mod.INVALID_CREATURE
+        match self.meta.expedition_state {
+            .Some(e_st) => {
+                exp_perks = e_st.active_perks_mask
+                exp_burdens = e_st.active_burdens_mask
+                exp_hunted = e_st.hunted_active
+                if e_st.pursued.enabled and e_st.pursued.spawned {
+                    exp_pursuer_cid = e_st.pursued.pursuer_creature_id
+                }
+            }
+            .None => {},
+        }
         TickContext.{
             tick: tick,
             global_rain: self.meta.global_rain,
             broken_anti_grav_factor: env_mod.BrokenAntiGravity.current_anti_gravity(in self.meta.broken_anti_grav),
-            player_input: input,
+            player_input: inputs[0usize],
+            player_inputs: inputs,
+            player_count: self.meta.player_count,
+            camera_focus_player: self.meta.camera_focus_player,
+            session_mode: self.meta.session_mode,
+            jolly_friendly_fire: self.meta.jolly_options.friendly_fire,
+            jolly_friendly_steal: self.meta.jolly_options.friendly_steal,
+            jolly_camera_cycling: self.meta.jolly_options.camera_cycling,
+            jolly_camera_input_delay: jcoop.jolly_camera_input_delay(self.meta.jolly_options.camera_input_speed),
+            arena_spears_hit_players: arena_spears,
+            arena_evil_ai: arena_evil,
+            arena_exits_open: arena_exits,
+            exp_burdens_mask: exp_burdens,
+            exp_hunted_active: exp_hunted,
+            jolly_required_players: jolly_req,
+            exp_perks_mask: exp_perks,
+            exp_pursuer_creature_id: exp_pursuer_cid,
             player_room_idx: self.meta.player_room_idx,
             player_karma: self.meta.save.karma,
             player_karma_cap: self.meta.save.karma_cap,
@@ -3444,17 +4594,556 @@ impl SimWorld {
         }
     }
 
+    // Post-commit deterministic coordinator for JollyCoop, Arena, and Expedition modes.
+    fn step_m6c_post_commit(inout self: Self, in scenario: scen.Scenario, in inputs: [player_mod.PlayerInput; 4]) needs Alloc {
+        let is_arena = mods_mod.session_mode_is_arena(self.meta.session_mode)
+        let is_exp = mods_mod.session_mode_to_u8(self.meta.session_mode) == mods_mod.session_mode_to_u8(mods_mod.SessionMode.Expedition)
+        let is_coop = self.meta.enabled_mods.jolly and (!is_arena)
+
+        // 1. JollyCoop: signed-delta shared food pool, neuron glow sync, camera focus, GameOver + Karma Flower + deferred Expedition permadeath.
+        if is_coop {
+            let prev_q = self.meta.jolly_shared_quarters
+            let max_q = player_mod.slugcat_max_food(self.meta.slugcat_class) * 4i32
+            var delta_q: i32 = 0i32
+            var any_glow = false
+            var alive_cnt: u32 = 0u32
+            var non_perma_cnt: u32 = 0u32
+            var any_dead = false
+            var first_alive_pid: u8 = 0u8
+            var first_alive_room: u32 = self.meta.player_room_idx
+            var first_alive_danger_grasp = false
+            var in_void_cutscene = false
+            var focus_alive = false
+            var focus_room: u32 = self.meta.player_room_idx
+            var switch_req_pid: i8 = -1i8
+            var alive_by_pid: [bool; 4] = [false, false, false, false]
+            var room_by_pid: [u32; 4] = [
+                self.meta.player_room_idx,
+                self.meta.player_room_idx,
+                self.meta.player_room_idx,
+                self.meta.player_room_idx,
+            ]
+
+            for ri in 0usize..Vec.len(self.rooms) {
+                let r_void = self.rooms[ri].void_sea.enabled
+                for pi in 0usize..Vec.len(self.rooms[ri].players.players) {
+                    if !self.rooms[ri].players.players[pi].alive {
+                        continue
+                    }
+                    let pid = self.rooms[ri].players.players[pi].player_id
+                    if pid < 4u32 {
+                        room_by_pid[usize.from(pid)] = self.rooms[ri].room_idx
+                    }
+                    if self.rooms[ri].players.players[pi].jolly.has_neuron_glow {
+                        any_glow = true
+                    }
+                    if self.rooms[ri].players.players[pi].jolly.camera_switch_requested {
+                        if switch_req_pid < 0i8 {
+                            switch_req_pid = i8.trunc(pid)
+                        }
+                        self.rooms[ri].players.players[pi].jolly.camera_switch_requested = false
+                    }
+                    let cur_q = (self.rooms[ri].players.players[pi].food_in_stomach * 4i32) + i32.from(self.rooms[ri].players.players[pi].food_quarters)
+                    delta_q = delta_q + (cur_q - prev_q)
+                    if !self.rooms[ri].players.players[pi].jolly.perma_dead {
+                        non_perma_cnt = non_perma_cnt + 1u32
+                    }
+                    if !self.rooms[ri].players.players[pi].dead {
+                        if pid < 4u32 {
+                            alive_by_pid[usize.from(pid)] = true
+                        }
+                        if r_void {
+                            in_void_cutscene = true
+                        }
+                        if alive_cnt == 0u32 {
+                            first_alive_pid = u8.trunc(pid)
+                            first_alive_room = self.rooms[ri].room_idx
+                            first_alive_danger_grasp = self.rooms[ri].players.players[pi].danger_grasp_creature_id != player_mod.INVALID_HELD_CREATURE
+                        }
+                        alive_cnt = alive_cnt + 1u32
+                        if pid == u32.from(self.meta.camera_focus_player) {
+                            focus_alive = true
+                            focus_room = self.rooms[ri].room_idx
+                        }
+                    } else {
+                        any_dead = true
+                    }
+                }
+            }
+
+            var new_q = prev_q + delta_q
+            if new_q < 0i32 { new_q = 0i32 }
+            if new_q > max_q { new_q = max_q }
+            self.meta.jolly_shared_quarters = new_q
+            let canonical_food = new_q / 4i32
+            let canonical_fq = u8.trunc(new_q % 4i32)
+            for ri in 0usize..Vec.len(self.rooms) {
+                for pi in 0usize..Vec.len(self.rooms[ri].players.players) {
+                    if self.rooms[ri].players.players[pi].alive {
+                        self.rooms[ri].players.players[pi].food_in_stomach = canonical_food
+                        self.rooms[ri].players.players[pi].food_quarters = canonical_fq
+                        if any_glow {
+                            self.rooms[ri].players.players[pi].jolly.has_neuron_glow = true
+                        }
+                    }
+                }
+            }
+
+            if switch_req_pid >= 0i8 {
+                var next_fp = jcoop.next_camera_focus_player(
+                    u8.trunc(switch_req_pid),
+                    self.meta.camera_focus_player,
+                    self.meta.player_count,
+                    self.meta.jolly_options.camera_cycling,
+                )
+                // Skip dead players when cycling if at least one alive player exists.
+                if self.meta.jolly_options.camera_cycling and (alive_cnt > 0u32) and (self.meta.player_count > 1u8) {
+                    for _ in 0u8..self.meta.player_count {
+                        if (usize.from(next_fp) < 4usize) and alive_by_pid[usize.from(next_fp)] {
+                            break
+                        }
+                        next_fp = (next_fp + 1u8) % self.meta.player_count
+                    }
+                }
+                self.meta.camera_focus_player = next_fp
+                if usize.from(next_fp) < 4usize {
+                    self.meta.player_room_idx = room_by_pid[usize.from(next_fp)]
+                }
+            } else if (!focus_alive) and (alive_cnt > 0u32) {
+                self.meta.camera_focus_player = first_alive_pid
+                self.meta.player_room_idx = first_alive_room
+            } else if focus_alive {
+                self.meta.player_room_idx = focus_room
+            }
+
+            let check_grasp_go = (alive_cnt == 1u32) and first_alive_danger_grasp
+            let death_go = if any_dead or (alive_cnt == 0u32) {
+                jcoop.evaluate_jolly_game_over(
+                    self.meta.jolly_options.difficulty,
+                    u32.from(self.meta.player_count),
+                    alive_cnt,
+                    non_perma_cnt,
+                    false,
+                    first_alive_danger_grasp,
+                    in_void_cutscene,
+                )
+            } else {
+                false
+            }
+            let grasp_go = if check_grasp_go {
+                jcoop.evaluate_jolly_game_over(
+                    self.meta.jolly_options.difficulty,
+                    u32.from(self.meta.player_count),
+                    alive_cnt,
+                    non_perma_cnt,
+                    true,
+                    first_alive_danger_grasp,
+                    in_void_cutscene,
+                )
+            } else {
+                false
+            }
+            if death_go or grasp_go {
+                let is_go = true
+                if is_go and (process_state_id(self.meta.process_state) == process_state_id(ProcessState.Game)) {
+                    var exp_perma = false
+                    if is_exp {
+                        match self.meta.expedition_state {
+                            .Some(e_val) => {
+                                var e_st = e_val
+                                if eexp.evaluate_expedition_permadeath(e_st.active_burdens_mask, self.meta.save.karma, self.meta.save.karma_reinforced) {
+                                    e_st.expedition_failed = true
+                                    exp_perma = true
+                                }
+                                self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
+                            }
+                            .None => {},
+                        }
+                    }
+                    if self.meta.save.karma_reinforced {
+                        let kf_room = self.meta.player_room_idx
+                        let kf_pid = u32.from(self.meta.camera_focus_player)
+                        Self.record_death_karma_flower(inout self, in scenario, kf_room, kf_pid)
+                    }
+                    save_mod.SaveState.on_death(inout self.meta.save)
+                    self.meta.process_state = if exp_perma { ProcessState.ExpeditionGameOver } else { ProcessState.DeathScreen }
+                }
+            }
+        }
+
+        // 2. Arena: behaviors, ExitManager den entry, RespawnFlies, MouseDragger, and ArenaResults transition.
+        if is_arena and (Vec.len(self.rooms) > 0usize) {
+            var p_alive: [bool; 4] = [false, false, false, false]
+            var p_dgrasp: [bool; 4] = [false, false, false, false]
+            var p_food: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+            var p_hfood: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+            if Vec.len(self.meta.arena_state) > 0usize {
+                for pid_d in 0usize..4usize {
+                    if abeh.ExitManagerState.is_player_in_den(in self.meta.arena_state[0usize].exit_manager, pid_d) {
+                        p_alive[pid_d] = true
+                    }
+                }
+            }
+            for pi in 0usize..Vec.len(self.rooms[0usize].players.players) {
+                let pl = self.rooms[0usize].players.players[pi]
+                let pid = usize.from(pl.player_id)
+                if pl.alive and (pid < 4usize) {
+                    p_alive[pid] = !pl.dead
+                    p_dgrasp[pid] = pl.danger_grasp_creature_id != player_mod.INVALID_HELD_CREATURE
+                    p_food[pid] = pl.food_in_stomach
+                    var hf: i32 = 0i32
+                    for gi in 0usize..2usize {
+                        let gh = pl.grasps[gi]
+                        if items_mod.ItemStore.is_handle_valid(in self.rooms[0usize].items, gh) {
+                            hf = hf + self.rooms[0usize].items.food_points[usize.from(gh.idx)]
+                        }
+                    }
+                    p_hfood[pid] = hf
+                }
+            }
+            var alive_flies: u32 = 0u32
+            for ci in 0usize..Vec.len(self.rooms[0usize].creatures.alive) {
+                if self.rooms[0usize].creatures.alive[ci] and (!self.rooms[0usize].creatures.slots[ci].health_state.dead) {
+                    if sw.creature_kind_to_u8(self.rooms[0usize].creatures.slots[ci].kind) == sw.creature_kind_to_u8(sw.CreatureKind.Fly) {
+                        alive_flies = alive_flies + 1u32
+                    }
+                }
+            }
+            var want_spawn_fly = false
+            let r0_idx_a = self.rooms[0usize].room_idx
+            var gr_a = self.meta.global_rain
+            let tur_a = gr_a.cycle.cycle_length - gr_a.cycle.timer
+            let tick_a = self.meta.tick
+            if Vec.len(self.meta.arena_state) > 0usize {
+                var a_slot = core.replace(inout self.meta.arena_state, Vec.[asess.ArenaSessionState].new())
+                // Check ExitManager den entry when exits are open and player reaches an exit tile.
+                if a_slot[0usize].exit_manager.show_exits_open {
+                    let rm0 = self.rooms[0usize].rm
+                    let a_setup = a_slot[0usize].setup
+                    let a_pcnt = u32.trunc(Vec.len(a_slot[0usize].players))
+                    let a_p0sc = if Vec.len(a_slot[0usize].players) > 0usize { a_slot[0usize].players[0usize].score } else { 0i32 }
+                    let a_erc = a_slot[0usize].early_rain.early_rain_counter
+                    let a_act = a_slot[0usize].this_frame_active_players
+                    for pi in 0usize..Vec.len(self.rooms[0usize].players.players) {
+                        let pl = self.rooms[0usize].players.players[pi]
+                        let pid = usize.from(pl.player_id)
+                        if (!pl.alive) or pl.dead or (pid >= 4usize) or abeh.ExitManagerState.is_player_in_den(in a_slot[0usize].exit_manager, pid) {
+                            continue
+                        }
+                        let p_sc = if pid < Vec.len(a_slot[0usize].players) { a_slot[0usize].players[pid].score } else { 0i32 }
+                        let bi = usize.from(pl.body_chunk)
+                        if (bi < Vec.len(self.rooms[0usize].chunks.alive)) and self.rooms[0usize].chunks.alive[bi] {
+                            let p_tile = rwc.pos_to_tile(rwc.Vec2.new(self.rooms[0usize].chunks.pos_x[bi], self.rooms[0usize].chunks.pos_y[bi]))
+                            for ei in 0u32..rm0.exit_count {
+                                let ex = scen.Scenario.exit(in scenario, rm0.exit_first + ei) catch |_| { continue }
+                                let ex_ty = rwc.pack_y_to_sim_ty(ex.tile_y, rm0.height)
+                                let dx = p_tile.x - ex.tile_x
+                                let dy = p_tile.y - ex_ty
+                                if ((dx * dx) + (dy * dy)) <= 1i32 {
+                                    if abeh.ExitManagerState.try_enter_den(inout a_slot[0usize].exit_manager, in a_setup, pid, p_sc, i32.trunc(ei), a_pcnt, a_p0sc, a_erc, tur_a, a_act) {
+                                        // Remove den-entered player from active combat/collisions so they cannot be killed for score (ExitManager.cs:427).
+                                        self.rooms[0usize].players.players[pi].alive = false
+                                        let hci_d = usize.from(pl.head_chunk)
+                                        let bci_d = usize.from(pl.body_chunk)
+                                        if hci_d < Vec.len(self.rooms[0usize].chunks.alive) {
+                                            self.rooms[0usize].chunks.collide_with_objects[hci_d] = false
+                                            self.rooms[0usize].chunks.collide_with_terrain[hci_d] = false
+                                            self.rooms[0usize].chunks.kinematic[hci_d] = true
+                                        }
+                                        if bci_d < Vec.len(self.rooms[0usize].chunks.alive) {
+                                            self.rooms[0usize].chunks.collide_with_objects[bci_d] = false
+                                            self.rooms[0usize].chunks.collide_with_terrain[bci_d] = false
+                                            self.rooms[0usize].chunks.kinematic[bci_d] = true
+                                        }
+                                        p_alive[pid] = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Sandbox MouseDragger chunk pull in play mode.
+                if a_slot[0usize].sandbox_play_mode and a_slot[0usize].sandbox_editor.drag_active {
+                    let dci = usize.from(a_slot[0usize].sandbox_editor.drag_chunk_idx)
+                    if (dci < Vec.len(self.rooms[0usize].chunks.alive)) and self.rooms[0usize].chunks.alive[dci] {
+                        let cx = a_slot[0usize].sandbox_editor.cursor_x
+                        let cy = a_slot[0usize].sandbox_editor.cursor_y
+                        self.rooms[0usize].chunks.vel_x[dci] = (cx - self.rooms[0usize].chunks.pos_x[dci]) * 0.35f32
+                        self.rooms[0usize].chunks.vel_y[dci] = (cy - self.rooms[0usize].chunks.pos_y[dci]) * 0.35f32
+                    }
+                }
+                want_spawn_fly = asess.ArenaSessionState.step(
+                    inout a_slot[0usize],
+                    tick_a,
+                    r0_idx_a,
+                    in p_alive,
+                    in p_dgrasp,
+                    in p_food,
+                    in p_hfood,
+                    alive_flies,
+                    inout gr_a,
+                )
+                if a_slot[0usize].session_ended {
+                    self.meta.process_state = ProcessState.ArenaResults
+                }
+                self.meta.arena_state = move a_slot
+            }
+            self.meta.global_rain = gr_a
+            if want_spawn_fly {
+                let sp_f = find_spawn_pos(in scenario, in self.rooms[0usize].rm)
+                let _ = Self.spawn_creature_in_room(inout self, r0_idx_a, sw.CreatureKind.Fly, sp_f.x, sp_f.y + 40.0f32, 0u32)
+            }
+        }
+
+        // 3. Expedition: SlowTimeTracker, bur-hunted, PursuedTracker, Vista/Pin/PearlDelivery/Hoard checks.
+        if is_exp {
+            match self.meta.expedition_state {
+                .Some(e_val) => {
+                    var e_st = e_val
+                    let clen = if self.meta.global_rain.cycle.cycle_length > 0i32 { self.meta.global_rain.cycle.cycle_length } else { 1i32 }
+                    let cyc_prog = f32.from(self.meta.global_rain.cycle.timer) / f32.from(clen)
+                    e_st.hunted_active = eexp.ExpeditionSessionState.has_burden(in e_st, eexp.BURDEN_HUNTED) and (cyc_prog > 0.05f32)
+
+                    var any_mush = false
+                    var slow_combo = false
+                    var p_room_name = String.new()
+                    var px: f32 = 0.0f32
+                    var py: f32 = 0.0f32
+                    var p_alive_exp = false
+                    match Self.room_slot(in self, self.meta.player_room_idx) {
+                        .Some(psl) => {
+                            p_room_name = scen.Scenario.room_name(in scenario, self.rooms[psl].room_idx) catch |_| String.new()
+                            let in_shelter_live = pworld.RoomEntry.is_shelter(in self.rooms[psl].rm)
+                            let sh_rcode_s_live = if in_shelter_live {
+                                scen.Scenario.region_code(in scenario, self.rooms[psl].rm.region_idx) catch |_| String.from_str("SU")
+                            } else {
+                                String.new()
+                            }
+                            let sh_rcode_live = String.as_str(sh_rcode_s_live)
+                            var common_p_live: i32 = 0i32
+                            var colored_p_live: i32 = 0i32
+                            if in_shelter_live {
+                                for ii_lh in 0usize..Vec.len(self.rooms[psl].items.alive) {
+                                    if self.rooms[psl].items.alive[ii_lh] {
+                                        match self.rooms[psl].items.kind[ii_lh] {
+                                            .Pearl => {
+                                                if self.rooms[psl].items.pearl_id[ii_lh] == 0u16 {
+                                                    common_p_live = common_p_live + 1i32
+                                                } else {
+                                                    colored_p_live = colored_p_live + 1i32
+                                                }
+                                            }
+                                            _ => {},
+                                        }
+                                    }
+                                }
+                            }
+                            if Vec.len(self.rooms[psl].players.players) > 0usize {
+                                let p0 = self.rooms[psl].players.players[0usize]
+                                if p0.alive and (!p0.dead) {
+                                    p_alive_exp = true
+                                    any_mush = p0.mushroom_counter > 0u16
+                                    let inp0 = inputs[0usize]
+                                    let prev0 = p0.prev_input
+                                    slow_combo = (inp0.mp and prev0.pckp) or (inp0.pckp and prev0.mp)
+                                    let bc = usize.from(p0.body_chunk)
+                                    if bc < Vec.len(self.rooms[psl].chunks.pos_x) {
+                                        px = self.rooms[psl].chunks.pos_x[bc]
+                                        py = self.rooms[psl].chunks.pos_y[bc]
+                                    }
+                                }
+                            }
+                            if eexp.SlowTimeTracker.step(inout e_st.slow_time, any_mush, slow_combo) {
+                                for pi_sl in 0usize..Vec.len(self.rooms[psl].players.players) {
+                                    if self.rooms[psl].players.players[pi_sl].alive and (!self.rooms[psl].players.players[pi_sl].dead) {
+                                        self.rooms[psl].players.players[pi_sl].mushroom_counter = 100u16
+                                    }
+                                }
+                            }
+                            // Check Vista, PearlDelivery, Pin, and live shelter ItemHoard/PearlHoard challenges in player's room.
+                            let rn_str = String.as_str(p_room_name)
+                            for ci_e in 0usize..usize.from(e_st.challenge_count) {
+                                if ci_e >= echal.MAX_EXPEDITION_CHALLENGES { break }
+                                var done_now = false
+                                if p_alive_exp and echal.ExpeditionChallenge.check_vista(inout e_st.challenges[ci_e], rn_str, px, py) {
+                                    done_now = true
+                                }
+                                match e_st.challenges[ci_e].kind {
+                                    .PearlDelivery => {
+                                        for ii_pd in 0usize..Vec.len(self.rooms[psl].items.alive) {
+                                            if self.rooms[psl].items.alive[ii_pd] {
+                                                match self.rooms[psl].items.kind[ii_pd] {
+                                                    .Pearl => {
+                                                        let ipid = self.rooms[psl].items.pearl_id[ii_pd]
+                                                        let ici = usize.from(self.rooms[psl].items.chunk_idx[ii_pd])
+                                                        let ipx = if ici < Vec.len(self.rooms[psl].chunks.pos_x) { self.rooms[psl].chunks.pos_x[ici] } else { px }
+                                                        if echal.ExpeditionChallenge.check_pearl_delivery(inout e_st.challenges[ci_e], rn_str, ipid, ipx, self.meta.slugcat_class, self.meta.enabled_mods.msc) {
+                                                            done_now = true
+                                                            break
+                                                        }
+                                                    }
+                                                    _ => {},
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .ItemHoard => {
+                                        if in_shelter_live and p_alive_exp {
+                                            var match_cnt_l: i32 = 0i32
+                                            for ii_ihl in 0usize..Vec.len(self.rooms[psl].items.alive) {
+                                                if self.rooms[psl].items.alive[ii_ihl] and (items_mod.item_kind_to_u8(self.rooms[psl].items.kind[ii_ihl]) == e_st.challenges[ci_e].target_item_kind) {
+                                                    match_cnt_l = match_cnt_l + 1i32
+                                                }
+                                            }
+                                            if echal.ExpeditionChallenge.check_item_hoard(inout e_st.challenges[ci_e], true, match_cnt_l) {
+                                                done_now = true
+                                            }
+                                        }
+                                    }
+                                    .PearlHoard => {
+                                        if in_shelter_live and p_alive_exp {
+                                            if echal.ExpeditionChallenge.check_pearl_hoard(inout e_st.challenges[ci_e], true, sh_rcode_live, common_p_live, colored_p_live) {
+                                                done_now = true
+                                            }
+                                        }
+                                    }
+                                    .Pin => {
+                                        for ii_pn in 0usize..Vec.len(self.rooms[psl].items.alive) {
+                                            if !self.rooms[psl].items.alive[ii_pn] { continue }
+                                            let is_stuck = match self.rooms[psl].items.mode[ii_pn] { .StuckInWall => true, _ => false }
+                                            if (!is_stuck) or (self.rooms[psl].items.thrower_id[ii_pn] != self.meta.player_id) { continue }
+                                            let ici = usize.from(self.rooms[psl].items.chunk_idx[ii_pn])
+                                            if ici >= Vec.len(self.rooms[psl].chunks.pos_x) { continue }
+                                            let sx = self.rooms[psl].chunks.pos_x[ici]
+                                            let sy = self.rooms[psl].chunks.pos_y[ici]
+                                            for cr_i in 0usize..Vec.len(self.rooms[psl].creatures.alive) {
+                                                if !self.rooms[psl].creatures.alive[cr_i] { continue }
+                                                let chc = usize.from(self.rooms[psl].creatures.slots[cr_i].first_chunk)
+                                                if chc >= Vec.len(self.rooms[psl].chunks.pos_x) { continue }
+                                                let dx = self.rooms[psl].chunks.pos_x[chc] - sx
+                                                let dy = self.rooms[psl].chunks.pos_y[chc] - sy
+                                                if ((dx * dx) + (dy * dy)) <= (24.0f32 * 24.0f32) {
+                                                    if echal.ExpeditionChallenge.on_creature_pinned(inout e_st.challenges[ci_e], self.rooms[psl].creatures.slots[cr_i].creature_id) {
+                                                        done_now = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {},
+                                }
+                                if done_now {
+                                    eexp.ExpeditionSessionState.on_challenge_completed(inout e_st, self.meta.slugcat_class, self.meta.enabled_mods.msc)
+                                }
+                            }
+                        }
+                        .None => {},
+                    }
+
+                    // PursuedTracker (bur-pursued, MSC): spawn/relocate rain-immune RedCentipede with real room-exit adjacency.
+                    if e_st.pursued.enabled {
+                        var pursuer_dead = false
+                        var pursuer_with_player = false
+                        var pursuer_adj = false
+                        if e_st.pursued.spawned {
+                            match Self.room_slot(in self, e_st.pursued.pursuer_room_idx) {
+                                .Some(pr_sl) => {
+                                    match creatures_mod.CreatureStore.find_slot_by_id(in self.rooms[pr_sl].creatures, e_st.pursued.pursuer_creature_id) {
+                                        .Some(csi) => {
+                                            pursuer_dead = self.rooms[pr_sl].creatures.slots[csi].health_state.dead
+                                            pursuer_with_player = e_st.pursued.pursuer_room_idx == self.meta.player_room_idx
+                                            if !pursuer_with_player {
+                                                let pr_rm = self.rooms[pr_sl].rm
+                                                for ex_p in 0u32..pr_rm.exit_count {
+                                                    let ex_e = scen.Scenario.exit(in scenario, pr_rm.exit_first + ex_p) catch |_| { continue }
+                                                    if ex_e.target_room_idx == self.meta.player_room_idx {
+                                                        pursuer_adj = true
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .None => { pursuer_dead = true }
+                                    }
+                                }
+                                .None => { pursuer_dead = true }
+                            }
+                        }
+                        let (should_spawn, should_relocate) = eexp.PursuedTracker.step(
+                            inout e_st.pursued,
+                            cyc_prog,
+                            pursuer_dead,
+                            false,
+                            pursuer_with_player,
+                            pursuer_adj,
+                        )
+                        if should_spawn or should_relocate {
+                            if should_relocate and e_st.pursued.spawned {
+                                match Self.room_slot(in self, e_st.pursued.pursuer_room_idx) {
+                                    .Some(old_sl) => RoomSim.despawn_creature_by_id(inout self.rooms[old_sl], e_st.pursued.pursuer_creature_id),
+                                    .None => {},
+                                }
+                            }
+                            // Prefer a non-shelter room other than player's current room if available.
+                            var spawn_ridx = self.meta.player_room_idx
+                            for ri in 0usize..Vec.len(self.rooms) {
+                                if (!pworld.RoomEntry.is_shelter(in self.rooms[ri].rm)) and (self.rooms[ri].room_idx != self.meta.player_room_idx) {
+                                    spawn_ridx = self.rooms[ri].room_idx
+                                    break
+                                }
+                            }
+                            match Self.room_slot(in self, spawn_ridx) {
+                                .Some(sp_sl) => {
+                                    let sp_pos = find_spawn_pos(in scenario, in self.rooms[sp_sl].rm)
+                                    let _ = Self.spawn_creature_in_room(inout self, spawn_ridx, sw.CreatureKind.RedCentipede, sp_pos.x, sp_pos.y, 0u32)
+                                    e_st.pursued.spawned = true
+                                    e_st.pursued.pursuer_creature_id = self.meta.next_creature_id - 1u32
+                                    e_st.pursued.pursuer_room_idx = spawn_ridx
+                                }
+                                .None => {},
+                            }
+                        }
+                    }
+
+                    if e_st.expedition_complete {
+                        self.meta.process_state = ProcessState.ExpeditionWin
+                    }
+                    self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
+                }
+                .None => {},
+            }
+        }
+    }
+
     pub fn step_sequential(inout self: Self, in scenario: scen.Scenario, in input: player_mod.PlayerInput) needs Alloc {
+        let inputs: [player_mod.PlayerInput; 4] = [
+            input,
+            player_mod.PlayerInput.neutral(),
+            player_mod.PlayerInput.neutral(),
+            player_mod.PlayerInput.neutral(),
+        ]
+        Self.step_sequential_multi(inout self, in scenario, in inputs)
+    }
+
+    pub fn step_sequential_multi(inout self: Self, in scenario: scen.Scenario, in inputs: [player_mod.PlayerInput; 4]) needs Alloc {
         Vec.clear(inout self.sound_hints)
         let tick = self.meta.tick
         env_mod.GlobalRain.step(inout self.meta.global_rain, tick)
         env_mod.BrokenAntiGravity.step(inout self.meta.broken_anti_grav, tick)
-        let ctx = Self.build_tick_context(in self, tick, in input)
+        let ctx = Self.build_tick_context_multi(in self, tick, in inputs)
         let n = Vec.len(self.rooms)
         for i in 0usize..n {
             RoomSim.step(inout self.rooms[i], in scenario, in ctx)
         }
         Self.commit_all_room_cmds(inout self, in scenario)
+        let m6c_active = (mods_mod.session_mode_to_u8(self.meta.session_mode) != 0u8) or
+            self.meta.enabled_mods.jolly or
+            self.meta.enabled_mods.expedition or
+            (self.meta.player_count > 1u8)
+        if m6c_active {
+            Self.step_m6c_post_commit(inout self, in scenario, in inputs)
+        }
         self.meta.tick = tick + 1u32
     }
 
@@ -3464,11 +5153,26 @@ impl SimWorld {
         in input: player_mod.PlayerInput,
         num_threads: u32,
     ) needs Alloc, Tasks {
+        let inputs: [player_mod.PlayerInput; 4] = [
+            input,
+            player_mod.PlayerInput.neutral(),
+            player_mod.PlayerInput.neutral(),
+            player_mod.PlayerInput.neutral(),
+        ]
+        Self.step_parallel_multi(inout self, in scenario, in inputs, num_threads)
+    }
+
+    pub fn step_parallel_multi(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        in inputs: [player_mod.PlayerInput; 4],
+        num_threads: u32,
+    ) needs Alloc, Tasks {
         Vec.clear(inout self.sound_hints)
         let tick = self.meta.tick
         env_mod.GlobalRain.step(inout self.meta.global_rain, tick)
         env_mod.BrokenAntiGravity.step(inout self.meta.broken_anti_grav, tick)
-        let ctx = Self.build_tick_context(in self, tick, in input)
+        let ctx = Self.build_tick_context_multi(in self, tick, in inputs)
         if num_threads <= 1u32 {
             let n = Vec.len(self.rooms)
             for i in 0usize..n {
@@ -3479,6 +5183,13 @@ impl SimWorld {
             step_rooms_slice_par(move rooms_slice, in scenario, in ctx, num_threads)
         }
         Self.commit_all_room_cmds(inout self, in scenario)
+        let m6c_active = (mods_mod.session_mode_to_u8(self.meta.session_mode) != 0u8) or
+            self.meta.enabled_mods.jolly or
+            self.meta.enabled_mods.expedition or
+            (self.meta.player_count > 1u8)
+        if m6c_active {
+            Self.step_m6c_post_commit(inout self, in scenario, in inputs)
+        }
         self.meta.tick = tick + 1u32
     }
 
@@ -3525,69 +5236,116 @@ impl OverWorld {
         if target_region_idx >= scen.Scenario.region_count(in scenario) {
             return
         }
-        var out_food: i32 = 0i32
-        var out_food_q: u8 = 0u8
-        var out_maln: bool = false
-        var out_st_valid: bool = false
-        var out_st_kind: u8 = 0u8
-        var out_st_bites: u8 = 0u8
-        var out_st_subkind: u8 = 0u8
-        var out_st_pearl: u16 = 0u16
-        var out_held_cid: u32 = player_mod.INVALID_HELD_CREATURE
-        var out_held_ckind: u8 = 0u8
+        let cls = world.meta.slugcat_class
+        let prev_mods = world.meta.enabled_mods
+        let prev_session_mode = world.meta.session_mode
+        let prev_player_count = world.meta.player_count
+        let prev_cam_focus = world.meta.camera_focus_player
+        let prev_jolly_opts = world.meta.jolly_options
+        let prev_jolly_quarters = world.meta.jolly_shared_quarters
+        var prev_exp_state = world.meta.expedition_state
+
+        // Snapshot all players P0..P(N-1) across loaded rooms so JollyCoop & Expedition sessions survive Karma Gates (OverWorld.cs, ExpeditionGame.cs:111-118).
+        var snap_present: [bool; 4] = [false, false, false, false]
+        var snap_cls: [player_mod.SlugcatClass; 4] = [cls, cls, cls, cls]
+        var snap_food: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+        var snap_food_q: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        var snap_maln: [bool; 4] = [false, false, false, false]
+        var snap_dead: [bool; 4] = [false, false, false, false]
+        var snap_st_valid: [bool; 4] = [false, false, false, false]
+        var snap_st_kind: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        var snap_st_bites: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        var snap_st_subkind: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        var snap_st_pearl: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+        var snap_held_cid: [u32; 4] = [
+            player_mod.INVALID_HELD_CREATURE,
+            player_mod.INVALID_HELD_CREATURE,
+            player_mod.INVALID_HELD_CREATURE,
+            player_mod.INVALID_HELD_CREATURE,
+        ]
+        var snap_held_ckind: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        var snap_mush: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+        let def_msc = player_mod.MscPlayerState.new(cls, 0.0f32, 0.0f32)
+        var snap_msc: [player_mod.MscPlayerState; 4] = [def_msc, def_msc, def_msc, def_msc]
+        let def_wat = player_mod.WatcherPlayerState.new()
+        var snap_wat: [player_mod.WatcherPlayerState; 4] = [def_wat, def_wat, def_wat, def_wat]
+        let def_jol = player_mod.JollyPlayerState.new()
+        var snap_jol: [player_mod.JollyPlayerState; 4] = [def_jol, def_jol, def_jol, def_jol]
+        let def_it = CarriedItemSnapshot.none()
+        var snap_g0: [CarriedItemSnapshot; 4] = [def_it, def_it, def_it, def_it]
+        var snap_g1: [CarriedItemSnapshot; 4] = [def_it, def_it, def_it, def_it]
+        var snap_back: [CarriedItemSnapshot; 4] = [def_it, def_it, def_it, def_it]
         var out_carried_ac = Option.[creatures_mod.AbstractCreature].None
-        var out_msc = player_mod.MscPlayerState.new(world.meta.slugcat_class, 0.0f32, 0.0f32)
-        var out_watcher = player_mod.WatcherPlayerState.new()
-        var g0 = CarriedItemSnapshot.none()
-        var g1 = CarriedItemSnapshot.none()
-        var back = CarriedItemSnapshot.none()
         let pid = world.meta.player_id
-        match SimWorld.room_slot(in world, world.meta.player_room_idx) {
-            .Some(old_slot) => {
-                for pi in 0usize..Vec.len(world.rooms[old_slot].players.players) {
-                    if world.rooms[old_slot].players.players[pi].alive and (world.rooms[old_slot].players.players[pi].player_id == pid) {
-                        out_food = world.rooms[old_slot].players.players[pi].food_in_stomach
-                        out_food_q = world.rooms[old_slot].players.players[pi].food_quarters
-                        out_maln = world.rooms[old_slot].players.players[pi].malnourished
-                        out_st_valid = world.rooms[old_slot].players.players[pi].stomach_item_valid
-                        out_st_kind = world.rooms[old_slot].players.players[pi].stomach_item_kind
-                        out_st_bites = world.rooms[old_slot].players.players[pi].stomach_item_bites
-                        out_st_subkind = world.rooms[old_slot].players.players[pi].stomach_item_subkind
-                        out_st_pearl = world.rooms[old_slot].players.players[pi].stomach_item_pearl_id
-                        out_held_cid = world.rooms[old_slot].players.players[pi].held_creature_id
-                        out_held_ckind = world.rooms[old_slot].players.players[pi].held_creature_kind
-                        out_msc = world.rooms[old_slot].players.players[pi].msc
-                        out_watcher = world.rooms[old_slot].players.players[pi].watcher
-                        player_mod.MscPlayerState.clear_active_abilities(inout out_msc)
-                        out_msc.held_yeek_boost = false
-                        player_mod.WatcherPlayerState.clear_active_abilities(inout out_watcher)
-                        break
-                    }
-                }
-                if out_held_cid != player_mod.INVALID_HELD_CREATURE {
-                    out_carried_ac = creatures_mod.CreatureStore.snapshot_abstract(in world.rooms[old_slot].creatures, out_held_cid)
+
+        for ri_g in 0usize..Vec.len(world.rooms) {
+            for pi in 0usize..Vec.len(world.rooms[ri_g].players.players) {
+                if !world.rooms[ri_g].players.players[pi].alive { continue }
+                let spid = world.rooms[ri_g].players.players[pi].player_id
+                if spid >= 4u32 { continue }
+                let su = usize.from(spid)
+                if snap_present[su] { continue }
+                snap_present[su] = true
+                snap_cls[su] = world.rooms[ri_g].players.players[pi].slugcat_class
+                snap_food[su] = world.rooms[ri_g].players.players[pi].food_in_stomach
+                snap_food_q[su] = world.rooms[ri_g].players.players[pi].food_quarters
+                snap_maln[su] = world.rooms[ri_g].players.players[pi].malnourished
+                snap_dead[su] = world.rooms[ri_g].players.players[pi].dead
+                snap_st_valid[su] = world.rooms[ri_g].players.players[pi].stomach_item_valid
+                snap_st_kind[su] = world.rooms[ri_g].players.players[pi].stomach_item_kind
+                snap_st_bites[su] = world.rooms[ri_g].players.players[pi].stomach_item_bites
+                snap_st_subkind[su] = world.rooms[ri_g].players.players[pi].stomach_item_subkind
+                snap_st_pearl[su] = world.rooms[ri_g].players.players[pi].stomach_item_pearl_id
+                snap_held_cid[su] = world.rooms[ri_g].players.players[pi].held_creature_id
+                snap_held_ckind[su] = world.rooms[ri_g].players.players[pi].held_creature_kind
+                snap_mush[su] = world.rooms[ri_g].players.players[pi].mushroom_counter
+                var sm = world.rooms[ri_g].players.players[pi].msc
+                player_mod.MscPlayerState.clear_active_abilities(inout sm)
+                sm.held_yeek_boost = false
+                snap_msc[su] = sm
+                var sw_p = world.rooms[ri_g].players.players[pi].watcher
+                player_mod.WatcherPlayerState.clear_active_abilities(inout sw_p)
+                snap_wat[su] = sw_p
+                var sj = world.rooms[ri_g].players.players[pi].jolly
+                sj.on_back_player_id = player_mod.INVALID_HELD_CREATURE
+                sj.piggyback_rider_id = player_mod.INVALID_HELD_CREATURE
+                sj.held_player_id = player_mod.INVALID_HELD_CREATURE
+                sj.camera_switch_requested = false
+                sj.piggyback_counter = 0u16
+                sj.piggyback_locked = false
+                snap_jol[su] = sj
+                if (spid == pid) and (snap_held_cid[su] != player_mod.INVALID_HELD_CREATURE) {
+                    out_carried_ac = creatures_mod.CreatureStore.snapshot_abstract(in world.rooms[ri_g].creatures, snap_held_cid[su])
                     match out_carried_ac {
-                        .Some(_) => RoomSim.despawn_creature_by_id(inout world.rooms[old_slot], out_held_cid),
-                        .None => { out_held_cid = player_mod.INVALID_HELD_CREATURE },
+                        .Some(_) => RoomSim.despawn_creature_by_id(inout world.rooms[ri_g], snap_held_cid[su]),
+                        .None => { snap_held_cid[su] = player_mod.INVALID_HELD_CREATURE },
                     }
                 }
-                let (cg0, cg1, cback) = RoomSim.capture_and_despawn_player_items(inout world.rooms[old_slot], pid)
-                g0 = cg0
-                g1 = cg1
-                back = cback
+                let (cg0, cg1, cback) = RoomSim.capture_and_despawn_player_items(inout world.rooms[ri_g], spid)
+                snap_g0[su] = cg0
+                snap_g1[su] = cg1
+                snap_back[su] = cback
             }
-            .None => {},
         }
 
         let saved = core.replace(inout world.meta.save, save_mod.SaveState.new(0u8, ""))
         let prev_rain = world.meta.global_rain
         let cycle_len = prev_rain.cycle.cycle_length
-        let cls = world.meta.slugcat_class
-        let prev_mods = world.meta.enabled_mods
         let prev_tick = world.meta.tick
         let prev_kills = world.meta.kill_count
         let prev_sounds = world.meta.sound_hint_count
         let from_left = world.meta.pending_gate_from_left
+
+        // Notify Expedition PursuedTracker of region switch (ExpeditionGame.cs:111-118).
+        let dest_rcode_s = scen.Scenario.region_code(in scenario, target_region_idx) catch |_| String.from_str("SU")
+        match prev_exp_state {
+            .Some(ev) => {
+                var e_mut = ev
+                eexp.PursuedTracker.on_region_switched(inout e_mut.pursued, String.as_str(dest_rcode_s))
+                prev_exp_state = Option.[eexp.ExpeditionSessionState].Some(e_mut)
+            }
+            .None => {},
+        }
 
         // Pass the real SaveState into region population BEFORE rooms populate (OverWorld.cs, World.cs:93).
         var next_world = SimWorld.load_region_for_gate(in scenario, target_region_idx, cls, cycle_len, in prev_mods, move saved)
@@ -3597,48 +5355,77 @@ impl OverWorld {
         next_world.meta.sound_hint_count = prev_sounds
         next_world.meta.cycle_number = next_world.meta.save.cycle_number
         next_world.meta.gate_transition_pending = false
+        next_world.meta.session_mode = prev_session_mode
+        next_world.meta.player_count = prev_player_count
+        next_world.meta.camera_focus_player = prev_cam_focus
+        next_world.meta.jolly_options = prev_jolly_opts
+        next_world.meta.jolly_shared_quarters = prev_jolly_quarters
+        next_world.meta.expedition_state = prev_exp_state
         SimWorld.sync_rooms_from_save(inout next_world)
 
-        // Reposition player on the opposite side of mid_x (from_left=true -> spawn right, from_left=false -> spawn left)
-        // and restore food + carried/back items + carried creature + mark destination room visited on restored SaveState!
+        // Reposition player(s) on the opposite side of mid_x (from_left=true -> spawn right, from_left=false -> spawn left)
+        // and restore food, carried/back items, carried creature, JollyCoop state, and mark destination room visited!
         let dest_room = next_world.meta.player_room_idx
+        let camp_bw_g = player_mod.SlugcatStats.for_class(cls, false).body_weight_fac
         match SimWorld.room_slot(in next_world, dest_room) {
             .Some(nslot) => {
                 let dest_pos = find_spawn_pos_side(in scenario, in next_world.rooms[nslot].rm, from_left)
                 // Clear any default starting items (e.g. Inv's SingularityBomb) before replacing player so none are orphaned!
                 let _ = RoomSim.capture_and_despawn_player_items(inout next_world.rooms[nslot], pid)
                 RoomSim.remove_player(inout next_world.rooms[nslot], pid)
-                let pslot = RoomSim.spawn_player(inout next_world.rooms[nslot], pid, cls, dest_pos.x, dest_pos.y, out_food)
-                if pslot < Vec.len(next_world.rooms[nslot].players.players) {
-                    next_world.rooms[nslot].players.players[pslot].food_quarters = out_food_q
-                    next_world.rooms[nslot].players.players[pslot].malnourished = out_maln
-                    next_world.rooms[nslot].players.players[pslot].stomach_item_valid = out_st_valid
-                    next_world.rooms[nslot].players.players[pslot].stomach_item_kind = out_st_kind
-                    next_world.rooms[nslot].players.players[pslot].stomach_item_bites = out_st_bites
-                    next_world.rooms[nslot].players.players[pslot].stomach_item_subkind = out_st_subkind
-                    next_world.rooms[nslot].players.players[pslot].stomach_item_pearl_id = out_st_pearl
-                    next_world.rooms[nslot].players.players[pslot].msc = out_msc
-                    next_world.rooms[nslot].players.players[pslot].watcher = out_watcher
-                    match out_carried_ac {
-                        .Some(ac) => {
-                            var ac_mut = ac
-                            let new_cid = next_world.meta.next_creature_id
-                            next_world.meta.next_creature_id = new_cid + 1u32
-                            ac_mut.creature_id = new_cid
-                            RoomSim.spawn_creature_from_abstract(inout next_world.rooms[nslot], in ac_mut, dest_pos.x, dest_pos.y)
-                            match creatures_mod.CreatureStore.find_slot_by_id(in next_world.rooms[nslot].creatures, new_cid) {
-                                .Some(csi) => {
-                                    next_world.rooms[nslot].creatures.slots[csi].held_by_player_id = pid
-                                    next_world.rooms[nslot].players.players[pslot].held_creature_id = new_cid
-                                    next_world.rooms[nslot].players.players[pslot].held_creature_kind = out_held_ckind
+                let p_total = if usize.from(prev_player_count) > 4usize { 4usize } else if prev_player_count == 0u8 { 1usize } else { usize.from(prev_player_count) }
+                for su in 0usize..p_total {
+                    if (su > 0usize) and (!snap_present[su]) { continue }
+                    let cur_pid = if su == 0usize { pid } else { u32.trunc(su) }
+                    let p_x = dest_pos.x + (f32.from(su) * 10.0f32)
+                    let pslot = RoomSim.spawn_player(inout next_world.rooms[nslot], cur_pid, snap_cls[su], p_x, dest_pos.y, snap_food[su])
+                    if pslot < Vec.len(next_world.rooms[nslot].players.players) {
+                        next_world.rooms[nslot].players.players[pslot].food_quarters = snap_food_q[su]
+                        next_world.rooms[nslot].players.players[pslot].malnourished = snap_maln[su]
+                        next_world.rooms[nslot].players.players[pslot].dead = snap_dead[su]
+                        if snap_dead[su] {
+                            next_world.rooms[nslot].players.players[pslot].body_mode = player_mod.BodyModeIndex.Dead
+                        }
+                        next_world.rooms[nslot].players.players[pslot].stomach_item_valid = snap_st_valid[su]
+                        next_world.rooms[nslot].players.players[pslot].stomach_item_kind = snap_st_kind[su]
+                        next_world.rooms[nslot].players.players[pslot].stomach_item_bites = snap_st_bites[su]
+                        next_world.rooms[nslot].players.players[pslot].stomach_item_subkind = snap_st_subkind[su]
+                        next_world.rooms[nslot].players.players[pslot].stomach_item_pearl_id = snap_st_pearl[su]
+                        next_world.rooms[nslot].players.players[pslot].msc = snap_msc[su]
+                        next_world.rooms[nslot].players.players[pslot].watcher = snap_wat[su]
+                        next_world.rooms[nslot].players.players[pslot].jolly = snap_jol[su]
+                        next_world.rooms[nslot].players.players[pslot].mushroom_counter = snap_mush[su]
+                        if prev_mods.jolly {
+                            let eff_bw = if snap_jol[su].override_campaign_stats { snap_jol[su].campaign_body_weight_fac } else { camp_bw_g }
+                            let gm = jcoop.jolly_chunk_mass(eff_bw, snap_jol[su].is_pup)
+                            let ghc = usize.from(next_world.rooms[nslot].players.players[pslot].head_chunk)
+                            let gbc = usize.from(next_world.rooms[nslot].players.players[pslot].body_chunk)
+                            if ghc < Vec.len(next_world.rooms[nslot].chunks.mass) { next_world.rooms[nslot].chunks.mass[ghc] = gm }
+                            if gbc < Vec.len(next_world.rooms[nslot].chunks.mass) { next_world.rooms[nslot].chunks.mass[gbc] = gm }
+                        }
+                        if su == 0usize {
+                            match out_carried_ac {
+                                .Some(ac) => {
+                                    var ac_mut = ac
+                                    let new_cid = next_world.meta.next_creature_id
+                                    next_world.meta.next_creature_id = new_cid + 1u32
+                                    ac_mut.creature_id = new_cid
+                                    RoomSim.spawn_creature_from_abstract(inout next_world.rooms[nslot], in ac_mut, p_x, dest_pos.y)
+                                    match creatures_mod.CreatureStore.find_slot_by_id(in next_world.rooms[nslot].creatures, new_cid) {
+                                        .Some(csi) => {
+                                            next_world.rooms[nslot].creatures.slots[csi].held_by_player_id = cur_pid
+                                            next_world.rooms[nslot].players.players[pslot].held_creature_id = new_cid
+                                            next_world.rooms[nslot].players.players[pslot].held_creature_kind = snap_held_ckind[su]
+                                        }
+                                        .None => {},
+                                    }
                                 }
                                 .None => {},
                             }
                         }
-                        .None => {},
+                        RoomSim.restore_player_items(inout next_world.rooms[nslot], pslot, p_x, dest_pos.y, snap_g0[su], snap_g1[su], snap_back[su])
                     }
                 }
-                RoomSim.restore_player_items(inout next_world.rooms[nslot], pslot, dest_pos.x, dest_pos.y, g0, g1, back)
                 let rcode = scen.Scenario.region_code(in scenario, next_world.rooms[nslot].rm.region_idx) catch |_| String.from_str("SU")
                 let ri = save_mod.SaveState.find_or_add_region(inout next_world.meta.save, String.as_str(rcode))
                 save_mod.RegionState.mark_room_visited(inout next_world.meta.save.regions[ri], dest_room)
@@ -3750,11 +5537,26 @@ impl RainWorldGame {
         in input: player_mod.PlayerInput,
         num_threads: u32,
     ) needs Alloc, Tasks {
+        let inputs: [player_mod.PlayerInput; 4] = [
+            input,
+            player_mod.PlayerInput.neutral(),
+            player_mod.PlayerInput.neutral(),
+            player_mod.PlayerInput.neutral(),
+        ]
+        Self.step_multi(inout self, in scenario, in inputs, num_threads)
+    }
+
+    pub fn step_multi(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        in inputs: [player_mod.PlayerInput; 4],
+        num_threads: u32,
+    ) needs Alloc, Tasks {
         if self.paused {
             SimWorld.clear_sound_hints(inout self.session.world)
             return
         }
-        SimWorld.step_parallel(inout self.session.world, in scenario, in input, num_threads)
+        SimWorld.step_parallel_multi(inout self.session.world, in scenario, in inputs, num_threads)
         if self.session.world.meta.gate_transition_pending {
             self.session.world.meta.gate_transition_pending = false
             let target = self.session.world.meta.pending_target_region

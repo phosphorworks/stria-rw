@@ -1,0 +1,477 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Persistent atomic CRC32-checked binary ExpeditionCoreFile (independent of SaveState v1..v7).
+
+module dlc/expedition/core
+
+import dlc/expedition/challenges as echal
+import dlc/expedition/expedition as eexp
+import math/custom as rwc
+import std/encoding/bin as bin
+import std/env as env
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/hash/crc32 as crc32
+import std/math as math
+import std/strconv as strconv
+import std/time/instant as instant
+
+pub const EXP_CORE_MAGIC: u32 = 0x4345_5752u32 // "RWEC" LE
+pub const EXP_CORE_VERSION: u32 = 1u32
+pub const EXP_CORE_HEADER_SIZE: usize = 20usize
+pub const EXP_CORE_CHALLENGE_WIRE_SIZE: usize = 52usize
+pub const EXP_CORE_FIXED_BODY_SIZE: usize = 92usize
+pub const EXP_CORE_MAX_BYTES: usize = 4096usize
+
+@flat
+pub enum ExpeditionCoreError {
+    InvalidMagic,
+    UnsupportedVersion,
+    UnexpectedEof,
+    ChecksumMismatch,
+    TrailingBytes,
+    InvalidData,
+    IoError,
+}
+
+@flat
+pub struct ExpeditionCoreFile {
+    level: i32,
+    points: i32,
+    total_points: i32,
+    perk_limit: i32,
+    wins: i32,
+    total_challenges: i32,
+    total_hidden_challenges: i32,
+    slug_wins: [i32; 10],
+    unlocked_perks_mask: u32,
+    unlocked_burdens_mask: u8,
+    active_perks_mask: u32,
+    active_burdens_mask: u8,
+    earned_passages: i32,
+    difficulty: f32,
+    active_challenge_count: u8,
+    active_challenges: [echal.ExpeditionChallenge; 5],
+}
+
+impl ExpeditionCoreFile {
+    @no_drop_alloc
+    pub fn new() -> Self {
+        Self.{
+            level: 0i32,
+            points: 0i32,
+            total_points: 0i32,
+            perk_limit: 1i32,
+            wins: 0i32,
+            total_challenges: 0i32,
+            total_hidden_challenges: 0i32,
+            slug_wins: [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32],
+            unlocked_perks_mask: 0u32,
+            unlocked_burdens_mask: 0u8,
+            active_perks_mask: 0u32,
+            active_burdens_mask: 0u8,
+            earned_passages: 0i32,
+            difficulty: 0.5f32,
+            active_challenge_count: 0u8,
+            active_challenges: [
+                echal.ExpeditionChallenge.empty(),
+                echal.ExpeditionChallenge.empty(),
+                echal.ExpeditionChallenge.empty(),
+                echal.ExpeditionChallenge.empty(),
+                echal.ExpeditionChallenge.empty(),
+            ],
+        }
+    }
+
+    pub fn record_win(inout self: Self, slug_idx: usize, score: i32, in sess: eexp.ExpeditionSessionState) {
+        self.wins = self.wins + 1i32
+        if slug_idx < 10usize {
+            self.slug_wins[slug_idx] = self.slug_wins[slug_idx] + 1i32
+        }
+        let add = if score > 0i32 { score } else { 0i32 }
+        self.points = self.points + add
+        self.total_points = self.total_points + add
+        var lvl = self.level
+        var pts = self.points
+        let _ = eexp.check_level_up(inout lvl, inout pts)
+        self.level = lvl
+        self.points = pts
+        let n = if usize.from(sess.challenge_count) > echal.MAX_EXPEDITION_CHALLENGES {
+            echal.MAX_EXPEDITION_CHALLENGES
+        } else {
+            usize.from(sess.challenge_count)
+        }
+        for i in 0usize..n {
+            if sess.challenges[i].active and sess.challenges[i].completed {
+                self.total_challenges = self.total_challenges + 1i32
+                if sess.challenges[i].hidden {
+                    self.total_hidden_challenges = self.total_hidden_challenges + 1i32
+                }
+            }
+        }
+    }
+
+    pub fn encode(in self: Self) -> Vec[u8] needs Alloc {
+        let ch_cnt = if usize.from(self.active_challenge_count) > echal.MAX_EXPEDITION_CHALLENGES {
+            echal.MAX_EXPEDITION_CHALLENGES
+        } else {
+            usize.from(self.active_challenge_count)
+        }
+        let total = EXP_CORE_HEADER_SIZE + EXP_CORE_FIXED_BODY_SIZE + (ch_cnt * EXP_CORE_CHALLENGE_WIRE_SIZE)
+        var out = Vec.[u8].with_capacity(total)
+        Vec.resize(inout out, total, 0u8)
+        var s = Vec.as_mut_slice(inout out)
+        bin.write_u32_le(inout s, 0usize, EXP_CORE_MAGIC)
+        bin.write_u32_le(inout s, 4usize, EXP_CORE_VERSION)
+        bin.write_u32_le(inout s, 8usize, u32.trunc(total))
+        bin.write_u32_le(inout s, 16usize, 0u32)
+
+        var off = EXP_CORE_HEADER_SIZE
+        bin.write_u32_le(inout s, off, bitcast.[u32](self.level))
+        off = off + 4usize
+        bin.write_u32_le(inout s, off, bitcast.[u32](self.points))
+        off = off + 4usize
+        bin.write_u32_le(inout s, off, bitcast.[u32](self.total_points))
+        off = off + 4usize
+        bin.write_u32_le(inout s, off, bitcast.[u32](self.perk_limit))
+        off = off + 4usize
+        bin.write_u32_le(inout s, off, bitcast.[u32](self.wins))
+        off = off + 4usize
+        bin.write_u32_le(inout s, off, bitcast.[u32](self.total_challenges))
+        off = off + 4usize
+        bin.write_u32_le(inout s, off, bitcast.[u32](self.total_hidden_challenges))
+        off = off + 4usize
+        for i in 0usize..10usize {
+            bin.write_u32_le(inout s, off, bitcast.[u32](self.slug_wins[i]))
+            off = off + 4usize
+        }
+        bin.write_u32_le(inout s, off, self.unlocked_perks_mask)
+        off = off + 4usize
+        bin.write_u32_le(inout s, off, self.active_perks_mask)
+        off = off + 4usize
+        bin.write_u32_le(inout s, off, bitcast.[u32](self.earned_passages))
+        off = off + 4usize
+        bin.write_f32_le(inout s, off, self.difficulty)
+        off = off + 4usize
+        s[off] = self.unlocked_burdens_mask
+        s[off + 1usize] = self.active_burdens_mask
+        s[off + 2usize] = u8.trunc(ch_cnt)
+        s[off + 3usize] = 0u8
+        off = off + 4usize
+        // Reserved 4 bytes for future expansion.
+        bin.write_u32_le(inout s, off, 0u32)
+        off = off + 4usize
+
+        for ci in 0usize..ch_cnt {
+            let c = self.active_challenges[ci]
+            s[off] = echal.challenge_kind_to_u8(c.kind)
+            var flags: u8 = 0u8
+            if c.active { flags = flags | 1u8 }
+            if c.completed { flags = flags | 2u8 }
+            if c.hidden { flags = flags | 4u8 }
+            if c.revealed { flags = flags | 8u8 }
+            if c.common_pearls { flags = flags | 16u8 }
+            s[off + 1usize] = flags
+            s[off + 2usize] = c.target_creature_kind
+            s[off + 3usize] = c.target_item_kind
+            s[off + 4usize] = c.target_echo_id
+            s[off + 5usize] = c.target_passage_id
+            s[off + 6usize] = bitcast.[u8](c.iterator_idx)
+            s[off + 7usize] = c.region.len
+            bin.write_u32_le(inout s, off + 8usize, bitcast.[u32](c.target))
+            bin.write_u32_le(inout s, off + 12usize, bitcast.[u32](c.current))
+            for ri in 0usize..4usize {
+                s[off + 16usize + ri] = c.region.bytes[ri]
+            }
+            let vlen = if c.vista_room.len > 23u8 { 23u8 } else { c.vista_room.len }
+            s[off + 20usize] = vlen
+            for vi in 0usize..23usize {
+                s[off + 21usize + vi] = c.vista_room.bytes[vi]
+            }
+            bin.write_f32_le(inout s, off + 44usize, c.vista_x)
+            bin.write_f32_le(inout s, off + 48usize, c.vista_y)
+            off = off + EXP_CORE_CHALLENGE_WIRE_SIZE
+        }
+
+        let body_crc = crc32.ieee(Slice.sub(Vec.as_slice(out), EXP_CORE_HEADER_SIZE, total))
+        var s2 = Vec.as_mut_slice(inout out)
+        bin.write_u32_le(inout s2, 12usize, body_crc)
+        move out
+    }
+
+    pub fn decode(data: view [u8]) -> Self fails ExpeditionCoreError {
+        let total = Slice.len(data)
+        if total < (EXP_CORE_HEADER_SIZE + EXP_CORE_FIXED_BODY_SIZE) {
+            fail ExpeditionCoreError.UnexpectedEof
+        }
+        if total > EXP_CORE_MAX_BYTES {
+            fail ExpeditionCoreError.InvalidData
+        }
+        let magic = bin.read_u32_le(data, 0usize)
+        if magic != EXP_CORE_MAGIC {
+            fail ExpeditionCoreError.InvalidMagic
+        }
+        let ver = bin.read_u32_le(data, 4usize)
+        if ver != EXP_CORE_VERSION {
+            fail ExpeditionCoreError.UnsupportedVersion
+        }
+        let declared_len = bin.read_u32_le(data, 8usize)
+        if usize.from(declared_len) < total {
+            fail ExpeditionCoreError.TrailingBytes
+        }
+        if usize.from(declared_len) != total {
+            fail ExpeditionCoreError.UnexpectedEof
+        }
+        let expected_crc = bin.read_u32_le(data, 12usize)
+        let actual_crc = crc32.ieee(Slice.sub(data, EXP_CORE_HEADER_SIZE, total))
+        if actual_crc != expected_crc {
+            fail ExpeditionCoreError.ChecksumMismatch
+        }
+
+        var out = Self.new()
+        var off = EXP_CORE_HEADER_SIZE
+        out.level = bitcast.[i32](bin.read_u32_le(data, off))
+        off = off + 4usize
+        out.points = bitcast.[i32](bin.read_u32_le(data, off))
+        off = off + 4usize
+        out.total_points = bitcast.[i32](bin.read_u32_le(data, off))
+        off = off + 4usize
+        out.perk_limit = bitcast.[i32](bin.read_u32_le(data, off))
+        off = off + 4usize
+        out.wins = bitcast.[i32](bin.read_u32_le(data, off))
+        off = off + 4usize
+        out.total_challenges = bitcast.[i32](bin.read_u32_le(data, off))
+        off = off + 4usize
+        out.total_hidden_challenges = bitcast.[i32](bin.read_u32_le(data, off))
+        off = off + 4usize
+        if (out.level < 0i32) or (out.points < 0i32) or (out.total_points < 0i32) or (out.perk_limit < 1i32) or (out.perk_limit > 16i32) or (out.wins < 0i32) or (out.total_challenges < 0i32) or (out.total_hidden_challenges < 0i32) {
+            fail ExpeditionCoreError.InvalidData
+        }
+        for i in 0usize..10usize {
+            let sw_v = bitcast.[i32](bin.read_u32_le(data, off))
+            if sw_v < 0i32 {
+                fail ExpeditionCoreError.InvalidData
+            }
+            out.slug_wins[i] = sw_v
+            off = off + 4usize
+        }
+        out.unlocked_perks_mask = bin.read_u32_le(data, off)
+        off = off + 4usize
+        out.active_perks_mask = bin.read_u32_le(data, off)
+        off = off + 4usize
+        out.earned_passages = bitcast.[i32](bin.read_u32_le(data, off))
+        off = off + 4usize
+        out.difficulty = bin.read_f32_le(data, off)
+        off = off + 4usize
+        out.unlocked_burdens_mask = data[off]
+        out.active_burdens_mask = data[off + 1usize]
+        out.active_challenge_count = data[off + 2usize]
+        off = off + 8usize
+
+        if ((out.unlocked_perks_mask & (~eexp.PERK_ALL_MASK)) != 0u32) or
+            ((out.active_perks_mask & (~eexp.PERK_ALL_MASK)) != 0u32) or
+            ((out.unlocked_burdens_mask & (~eexp.BURDEN_ALL_MASK)) != 0u8) or
+            ((out.active_burdens_mask & (~eexp.BURDEN_ALL_MASK)) != 0u8) or
+            (out.earned_passages < 0i32) or
+            (!math.is_finite_f32(out.difficulty)) or
+            (out.difficulty < 0.0f32) or
+            (out.difficulty > 1.0f32) or
+            (usize.from(out.active_challenge_count) > echal.MAX_EXPEDITION_CHALLENGES) {
+            fail ExpeditionCoreError.InvalidData
+        }
+
+        let ch_cnt = usize.from(out.active_challenge_count)
+        let expected_total = EXP_CORE_HEADER_SIZE + EXP_CORE_FIXED_BODY_SIZE + (ch_cnt * EXP_CORE_CHALLENGE_WIRE_SIZE)
+        if total > expected_total {
+            fail ExpeditionCoreError.TrailingBytes
+        }
+        if total < expected_total {
+            fail ExpeditionCoreError.UnexpectedEof
+        }
+
+        for ci in 0usize..ch_cnt {
+            let kind = match echal.challenge_kind_from_u8(data[off]) {
+                .Some(k) => k,
+                .None => { fail ExpeditionCoreError.InvalidData }
+            }
+            let flags = data[off + 1usize]
+            if (flags & (~0x1Fu8)) != 0u8 {
+                fail ExpeditionCoreError.InvalidData
+            }
+            let rlen = data[off + 7usize]
+            if rlen > 4u8 {
+                fail ExpeditionCoreError.InvalidData
+            }
+            let vlen = data[off + 20usize]
+            if vlen > 23u8 {
+                fail ExpeditionCoreError.InvalidData
+            }
+            let vx = bin.read_f32_le(data, off + 44usize)
+            let vy = bin.read_f32_le(data, off + 48usize)
+            if (!math.is_finite_f32(vx)) or (!math.is_finite_f32(vy)) {
+                fail ExpeditionCoreError.InvalidData
+            }
+            var c = echal.ExpeditionChallenge.empty()
+            c.kind = kind
+            c.active = (flags & 1u8) != 0u8
+            c.completed = (flags & 2u8) != 0u8
+            c.hidden = (flags & 4u8) != 0u8
+            c.revealed = (flags & 8u8) != 0u8
+            c.common_pearls = (flags & 16u8) != 0u8
+            c.target_creature_kind = data[off + 2usize]
+            c.target_item_kind = data[off + 3usize]
+            c.target_echo_id = data[off + 4usize]
+            c.target_passage_id = data[off + 5usize]
+            c.iterator_idx = bitcast.[i8](data[off + 6usize])
+            c.target = bitcast.[i32](bin.read_u32_le(data, off + 8usize))
+            c.current = bitcast.[i32](bin.read_u32_le(data, off + 12usize))
+            c.region.len = rlen
+            for ri in 0usize..4usize {
+                c.region.bytes[ri] = data[off + 16usize + ri]
+            }
+            c.vista_room.len = vlen
+            for vi in 0usize..23usize {
+                c.vista_room.bytes[vi] = data[off + 21usize + vi]
+            }
+            c.vista_x = vx
+            c.vista_y = vy
+            out.active_challenges[ci] = c
+            off = off + EXP_CORE_CHALLENGE_WIRE_SIZE
+        }
+        out
+    }
+
+    pub fn save_to_file(in self: Self, path: Str) needs Alloc fails ExpeditionCoreError {
+        if Slice.len(path) == 0usize {
+            fail ExpeditionCoreError.InvalidData
+        }
+        let encoded = Self.encode(in self)
+        var tmp = String.from_str(path)
+        String.push_str(inout tmp, ".tmp")
+        fs_ops.write_file(String.as_str(tmp), Vec.as_slice(encoded)) catch |_| { fail ExpeditionCoreError.IoError }
+        fs_ops.rename(String.as_str(tmp), path) catch |_| {
+            let _ = fs_ops.remove_file(String.as_str(tmp)) catch |_| {}
+            fail ExpeditionCoreError.IoError
+        }
+    }
+
+    pub fn load_from_file(path: Str) -> Self needs Alloc fails ExpeditionCoreError {
+        if Slice.len(path) == 0usize {
+            fail ExpeditionCoreError.InvalidData
+        }
+        let raw = fs_ops.read_file(path) catch |_| { fail ExpeditionCoreError.IoError }
+        Self.decode(Vec.as_slice(raw))?
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_i32(inout h, self.level)
+        rwc.StateHasher.write_i32(inout h, self.points)
+        rwc.StateHasher.write_i32(inout h, self.total_points)
+        rwc.StateHasher.write_i32(inout h, self.perk_limit)
+        rwc.StateHasher.write_i32(inout h, self.wins)
+        rwc.StateHasher.write_i32(inout h, self.total_challenges)
+        rwc.StateHasher.write_i32(inout h, self.total_hidden_challenges)
+        for i in 0usize..10usize {
+            rwc.StateHasher.write_i32(inout h, self.slug_wins[i])
+        }
+        rwc.StateHasher.write_u32(inout h, self.unlocked_perks_mask)
+        rwc.StateHasher.write_u8(inout h, self.unlocked_burdens_mask)
+        rwc.StateHasher.write_u32(inout h, self.active_perks_mask)
+        rwc.StateHasher.write_u8(inout h, self.active_burdens_mask)
+        rwc.StateHasher.write_i32(inout h, self.earned_passages)
+        rwc.StateHasher.write_f32(inout h, self.difficulty)
+        rwc.StateHasher.write_u8(inout h, self.active_challenge_count)
+        for i in 0usize..echal.MAX_EXPEDITION_CHALLENGES {
+            echal.ExpeditionChallenge.hash_into(in self.active_challenges[i], inout h)
+        }
+    }
+}
+
+test "expedition core file atomic roundtrip and negative corruption trailing byte bounds tests" {
+    var cf = ExpeditionCoreFile.new()
+    cf.level = 5i32
+    cf.points = 42i32
+    cf.total_points = 880i32
+    cf.perk_limit = 4i32
+    cf.wins = 3i32
+    cf.total_challenges = 14i32
+    cf.total_hidden_challenges = 2i32
+    cf.slug_wins[0usize] = 2i32
+    cf.slug_wins[2usize] = 1i32
+    cf.unlocked_perks_mask = eexp.PERK_GLOW | eexp.PERK_SLOW | eexp.PERK_AGILITY
+    cf.unlocked_burdens_mask = eexp.BURDEN_BLINDED | eexp.BURDEN_DOOMED
+    cf.active_perks_mask = eexp.PERK_GLOW | eexp.PERK_SLOW
+    cf.active_burdens_mask = eexp.BURDEN_BLINDED
+    cf.earned_passages = 2i32
+    cf.difficulty = 0.75f32
+    cf.active_challenge_count = 2u8
+    cf.active_challenges[0usize] = echal.ExpeditionChallenge.cycle_score(80i32, false)
+    cf.active_challenges[1usize] = echal.ExpeditionChallenge.vista("SU", "SU_A01", 120.0f32, 340.0f32, true)
+
+    let tdir = env.temp_dir()
+    var fname = String.from_str("stria_rw_expcore_test_")
+    strconv.append_u64_radix(inout fname, u64.trunc(instant.unix_epoch_ns()), 10u32, false)
+    String.push_str(inout fname, ".bin")
+    let fpath = fs_path.join(String.as_str(tdir), String.as_str(fname))
+    var ftmp = String.from_str(String.as_str(fpath))
+    String.push_str(inout ftmp, ".tmp")
+    defer {
+        let _ = fs_ops.remove_file(String.as_str(fpath)) catch |_| {}
+        let _ = fs_ops.remove_file(String.as_str(ftmp)) catch |_| {}
+    }
+
+    let _ = ExpeditionCoreFile.save_to_file(in cf, String.as_str(fpath)) catch |_| assert(false)
+    let loaded = ExpeditionCoreFile.load_from_file(String.as_str(fpath)) catch |_| {
+        assert(false)
+        ExpeditionCoreFile.new()
+    }
+    assert((loaded.level == 5i32) and (loaded.points == 42i32) and (loaded.total_points == 880i32))
+    assert((loaded.perk_limit == 4i32) and (loaded.wins == 3i32) and (loaded.slug_wins[0usize] == 2i32))
+    assert((loaded.active_perks_mask == cf.active_perks_mask) and (loaded.active_burdens_mask == cf.active_burdens_mask))
+    assert((loaded.active_challenge_count == 2u8) and (loaded.active_challenges[0usize].target == 80i32))
+    assert(loaded.active_challenges[1usize].hidden and math.approx_eq_f32(loaded.active_challenges[1usize].vista_x, 120.0f32, 1.0e-4f32))
+
+    // Negative 1: CRC corruption rejected.
+    var bad_crc = ExpeditionCoreFile.encode(in cf)
+    bad_crc[24usize] = bad_crc[24usize] ^ 0xFFu8
+    var saw_crc = false
+    let _ = ExpeditionCoreFile.decode(Vec.as_slice(bad_crc)) catch |e| {
+        match e { .ChecksumMismatch => { saw_crc = true } _ => {} }
+        ExpeditionCoreFile.new()
+    }
+    assert(saw_crc)
+
+    // Negative 2: Trailing byte rejected.
+    var trailing = ExpeditionCoreFile.encode(in cf)
+    Vec.push(inout trailing, 0u8)
+    var saw_trail = false
+    let _ = ExpeditionCoreFile.decode(Vec.as_slice(trailing)) catch |e| {
+        match e { .TrailingBytes => { saw_trail = true } _ => {} }
+        ExpeditionCoreFile.new()
+    }
+    assert(saw_trail)
+
+    // Negative 3: Out-of-bounds active_challenge_count > 5 (with recomputed valid CRC) rejected.
+    var bad_cnt = ExpeditionCoreFile.encode(in cf)
+    bad_cnt[EXP_CORE_HEADER_SIZE + 86usize] = 6u8
+    let ncrc = crc32.ieee(Slice.sub(Vec.as_slice(bad_cnt), EXP_CORE_HEADER_SIZE, Vec.len(bad_cnt)))
+    var bm = Vec.as_mut_slice(inout bad_cnt)
+    bin.write_u32_le(inout bm, 12usize, ncrc)
+    var saw_bounds = false
+    let _ = ExpeditionCoreFile.decode(Vec.as_slice(bad_cnt)) catch |e| {
+        match e { .InvalidData => { saw_bounds = true } _ => {} }
+        ExpeditionCoreFile.new()
+    }
+    assert(saw_bounds)
+
+    // Negative 4: Truncated payload rejected.
+    var trunc_v = Vec.[u8].new()
+    Vec.resize(inout trunc_v, 10usize, 0u8)
+    var saw_eof = false
+    let _ = ExpeditionCoreFile.decode(Vec.as_slice(trunc_v)) catch |e| {
+        match e { .UnexpectedEof => { saw_eof = true } _ => {} }
+        ExpeditionCoreFile.new()
+    }
+    assert(saw_eof)
+}

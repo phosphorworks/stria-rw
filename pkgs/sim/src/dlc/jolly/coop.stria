@@ -1,0 +1,633 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// JollyCoop local 1 to 4 player shared-screen co-op configuration, HSL color generation,
+// GameOver and shelter progression evaluators, and friendly fire and steal rules.
+
+module dlc/jolly/coop
+
+import dlc/mods as mods_mod
+import entities/player as player_mod
+import math/custom as rwc
+import std/math as math
+
+pub const MAX_JOLLY_PLAYERS: usize = 4usize
+pub const JOLLY_PUP_CHUNK_DIST: f32 = 12.0f32
+pub const JOLLY_ADULT_CHUNK_DIST: f32 = 17.0f32
+pub const JOLLY_PIGGYBACK_HOLD_TICKS: u16 = 20u16
+pub const JOLLY_CAMERA_SWITCH_DELAY_TICKS: i8 = 5i8
+pub const JOLLY_EMOTE_SLEEP_STEP: f32 = 0.028f32
+pub const JOLLY_EMOTE_SLEEP_THRESHOLD: f32 = 1.4f32
+
+@flat
+pub enum JollyDifficulty {
+    Easy,
+    Normal,
+    Hard,
+}
+
+@no_drop_alloc
+pub fn jolly_difficulty_to_u8(d: JollyDifficulty) -> u8 {
+    match d {
+        .Easy => 0u8,
+        .Normal => 1u8,
+        .Hard => 2u8,
+    }
+}
+
+@no_drop_alloc
+pub fn jolly_difficulty_from_u8(v: u8) -> JollyDifficulty {
+    if v == 0u8 { return JollyDifficulty.Easy }
+    if v == 2u8 { return JollyDifficulty.Hard }
+    JollyDifficulty.Normal
+}
+
+@flat
+pub enum JollyCameraInputSpeed {
+    Fast,
+    Normal,
+    Slow,
+}
+
+@no_drop_alloc
+pub fn jolly_camera_speed_to_u8(s: JollyCameraInputSpeed) -> u8 {
+    match s {
+        .Fast => 0u8,
+        .Normal => 1u8,
+        .Slow => 2u8,
+    }
+}
+
+// Matches Player.cs:1928 CameraInputDelay: Fast=3, Normal=5, Slow=7 ticks.
+@no_drop_alloc
+pub fn jolly_camera_input_delay(s: JollyCameraInputSpeed) -> u8 {
+    match s {
+        .Fast => 3u8,
+        .Normal => 5u8,
+        .Slow => 7u8,
+    }
+}
+
+@flat
+pub enum JollyColorMode {
+    Default,
+    Auto,
+    Custom,
+}
+
+@no_drop_alloc
+pub fn jolly_color_mode_to_u8(m: JollyColorMode) -> u8 {
+    match m {
+        .Default => 0u8,
+        .Auto => 1u8,
+        .Custom => 2u8,
+    }
+}
+
+@flat
+pub struct RgbColor {
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+impl RgbColor {
+    @no_drop_alloc
+    pub fn new(r: f32, g: f32, b: f32) -> Self {
+        Self.{
+            r: math.clamp_f32(if math.is_finite_f32(r) { r } else { 0.0f32 }, 0.0f32, 1.0f32),
+            g: math.clamp_f32(if math.is_finite_f32(g) { g } else { 0.0f32 }, 0.0f32, 1.0f32),
+            b: math.clamp_f32(if math.is_finite_f32(b) { b } else { 0.0f32 }, 0.0f32, 1.0f32),
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_f32(inout h, self.r)
+        rwc.StateHasher.write_f32(inout h, self.g)
+        rwc.StateHasher.write_f32(inout h, self.b)
+    }
+}
+
+@flat
+pub struct HslColor {
+    h: f32,
+    s: f32,
+    l: f32,
+}
+
+@flat
+pub struct JollyColorTriplet {
+    body: RgbColor,
+    face: RgbColor,
+    unique: RgbColor,
+}
+
+@flat
+pub struct JollyPlayerOptions {
+    joined: bool,
+    player_class: player_mod.SlugcatClass,
+    is_pup: bool,
+    back_spear: bool,
+    body_rgb: RgbColor,
+    face_rgb: RgbColor,
+    unique_rgb: RgbColor,
+}
+
+impl JollyPlayerOptions {
+    @no_drop_alloc
+    pub fn default_for(player_num: u8, cls: player_mod.SlugcatClass) -> Self {
+        let base = default_slugcat_colors(cls)
+        Self.{
+            joined: player_num == 0u8,
+            player_class: cls,
+            is_pup: false,
+            back_spear: false,
+            body_rgb: base.body,
+            face_rgb: base.face,
+            unique_rgb: base.unique,
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_bool(inout h, self.joined)
+        rwc.StateHasher.write_u8(inout h, player_mod.slugcat_class_to_u8(self.player_class))
+        rwc.StateHasher.write_bool(inout h, self.is_pup)
+        rwc.StateHasher.write_bool(inout h, self.back_spear)
+        RgbColor.hash_into(in self.body_rgb, inout h)
+        RgbColor.hash_into(in self.face_rgb, inout h)
+        RgbColor.hash_into(in self.unique_rgb, inout h)
+    }
+}
+
+@flat
+pub struct JollyOptions {
+    difficulty: JollyDifficulty,
+    camera_input_speed: JollyCameraInputSpeed,
+    color_mode: JollyColorMode,
+    friendly_fire: bool,
+    friendly_steal: bool,
+    camera_cycling: bool,
+    smart_shortcuts: bool,
+    friendly_lizards: bool,
+    jolly_hud: bool,
+    pad0: u8,
+    players: [JollyPlayerOptions; 4],
+}
+
+impl JollyOptions {
+    // Matches Options.cs:1484-1489 defaults: friendly_fire=false, friendly_steal=true,
+    // smart_shortcuts=true, camera_cycling=true, friendly_lizards=true, jolly_hud=true.
+    @no_drop_alloc
+    pub fn default_with_players(player_count: u8, cls: player_mod.SlugcatClass) -> Self {
+        let clamped = if player_count < 1u8 { 1u8 } else if player_count > 4u8 { 4u8 } else { player_count }
+        var p0 = JollyPlayerOptions.default_for(0u8, cls)
+        var p1 = JollyPlayerOptions.default_for(1u8, cls)
+        var p2 = JollyPlayerOptions.default_for(2u8, cls)
+        var p3 = JollyPlayerOptions.default_for(3u8, cls)
+        p0.joined = true
+        p1.joined = clamped >= 2u8
+        p2.joined = clamped >= 3u8
+        p3.joined = clamped >= 4u8
+        Self.{
+            difficulty: JollyDifficulty.Normal,
+            camera_input_speed: JollyCameraInputSpeed.Normal,
+            color_mode: JollyColorMode.Auto,
+            friendly_fire: false,
+            friendly_steal: true,
+            camera_cycling: true,
+            smart_shortcuts: true,
+            friendly_lizards: true,
+            jolly_hud: true,
+            pad0: 0u8,
+            players: [p0, p1, p2, p3],
+        }
+    }
+
+    @no_drop_alloc
+    pub fn joined_count(in self: Self) -> u8 {
+        var cnt: u8 = 0u8
+        for i in 0usize..4usize {
+            if self.players[i].joined {
+                cnt = cnt + 1u8
+            }
+        }
+        if cnt == 0u8 { 1u8 } else { cnt }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_u8(inout h, jolly_difficulty_to_u8(self.difficulty))
+        rwc.StateHasher.write_u8(inout h, jolly_camera_speed_to_u8(self.camera_input_speed))
+        rwc.StateHasher.write_u8(inout h, jolly_color_mode_to_u8(self.color_mode))
+        rwc.StateHasher.write_bool(inout h, self.friendly_fire)
+        rwc.StateHasher.write_bool(inout h, self.friendly_steal)
+        rwc.StateHasher.write_bool(inout h, self.camera_cycling)
+        rwc.StateHasher.write_bool(inout h, self.smart_shortcuts)
+        rwc.StateHasher.write_bool(inout h, self.friendly_lizards)
+        rwc.StateHasher.write_bool(inout h, self.jolly_hud)
+        for i in 0usize..4usize {
+            JollyPlayerOptions.hash_into(in self.players[i], inout h)
+        }
+    }
+}
+
+// Matches JollyPlayerOptions.cs:61 ClassAllowsChangingPlayerOne.
+// Returns false for Gourmand, Artificer, Rivulet, Spearmaster, Saint, and Watcher.
+@no_drop_alloc
+pub fn class_allows_changing_player_one(cls: player_mod.SlugcatClass, in mods: mods_mod.EnabledMods) -> bool {
+    if mods.msc {
+        match cls {
+            .Gourmand | .Artificer | .Rivulet | .Spearmaster | .Saint => { return false }
+            _ => {},
+        }
+    }
+    if mods.watcher {
+        match cls {
+            .Watcher => { return false }
+            _ => {},
+        }
+    }
+    true
+}
+
+// Effective Player 0 class obeying ClassAllowsChangingPlayerOne.
+@no_drop_alloc
+pub fn effective_player_class(
+    player_num: usize,
+    campaign_cls: player_mod.SlugcatClass,
+    in opts: JollyOptions,
+    in mods: mods_mod.EnabledMods,
+) -> player_mod.SlugcatClass {
+    if player_num >= 4usize {
+        return campaign_cls
+    }
+    if (player_num == 0usize) and (!class_allows_changing_player_one(campaign_cls, in mods)) {
+        return campaign_cls
+    }
+    let chosen = opts.players[player_num].player_class
+    if player_mod.slugcat_class_is_msc(chosen) and (!mods.msc) {
+        return campaign_cls
+    }
+    if player_mod.slugcat_class_is_watcher(chosen) and (!mods.watcher) {
+        return campaign_cls
+    }
+    chosen
+}
+
+// Matches Player.cs chunk mass in JollyCoop: pup=(0.7 * bw)/2, adult=(0.75 * bw)/2.
+@no_drop_alloc
+pub fn jolly_chunk_mass(body_weight_fac: f32, is_pup: bool) -> f32 {
+    let bw = if math.is_finite_f32(body_weight_fac) and (body_weight_fac > 0.1f32) { body_weight_fac } else { 1.0f32 }
+    if is_pup {
+        (0.7f32 * bw) * 0.5f32
+    } else {
+        (0.75f32 * bw) * 0.5f32
+    }
+}
+
+@no_drop_alloc
+pub fn jolly_chunk_dist(is_pup: bool) -> f32 {
+    if is_pup { JOLLY_PUP_CHUNK_DIST } else { JOLLY_ADULT_CHUNK_DIST }
+}
+
+// Exact Custom.RGB2HSL + JollyCustom.RGB2HSL (JollyCustom.cs:95-99, Custom.cs:1532-1565).
+@no_drop_alloc
+pub fn rgb_to_hsl(c: RgbColor) -> HslColor {
+    let mx = math.max_f32(math.max_f32(c.r, c.g), c.b)
+    let mn = math.min_f32(math.min_f32(c.r, c.g), c.b)
+    let l = (mx + mn) * 0.5f32
+    var h: f32 = 0.0f32
+    var s: f32 = 0.0f32
+    if mx != mn {
+        let d = mx - mn
+        s = if l > 0.5f32 { d / (2.0f32 - mx - mn) } else { d / (mx + mn) }
+        if mx == c.r {
+            h = ((c.g - c.b) / d) + (if c.g < c.b { 6.0f32 } else { 0.0f32 })
+        } else if mx == c.g {
+            h = ((c.b - c.r) / d) + 2.0f32
+        } else {
+            h = ((c.r - c.g) / d) + 4.0f32
+        }
+        h = h / 6.0f32
+    }
+    HslColor.{
+        h: math.clamp_f32(h, 0.0f32, 0.99f32),
+        s: math.clamp_f32(s, 0.0f32, 1.0f32),
+        l: math.clamp_f32(l, 0.01f32, 1.0f32),
+    }
+}
+
+// Exact Custom.HSL2RGB (Custom.cs:1276-1326).
+@no_drop_alloc
+pub fn hsl_to_rgb(h_in: f32, sl: f32, l: f32) -> RgbColor {
+    var r = l
+    var g = l
+    var b = l
+    let v = if l <= 0.5f32 { l * (1.0f32 + sl) } else { (l + sl) - (l * sl) }
+    if v > 0.0f32 {
+        let m = (l + l) - v
+        let sv = (v - m) / v
+        let h6 = h_in * 6.0f32
+        let sextant = f32.to_i32_sat(math.floor_f32(h6))
+        let fract = h6 - f32.from(sextant)
+        let vsf = v * sv * fract
+        let mid1 = m + vsf
+        let mid2 = v - vsf
+        if sextant == 0i32 {
+            r = v
+            g = mid1
+            b = m
+        } else if sextant == 1i32 {
+            r = mid2
+            g = v
+            b = m
+        } else if sextant == 2i32 {
+            r = m
+            g = v
+            b = mid1
+        } else if sextant == 3i32 {
+            r = m
+            g = mid2
+            b = v
+        } else if sextant == 4i32 {
+            r = mid1
+            g = m
+            b = v
+        } else if sextant == 5i32 {
+            r = v
+            g = m
+            b = mid2
+        }
+    }
+    RgbColor.new(r, g, b)
+}
+
+@no_drop_alloc
+fn frac_mod1(x: f32) -> f32 {
+    x - math.floor_f32(x)
+}
+
+// Exact JollyCustom.GenerateComplementaryColor (JollyCustom.cs:78-87).
+@no_drop_alloc
+pub fn generate_complementary_color(base: RgbColor) -> RgbColor {
+    let hsl = rgb_to_hsl(base)
+    let nh = frac_mod1(hsl.h + 0.225f32)
+    let ns = math.clamp_f32(frac_mod1(hsl.s + 0.225f32), 0.35f32, 0.75f32)
+    let nl = math.clamp_f32(frac_mod1(hsl.l + 0.225f32), 0.4f32, 0.7f32)
+    hsl_to_rgb(nh, ns, nl)
+}
+
+// Exact JollyCustom.GenerateClippedInverseColor (JollyCustom.cs:89-93).
+@no_drop_alloc
+pub fn generate_clipped_inverse_color(base: RgbColor) -> RgbColor {
+    let hsl = rgb_to_hsl(base)
+    let ns = math.max_f32(1.0f32 - hsl.s, 0.1f32)
+    let nl = math.max_f32(1.0f32 - hsl.l, 0.15f32)
+    hsl_to_rgb(hsl.h, ns, nl)
+}
+
+// Canonical campaign body, face, and unique colors matching PlayerGraphics.cs DefaultBodyPartColorHex.
+@no_drop_alloc
+pub fn default_slugcat_colors(cls: player_mod.SlugcatClass) -> JollyColorTriplet {
+    match cls {
+        .Survivor => JollyColorTriplet.{
+            body: RgbColor.new(1.0f32, 1.0f32, 1.0f32),
+            face: RgbColor.new(0.0f32, 0.0f32, 0.0f32),
+            unique: RgbColor.new(0.0f32, 1.0f32, 0.0f32),
+        },
+        .Monk => JollyColorTriplet.{
+            body: RgbColor.new(1.0f32, 1.0f32, 0.451f32),
+            face: RgbColor.new(0.0f32, 0.0f32, 0.0f32),
+            unique: RgbColor.new(0.0f32, 1.0f32, 0.0f32),
+        },
+        .Hunter => JollyColorTriplet.{
+            body: RgbColor.new(1.0f32, 0.451f32, 0.451f32),
+            face: RgbColor.new(0.0f32, 0.0f32, 0.0f32),
+            unique: RgbColor.new(0.0f32, 1.0f32, 0.0f32),
+        },
+        .Gourmand => JollyColorTriplet.{
+            body: RgbColor.new(0.941f32, 0.757f32, 0.592f32),
+            face: RgbColor.new(0.0f32, 0.0f32, 0.0f32),
+            unique: RgbColor.new(0.941f32, 0.757f32, 0.592f32),
+        },
+        .Artificer => JollyColorTriplet.{
+            body: RgbColor.new(0.439f32, 0.137f32, 0.235f32),
+            face: RgbColor.new(0.7f32, 0.7f32, 0.7f32),
+            unique: RgbColor.new(0.27059f32, 0.15686f32, 0.23529f32),
+        },
+        .Rivulet => JollyColorTriplet.{
+            body: RgbColor.new(0.569f32, 0.8f32, 0.941f32),
+            face: RgbColor.new(0.0f32, 0.0f32, 0.0f32),
+            unique: RgbColor.new(0.87451f32, 0.17647f32, 0.91765f32),
+        },
+        .Spearmaster => JollyColorTriplet.{
+            body: RgbColor.new(0.310f32, 0.180f32, 0.412f32),
+            face: RgbColor.new(0.7f32, 0.7f32, 0.7f32),
+            unique: RgbColor.new(0.5f32, 0.5f32, 0.5f32),
+        },
+        .Saint => JollyColorTriplet.{
+            body: RgbColor.new(0.667f32, 0.945f32, 0.337f32),
+            face: RgbColor.new(0.0f32, 0.0f32, 0.0f32),
+            unique: RgbColor.new(0.95f32, 0.48f32, 0.62f32),
+        },
+        .Inv => JollyColorTriplet.{
+            body: RgbColor.new(0.09f32, 0.14f32, 0.31f32),
+            face: RgbColor.new(0.7f32, 0.7f32, 0.7f32),
+            unique: RgbColor.new(0.42f32, 0.36f32, 0.78f32),
+        },
+        .Watcher => JollyColorTriplet.{
+            body: RgbColor.new(0.11f32, 0.10f32, 0.22f32),
+            face: RgbColor.new(0.82f32, 0.78f32, 0.96f32),
+            unique: RgbColor.new(0.52f32, 0.38f32, 0.92f32),
+        },
+    }
+}
+
+// Exact PlayerGraphics.PopulateJollyColorArray (PlayerGraphics.cs:4071-4120).
+@no_drop_alloc
+pub fn populate_jolly_colors(
+    reference_cls: player_mod.SlugcatClass,
+    in opts: JollyOptions,
+) -> [JollyColorTriplet; 4] {
+    let base0 = default_slugcat_colors(reference_cls)
+    var out: [JollyColorTriplet; 4] = [base0, base0, base0, base0]
+    match opts.color_mode {
+        .Default => {
+            for i in 0usize..4usize {
+                out[i] = default_slugcat_colors(opts.players[i].player_class)
+            }
+        }
+        .Custom => {
+            for i in 0usize..4usize {
+                out[i] = JollyColorTriplet.{
+                    body: opts.players[i].body_rgb,
+                    face: opts.players[i].face_rgb,
+                    unique: opts.players[i].unique_rgb,
+                }
+            }
+        }
+        .Auto => {
+            out[0usize] = base0
+            for i in 1usize..4usize {
+                let body = generate_complementary_color(out[i - 1usize].body)
+                var face_hsl = rgb_to_hsl(generate_clipped_inverse_color(body))
+                let fac = face_hsl.l + 0.45f32
+                face_hsl.l = math.clamp_f32(face_hsl.l * fac, 0.0f32, 1.0f32)
+                face_hsl.s = math.clamp_f32(face_hsl.s * fac, 0.0f32, 1.0f32)
+                let face = hsl_to_rgb(face_hsl.h, face_hsl.s, face_hsl.l)
+                var uniq_hsl = rgb_to_hsl(generate_complementary_color(face))
+                uniq_hsl.s = uniq_hsl.s + ((1.0f32 - uniq_hsl.s) * 0.8f32)
+                uniq_hsl.l = uniq_hsl.l + ((1.0f32 - uniq_hsl.l) * 0.8f32)
+                let uniq = hsl_to_rgb(uniq_hsl.h, uniq_hsl.s, uniq_hsl.l)
+                out[i] = JollyColorTriplet.{
+                    body: body,
+                    face: face,
+                    unique: uniq,
+                }
+            }
+        }
+    }
+    out
+}
+
+// Exact RainWorldGame.JollyGameOverEvaluator (RainWorldGame.cs:1420-1472).
+@no_drop_alloc
+pub fn evaluate_jolly_game_over(
+    difficulty: JollyDifficulty,
+    total_players: u32,
+    alive_count: u32,
+    non_perma_dead_count: u32,
+    dependent_on_grasp: bool,
+    first_alive_in_danger_grasp: bool,
+    in_void_sea_cutscene: bool,
+) -> bool {
+    if in_void_sea_cutscene {
+        return false
+    }
+    if dependent_on_grasp {
+        if (alive_count == 0u32) or ((alive_count == 1u32) and first_alive_in_danger_grasp) {
+            return true
+        }
+        return false
+    }
+    if (non_perma_dead_count != 0u32) and (alive_count != 0u32) {
+        match difficulty {
+            .Easy => { return false }
+            .Normal => { return non_perma_dead_count < total_players }
+            .Hard => { return true }
+        }
+    }
+    true
+}
+
+// Exact RainWorldGame.PlayersToProgressOrWin count (RainWorldGame.cs:389-398).
+@no_drop_alloc
+pub fn jolly_required_players_to_progress(
+    difficulty: JollyDifficulty,
+    total_players: u32,
+    alive_count: u32,
+) -> u32 {
+    match difficulty {
+        .Easy => alive_count,
+        .Normal | .Hard => total_players,
+    }
+}
+
+// Exact Weapon.HitThisObject (Weapon.cs:639-649): player-thrown spears hit other players only when enabled.
+@no_drop_alloc
+pub fn weapon_can_hit_player(
+    is_coop: bool,
+    friendly_fire: bool,
+    is_arena: bool,
+    spears_hit_players: bool,
+) -> bool {
+    (is_coop and friendly_fire) or (is_arena and spears_hit_players)
+}
+
+// Exact Player.CanIPickThisUp (Player.cs:10797): disallow snatching teammate items when !friendly_steal.
+@no_drop_alloc
+pub fn can_steal_from_teammate(is_coop: bool, friendly_steal: bool) -> bool {
+    if !is_coop {
+        return true
+    }
+    friendly_steal
+}
+
+// Computes next camera focus player index matching Player.TriggerCameraSwitch (Player.cs:2756-2782).
+@no_drop_alloc
+pub fn next_camera_focus_player(
+    requester_num: u8,
+    current_focus: u8,
+    player_count: u8,
+    camera_cycling: bool,
+) -> u8 {
+    let cnt = if player_count == 0u8 { 1u8 } else { player_count }
+    if current_focus == requester_num {
+        if camera_cycling {
+            return (requester_num + 1u8) % cnt
+        }
+        return current_focus
+    }
+    requester_num % cnt
+}
+
+test "jolly options defaults class lock hsl colors game over and friendly fire rules" {
+    let opts = JollyOptions.default_with_players(4u8, player_mod.SlugcatClass.Survivor)
+    assert(JollyOptions.joined_count(in opts) == 4u8)
+    assert(!opts.friendly_fire)
+    assert(opts.friendly_steal)
+    assert(opts.camera_cycling)
+    assert(opts.smart_shortcuts)
+    assert(jolly_camera_input_delay(JollyCameraInputSpeed.Fast) == 3u8)
+    assert(jolly_camera_input_delay(JollyCameraInputSpeed.Normal) == 5u8)
+    assert(jolly_camera_input_delay(JollyCameraInputSpeed.Slow) == 7u8)
+
+    // ClassAllowsChangingPlayerOne matches JollyPlayerOptions.cs:61.
+    let all_mods = mods_mod.EnabledMods.all()
+    assert(class_allows_changing_player_one(player_mod.SlugcatClass.Survivor, in all_mods))
+    assert(class_allows_changing_player_one(player_mod.SlugcatClass.Monk, in all_mods))
+    assert(class_allows_changing_player_one(player_mod.SlugcatClass.Hunter, in all_mods))
+    assert(!class_allows_changing_player_one(player_mod.SlugcatClass.Gourmand, in all_mods))
+    assert(!class_allows_changing_player_one(player_mod.SlugcatClass.Artificer, in all_mods))
+    assert(!class_allows_changing_player_one(player_mod.SlugcatClass.Rivulet, in all_mods))
+    assert(!class_allows_changing_player_one(player_mod.SlugcatClass.Spearmaster, in all_mods))
+    assert(!class_allows_changing_player_one(player_mod.SlugcatClass.Saint, in all_mods))
+    assert(!class_allows_changing_player_one(player_mod.SlugcatClass.Watcher, in all_mods))
+
+    // Pup vs adult chunk mass and spacing.
+    assert(math.approx_eq_f32(jolly_chunk_mass(1.0f32, true), 0.35f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(jolly_chunk_mass(1.0f32, false), 0.375f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(jolly_chunk_dist(true), 12.0f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(jolly_chunk_dist(false), 17.0f32, 1.0e-5f32))
+
+    // Auto colors produce distinct complementary colors for P0..P3.
+    let cols = populate_jolly_colors(player_mod.SlugcatClass.Survivor, in opts)
+    assert(math.approx_eq_f32(cols[0usize].body.r, 1.0f32, 1.0e-4f32))
+    assert((cols[1usize].body.r != cols[2usize].body.r) or (cols[1usize].body.g != cols[2usize].body.g))
+    assert((cols[2usize].body.r != cols[3usize].body.r) or (cols[2usize].body.b != cols[3usize].body.b))
+
+    // Exact JollyGameOverEvaluator across Easy, Normal, Hard, and grasp-dependent cases.
+    assert(!evaluate_jolly_game_over(JollyDifficulty.Easy, 2u32, 1u32, 1u32, false, false, false))
+    assert(evaluate_jolly_game_over(JollyDifficulty.Easy, 2u32, 0u32, 1u32, false, false, false))
+    assert(!evaluate_jolly_game_over(JollyDifficulty.Normal, 2u32, 1u32, 2u32, false, false, false))
+    assert(evaluate_jolly_game_over(JollyDifficulty.Normal, 2u32, 1u32, 1u32, false, false, false))
+    assert(evaluate_jolly_game_over(JollyDifficulty.Hard, 2u32, 1u32, 2u32, false, false, false))
+    assert(evaluate_jolly_game_over(JollyDifficulty.Easy, 2u32, 1u32, 2u32, true, true, false))
+    assert(!evaluate_jolly_game_over(JollyDifficulty.Easy, 2u32, 2u32, 2u32, true, true, false))
+    assert(!evaluate_jolly_game_over(JollyDifficulty.Hard, 2u32, 0u32, 0u32, false, false, true))
+
+    // Required players to progress or win.
+    assert(jolly_required_players_to_progress(JollyDifficulty.Easy, 4u32, 2u32) == 2u32)
+    assert(jolly_required_players_to_progress(JollyDifficulty.Normal, 4u32, 2u32) == 4u32)
+    assert(jolly_required_players_to_progress(JollyDifficulty.Hard, 4u32, 2u32) == 4u32)
+
+    // Friendly fire and friendly steal gates.
+    assert(!weapon_can_hit_player(true, false, false, false))
+    assert(weapon_can_hit_player(true, true, false, false))
+    assert(!weapon_can_hit_player(false, false, true, false))
+    assert(weapon_can_hit_player(false, false, true, true))
+    assert(!can_steal_from_teammate(true, false))
+    assert(can_steal_from_teammate(true, true))
+    assert(next_camera_focus_player(0u8, 0u8, 4u8, true) == 1u8)
+    assert(next_camera_focus_player(2u8, 0u8, 4u8, true) == 2u8)
+    assert(next_camera_focus_player(3u8, 3u8, 4u8, true) == 0u8)
+}

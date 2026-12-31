@@ -26,6 +26,12 @@ import pack/world as pworld
 import platform/gpu/device as pgpu
 import scenario as scen
 import shaders/pipeline as rwsh
+import sim/dlc/arena/behaviors as rw_abeh
+import sim/dlc/arena/sandbox as rw_asand
+import sim/dlc/expedition/challenges as rw_echal
+import sim/dlc/expedition/expedition as rw_eexp
+import sim/dlc/jolly/coop as rw_jolly
+import sim/dlc/mods as rw_mods
 import sim/entities/items as rw_items
 import sim/entities/player as rw_player
 import sim/math/custom as rwc
@@ -34,6 +40,7 @@ import sim/world/doors as rw_doors
 import sim/world/environment as rw_env
 import stage/stage as stg
 import std/math as math
+import std/mem as mem
 import std/strconv as strconv
 import std/text/str as str_mod
 
@@ -394,6 +401,7 @@ pub fn extract_room_palette(pal: view [u8]) -> cr_h.RoomPalette {
         water_shine: pal_color_at(pal, 8usize, 0usize),
         fog_amount: math.clamp_f32(fog_amt, 0.0f32, 2.0f32),
         darkness: darkness,
+        desaturation: 0.0f32,
         shortcut_col_0: pal_color_at(pal, 10usize, 0usize),
         shortcut_col_1: pal_color_at(pal, 11usize, 0usize),
         shortcut_col_2: pal_color_at(pal, 12usize, 0usize),
@@ -540,6 +548,8 @@ pub struct RoomCamera {
     cached_lights: Vec[CachedRoomLight],
     cached_waterfalls: Vec[CachedRoomWaterfall],
     cached_shortcuts: Vec[CachedShortcutEntrance],
+    cached_room_name: String,
+    cached_room_name_idx: u32,
     last_water_level_norm: f32,
     rain_dark_palette: f32,
     time_sec: f32,
@@ -583,6 +593,8 @@ impl RoomCamera {
             cached_lights: Vec.[CachedRoomLight].new(),
             cached_waterfalls: Vec.[CachedRoomWaterfall].new(),
             cached_shortcuts: Vec.[CachedShortcutEntrance].new(),
+            cached_room_name: String.new(),
+            cached_room_name_idx: 0xFFFF_FFFFu32,
             last_water_level_norm: 0.0f32,
             rain_dark_palette: 0.0f32,
             time_sec: 0.0f32,
@@ -630,35 +642,105 @@ impl RoomCamera {
         self.time_sec = self.time_sec + dt_sec
         self.rain_time = self.rain_time + (dt_sec * (1.0f32 + (sim.meta.global_rain.intensity * 2.5f32)))
 
-        let ridx = sim.meta.player_room_idx
+        // Resolve active camera room: scan sim.rooms for focused alive player, fallback across sim.rooms to any alive player.
+        var ridx = sim.meta.player_room_idx
+        let is_sb_edit = (rw_mods.session_mode_to_u8(sim.meta.session_mode) == rw_mods.session_mode_to_u8(rw_mods.SessionMode.ArenaSandbox)) and
+            (Vec.len(sim.meta.arena_state) > 0usize) and
+            (!sim.meta.arena_state[0usize].sandbox_play_mode)
+        var tracked_slot: usize = Vec.len(sim.rooms)
+        var tracked_px: f32 = 0.0f32
+        var tracked_py_up: f32 = 0.0f32
+        var have_tracked_pos = false
+
+        if !is_sb_edit {
+            let want_pid = u32.from(sim.meta.camera_focus_player)
+            var found_focus = false
+            var fallback_room = rw_game.INVALID_ROOM
+            var fallback_slot: usize = Vec.len(sim.rooms)
+            var fallback_px: f32 = 0.0f32
+            var fallback_py_up: f32 = 0.0f32
+            var fallback_in_meta_room = false
+            for si in 0usize..Vec.len(sim.rooms) {
+                for pi in 0usize..Vec.len(sim.rooms[si].players.players) {
+                    let p = sim.rooms[si].players.players[pi]
+                    if (!p.alive) or p.dead {
+                        continue
+                    }
+                    let bi = usize.from(p.body_chunk)
+                    if bi >= Vec.len(sim.rooms[si].chunks.alive) {
+                        continue
+                    }
+                    if p.player_id == want_pid {
+                        ridx = sim.rooms[si].room_idx
+                        tracked_slot = si
+                        tracked_px = sim.rooms[si].chunks.pos_x[bi]
+                        tracked_py_up = sim.rooms[si].chunks.pos_y[bi]
+                        have_tracked_pos = true
+                        found_focus = true
+                        break
+                    }
+                    let in_meta = sim.rooms[si].room_idx == sim.meta.player_room_idx
+                    if (fallback_room == rw_game.INVALID_ROOM) or (in_meta and (!fallback_in_meta_room)) {
+                        fallback_room = sim.rooms[si].room_idx
+                        fallback_slot = si
+                        fallback_px = sim.rooms[si].chunks.pos_x[bi]
+                        fallback_py_up = sim.rooms[si].chunks.pos_y[bi]
+                        fallback_in_meta_room = in_meta
+                    }
+                }
+                if found_focus {
+                    break
+                }
+            }
+            if (!found_focus) and (fallback_room != rw_game.INVALID_ROOM) {
+                ridx = fallback_room
+                tracked_slot = fallback_slot
+                tracked_px = fallback_px
+                tracked_py_up = fallback_py_up
+                have_tracked_pos = true
+            }
+        }
+
         if ridx == rw_game.INVALID_ROOM {
             return
         }
         let room_changed = ridx != self.room_idx
         self.room_idx = ridx
+        if room_changed or (self.cached_room_name_idx != ridx) {
+            self.cached_room_name = scen.Scenario.room_name(in scenario, ridx) catch |_| String.new()
+            self.cached_room_name_idx = ridx
+        }
 
         let rm = scen.Scenario.room(in scenario, ridx) catch |_| { return }
         let room_h_px = f32.from(rm.height) * rwc.TILE_SIZE
         let room_w_px = f32.from(rm.width) * rwc.TILE_SIZE
 
-        // Read player head/body position in room Y-up space, then convert to room top-down pixels.
+        // Read focused target position in room Y-down space (Sandbox Edit cursor or tracked player).
         var px = room_w_px * 0.5f32
         var py_down = room_h_px * 0.5f32
-        match rw_game.SimWorld.room_slot(in sim, ridx) {
-            .Some(slot) => {
-                for pi in 0usize..Vec.len(sim.rooms[slot].players.players) {
-                    let p = sim.rooms[slot].players.players[pi]
-                    if p.alive {
-                        let bi = usize.from(p.body_chunk)
-                        if bi < Vec.len(sim.rooms[slot].chunks.alive) {
-                            px = sim.rooms[slot].chunks.pos_x[bi]
-                            py_down = room_h_px - sim.rooms[slot].chunks.pos_y[bi]
+        if is_sb_edit {
+            px = sim.meta.arena_state[0usize].sandbox_editor.cursor_x
+            py_down = room_h_px - sim.meta.arena_state[0usize].sandbox_editor.cursor_y
+        } else if have_tracked_pos and (tracked_slot < Vec.len(sim.rooms)) {
+            px = tracked_px
+            py_down = room_h_px - tracked_py_up
+        } else {
+            match rw_game.SimWorld.room_slot(in sim, ridx) {
+                .Some(slot) => {
+                    for pi in 0usize..Vec.len(sim.rooms[slot].players.players) {
+                        let p = sim.rooms[slot].players.players[pi]
+                        if p.alive {
+                            let bi = usize.from(p.body_chunk)
+                            if bi < Vec.len(sim.rooms[slot].chunks.alive) {
+                                px = sim.rooms[slot].chunks.pos_x[bi]
+                                py_down = room_h_px - sim.rooms[slot].chunks.pos_y[bi]
+                            }
+                            break
                         }
-                        break
                     }
                 }
+                .None => {},
             }
-            .None => {},
         }
 
         // Choose nearest room camera directly from zero-copy WorldPack (zero per-frame heap allocations!).
@@ -1047,16 +1129,24 @@ impl RoomCamera {
         u.cam_rect_h = f32.from(self.level_tex_h)
         u.rain_time = self.rain_time
         u.light_level = math.clamp_f32(self.light_level - (sim.meta.global_rain.intensity * 0.45f32), 0.15f32, 1.0f32)
-        // Decouple palette pixel (30,0) darkness from DarkPalette (rows 8..15 blend driven by rain/outage only).
-        u.darkness = math.clamp_f32(self.rain_dark_palette + (sim.meta.global_rain.intensity * 0.45f32), 0.0f32, 0.95f32)
+        // Decouple palette pixel (30,0) darkness from DarkPalette (rows 8..15 blend driven by rain/outage/Expedition blinded).
+        var base_dark = math.clamp_f32(self.rain_dark_palette + (sim.meta.global_rain.intensity * 0.45f32), 0.0f32, 0.95f32)
+        let exp_blinded = match sim.meta.expedition_state {
+            .Some(e_st) => rw_eexp.ExpeditionSessionState.has_burden(in e_st, rw_eexp.BURDEN_BLINDED),
+            .None => false,
+        }
+        if exp_blinded and (base_dark < rw_eexp.BLINDED_MIN_DARKNESS) {
+            base_dark = rw_eexp.BLINDED_MIN_DARKNESS
+        }
+        u.darkness = base_dark
         u.fog_amount = math.clamp_f32(self.fog_amount + (sim.meta.global_rain.intensity * 0.2f32), 0.0f32, 1.5f32)
         u.water_level = self.last_water_level_norm
         u.palette_fade = self.fade_coord
         u.clouds_speed = self.clouds_speed
         u.grime = self.grime
-        u.sky_color = self.sky_color
-        u.water_surface_color = self.water_surface_color
-        u.water_deep_color = self.water_deep_color
+        u.sky_color = if exp_blinded { cr_h.desaturate_color(self.sky_color, rw_eexp.BLINDED_DESATURATION) } else { self.sky_color }
+        u.water_surface_color = if exp_blinded { cr_h.desaturate_color(self.water_surface_color, rw_eexp.BLINDED_DESATURATION) } else { self.water_surface_color }
+        u.water_deep_color = if exp_blinded { cr_h.desaturate_color(self.water_deep_color, rw_eexp.BLINDED_DESATURATION) } else { self.water_deep_color }
         u.time_sec = self.time_sec
         u.palette_layer_count = 2.0f32
         u
@@ -1133,6 +1223,16 @@ impl RoomCamera {
 
         var active_pal = self.palette
         active_pal.darkness = math.clamp_f32(self.darkness + (sim.meta.global_rain.intensity * 0.35f32), 0.0f32, 0.95f32)
+        let exp_blinded_w = match sim.meta.expedition_state {
+            .Some(e_st) => rw_eexp.ExpeditionSessionState.has_burden(in e_st, rw_eexp.BURDEN_BLINDED),
+            .None => false,
+        }
+        if exp_blinded_w {
+            if active_pal.darkness < rw_eexp.BLINDED_MIN_DARKNESS {
+                active_pal.darkness = rw_eexp.BLINDED_MIN_DARKNESS
+            }
+            cr_h.RoomPalette.apply_desaturation(inout active_pal, rw_eexp.BLINDED_DESATURATION)
+        }
         let draw_ctx = cr_h.DrawCtx.{
             cam_x: self.cam_x,
             cam_y: self.cam_y,
@@ -1222,6 +1322,62 @@ impl RoomCamera {
                 continue
             }
             cr_slug.draw_slugcat(in draw_ctx, in p, in sim.rooms[slot], inout stage)
+        }
+
+        // Expedition VistaPoint glowing halo when current room matches an active incomplete VistaChallenge (zero heap allocs!).
+        match sim.meta.expedition_state {
+            .Some(e_st) => {
+                let rns = String.as_str(self.cached_room_name)
+                let pulse_v = 0.72f32 + (0.28f32 * math.sin_f32(self.time_sec * 4.5f32))
+                for ci_v in 0usize..usize.from(e_st.challenge_count) {
+                    if ci_v >= rw_echal.MAX_EXPEDITION_CHALLENGES { break }
+                    let ch = e_st.challenges[ci_v]
+                    if (!ch.active) or ch.completed { continue }
+                    match ch.kind {
+                        .Vista => {
+                            if rw_echal.RoomName24.matches_str(in ch.vista_room, rns) {
+                                let vp = cr_h.DrawCtx.world_to_screen(in draw_ctx, ch.vista_x, ch.vista_y)
+                                if cr_h.DrawCtx.in_view(vp, 96.0f32) {
+                                    let halo = ct.Color4.rgba(1.0f32, 0.92f32, 0.45f32, 0.85f32 * pulse_v)
+                                    cr_h.draw_soft_glow(inout stage, ct.ContainerLayer.ForegroundLights, vp.x, vp.y, 44.0f32, ct.Color4.with_alpha(halo, 0.55f32))
+                                    stg.Stage.add_ring(inout stage, ct.ContainerLayer.ForegroundLights, ct.ShaderId.BasicAdditive, vp.x, vp.y, 16.0f32, 21.0f32, 20u32, halo)
+                                    stg.Stage.add_circle(inout stage, ct.ContainerLayer.ForegroundLights, ct.ShaderId.BasicAdditive, vp.x, vp.y, 5.0f32, 12u32, ct.Color4.white())
+                                }
+                            }
+                        }
+                        _ => {},
+                    }
+                }
+            }
+            .None => {},
+        }
+
+        // Arena Sandbox Edit cursor and placed icon markers on Midground and Hud.
+        if Vec.len(sim.meta.arena_state) > 0usize {
+            let is_sb = rw_mods.session_mode_to_u8(sim.meta.session_mode) == rw_mods.session_mode_to_u8(rw_mods.SessionMode.ArenaSandbox)
+            if is_sb and (!sim.meta.arena_state[0usize].sandbox_play_mode) {
+                let ic_n = Vec.len(sim.meta.arena_state[0usize].sandbox_editor.icons)
+                for ii_s in 0usize..ic_n {
+                    let ic = sim.meta.arena_state[0usize].sandbox_editor.icons[ii_s]
+                    let sp_ic = cr_h.DrawCtx.world_to_screen(in draw_ctx, ic.pos_x, ic.pos_y)
+                    if cr_h.DrawCtx.in_view(sp_ic, 48.0f32) {
+                        let ic_col = if ic.is_creature {
+                            ct.Color4.rgba(0.95f32, 0.45f32, 0.35f32, 0.92f32)
+                        } else {
+                            ct.Color4.rgba(0.45f32, 0.85f32, 0.95f32, 0.92f32)
+                        }
+                        stg.Stage.add_circle(inout stage, ct.ContainerLayer.Midground, ct.ShaderId.Basic, sp_ic.x, sp_ic.y, 9.0f32, 12u32, ct.Color4.rgba(0.05f32, 0.06f32, 0.08f32, 0.85f32))
+                        stg.Stage.add_ring(inout stage, ct.ContainerLayer.Midground, ct.ShaderId.Basic, sp_ic.x, sp_ic.y, 7.0f32, 10.0f32, 12u32, ic_col)
+                    }
+                }
+                let cp = cr_h.DrawCtx.world_to_screen(in draw_ctx, sim.meta.arena_state[0usize].sandbox_editor.cursor_x, sim.meta.arena_state[0usize].sandbox_editor.cursor_y)
+                if cr_h.DrawCtx.in_view(cp, 32.0f32) {
+                    let cur_col = ct.Color4.rgba(1.0f32, 0.96f32, 0.72f32, 0.95f32)
+                    stg.Stage.add_ring(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cp.x, cp.y, 12.0f32, 15.0f32, 16u32, cur_col)
+                    stg.Stage.add_line(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cp.x - 18.0f32, cp.y, cp.x + 18.0f32, cp.y, 1.8f32, cur_col)
+                    stg.Stage.add_line(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cp.x, cp.y - 18.0f32, cp.x, cp.y + 18.0f32, 1.8f32, cur_col)
+                }
+            }
         }
 
         // 7. Water layer: static PlacedObject/tile WaterFalls + WaterSurface wave strip + DeepWater underwater fill!
@@ -1658,4 +1814,119 @@ test "room camera uniforms overscan alignment camera cut snap and all 4 slope di
     RoomCamera.update_from_sim(inout cam2, in sim, in sc, 0.025f32)
     assert((cam2.cam_idx == 1u32) and (math.abs_f32(cam2.cam_x - 800.0f32) < 0.01f32))
     scen.Scenario.close(inout sc)
+}
+
+fn run_m6c_camera_steady_frames(frames: u32) -> (usize, bool) needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let reg_idx = pworld.WorldPackBuilder.add_region(inout wb, "SU", pworld.RegionEntry.{
+        code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+        default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+        first_room: 0u32, room_count: 2u32, first_gate: 0u32, gate_count: 0u32,
+        first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+        first_template: 0u32, template_count: 0u32,
+    }) catch |_| 0u32
+    for r in 0u32..2u32 {
+        let t_off = u32.trunc(Vec.len(wb.tiles))
+        for x in 0u32..16u32 {
+            for py in 0u32..10u32 {
+                var c = pworld.TileCell.air()
+                if (x == 0u32) or (x == 15u32) or (py == 0u32) or (py == 9u32) { c.terrain = pworld.TERRAIN_SOLID }
+                Vec.push(inout wb.tiles, c)
+                Vec.push(inout wb.terrain_prox, if c.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 2u8 })
+                Vec.push(inout wb.aimap, 0u8)
+            }
+        }
+        let rname = if r == 0u32 { "SU_R0" } else { "SU_R1" }
+        let _ = pworld.WorldPackBuilder.add_room(inout wb, rname, pworld.RoomEntry.{
+            name_off: 0u32, name_len: 0u32, region_idx: reg_idx, subregion_idx: 0xFFFF_FFFFu32,
+            width: 16u32, height: 10u32, water_level: -1i32, default_water: -1i32,
+            flags: pworld.ROOM_FLAG_BORDER_SOLID,
+            camera_first: 0u32, camera_count: 0u32, tile_offset: t_off, tile_len: 160u32,
+            exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+            node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+            effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+            spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+            settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: t_off, aimap_offset: t_off, reserved: 0u32,
+        }) catch |_| 0u32
+    }
+    let wbytes = pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new()
+    let abytes = patlas.AtlasPackBuilder.build(in patlas.AtlasPackBuilder.new()) catch |_| Vec.[u8].new()
+    let aubytes = paudio.AudioPackBuilder.build(in paudio.AudioPackBuilder.new()) catch |_| Vec.[u8].new()
+    let ibytes = pimg.ImagePackBuilder.build(in pimg.ImagePackBuilder.new()) catch |_| Vec.[u8].new()
+    let sbytes = pscr.ScreenPackBuilder.build(in pscr.ScreenPackBuilder.new()) catch |_| Vec.[u8].new()
+    var sc = scen.Scenario.from_buffers(move wbytes, move abytes, move aubytes, move ibytes, move sbytes) catch |_| { return (0usize, false) }
+    defer scen.Scenario.close(inout sc)
+
+    let all_m = rw_mods.EnabledMods.all()
+    var sim_exp = rw_game.SimWorld.load_expedition(in sc, 0u32, rw_player.SlugcatClass.Survivor, 1200i32, in all_m, rw_eexp.PERK_GLOW, rw_eexp.BURDEN_BLINDED, 0.5f32, 9u32)
+    match sim_exp.meta.expedition_state {
+        .Some(ev) => {
+            var em = ev
+            em.challenges[0usize] = rw_echal.ExpeditionChallenge.vista("SU", "SU_R0", 120.0f32, 100.0f32, false)
+            sim_exp.meta.expedition_state = Option.[rw_eexp.ExpeditionSessionState].Some(em)
+        }
+        .None => {},
+    }
+    let sb_set = rw_abeh.GameTypeSetup.init_sandbox(false)
+    var sb_ic = Vec.[rw_asand.PlacedIconData].new()
+    Vec.push(inout sb_ic, rw_asand.PlacedIconData.item(120.0f32, 100.0f32, rw_items.ItemKind.Rock, 0i32, 1u32))
+    let sim_sb = rw_game.SimWorld.load_arena(in sc, 0u32, in sb_set, 1u8, rw_player.SlugcatClass.Survivor, false, Vec.as_slice(sb_ic), 3u32, in all_m)
+
+    var cam_e = RoomCamera.new()
+    var cam_s = RoomCamera.new()
+    RoomCamera.update_from_sim(inout cam_e, in sim_exp, in sc, 0.025f32)
+    RoomCamera.update_from_sim(inout cam_s, in sim_sb, in sc, 0.025f32)
+    // Verify bur-blinded visibly desaturates sky_color in build_uniforms!
+    let u_blind = RoomCamera.build_uniforms(in cam_e, in sim_exp)
+    let raw_chroma = math.abs_f32(cam_e.sky_color.b - cam_e.sky_color.r)
+    let blind_chroma = math.abs_f32(u_blind.sky_color.b - u_blind.sky_color.r)
+    let desat_ok = (u_blind.darkness >= rw_eexp.BLINDED_MIN_DARKNESS) and (blind_chroma < (raw_chroma * 0.5f32))
+
+    // Verify multi-room camera_focus_player switching locates alive focused player in room 1.
+    let jopts = rw_jolly.JollyOptions.default_with_players(2u8, rw_player.SlugcatClass.Survivor)
+    var sim_j = rw_game.SimWorld.load_region_jolly(in sc, 0u32, rw_player.SlugcatClass.Survivor, 1200i32, in all_m, in jopts)
+    rw_game.SimWorld.transfer_player_room(inout sim_j, in sc, 1u32, 0u32, 1u32, 5i32, 3i32)
+    sim_j.meta.camera_focus_player = 1u8
+    var cam_j = RoomCamera.new()
+    RoomCamera.update_from_sim(inout cam_j, in sim_j, in sc, 0.025f32)
+    let multi_room_ok = cam_j.room_idx == 1u32
+
+    var st = stg.Stage.new()
+    var verts: usize = 0usize
+    for _ in 0u32..frames {
+        RoomCamera.update_from_sim(inout cam_e, in sim_exp, in sc, 0.025f32)
+        RoomCamera.update_from_sim(inout cam_s, in sim_sb, in sc, 0.025f32)
+        stg.Stage.begin_frame(inout st)
+        RoomCamera.draw_world(inout cam_e, in sim_exp, in sc, inout st)
+        RoomCamera.draw_world(inout cam_s, in sim_sb, in sc, inout st)
+        stg.Stage.compile_batches(inout st)
+        verts = stg.Stage.vertex_count(in st)
+    }
+    (verts, desat_ok and multi_room_ok)
+}
+
+test "m6c r1 camera zero alloc expedition vista blinded desaturation multi-room focus and sandbox edit" {
+    var ta_short = mem.TestingAllocator.with_capacity(8388608usize, 16384usize)
+    var v_short: usize = 0usize
+    var ok_s = false
+    with Alloc = ta_short {
+        let (v, ok) = run_m6c_camera_steady_frames(2u32)
+        v_short = v
+        ok_s = ok
+    }
+    var ta_long = mem.TestingAllocator.with_capacity(8388608usize, 16384usize)
+    var v_long: usize = 0usize
+    var ok_l = false
+    with Alloc = ta_long {
+        let (v, ok) = run_m6c_camera_steady_frames(10u32)
+        v_long = v
+        ok_l = ok
+    }
+    assert(ok_s and ok_l and (v_short > 50usize) and (v_short == v_long))
+    let s_short = mem.TestingAllocator.stats(in ta_short)
+    let s_long = mem.TestingAllocator.stats(in ta_long)
+    assert(s_long.alloc_count == s_short.alloc_count)
+    assert((s_long.live_allocs == 0usize) and (s_long.live_bytes == 0usize))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_short) catch |_| assert(false))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_long) catch |_| assert(false))
 }
