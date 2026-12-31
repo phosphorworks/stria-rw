@@ -83,12 +83,22 @@ struct CarriedItemSnapshot {
     charges: u8,
     pearl_id: u16,
     organic_spear: bool,
-    pad1: u8,
+    subkind: u8,
+    food_points: i32,
 }
 
 impl CarriedItemSnapshot {
     fn none() -> Self {
-        Self.{ valid: false, kind: 0u8, bites: 0u8, charges: 0u8, pearl_id: 0u16, organic_spear: false, pad1: 0u8 }
+        Self.{
+            valid: false,
+            kind: 0u8,
+            bites: 0u8,
+            charges: 0u8,
+            pearl_id: 0u16,
+            organic_spear: false,
+            subkind: 0u8,
+            food_points: 0i32,
+        }
     }
 }
 
@@ -97,11 +107,13 @@ impl CarriedItemSnapshot {
 pub struct TickContext {
     tick: u32,
     global_rain: env_mod.GlobalRain,
+    broken_anti_grav_factor: f32,
     player_input: player_mod.PlayerInput,
     player_room_idx: u32,
     player_karma: i32,
     player_karma_cap: i32,
     karma_reinforced: bool,
+    malnourished: bool,
     has_mark_of_communication: bool,
     slugcat_class: u8,
     moon_neurons_remaining: u8,
@@ -123,6 +135,11 @@ pub struct RoomSim {
     prewarmed: bool,
     gravity: f32,
     water_friction: f32,
+    effect_zero_g: f32,
+    effect_broken_zero_g: f32,
+    room_darkness: f32,
+    corruption: f32,
+    tile_overrides: rwc.TileSolidOverrides,
     chunks: pchunks.BodyChunkTable,
     water: env_mod.Water,
     rain: env_mod.RoomRain,
@@ -193,11 +210,7 @@ impl RoomSim {
         let water = env_mod.Water.new_for_room(in rm, settings.wave_speed)
         let rain = env_mod.RoomRain.new(settings.danger_type, is_shelter, if settings.rain_intensity > 0.0f32 { settings.rain_intensity } else { 1.0f32 })
         let shelter = if is_shelter {
-            Option.[doors_mod.ShelterDoor].Some(doors_mod.ShelterDoor.new(
-                f32.from(rm.width) * rwc.HALF_TILE,
-                f32.from(rm.height) * rwc.HALF_TILE,
-                false,
-            ))
+            Option.[doors_mod.ShelterDoor].Some(doors_mod.ShelterDoor.from_room(in scenario, in rm, room_idx, false))
         } else {
             Option.[doors_mod.ShelterDoor].None
         }
@@ -238,10 +251,37 @@ impl RoomSim {
             .Some(eid) => echo_mod.EchoState.new(eid, mid_x, mid_y, false),
             .None => echo_mod.EchoState.none(),
         }
-        let void_sea = if str_mod.eq_ignore_ascii_case(rname, "SB_L01") {
+        var void_sea = if str_mod.eq_ignore_ascii_case(rname, "SB_L01") {
             void_mod.VoidSeaState.new(mid_y, mid_y + 40.0f32, mid_x)
         } else {
             void_mod.VoidSeaState.none()
+        }
+        // Consume Scenario.room_effects for zero-G, BrokenZeroG, darkness, VoidSea, and Corruption (Room.cs:Loaded).
+        var effect_zero_g: f32 = 0.0f32
+        var effect_broken_zero_g: f32 = 0.0f32
+        var room_darkness: f32 = 0.0f32
+        var corruption: f32 = 0.0f32
+        if rm.effect_count > 0u32 {
+            let effs = scen.Scenario.room_effects(in scenario, room_idx) catch |_| Vec.[pworld.RoomEffectEntry].new()
+            for ei in 0usize..Vec.len(effs) {
+                let eff = effs[ei]
+                let amt = if math.is_finite_f32(eff.amount) { math.clamp_f32(eff.amount, 0.0f32, 1.0f32) } else { 0.0f32 }
+                let ename_s = scen.Scenario.world_string(in scenario, eff.type_name_off, eff.type_name_len) catch |_| String.new()
+                let ename = String.as_str(ename_s)
+                if str_mod.eq_ignore_ascii_case(ename, "ZeroG") {
+                    effect_zero_g = math.max_f32(effect_zero_g, amt)
+                } else if str_mod.eq_ignore_ascii_case(ename, "BrokenZeroG") {
+                    effect_broken_zero_g = math.max_f32(effect_broken_zero_g, amt)
+                } else if str_mod.eq_ignore_ascii_case(ename, "Darkness") {
+                    room_darkness = math.max_f32(room_darkness, amt)
+                } else if str_mod.eq_ignore_ascii_case(ename, "DarkenLights") {
+                    room_darkness = math.max_f32(room_darkness, amt * 0.6f32)
+                } else if str_mod.eq_ignore_ascii_case(ename, "VoidSea") and (amt > 0.0f32) and (!void_sea.enabled) {
+                    void_sea = void_mod.VoidSeaState.new(mid_y, mid_y + 40.0f32, mid_x)
+                } else if str_mod.eq_ignore_ascii_case(ename, "Corruption") or str_mod.eq_ignore_ascii_case(ename, "CorruptionSpores") {
+                    corruption = math.max_f32(corruption, amt)
+                }
+            }
         }
         let msc_obj: u8 = if str_mod.eq_ignore_ascii_case(rname, "OE_FINAL03") {
             1u8
@@ -259,6 +299,11 @@ impl RoomSim {
             prewarmed: false,
             gravity: if constants.gravity > 0.0f32 { constants.gravity } else { 0.9f32 },
             water_friction: if constants.water_friction > 0.0f32 { constants.water_friction } else { 0.86f32 },
+            effect_zero_g: effect_zero_g,
+            effect_broken_zero_g: effect_broken_zero_g,
+            room_darkness: room_darkness,
+            corruption: corruption,
+            tile_overrides: rwc.TileSolidOverrides.empty(),
             chunks: pchunks.BodyChunkTable.new(),
             water: move water,
             rain: rain,
@@ -376,12 +421,15 @@ impl RoomSim {
         Self.spawn_creatures_from_dens_with_msc(inout self, in scenario, slugcat_mask, false, world_seed, inout next_creature_id)
     }
 
-    pub fn spawn_creatures_from_dens_with_msc(
+    pub fn spawn_creatures_from_dens_with_lineage(
         inout self: Self,
         in scenario: scen.Scenario,
         slugcat_mask: u64,
         msc_enabled: bool,
         world_seed: u32,
+        lineage_groups: view [u32],
+        lineage_steps: view [u32],
+        inout progressed_none_groups: Vec[u32],
         inout next_creature_id: u32,
     ) -> u32 needs Alloc {
         if self.rm.spawn_count == 0u32 {
@@ -391,7 +439,7 @@ impl RoomSim {
         let rm = self.rm
         var chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
         var creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
-        let cnt = creatures_mod.DenSpawner.spawn_room_creatures_with_msc(
+        let cnt = creatures_mod.DenSpawner.spawn_room_creatures_with_lineage(
             inout creatures,
             inout chunks,
             in scenario,
@@ -400,6 +448,9 @@ impl RoomSim {
             slugcat_mask,
             msc_enabled,
             world_seed,
+            lineage_groups,
+            lineage_steps,
+            inout progressed_none_groups,
             inout next_creature_id,
         )
         self.chunks = move chunks
@@ -408,6 +459,364 @@ impl RoomSim {
             Self.prewarm_buffers(inout self)
         }
         cnt
+    }
+
+    pub fn spawn_creatures_from_dens_with_msc(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        slugcat_mask: u64,
+        msc_enabled: bool,
+        world_seed: u32,
+        inout next_creature_id: u32,
+    ) -> u32 needs Alloc {
+        let empty_u32 = Vec.[u32].new()
+        var ignored_none = Vec.[u32].new()
+        Self.spawn_creatures_from_dens_with_lineage(
+            inout self,
+            in scenario,
+            slugcat_mask,
+            msc_enabled,
+            world_seed,
+            Vec.as_slice(empty_u32),
+            Vec.as_slice(empty_u32),
+            inout ignored_none,
+            inout next_creature_id,
+        )
+    }
+
+    // Populates real PlacedObjects and RandomItemDensity floor Rocks/Spears from Scenario (Room.cs:Loaded).
+    pub fn populate_placed_objects_and_random_items(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        cls: player_mod.SlugcatClass,
+        msc_enabled: bool,
+        world_seed: u32,
+        consumed_rooms: view [u32],
+        consumed_objs: view [u32],
+        inout next_creature_id: u32,
+    ) -> u32 needs Alloc {
+        let ridx = self.room_idx
+        let rm = self.rm
+        var spawned: u32 = 0u32
+        var chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
+        var items = core.replace(inout self.items, items_mod.ItemStore.new())
+        var creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
+
+        // 1. Spawn PlacedObjects from Scenario.room_placed_objects respecting consumed_items and MSC gating.
+        if rm.placed_obj_count > 0u32 {
+            let pobjs = scen.Scenario.room_placed_objects(in scenario, ridx) catch |_| Vec.[pworld.PlacedObjectEntry].new()
+            for pi in 0usize..Vec.len(pobjs) {
+                let po_idx = u32.trunc(pi)
+                var is_consumed = false
+                for ci in 0usize..Slice.len(consumed_rooms) {
+                    if (ci < Slice.len(consumed_objs)) and (consumed_rooms[ci] == ridx) and (consumed_objs[ci] == po_idx) {
+                        is_consumed = true
+                        break
+                    }
+                }
+                if is_consumed {
+                    continue
+                }
+                let po = pobjs[pi]
+                if (!math.is_finite_f32(po.x)) or (!math.is_finite_f32(po.y)) {
+                    continue
+                }
+                let tname_s = scen.Scenario.world_string(in scenario, po.type_name_off, po.type_name_len) catch |_| String.new()
+                let tname = String.as_str(tname_s)
+
+                // Creature placed objects (VultureGrub, Hazer, MSC Stowaway/BigJelly).
+                if str_mod.eq_ignore_ascii_case(tname, "VultureGrub") or str_mod.eq_ignore_ascii_case(tname, "DeadVultureGrub") {
+                    let cid = next_creature_id
+                    next_creature_id = cid + 1u32
+                    creatures_mod.CreatureStore.prewarm(inout creatures, rm.width, rm.height)
+                    let ch = creatures_mod.DenSpawner.spawn_creature(inout creatures, inout chunks, sw.CreatureKind.VultureGrub, cid, po.x, po.y, ridx, ridx, 0u32)
+                    if str_mod.eq_ignore_ascii_case(tname, "DeadVultureGrub") {
+                        let sidx = usize.from(ch.index)
+                        if sidx < Vec.len(creatures.slots) {
+                            creatures.slots[sidx].health_state.alive = false
+                            creatures.slots[sidx].health_state.dead = true
+                            creatures.slots[sidx].health_state.health = 0.0f32
+                            creatures.slots[sidx].behavior_state = creatures_mod.CreatureBehaviorState.Dead
+                            creatures.behavior_state[sidx] = creatures_mod.CreatureBehaviorState.Dead
+                        }
+                    }
+                    spawned = spawned + 1u32
+                    continue
+                } else if str_mod.eq_ignore_ascii_case(tname, "Hazer") or str_mod.eq_ignore_ascii_case(tname, "DeadHazer") {
+                    let cid = next_creature_id
+                    next_creature_id = cid + 1u32
+                    creatures_mod.CreatureStore.prewarm(inout creatures, rm.width, rm.height)
+                    let ch = creatures_mod.DenSpawner.spawn_creature(inout creatures, inout chunks, sw.CreatureKind.Hazer, cid, po.x, po.y, ridx, ridx, 0u32)
+                    if str_mod.eq_ignore_ascii_case(tname, "DeadHazer") {
+                        let sidx = usize.from(ch.index)
+                        if sidx < Vec.len(creatures.slots) {
+                            creatures.slots[sidx].health_state.alive = false
+                            creatures.slots[sidx].health_state.dead = true
+                            creatures.slots[sidx].health_state.health = 0.0f32
+                            creatures.slots[sidx].behavior_state = creatures_mod.CreatureBehaviorState.Dead
+                            creatures.behavior_state[sidx] = creatures_mod.CreatureBehaviorState.Dead
+                        }
+                    }
+                    spawned = spawned + 1u32
+                    continue
+                } else if msc_enabled and str_mod.eq_ignore_ascii_case(tname, "Stowaway") {
+                    let cid = next_creature_id
+                    next_creature_id = cid + 1u32
+                    creatures_mod.CreatureStore.prewarm(inout creatures, rm.width, rm.height)
+                    let _ = creatures_mod.DenSpawner.spawn_creature(inout creatures, inout chunks, sw.CreatureKind.StowawayBug, cid, po.x, po.y, ridx, ridx, 0u32)
+                    spawned = spawned + 1u32
+                    continue
+                } else if str_mod.eq_ignore_ascii_case(tname, "BigJellyFish") {
+                    // BigJellyFish is a giant non-item creature (Room.cs:2211), never an edible DangleFruit item.
+                    continue
+                }
+
+                // Physical item PlacedObjects.
+                var spawn_it = false
+                var kind = items_mod.ItemKind.Rock
+                var subkind: u8 = items_mod.SUBKIND_NONE
+                var wait_cycles: u16 = 0u16
+                var pearl_id: u16 = 0u16
+
+                if str_mod.eq_ignore_ascii_case(tname, "DangleFruit") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.DangleFruit
+                    wait_cycles = 3u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "Rock") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.Rock
+                } else if str_mod.eq_ignore_ascii_case(tname, "Spear") or str_mod.eq_ignore_ascii_case(tname, "ReliableSpear") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.Spear
+                } else if str_mod.eq_ignore_ascii_case(tname, "ExplosiveSpear") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.ExplosiveSpear
+                    wait_cycles = 2u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "FlareBomb") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.FlashBang
+                    wait_cycles = 3u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "PuffBall") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.SporePuff
+                    wait_cycles = 3u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "DataPearl") or str_mod.eq_ignore_ascii_case(tname, "UniqueDataPearl") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.Pearl
+                    wait_cycles = 0xFFFFu16
+                    let pid_hash = (rwc.lowbias32((ridx *% 0x9E37_79B9u32) ^ po_idx ^ po.params_off) % 60u32) + 1u32
+                    pearl_id = u16.trunc(pid_hash)
+                } else if str_mod.eq_ignore_ascii_case(tname, "KarmaFlower") {
+                    // Hunter cannot spawn natural placed KarmaFlowers (Room.cs:2014).
+                    if player_mod.slugcat_class_to_u8(cls) != player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Hunter) {
+                        spawn_it = true
+                        kind = items_mod.ItemKind.KarmaFlower
+                        wait_cycles = 5u16
+                    }
+                } else if str_mod.eq_ignore_ascii_case(tname, "Lantern") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.Lantern
+                    wait_cycles = 0xFFFFu16
+                } else if str_mod.eq_ignore_ascii_case(tname, "WaterNut") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.DangleFruit
+                    subkind = items_mod.SUBKIND_WATER_NUT
+                    wait_cycles = 3u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "FlyLure") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.Rock
+                    subkind = items_mod.SUBKIND_FLY_LURE
+                    wait_cycles = 3u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "ScavengerBomb") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.ScavengerBomb
+                    wait_cycles = 2u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "VultureMask") {
+                    spawn_it = true
+                    let is_king = rwc.rng_f32(world_seed, ridx, po_idx, 611u32) <= 0.1f32
+                    kind = if is_king { items_mod.ItemKind.KingVultureMask } else { items_mod.ItemKind.VultureMask }
+                } else if str_mod.eq_ignore_ascii_case(tname, "Mushroom") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.SlimeMold
+                    subkind = items_mod.SUBKIND_MUSHROOM
+                    wait_cycles = 3u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "BubbleGrass") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.BubbleGrass
+                    wait_cycles = 3u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "SlimeMold") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.SlimeMold
+                    wait_cycles = 3u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "FirecrackerPlant") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.ScavengerBomb
+                    subkind = items_mod.SUBKIND_FIRECRACKER_PLANT
+                    wait_cycles = 3u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "SeedCob") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.DangleFruit
+                    subkind = items_mod.SUBKIND_SEED_COB
+                    wait_cycles = 3u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "SporePlant") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.SporePuff
+                    subkind = items_mod.SUBKIND_SPORE_PLANT
+                    wait_cycles = 3u16
+                } else if str_mod.eq_ignore_ascii_case(tname, "JellyFish") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.DangleFruit
+                    subkind = items_mod.SUBKIND_JELLYFISH
+                    wait_cycles = 3u16
+                } else if msc_enabled and str_mod.eq_ignore_ascii_case(tname, "GooieDuck") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.GooieDuck
+                    wait_cycles = 3u16
+                } else if msc_enabled and str_mod.eq_ignore_ascii_case(tname, "LillyPuck") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.LillyPuck
+                    wait_cycles = 3u16
+                } else if msc_enabled and str_mod.eq_ignore_ascii_case(tname, "GlowWeed") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.GlowWeed
+                    wait_cycles = 3u16
+                } else if msc_enabled and str_mod.eq_ignore_ascii_case(tname, "DandelionPeach") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.DandelionPeach
+                    wait_cycles = 3u16
+                } else if msc_enabled and str_mod.eq_ignore_ascii_case(tname, "SingularityBomb") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.SingularityBomb
+                    wait_cycles = 0xFFFFu16
+                } else if msc_enabled and str_mod.eq_ignore_ascii_case(tname, "FireEgg") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.FireEgg
+                    wait_cycles = 4u16
+                } else if msc_enabled and str_mod.eq_ignore_ascii_case(tname, "JokeRifle") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.Rock
+                    subkind = items_mod.SUBKIND_JOKE_RIFLE
+                    wait_cycles = 0xFFFFu16
+                } else if msc_enabled and str_mod.eq_ignore_ascii_case(tname, "EnergyCell") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.EnergyCell
+                    wait_cycles = 0xFFFFu16
+                } else if msc_enabled and str_mod.eq_ignore_ascii_case(tname, "ElectricSpear") {
+                    spawn_it = true
+                    kind = items_mod.ItemKind.ElectricSpear
+                    wait_cycles = 3u16
+                }
+
+                if spawn_it {
+                    let _ = items_mod.ItemStore.spawn_placed(
+                        inout items,
+                        inout chunks,
+                        kind,
+                        subkind,
+                        po.x,
+                        po.y,
+                        pearl_id,
+                        ridx,
+                        po_idx,
+                        wait_cycles,
+                    )
+                    spawned = spawned + 1u32
+                }
+            }
+        }
+
+        // 2. RandomItemDensity & RandomItemSpearChance floor Rock/Spear spawning (Room.cs:2315).
+        // Only run when a named RoomSettingsEntry is present so unnamed synthetic palette rooms stay empty.
+        let is_shelter = pworld.RoomEntry.is_shelter(in rm)
+        let is_gate = pworld.RoomEntry.is_gate(in rm)
+        if (!is_shelter) and (!is_gate) and (rm.width >= 3u32) and (rm.height >= 3u32) {
+            match scen.Scenario.room_settings(in scenario, ridx) catch |_| Option.[pworld.RoomSettingsEntry].None {
+                .Some(settings) => {
+                    let dens = if (settings.name_len > 0u32) and math.is_finite_f32(settings.random_item_density) { math.clamp_f32(settings.random_item_density, 0.0f32, 2.0f32) } else { 0.0f32 }
+                    if dens > 0.0f32 {
+                        let raw_att = f32.to_i32_sat((f32.from(rm.width) * f32.from(rm.height) * dens * dens) / 5.0f32)
+                        let attempts = if raw_att > 256i32 { 256i32 } else if raw_att < 0i32 { 0i32 } else { raw_att }
+                        let rw_i = i32.trunc(rm.width)
+                        let rh_i = i32.trunc(rm.height)
+                        let full_zero_g = (self.effect_zero_g >= 1.0f32) and (self.effect_broken_zero_g <= 0.0f32)
+                        let base_spear = if math.is_finite_f32(settings.random_item_spear_chance) { math.clamp_f32(settings.random_item_spear_chance, 0.0f32, 1.0f32) } else { 0.2f32 }
+                        let spear_ch = slugcat_spear_spawn_modifier(cls, base_spear)
+                        let expl_ch = slugcat_spear_explosive_chance(cls)
+                        let elec_ch = if msc_enabled { slugcat_spear_electric_chance(cls) } else { 0.0f32 }
+
+                        for a in 0i32..(attempts + 1i32) {
+                            let au = u32.trunc(a)
+                            let tx = rwc.rng_range_i32(world_seed, ridx, au, 701u32, 1i32, rw_i - 1i32)
+                            let ty = rwc.rng_range_i32(world_seed, ridx, au, 702u32, 1i32, rh_i - 1i32)
+                            let c_tile = rwc.query_room_tile(in scenario, in rm, tx, ty)
+                            if c_tile.terrain == pworld.TERRAIN_SOLID {
+                                continue
+                            }
+                            var valid_spot = true
+                            if !full_zero_g {
+                                for dx in -1i32..2i32 {
+                                    let b_tile = rwc.query_room_tile(in scenario, in rm, tx + dx, ty - 1i32)
+                                    if b_tile.terrain != pworld.TERRAIN_SOLID {
+                                        valid_spot = false
+                                        break
+                                    }
+                                    if (c_tile.terrain == pworld.TERRAIN_SLOPE) and (rwc.query_room_tile(in scenario, in rm, tx, ty + 1i32).terrain == pworld.TERRAIN_SOLID) {
+                                        valid_spot = false
+                                        break
+                                    }
+                                }
+                            } else {
+                                var adj_x = false
+                                for dx in -1i32..2i32 {
+                                    if rwc.query_room_tile(in scenario, in rm, tx + dx, ty).terrain == pworld.TERRAIN_SOLID {
+                                        adj_x = true
+                                        break
+                                    }
+                                }
+                                var adj_y = false
+                                for dy in -1i32..2i32 {
+                                    if rwc.query_room_tile(in scenario, in rm, tx, ty + dy).terrain == pworld.TERRAIN_SOLID {
+                                        adj_y = true
+                                        break
+                                    }
+                                }
+                                if adj_x and adj_y {
+                                    valid_spot = false
+                                } else if (adj_x == adj_y) and (rwc.rng_f32(world_seed, ridx, au, 705u32) > 0.1f32) {
+                                    valid_spot = false
+                                }
+                            }
+                            if valid_spot {
+                                let pos = rwc.tile_center(tx, ty)
+                                let roll_sp = rwc.rng_f32(world_seed, ridx, au, 703u32)
+                                var rk_kind = items_mod.ItemKind.Rock
+                                if roll_sp < spear_ch {
+                                    rk_kind = items_mod.ItemKind.Spear
+                                    if rwc.rng_f32(world_seed, ridx, au, 704u32) < expl_ch {
+                                        if elec_ch > 0.0f32 and (rwc.rng_f32(world_seed, ridx, au, 706u32) < elec_ch) {
+                                            rk_kind = items_mod.ItemKind.ElectricSpear
+                                        } else {
+                                            rk_kind = items_mod.ItemKind.ExplosiveSpear
+                                        }
+                                    }
+                                }
+                                let _ = items_mod.ItemStore.spawn(inout items, inout chunks, rk_kind, pos.x, pos.y)
+                                spawned = spawned + 1u32
+                            }
+                        }
+                    }
+                }
+                .None => {},
+            }
+        }
+
+        self.chunks = move chunks
+        self.items = move items
+        self.creatures = move creatures
+        if spawned > 0u32 {
+            Self.prewarm_buffers(inout self)
+        }
+        spawned
     }
 
     fn spawn_creature_from_abstract(
@@ -527,6 +936,8 @@ impl RoomSim {
                 items.pearl_id[iu] = g0.pearl_id
                 items.charges[iu] = g0.charges
                 items.organic_spear[iu] = g0.organic_spear
+                items.subkind[iu] = g0.subkind
+                items.food_points[iu] = g0.food_points
                 items_mod.ItemStore.set_carried(inout items, inout chunks, id)
                 players.players[player_slot].grasps[0usize] = items_mod.ItemStore.handle_of(in items, id)
             }
@@ -536,6 +947,8 @@ impl RoomSim {
                 items.pearl_id[iu] = g1.pearl_id
                 items.charges[iu] = g1.charges
                 items.organic_spear[iu] = g1.organic_spear
+                items.subkind[iu] = g1.subkind
+                items.food_points[iu] = g1.food_points
                 items_mod.ItemStore.set_carried(inout items, inout chunks, id)
                 players.players[player_slot].grasps[1usize] = items_mod.ItemStore.handle_of(in items, id)
             }
@@ -545,6 +958,8 @@ impl RoomSim {
                 items.pearl_id[iu] = back.pearl_id
                 items.charges[iu] = back.charges
                 items.organic_spear[iu] = back.organic_spear
+                items.subkind[iu] = back.subkind
+                items.food_points[iu] = back.food_points
                 items_mod.ItemStore.set_on_back(inout items, inout chunks, id)
                 players.players[player_slot].spear_on_back = items_mod.ItemStore.handle_of(in items, id)
             }
@@ -577,7 +992,8 @@ impl RoomSim {
                         charges: items.charges[i0],
                         pearl_id: items.pearl_id[i0],
                         organic_spear: items.organic_spear[i0],
-                        pad1: 0u8,
+                        subkind: items.subkind[i0],
+                        food_points: items.food_points[i0],
                     }
                     items_mod.ItemStore.despawn(inout items, inout chunks, h0.idx)
                     players.players[pi].grasps[0usize] = items_mod.ItemHandle.invalid()
@@ -592,7 +1008,8 @@ impl RoomSim {
                         charges: items.charges[i1],
                         pearl_id: items.pearl_id[i1],
                         organic_spear: items.organic_spear[i1],
-                        pad1: 0u8,
+                        subkind: items.subkind[i1],
+                        food_points: items.food_points[i1],
                     }
                     items_mod.ItemStore.despawn(inout items, inout chunks, h1.idx)
                     players.players[pi].grasps[1usize] = items_mod.ItemHandle.invalid()
@@ -607,7 +1024,8 @@ impl RoomSim {
                         charges: items.charges[ib],
                         pearl_id: items.pearl_id[ib],
                         organic_spear: items.organic_spear[ib],
-                        pad1: 0u8,
+                        subkind: items.subkind[ib],
+                        food_points: items.food_points[ib],
                     }
                     items_mod.ItemStore.despawn(inout items, inout chunks, hb.idx)
                     players.players[pi].spear_on_back = items_mod.ItemHandle.invalid()
@@ -634,10 +1052,31 @@ impl RoomSim {
 
         env_mod.RoomRain.step(inout self.rain, in ctx.global_rain)
         let danger = self.rain.danger_type
+        let shelter_is_broken = match self.shelter {
+            .Some(d) => doors_mod.shelter_door_state_id(d.state) == doors_mod.shelter_door_state_id(doors_mod.ShelterDoorState.Broken),
+            .None => false,
+        }
+        let allow_flood = (!self.rain.is_shelter) or shelter_is_broken
+        // Activate flood water dynamically during Death Rain in dry flooding rooms (RoomRain.cs:344-357).
+        if allow_flood and ((danger == pworld.DANGER_FLOOD) or (danger == pworld.DANGER_FLOOD_AND_RAIN)) and (ctx.global_rain.flood > 0.0f32) and (!self.water.enabled) {
+            env_mod.Water.activate_flood_water(inout self.water, rm.width)
+        }
         if self.water.enabled {
-            env_mod.Water.sync_flood(inout self.water, danger, ctx.global_rain.flood)
+            if allow_flood {
+                env_mod.Water.sync_flood(inout self.water, danger, ctx.global_rain.flood)
+            }
             env_mod.Water.step(inout self.water)
         }
+
+        // Compute dynamic solid tile overrides from closed ShelterDoor or RegionGate barriers.
+        let tile_overrides = match self.shelter {
+            .Some(d) => doors_mod.ShelterDoor.solid_overrides(in d, in rm),
+            .None => match self.gate {
+                .Some(g) => doors_mod.RegionGate.solid_overrides(in g, in rm),
+                .None => rwc.TileSolidOverrides.empty(),
+            },
+        }
+        self.tile_overrides = tile_overrides
 
         effects_mod.SmokePool.step(inout self.smoke)
         effects_mod.SplashWaterPool.step(inout self.splashes)
@@ -667,7 +1106,19 @@ impl RoomSim {
         var sc_buf = core.replace(inout self.scratch, scratch_mod.RoomScratch.empty())
         var out_cmds = core.replace(inout self.out_cmds, Vec.[rcmd.RoomCmd].new())
         let rain_val = self.rain
-        let zero_grav = self.ss_oracle.enabled and self.ss_oracle.zero_gravity
+        let raw_zg = math.clamp_f32(self.effect_zero_g, 0.0f32, 1.0f32)
+        // AntiGravity.cs:184 scales partial ZeroG (< 1.0) by 0.85.
+        let scaled_zg = if raw_zg < 1.0f32 { raw_zg * 0.85f32 } else { 1.0f32 }
+        let anti_g = math.max_f32(
+            scaled_zg,
+            math.clamp_f32(self.effect_broken_zero_g, 0.0f32, 1.0f32) * ctx.broken_anti_grav_factor,
+        )
+        let eff_grav = if self.ss_oracle.enabled and self.ss_oracle.zero_gravity {
+            0.0f32
+        } else {
+            grav * (1.0f32 - anti_g)
+        }
+        let zero_grav = eff_grav <= 0.15f32
 
         scratch_mod.RoomScratch.reset(inout sc_buf)
 
@@ -741,16 +1192,46 @@ impl RoomSim {
                     inout out_cmds,
                 )
             }
+            // Death Rain crushing exposure kills outdoor players under open sky (RoomRain.cs).
+            if (!is_shelter_room) and (rain_val.intensity > 0.5f32) and ((danger == pworld.DANGER_RAIN) or (danger == pworld.DANGER_FLOOD_AND_RAIN)) {
+                for pi_r in 0usize..Vec.len(players.players) {
+                    let pid_r = players.players[pi_r].player_id
+                    if (!players.players[pi_r].alive) or players.players[pi_r].dead or players.players[pi_r].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_r) {
+                        continue
+                    }
+                    let pbi_r = usize.from(players.players[pi_r].body_chunk)
+                    if (pbi_r < Vec.len(chunks.alive)) and chunks.alive[pbi_r] {
+                        let p_tile = rwc.pos_to_tile(rwc.Vec2.new(chunks.pos_x[pbi_r], chunks.pos_y[pbi_r]))
+                        if env_mod.RoomRain.is_tile_exposed_to_sky(in scenario, in rm, p_tile.x, p_tile.y) {
+                            players.players[pi_r].rain_death = players.players[pi_r].rain_death + (rain_val.intensity / 20.0f32)
+                            if (players.players[pi_r].rain_death > 1.0f32) and ((rwc.rng_f32(ctx.tick, ridx, pid_r, 943u32) < 0.025f32) or (players.players[pi_r].rain_death >= 2.5f32)) {
+                                players.players[pi_r].dead = true
+                                players.players[pi_r].body_mode = player_mod.BodyModeIndex.Dead
+                                Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                    room_idx: ridx,
+                                    killer_id: 0xFFFF_FFFEu32,
+                                    victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                                    pad0: 0u8,
+                                    pad1: 0u16,
+                                }))
+                            }
+                        } else if players.players[pi_r].rain_death > 0.0f32 {
+                            players.players[pi_r].rain_death = math.max_f32(0.0f32, players.players[pi_r].rain_death - 0.02f32)
+                        }
+                    }
+                }
+            }
         }
 
         if has_items {
-            items_mod.ItemStore.step_with_msc(
+            items_mod.ItemStore.step_with_msc_and_overrides(
                 inout items,
                 ridx,
                 ctx.enabled_mods.msc,
                 inout chunks,
                 in scenario,
                 in rm,
+                in tile_overrides,
                 inout out_cmds,
             )
             if ctx.enabled_mods.msc {
@@ -790,7 +1271,7 @@ impl RoomSim {
             let smoke_snap = self.smoke
             var toll_tmp = self.scavenger_toll
             var squad_tmp = self.scavenger_squad
-            creatures_step.step_full_with_mods(
+            creatures_step.step_full_with_env(
                 inout creatures,
                 ridx,
                 ctx.tick,
@@ -800,6 +1281,8 @@ impl RoomSim {
                 in ctx.enabled_mods,
                 is_shelter_room,
                 items.neurons_eaten_this_tick > 0u8,
+                self.room_darkness,
+                in tile_overrides,
                 in ctx.global_rain,
                 in rain_val,
                 water_y,
@@ -867,12 +1350,12 @@ impl RoomSim {
         }
 
         if has_chunks {
-            let eff_grav = if zero_grav { 0.0f32 } else { grav }
-            pchunks.step_all_chunks(
+            pchunks.step_all_chunks_with_overrides(
                 inout chunks,
                 inout sc_buf,
                 in scenario,
                 in rm,
+                in tile_overrides,
                 eff_grav,
                 wfric,
             )
@@ -885,6 +1368,10 @@ impl RoomSim {
         var player_still = false
         var player_food: i32 = 0i32
         var food_req: i32 = 4i32
+        var max_food: i32 = 7i32
+        var player_no_input_ticks: u16 = 0u16
+        var player_still_in_start: bool = false
+        var player_malnourished: bool = ctx.malnourished
         var holding_down = false
         var saint_asc_fired = false
         var saint_reticle = rwc.Vec2.zero()
@@ -896,6 +1383,10 @@ impl RoomSim {
                 player_id = players.players[pi].player_id
                 player_food = players.players[pi].food_in_stomach
                 food_req = player_mod.slugcat_food_to_hibernate(players.players[pi].slugcat_class)
+                max_food = player_mod.slugcat_max_food(players.players[pi].slugcat_class)
+                player_no_input_ticks = players.players[pi].no_input_ticks
+                player_still_in_start = players.players[pi].still_in_start_shelter
+                player_malnourished = ctx.malnourished or players.players[pi].malnourished
                 holding_down = players.players[pi].input.y < 0i8
                 if players.players[pi].msc.ascension_fired {
                     saint_asc_fired = true
@@ -1058,15 +1549,34 @@ impl RoomSim {
         match self.shelter {
             .Some(door_val) => {
                 var door = door_val
-                doors_mod.ShelterDoor.step(
+                // Check for live hostile creatures inside this shelter (ShelterDoor.cs).
+                var hostile_present = false
+                for ci_s in 0usize..Vec.len(creatures.alive) {
+                    if (!creatures.alive[ci_s]) or creatures.slots[ci_s].health_state.dead or creatures.slots[ci_s].in_den or creatures.slots[ci_s].pending_transfer or (creatures.slots[ci_s].held_by_player_id != creatures_mod.INVALID_CREATURE) {
+                        continue
+                    }
+                    let c_kind = creatures.slots[ci_s].kind
+                    let c_tpl = sw.StaticWorld.template(c_kind)
+                    let c_comm = sw.CreatureCommunities.like_of_player(in ctx.communities, c_tpl.community_id, rm.region_idx)
+                    let c_pers = sw.SocialMemory.like_of(in creatures.slots[ci_s].social_memory, player_id)
+                    if creatures_mod.is_hostile_creature_for_shelter(c_kind, c_pers, c_comm) {
+                        hostile_present = true
+                        break
+                    }
+                }
+                doors_mod.ShelterDoor.step_full(
                     inout door,
                     ridx,
                     player_present,
                     player_id,
                     holding_down,
+                    player_no_input_ticks > 0u16,
+                    player_still_in_start,
                     player_food,
                     food_req,
-                    false,
+                    max_food,
+                    player_malnourished,
+                    hostile_present,
                     inout out_cmds,
                 )
                 self.shelter = Option.[doors_mod.ShelterDoor].Some(door)
@@ -1132,6 +1642,11 @@ impl RoomSim {
     pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
         rwc.StateHasher.write_u32(inout h, self.room_idx)
         rwc.StateHasher.write_bool(inout h, self.active)
+        rwc.StateHasher.write_f32(inout h, self.effect_zero_g)
+        rwc.StateHasher.write_f32(inout h, self.effect_broken_zero_g)
+        rwc.StateHasher.write_f32(inout h, self.room_darkness)
+        rwc.StateHasher.write_f32(inout h, self.corruption)
+        rwc.TileSolidOverrides.hash_into(in self.tile_overrides, inout h)
         pchunks.BodyChunkTable.hash_into(in self.chunks, inout h)
         env_mod.Water.hash_into(in self.water, inout h)
         env_mod.RoomRain.hash_into(in self.rain, inout h)
@@ -1172,6 +1687,7 @@ pub struct WorldMeta {
     loaded_region_idx: u32,
     save: save_mod.SaveState,
     global_rain: env_mod.GlobalRain,
+    broken_anti_grav: env_mod.BrokenAntiGravity,
     tick: u32,
     cycle_number: u32,
     player_room_idx: u32,
@@ -1195,6 +1711,7 @@ impl WorldMeta {
         rwc.StateHasher.write_u32(inout h, self.loaded_region_idx)
         save_mod.SaveState.hash_into(in self.save, inout h)
         env_mod.GlobalRain.hash_into(in self.global_rain, inout h)
+        env_mod.BrokenAntiGravity.hash_into(in self.broken_anti_grav, inout h)
         rwc.StateHasher.write_u32(inout h, self.tick)
         rwc.StateHasher.write_u32(inout h, self.cycle_number)
         rwc.StateHasher.write_u32(inout h, self.player_room_idx)
@@ -1220,6 +1737,41 @@ pub struct SimWorld {
     rooms: Vec[RoomSim],
     room_to_slot: Vec[u32],
     sound_hints: Vec[rcmd.SoundHintCmd],
+}
+
+// Exact SlugcatStats.cs:402-479 random spear spawn modifiers.
+fn slugcat_spear_spawn_modifier(cls: player_mod.SlugcatClass, base_chance: f32) -> f32 {
+    let clamped = math.clamp_f32(base_chance, 0.0f32, 1.0f32)
+    if clamped <= 0.0f32 {
+        return 0.0f32
+    }
+    match cls {
+        .Hunter => math.pow_f32(clamped, 0.85f32),
+        .Spearmaster => math.pow_f32(clamped, 0.9f32),
+        .Artificer => math.pow_f32(clamped, 0.8f32),
+        .Gourmand => math.pow_f32(clamped, 0.95f32),
+        .Saint => math.pow_f32(clamped, 1.4f32),
+        _ => clamped,
+    }
+}
+
+fn slugcat_spear_explosive_chance(cls: player_mod.SlugcatClass) -> f32 {
+    match cls {
+        .Spearmaster | .Artificer => 0.012f32,
+        .Hunter => 0.008f32,
+        .Gourmand => 0.001f32,
+        _ => 0.0f32,
+    }
+}
+
+fn slugcat_spear_electric_chance(cls: player_mod.SlugcatClass) -> f32 {
+    match cls {
+        .Spearmaster => 0.082f32,
+        .Artificer => 0.065f32,
+        .Hunter => 0.011f32,
+        .Gourmand => 0.008f32,
+        _ => 0.0f32,
+    }
 }
 
 // Finds a safe non-solid spawn coordinate standing on solid/floor terrain in Y-up simulation coordinates (Finding 1).
@@ -1279,6 +1831,154 @@ fn find_spawn_pos_side(in scenario: scen.Scenario, in rm: pworld.RoomEntry, spaw
     }
     let fallback_x = if spawn_right { f32.from(rw) * rwc.TILE_SIZE * 0.75f32 } else { f32.from(rw) * rwc.TILE_SIZE * 0.25f32 }
     rwc.Vec2.new(fallback_x, f32.from(rh) * rwc.HALF_TILE)
+}
+
+fn room_has_node_type(in scenario: scen.Scenario, in rm: pworld.RoomEntry, node_type: u8) -> bool {
+    for ni in 0u32..rm.node_count {
+        let nd = scen.Scenario.node(in scenario, rm.node_first + ni) catch |_| { continue }
+        if nd.node_type == node_type {
+            return true
+        }
+    }
+    false
+}
+
+fn offscreen_spawn_matches_region(sp_rname: Str, reg_code: Str) -> bool {
+    if str_mod.eq_ignore_ascii_case(sp_rname, "OFFSCREEN") {
+        return true
+    }
+    // Match "OFFSCREEN_<REGION_CODE>" (written by world.rwbin compiler).
+    let prefix = "OFFSCREEN_"
+    let plen = Slice.len(prefix)
+    let rlen = Slice.len(reg_code)
+    if Slice.len(sp_rname) != (plen + rlen) {
+        return false
+    }
+    if !str_mod.eq_ignore_ascii_case(Slice.sub(sp_rname, 0usize, plen), prefix) {
+        return false
+    }
+    str_mod.eq_ignore_ascii_case(Slice.sub(sp_rname, plen, plen + rlen), reg_code)
+}
+
+// Populates OFFSCREEN den creatures (Vulture, KingVulture, Scavenger squads, MirosBird, Deer, Overseer) into eligible loaded rooms (World.cs).
+fn populate_offscreen_spawns(
+    inout rms: Vec[RoomSim],
+    in scenario: scen.Scenario,
+    slugcat_mask: u64,
+    msc_enabled: bool,
+    world_seed: u32,
+    inout save: save_mod.SaveState,
+    inout next_creature_id: u32,
+) needs Alloc {
+    let total_spawns = pworld.WorldPack.section_count(in scenario.world, pworld.SEC_SPAWNS)
+    if (total_spawns == 0u32) or (Vec.len(rms) == 0usize) {
+        return
+    }
+    for si in 0u32..total_spawns {
+        let sp = pworld.WorldPack.spawn(in scenario.world, si) catch |_| { continue }
+        if sp.room_idx != INVALID_ROOM {
+            continue
+        }
+        if (sp.slugcat_mask != 0u64) and ((sp.slugcat_mask & slugcat_mask) == 0u64) {
+            continue
+        }
+        let sp_rname_s = scen.Scenario.world_string(in scenario, sp.room_name_off, sp.room_name_len) catch |_| { continue }
+        let sp_rname = String.as_str(sp_rname_s)
+
+        // Collect eligible loaded non-shelter, non-gate rooms in the matching region.
+        var preferred = Vec.[usize].new()
+        var fallback = Vec.[usize].new()
+        var matched_rcode = String.new()
+        for ri in 0usize..Vec.len(rms) {
+            let rm_i = rms[ri].rm
+            if pworld.RoomEntry.is_shelter(in rm_i) or pworld.RoomEntry.is_gate(in rm_i) or (rm_i.width == 0u32) or (rm_i.height == 0u32) {
+                continue
+            }
+            let rcode_s = scen.Scenario.region_code(in scenario, rm_i.region_idx) catch |_| String.new()
+            if !offscreen_spawn_matches_region(sp_rname, String.as_str(rcode_s)) {
+                continue
+            }
+            if String.len(matched_rcode) == 0usize {
+                matched_rcode = String.from_str(String.as_str(rcode_s))
+            }
+            Vec.push(inout fallback, ri)
+        }
+        if Vec.len(fallback) == 0usize {
+            continue
+        }
+
+        // Resolve lineage step strictly against the matched region's RegionState (World.cs:93, RegionState.cs:397).
+        if sp.is_lineage != 0u8 {
+            var target_step: u32 = 0u32
+            for reg_i in 0usize..Vec.len(save.regions) {
+                if str_mod.eq_ignore_ascii_case(String.as_str(save.regions[reg_i].region_code), String.as_str(matched_rcode)) {
+                    target_step = save_mod.RegionState.lineage_step_for(in save.regions[reg_i], sp.lineage_group_id)
+                    break
+                }
+            }
+            if sp.lineage_step != target_step {
+                continue
+            }
+        }
+        let cname_s = scen.Scenario.world_string(in scenario, sp.creature_type_off, sp.creature_type_len) catch |_| { continue }
+        let cname_str = String.as_str(cname_s)
+        let kind = match sw.CreatureKind.from_rw_name(cname_str) {
+            .Some(k) => k,
+            .None => {
+                if (sp.is_lineage != 0u8) and (sp.lineage_group_id != 0u32) and (sp.lineage_chance > 0.0f32) and ((Slice.len(cname_str) == 0usize) or str_mod.eq_ignore_ascii_case(cname_str, "NONE")) {
+                    let roll = rwc.rng_f32(world_seed, si, sp.lineage_group_id, 783u32)
+                    if (sp.lineage_chance >= 1.0f32) or (roll < sp.lineage_chance) {
+                        let reg_idx = save_mod.SaveState.find_or_add_region(inout save, String.as_str(matched_rcode))
+                        save_mod.RegionState.advance_lineage(inout save.regions[reg_idx], sp.lineage_group_id)
+                    }
+                }
+                continue
+            }
+        }
+        if (!msc_enabled) and sw.creature_kind_is_msc(kind) {
+            continue
+        }
+        let wants_sky = sw.creature_kind_is_vulture(kind)
+        if wants_sky {
+            for fi in 0usize..Vec.len(fallback) {
+                let ri = fallback[fi]
+                if room_has_node_type(in scenario, in rms[ri].rm, pworld.NODE_SKY_EXIT) {
+                    Vec.push(inout preferred, ri)
+                }
+            }
+        }
+        let use_pref = Vec.len(preferred) > 0usize
+        let cand_len = if use_pref { Vec.len(preferred) } else { Vec.len(fallback) }
+        if cand_len == 0usize {
+            continue
+        }
+        let cnt = if sp.count == 0u32 { 1u32 } else if sp.count > 12u32 { 12u32 } else { sp.count }
+        let lin_gid = if sp.is_lineage != 0u8 { sp.lineage_group_id } else { 0u32 }
+        for k in 0u32..cnt {
+            let pick_i = usize.from(rwc.rng_u32(world_seed, si, k, 751u32) % u32.trunc(cand_len))
+            let target_slot = if use_pref { preferred[pick_i] } else { fallback[pick_i] }
+            RoomSim.prewarm_buffers(inout rms[target_slot])
+            let tridx = rms[target_slot].room_idx
+            let trm = rms[target_slot].rm
+            var chunks = core.replace(inout rms[target_slot].chunks, pchunks.BodyChunkTable.new())
+            var creatures = core.replace(inout rms[target_slot].creatures, creatures_mod.CreatureStore.new())
+            let _ = creatures_mod.DenSpawner.spawn_offscreen_creature(
+                inout creatures,
+                inout chunks,
+                in scenario,
+                in trm,
+                tridx,
+                kind,
+                world_seed ^ k,
+                lin_gid,
+                sp.lineage_step,
+                sp.lineage_chance,
+                inout next_creature_id,
+            )
+            rms[target_slot].chunks = move chunks
+            rms[target_slot].creatures = move creatures
+        }
+    }
 }
 
 fn step_rooms_slice_par(
@@ -1402,6 +2102,99 @@ impl SimWorld {
         Self.finalize_init_with_mods(in scenario, SimMode.WholeWorld, first_reg, first_room, cls, cycle_length, in mods, move rooms, move room_to_slot)
     }
 
+    // Loads a region and restores persisted SaveState (shelter items, consumed items, lineage, Death Karma Flower, stomach item).
+    pub fn load_region_from_save(
+        in scenario: scen.Scenario,
+        region_idx: u32,
+        move save: save_mod.SaveState,
+        cycle_length: i32,
+    ) -> Self needs Alloc {
+        let total_rooms = scen.Scenario.room_count(in scenario)
+        var room_to_slot = Vec.[u32].with_capacity(usize.from(total_rooms))
+        Vec.resize(inout room_to_slot, usize.from(total_rooms), INVALID_ROOM)
+
+        var rooms = Vec.[RoomSim].new()
+        var start_room_idx = INVALID_ROOM
+        let den_str = String.as_str(save.den_room_name)
+        if region_idx < scen.Scenario.region_count(in scenario) {
+            let reg = scen.Scenario.region(in scenario, region_idx) catch |_| {
+                pworld.RegionEntry.{
+                    code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+                    default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+                    first_room: 0u32, room_count: 0u32, first_gate: 0u32, gate_count: 0u32,
+                    first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+                    first_template: 0u32, template_count: 0u32,
+                }
+            }
+            if reg.first_room < total_rooms {
+                let end_u64 = u64.from(reg.first_room) + u64.from(reg.room_count)
+                let total_u64 = u64.from(total_rooms)
+                let clamped_end = u32.trunc(if end_u64 > total_u64 { total_u64 } else { end_u64 })
+                rooms = Vec.[RoomSim].with_capacity(usize.from(clamped_end - reg.first_room))
+                for ridx in reg.first_room..clamped_end {
+                    let slot = u32.trunc(Vec.len(rooms))
+                    room_to_slot[usize.from(ridx)] = slot
+                    if start_room_idx == INVALID_ROOM {
+                        start_room_idx = ridx
+                    }
+                    if Slice.len(den_str) > 0usize {
+                        let rn = scen.Scenario.room_name(in scenario, ridx) catch |_| String.new()
+                        if str_mod.eq_ignore_ascii_case(String.as_str(rn), den_str) {
+                            start_room_idx = ridx
+                        }
+                    }
+                    Vec.push(inout rooms, RoomSim.from_scenario(in scenario, ridx))
+                }
+            }
+        }
+        let cls = player_mod.slugcat_class_from_u8(save.slugcat_class)
+        let mods = save.enabled_mods
+        Self.finalize_init_with_save(in scenario, SimMode.ActiveRegion, region_idx, start_room_idx, cls, cycle_length, in mods, move save, true, true, move rooms, move room_to_slot)
+    }
+
+    // Loads a destination region across a Karma Gate while preserving the active SaveState before world population runs.
+    fn load_region_for_gate(
+        in scenario: scen.Scenario,
+        region_idx: u32,
+        cls: player_mod.SlugcatClass,
+        cycle_length: i32,
+        in mods: mods_mod.EnabledMods,
+        move save: save_mod.SaveState,
+    ) -> Self needs Alloc {
+        let total_rooms = scen.Scenario.room_count(in scenario)
+        var room_to_slot = Vec.[u32].with_capacity(usize.from(total_rooms))
+        Vec.resize(inout room_to_slot, usize.from(total_rooms), INVALID_ROOM)
+
+        var rooms = Vec.[RoomSim].new()
+        var start_room_idx = INVALID_ROOM
+        if region_idx < scen.Scenario.region_count(in scenario) {
+            let reg = scen.Scenario.region(in scenario, region_idx) catch |_| {
+                pworld.RegionEntry.{
+                    code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+                    default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+                    first_room: 0u32, room_count: 0u32, first_gate: 0u32, gate_count: 0u32,
+                    first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+                    first_template: 0u32, template_count: 0u32,
+                }
+            }
+            if reg.first_room < total_rooms {
+                let end_u64 = u64.from(reg.first_room) + u64.from(reg.room_count)
+                let total_u64 = u64.from(total_rooms)
+                let clamped_end = u32.trunc(if end_u64 > total_u64 { total_u64 } else { end_u64 })
+                rooms = Vec.[RoomSim].with_capacity(usize.from(clamped_end - reg.first_room))
+                for ridx in reg.first_room..clamped_end {
+                    let slot = u32.trunc(Vec.len(rooms))
+                    room_to_slot[usize.from(ridx)] = slot
+                    if start_room_idx == INVALID_ROOM {
+                        start_room_idx = ridx
+                    }
+                    Vec.push(inout rooms, RoomSim.from_scenario(in scenario, ridx))
+                }
+            }
+        }
+        Self.finalize_init_with_save(in scenario, SimMode.ActiveRegion, region_idx, start_room_idx, cls, cycle_length, in mods, move save, true, false, move rooms, move room_to_slot)
+    }
+
     fn finalize_init_with_mods(
         in scenario: scen.Scenario,
         mode: SimMode,
@@ -1413,14 +2206,33 @@ impl SimWorld {
         move rooms: Vec[RoomSim],
         move room_to_slot: Vec[u32],
     ) -> Self needs Alloc {
-        var rms = move rooms
         let den_name = if start_room_idx != INVALID_ROOM {
             scen.Scenario.room_name(in scenario, start_room_idx) catch |_| String.new()
         } else {
             String.new()
         }
         let cls_id = player_mod.slugcat_class_to_u8(cls)
-        var save = save_mod.SaveState.new_with_mods(cls_id, String.as_str(den_name), in mods)
+        let save = save_mod.SaveState.new_with_mods(cls_id, String.as_str(den_name), in mods)
+        Self.finalize_init_with_save(in scenario, mode, region_idx, start_room_idx, cls, cycle_length, in mods, move save, false, false, move rooms, move room_to_slot)
+    }
+
+    fn finalize_init_with_save(
+        in scenario: scen.Scenario,
+        mode: SimMode,
+        region_idx: u32,
+        start_room_idx: u32,
+        cls: player_mod.SlugcatClass,
+        cycle_length: i32,
+        in mods: mods_mod.EnabledMods,
+        move init_save: save_mod.SaveState,
+        from_existing_save: bool,
+        restore_shelter_items: bool,
+        move rooms: Vec[RoomSim],
+        move room_to_slot: Vec[u32],
+    ) -> Self needs Alloc {
+        var rms = move rooms
+        var save = move init_save
+        let cls_id = player_mod.slugcat_class_to_u8(cls)
         // Artificer has permanent hostile Scavenger reputation when MSC is enabled!
         if mods.msc and (cls_id == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Artificer)) {
             let scav_ci = usize.from(sw.COMM_SCAVENGERS)
@@ -1435,9 +2247,24 @@ impl SimWorld {
                 let sidx = usize.from(slot)
                 RoomSim.prewarm_buffers(inout rms[sidx])
                 let sp = find_spawn_pos(in scenario, in rms[sidx].rm)
-                let pslot = RoomSim.spawn_player(inout rms[sidx], 0u32, cls, sp.x, sp.y, 0i32)
-                // Inv secret campaign starts holding a SingularityBomb!
-                if mods.msc and (cls_id == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Inv)) {
+                let start_food = if from_existing_save { save.food } else { 0i32 }
+                let pslot = RoomSim.spawn_player(inout rms[sidx], 0u32, cls, sp.x, sp.y, start_food)
+                if pslot < Vec.len(rms[sidx].players.players) {
+                    if pworld.RoomEntry.is_shelter(in rms[sidx].rm) {
+                        rms[sidx].players.players[pslot].still_in_start_shelter = true
+                    }
+                    if from_existing_save {
+                        rms[sidx].players.players[pslot].malnourished = save.malnourished
+                        rms[sidx].players.players[pslot].food_quarters = save.food_quarters
+                        rms[sidx].players.players[pslot].stomach_item_valid = save.stomach_item_valid
+                        rms[sidx].players.players[pslot].stomach_item_kind = save.stomach_item_kind
+                        rms[sidx].players.players[pslot].stomach_item_bites = save.stomach_item_bites
+                        rms[sidx].players.players[pslot].stomach_item_subkind = save.stomach_item_subkind
+                        rms[sidx].players.players[pslot].stomach_item_pearl_id = save.stomach_item_pearl_id
+                    }
+                }
+                // Inv secret campaign starts holding a SingularityBomb on a fresh run!
+                if (!from_existing_save) and mods.msc and (cls_id == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Inv)) {
                     RoomSim.restore_player_items(
                         inout rms[sidx],
                         pslot,
@@ -1450,31 +2277,143 @@ impl SimWorld {
                             charges: 0u8,
                             pearl_id: 0u16,
                             organic_spear: false,
-                            pad1: 0u8,
+                            subkind: 0u8,
+                            food_points: 0i32,
                         },
                         CarriedItemSnapshot.none(),
                         CarriedItemSnapshot.none(),
                     )
+                }
+                // Restore persisted shelter items when loading an existing save (preferring v5 detailed items, falling back to v1..v4 counts).
+                if restore_shelter_items and pworld.RoomEntry.is_shelter(in rms[sidx].rm) {
+                    if Vec.len(save.shelter_item_details) > 0usize {
+                        let dcnt = Vec.len(save.shelter_item_details)
+                        for sdi in 0usize..dcnt {
+                            let det = save.shelter_item_details[sdi]
+                            let ik = items_mod.item_kind_from_u8(det.item_kind)
+                            let ox = sp.x + ((f32.from(sdi % 5usize) - 2.0f32) * 8.0f32)
+                            let sp_id = RoomSim.spawn_item_with_bites(inout rms[sidx], ik, ox, sp.y + 4.0f32, det.bites)
+                            let su = usize.from(sp_id)
+                            if su < Vec.len(rms[sidx].items.subkind) {
+                                rms[sidx].items.subkind[su] = det.subkind
+                                rms[sidx].items.charges[su] = det.charges
+                                rms[sidx].items.pearl_id[su] = det.pearl_id
+                                if det.subkind == items_mod.SUBKIND_SEED_COB {
+                                    rms[sidx].items.food_points[su] = 5i32
+                                } else if det.subkind == items_mod.SUBKIND_MUSHROOM {
+                                    rms[sidx].items.food_points[su] = 0i32
+                                } else if det.subkind == items_mod.SUBKIND_WATER_NUT {
+                                    rms[sidx].items.food_points[su] = 2i32
+                                }
+                            }
+                        }
+                    } else {
+                        for sh_i in 0usize..Vec.len(save.shelter_items) {
+                            let si_ent = save.shelter_items[sh_i]
+                            let ik = items_mod.item_kind_from_u8(si_ent.item_kind)
+                            let cnt = if si_ent.count > 16u16 { 16u16 } else { si_ent.count }
+                            for c_k in 0u16..cnt {
+                                let ox = sp.x + ((f32.from(c_k % 5u16) - 2.0f32) * 8.0f32)
+                                let _ = RoomSim.spawn_item(inout rms[sidx], ik, ox, sp.y + 4.0f32)
+                            }
+                        }
+                    }
                 }
                 let rcode = scen.Scenario.region_code(in scenario, rms[sidx].rm.region_idx) catch |_| String.from_str("SU")
                 let ri = save_mod.SaveState.find_or_add_region(inout save, String.as_str(rcode))
                 save_mod.RegionState.mark_room_visited(inout save.regions[ri], start_room_idx)
             }
         }
-        // Populate real world.rwbin SEC_SPAWNS creatures deterministically in ascending room order!
+        // Populate real world.rwbin SEC_SPAWNS (with per-region persisted LINEAGE steps), PlacedObjects, RandomItemDensity, and OFFSCREEN dens!
         var next_cid: u32 = 1u32
         let smask = player_mod.slugcat_conditional_mask(cls)
-        let world_seed = 0x5257_4D35u32 ^ u32.from(cls_id)
+        let world_seed = 0x5257_4D35u32 ^ u32.from(cls_id) ^ (save.cycle_number *% 0x9E37_79B9u32)
+
         for si in 0usize..Vec.len(rms) {
-            let _ = RoomSim.spawn_creatures_from_dens_with_msc(inout rms[si], in scenario, smask, mods.msc, world_seed, inout next_cid)
+            let rm_rcode_s = scen.Scenario.region_code(in scenario, rms[si].rm.region_idx) catch |_| String.from_str("SU")
+            let rm_rcode = String.as_str(rm_rcode_s)
+            var lin_groups = Vec.[u32].new()
+            var lin_steps = Vec.[u32].new()
+            var cons_rooms = Vec.[u32].new()
+            var cons_objs = Vec.[u32].new()
+            for reg_i in 0usize..Vec.len(save.regions) {
+                if !str_mod.eq_ignore_ascii_case(String.as_str(save.regions[reg_i].region_code), rm_rcode) {
+                    continue
+                }
+                for li in 0usize..Vec.len(save.regions[reg_i].lineage_steps) {
+                    Vec.push(inout lin_groups, save.regions[reg_i].lineage_steps[li].lineage_group_id)
+                    Vec.push(inout lin_steps, save.regions[reg_i].lineage_steps[li].step)
+                }
+                for ci in 0usize..Vec.len(save.regions[reg_i].consumed_items) {
+                    if save.regions[reg_i].consumed_items[ci].wait_cycles > 0u16 {
+                        Vec.push(inout cons_rooms, save.regions[reg_i].consumed_items[ci].room_idx)
+                        Vec.push(inout cons_objs, save.regions[reg_i].consumed_items[ci].obj_idx)
+                    }
+                }
+            }
+            var prog_none = Vec.[u32].new()
+            let _ = RoomSim.spawn_creatures_from_dens_with_lineage(
+                inout rms[si],
+                in scenario,
+                smask,
+                mods.msc,
+                world_seed,
+                Vec.as_slice(lin_groups),
+                Vec.as_slice(lin_steps),
+                inout prog_none,
+                inout next_cid,
+            )
+            if Vec.len(prog_none) > 0usize {
+                let reg_idx = save_mod.SaveState.find_or_add_region(inout save, rm_rcode)
+                for pni in 0usize..Vec.len(prog_none) {
+                    save_mod.RegionState.advance_lineage(inout save.regions[reg_idx], prog_none[pni])
+                }
+            }
+            let _ = RoomSim.populate_placed_objects_and_random_items(
+                inout rms[si],
+                in scenario,
+                cls,
+                mods.msc,
+                world_seed,
+                Vec.as_slice(cons_rooms),
+                Vec.as_slice(cons_objs),
+                inout next_cid,
+            )
         }
+
+        // Spawn OFFSCREEN den creatures (Vulture, KingVulture, Scavenger squads, MirosBird, Deer, Overseer) per World.cs!
+        populate_offscreen_spawns(
+            inout rms,
+            in scenario,
+            smask,
+            mods.msc,
+            world_seed,
+            inout save,
+            inout next_cid,
+        )
+
+        // Spawn Death Karma Flower at previous death site when loading a save after reinforced death (KarmaFlower.cs:332).
+        // Keep save.flower_room_name intact until Slugcat collects or consumes the flower.
+        if (!save.karma_reinforced) and (String.len(save.flower_room_name) > 0usize) {
+            let flw_name = String.as_str(save.flower_room_name)
+            for si in 0usize..Vec.len(rms) {
+                let rn = scen.Scenario.room_name(in scenario, rms[si].room_idx) catch |_| String.new()
+                if str_mod.eq_ignore_ascii_case(String.as_str(rn), flw_name) {
+                    RoomSim.prewarm_buffers(inout rms[si])
+                    let _ = RoomSim.spawn_item(inout rms[si], items_mod.ItemKind.KarmaFlower, save.flower_pos_x, save.flower_pos_y)
+                    break
+                }
+            }
+        }
+
         let eff_cycle_len = msc_slug.effective_cycle_length(cls, in mods, cycle_length)
-        Self.{
+        var w_out = Self.{
             meta: WorldMeta.{
                 mode: mode,
                 loaded_region_idx: region_idx,
                 save: move save,
                 global_rain: env_mod.GlobalRain.new(eff_cycle_len),
+                broken_anti_grav: env_mod.BrokenAntiGravity.new(world_seed),
                 tick: 0u32,
                 cycle_number: 0u32,
                 player_room_idx: start_room_idx,
@@ -1495,6 +2434,11 @@ impl SimWorld {
             room_to_slot: move room_to_slot,
             sound_hints: Vec.[rcmd.SoundHintCmd].with_capacity(256usize),
         }
+        w_out.meta.cycle_number = w_out.meta.save.cycle_number
+        if from_existing_save {
+            Self.sync_rooms_from_save(inout w_out)
+        }
+        move w_out
     }
 
     pub fn sound_hints(in self: Self) -> view [rcmd.SoundHintCmd] {
@@ -1575,7 +2519,9 @@ impl SimWorld {
         self.meta.global_rain = env_mod.GlobalRain.new(cycle_len)
         for i in 0usize..Vec.len(self.rooms) {
             self.rooms[i].rain.intensity = 0.0f32
-            if self.rooms[i].water.enabled {
+            if !pworld.RoomEntry.has_water(in self.rooms[i].rm) {
+                self.rooms[i].water = env_mod.Water.none()
+            } else if self.rooms[i].water.enabled {
                 self.rooms[i].water.current_level = self.rooms[i].water.base_level
             }
         }
@@ -1666,7 +2612,11 @@ impl SimWorld {
                     .TriggerHibernation(c) => {
                         // Finding 16: snapshot shelter items, update live player food, reset rain/flood, open shelter door!
                         let den_name = scen.Scenario.room_name(in scenario, c.shelter_room_idx) catch |_| String.from_str("SHELTER")
-                        let req = player_mod.slugcat_food_to_hibernate(self.meta.slugcat_class)
+                        let req = if self.meta.save.malnourished {
+                            player_mod.slugcat_max_food(self.meta.slugcat_class)
+                        } else {
+                            player_mod.slugcat_food_to_hibernate(self.meta.slugcat_class)
+                        }
                         let rem_food = if c.food_stored >= req { c.food_stored - req } else { 0i32 }
                         save_mod.SaveState.on_hibernate(inout self.meta.save, String.as_str(den_name), rem_food)
                         if self.meta.enabled_mods.msc and (player_mod.slugcat_class_to_u8(self.meta.slugcat_class) == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Artificer)) {
@@ -1677,18 +2627,38 @@ impl SimWorld {
                             }
                         }
                         self.meta.cycle_number = self.meta.save.cycle_number
-                        Vec.clear(inout self.meta.save.shelter_items)
+                        save_mod.SaveState.clear_shelter_items(inout self.meta.save)
                         match Self.room_slot(in self, c.shelter_room_idx) {
                             .Some(sh_slot) => {
+                                // Persist all alive items inside the shelter, including carried and back-stowed items (RegionState.cs:1181).
                                 for ii in 0usize..Vec.len(self.rooms[sh_slot].items.alive) {
                                     if self.rooms[sh_slot].items.alive[ii] {
                                         let ik = items_mod.item_kind_to_u8(self.rooms[sh_slot].items.kind[ii])
-                                        save_mod.SaveState.add_shelter_item(inout self.meta.save, ik, 1u16)
+                                        let isk = self.rooms[sh_slot].items.subkind[ii]
+                                        let ibt = self.rooms[sh_slot].items.bites[ii]
+                                        let ich = self.rooms[sh_slot].items.charges[ii]
+                                        let ipid = self.rooms[sh_slot].items.pearl_id[ii]
+                                        save_mod.SaveState.add_shelter_item_detail(
+                                            inout self.meta.save,
+                                            ik,
+                                            isk,
+                                            ibt,
+                                            ich,
+                                            ipid,
+                                        )
                                     }
                                 }
                                 for pi in 0usize..Vec.len(self.rooms[sh_slot].players.players) {
                                     if self.rooms[sh_slot].players.players[pi].alive and (self.rooms[sh_slot].players.players[pi].player_id == c.player_id) {
                                         self.rooms[sh_slot].players.players[pi].food_in_stomach = rem_food
+                                        self.rooms[sh_slot].players.players[pi].malnourished = false
+                                        self.rooms[sh_slot].players.players[pi].still_in_start_shelter = true
+                                        self.meta.save.food_quarters = self.rooms[sh_slot].players.players[pi].food_quarters
+                                        self.meta.save.stomach_item_valid = self.rooms[sh_slot].players.players[pi].stomach_item_valid
+                                        self.meta.save.stomach_item_kind = self.rooms[sh_slot].players.players[pi].stomach_item_kind
+                                        self.meta.save.stomach_item_bites = self.rooms[sh_slot].players.players[pi].stomach_item_bites
+                                        self.meta.save.stomach_item_subkind = self.rooms[sh_slot].players.players[pi].stomach_item_subkind
+                                        self.meta.save.stomach_item_pearl_id = self.rooms[sh_slot].players.players[pi].stomach_item_pearl_id
                                     }
                                 }
                                 match self.rooms[sh_slot].shelter {
@@ -1706,6 +2676,118 @@ impl SimWorld {
                         self.meta.hibernation_pending = true
                         self.meta.process_state = ProcessState.SleepScreen
                     }
+                    .TriggerStarveHibernate(c) => {
+                        let den_name = scen.Scenario.room_name(in scenario, c.shelter_room_idx) catch |_| String.from_str("SHELTER")
+                        save_mod.SaveState.on_starve_hibernate(inout self.meta.save, String.as_str(den_name))
+                        if self.meta.enabled_mods.msc and (player_mod.slugcat_class_to_u8(self.meta.slugcat_class) == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Artificer)) {
+                            let scav_ci = usize.from(sw.COMM_SCAVENGERS)
+                            self.meta.save.communities.global_like[scav_ci] = -1.0f32
+                            for rj in 0usize..sw.MAX_COMM_REGIONS {
+                                self.meta.save.communities.regional_like[(scav_ci * sw.MAX_COMM_REGIONS) + rj] = -1.0f32
+                            }
+                        }
+                        self.meta.cycle_number = self.meta.save.cycle_number
+                        save_mod.SaveState.clear_shelter_items(inout self.meta.save)
+                        match Self.room_slot(in self, c.shelter_room_idx) {
+                            .Some(sh_slot) => {
+                                for ii in 0usize..Vec.len(self.rooms[sh_slot].items.alive) {
+                                    if self.rooms[sh_slot].items.alive[ii] {
+                                        let ik = items_mod.item_kind_to_u8(self.rooms[sh_slot].items.kind[ii])
+                                        let isk = self.rooms[sh_slot].items.subkind[ii]
+                                        let ibt = self.rooms[sh_slot].items.bites[ii]
+                                        let ich = self.rooms[sh_slot].items.charges[ii]
+                                        let ipid = self.rooms[sh_slot].items.pearl_id[ii]
+                                        save_mod.SaveState.add_shelter_item_detail(
+                                            inout self.meta.save,
+                                            ik,
+                                            isk,
+                                            ibt,
+                                            ich,
+                                            ipid,
+                                        )
+                                    }
+                                }
+                                for pi in 0usize..Vec.len(self.rooms[sh_slot].players.players) {
+                                    if self.rooms[sh_slot].players.players[pi].alive and (self.rooms[sh_slot].players.players[pi].player_id == c.player_id) {
+                                        self.rooms[sh_slot].players.players[pi].food_in_stomach = 0i32
+                                        self.rooms[sh_slot].players.players[pi].food_quarters = 0u8
+                                        self.rooms[sh_slot].players.players[pi].malnourished = true
+                                        self.rooms[sh_slot].players.players[pi].still_in_start_shelter = true
+                                        self.meta.save.stomach_item_valid = self.rooms[sh_slot].players.players[pi].stomach_item_valid
+                                        self.meta.save.stomach_item_kind = self.rooms[sh_slot].players.players[pi].stomach_item_kind
+                                        self.meta.save.stomach_item_bites = self.rooms[sh_slot].players.players[pi].stomach_item_bites
+                                        self.meta.save.stomach_item_subkind = self.rooms[sh_slot].players.players[pi].stomach_item_subkind
+                                        self.meta.save.stomach_item_pearl_id = self.rooms[sh_slot].players.players[pi].stomach_item_pearl_id
+                                    }
+                                }
+                                match self.rooms[sh_slot].shelter {
+                                    .Some(d_val) => {
+                                        var d = d_val
+                                        d.state = doors_mod.ShelterDoorState.Opening
+                                        self.rooms[sh_slot].shelter = Option.[doors_mod.ShelterDoor].Some(d)
+                                    }
+                                    .None => {},
+                                }
+                            }
+                            .None => {},
+                        }
+                        Self.reset_cycle_rain(inout self)
+                        self.meta.hibernation_pending = true
+                        self.meta.process_state = ProcessState.StarveScreen
+                    }
+                    .TriggerStarveDeath(c) => {
+                        if self.meta.save.karma_reinforced {
+                            Self.record_death_karma_flower(inout self, in scenario, c.shelter_room_idx, c.player_id)
+                        }
+                        match Self.room_slot(in self, c.shelter_room_idx) {
+                            .Some(sh_slot) => {
+                                for pi in 0usize..Vec.len(self.rooms[sh_slot].players.players) {
+                                    if self.rooms[sh_slot].players.players[pi].alive and (self.rooms[sh_slot].players.players[pi].player_id == c.player_id) {
+                                        self.rooms[sh_slot].players.players[pi].dead = true
+                                        self.rooms[sh_slot].players.players[pi].body_mode = player_mod.BodyModeIndex.Dead
+                                    }
+                                }
+                            }
+                            .None => {},
+                        }
+                        save_mod.SaveState.on_death(inout self.meta.save)
+                        self.meta.process_state = ProcessState.DeathScreen
+                    }
+                    .ReportConsumedItem(c) => {
+                        let rcode = match scen.Scenario.room(in scenario, c.room_idx) catch |_| pworld.RoomEntry.{
+                            name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+                            width: 0u32, height: 0u32, water_level: -1i32, default_water: -1i32, flags: 0u32,
+                            camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: 0u32,
+                            exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+                            node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+                            effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+                            spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+                            settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+                        } {
+                            rm_entry => scen.Scenario.region_code(in scenario, rm_entry.region_idx) catch |_| String.from_str("SU"),
+                        }
+                        let ri = save_mod.SaveState.find_or_add_region(inout self.meta.save, String.as_str(rcode))
+                        save_mod.RegionState.report_consumed_item(inout self.meta.save.regions[ri], c.room_idx, c.obj_idx, c.wait_cycles)
+                    }
+                    .ProgressLineage(c) => {
+                        let roll = rwc.rng_f32(self.meta.tick, c.room_idx, c.creature_id, 811u32)
+                        if (c.lineage_chance >= 1.0f32) or (roll < c.lineage_chance) {
+                            let rcode = match scen.Scenario.room(in scenario, c.room_idx) catch |_| pworld.RoomEntry.{
+                                name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+                                width: 0u32, height: 0u32, water_level: -1i32, default_water: -1i32, flags: 0u32,
+                                camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: 0u32,
+                                exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+                                node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+                                effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+                                spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+                                settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+                            } {
+                                rm_entry => scen.Scenario.region_code(in scenario, rm_entry.region_idx) catch |_| String.from_str("SU"),
+                            }
+                            let ri = save_mod.SaveState.find_or_add_region(inout self.meta.save, String.as_str(rcode))
+                            save_mod.RegionState.advance_lineage(inout self.meta.save.regions[ri], c.lineage_group_id)
+                        }
+                    }
                     .TriggerGateTransition(c) => {
                         self.meta.gate_transition_pending = true
                         self.meta.pending_gate_room = c.gate_room_idx
@@ -1714,6 +2796,10 @@ impl SimWorld {
                     }
                     .RecordKill(c) => {
                         if c.victim_kind == sw.creature_kind_to_u8(sw.CreatureKind.Slugcat) {
+                            if self.meta.save.karma_reinforced {
+                                let pid_k = self.meta.player_id
+                                Self.record_death_karma_flower(inout self, in scenario, c.room_idx, pid_k)
+                            }
                             save_mod.SaveState.on_death(inout self.meta.save)
                         } else if c.killer_id == self.meta.player_id {
                             self.meta.kill_count = self.meta.kill_count + 1u32
@@ -1723,11 +2809,11 @@ impl SimWorld {
                     .AddKarma(delta) => {
                         save_mod.SaveState.add_karma(inout self.meta.save, delta)
                     }
-                    .ReinforceKarma(c) => {
+                    .ReinforceKarma(_) => {
                         self.meta.save.karma_reinforced = true
-                        self.meta.save.flower_room_name = scen.Scenario.room_name(in scenario, c.room_idx) catch |_| String.new()
-                        self.meta.save.flower_pos_x = c.pos_x
-                        self.meta.save.flower_pos_y = c.pos_y
+                        self.meta.save.flower_room_name = String.new()
+                        self.meta.save.flower_pos_x = 0.0f32
+                        self.meta.save.flower_pos_y = 0.0f32
                     }
                     .EmitSoundHint(c) => {
                         self.meta.sound_hint_count = self.meta.sound_hint_count + 1u64
@@ -1806,6 +2892,33 @@ impl SimWorld {
         }
     }
 
+    fn record_death_karma_flower(inout self: Self, in scenario: scen.Scenario, room_idx: u32, player_id: u32) needs Alloc {
+        let rname = scen.Scenario.room_name(in scenario, room_idx) catch |_| String.new()
+        if String.len(rname) == 0usize {
+            return
+        }
+        var fx: f32 = 80.0f32
+        var fy: f32 = 40.0f32
+        match Self.room_slot(in self, room_idx) {
+            .Some(sl) => {
+                for pi in 0usize..Vec.len(self.rooms[sl].players.players) {
+                    if self.rooms[sl].players.players[pi].alive and (self.rooms[sl].players.players[pi].player_id == player_id) {
+                        let bi = usize.from(self.rooms[sl].players.players[pi].body_chunk)
+                        if (bi < Vec.len(self.rooms[sl].chunks.alive)) and self.rooms[sl].chunks.alive[bi] {
+                            fx = self.rooms[sl].chunks.pos_x[bi]
+                            fy = self.rooms[sl].chunks.pos_y[bi]
+                        }
+                        break
+                    }
+                }
+            }
+            .None => {},
+        }
+        self.meta.save.flower_room_name = move rname
+        self.meta.save.flower_pos_x = fx
+        self.meta.save.flower_pos_y = fy
+    }
+
     fn apply_creature_transfer(
         inout self: Self,
         creature_id: u32,
@@ -1860,19 +2973,46 @@ impl SimWorld {
             }
         }
         var food: i32 = 0i32
+        var food_q: u8 = 0u8
+        var maln: bool = false
         var sed: f32 = 0.0f32
+        var st_valid: bool = false
+        var st_kind: u8 = 0u8
+        var st_bites: u8 = 0u8
+        var st_subkind: u8 = 0u8
+        var st_pearl: u16 = 0u16
+        var held_cid: u32 = player_mod.INVALID_HELD_CREATURE
+        var held_ckind: u8 = 0u8
         var cls = self.meta.slugcat_class
         var saved_msc = player_mod.MscPlayerState.new(cls, 0.0f32, 0.0f32)
         for pi in 0usize..Vec.len(self.rooms[from_slot].players.players) {
             if self.rooms[from_slot].players.players[pi].alive and (self.rooms[from_slot].players.players[pi].player_id == player_id) {
                 food = self.rooms[from_slot].players.players[pi].food_in_stomach
+                food_q = self.rooms[from_slot].players.players[pi].food_quarters
+                maln = self.rooms[from_slot].players.players[pi].malnourished
                 sed = self.rooms[from_slot].players.players[pi].sedation
+                st_valid = self.rooms[from_slot].players.players[pi].stomach_item_valid
+                st_kind = self.rooms[from_slot].players.players[pi].stomach_item_kind
+                st_bites = self.rooms[from_slot].players.players[pi].stomach_item_bites
+                st_subkind = self.rooms[from_slot].players.players[pi].stomach_item_subkind
+                st_pearl = self.rooms[from_slot].players.players[pi].stomach_item_pearl_id
+                held_cid = self.rooms[from_slot].players.players[pi].held_creature_id
+                held_ckind = self.rooms[from_slot].players.players[pi].held_creature_kind
                 cls = self.rooms[from_slot].players.players[pi].slugcat_class
                 saved_msc = self.rooms[from_slot].players.players[pi].msc
                 // Clear active MSC abilities & Yeek boost on room boundary transition.
                 player_mod.MscPlayerState.clear_active_abilities(inout saved_msc)
                 saved_msc.held_yeek_boost = false
                 break
+            }
+        }
+        // Snapshot carried creature before removing player so it travels through the shortcut pipe (ShortcutHandler.cs)!
+        var carried_ac = Option.[creatures_mod.AbstractCreature].None
+        if held_cid != player_mod.INVALID_HELD_CREATURE {
+            carried_ac = creatures_mod.CreatureStore.snapshot_abstract(in self.rooms[from_slot].creatures, held_cid)
+            match carried_ac {
+                .Some(_) => RoomSim.despawn_creature_by_id(inout self.rooms[from_slot], held_cid),
+                .None => { held_cid = player_mod.INVALID_HELD_CREATURE },
             }
         }
         // Finding 4: transfer carried & back-stowed items along with Slugcat!
@@ -1882,8 +3022,30 @@ impl SimWorld {
         let dest = rwc.tile_center(dest_tile_x, dest_tile_y)
         let new_pslot = RoomSim.spawn_player(inout self.rooms[to_slot], player_id, cls, dest.x, dest.y, food)
         if new_pslot < Vec.len(self.rooms[to_slot].players.players) {
+            self.rooms[to_slot].players.players[new_pslot].food_quarters = food_q
+            self.rooms[to_slot].players.players[new_pslot].malnourished = maln
+            self.rooms[to_slot].players.players[new_pslot].still_in_start_shelter = false
             self.rooms[to_slot].players.players[new_pslot].sedation = sed
+            self.rooms[to_slot].players.players[new_pslot].stomach_item_valid = st_valid
+            self.rooms[to_slot].players.players[new_pslot].stomach_item_kind = st_kind
+            self.rooms[to_slot].players.players[new_pslot].stomach_item_bites = st_bites
+            self.rooms[to_slot].players.players[new_pslot].stomach_item_subkind = st_subkind
+            self.rooms[to_slot].players.players[new_pslot].stomach_item_pearl_id = st_pearl
             self.rooms[to_slot].players.players[new_pslot].msc = saved_msc
+            match carried_ac {
+                .Some(ac) => {
+                    RoomSim.spawn_creature_from_abstract(inout self.rooms[to_slot], in ac, dest.x, dest.y)
+                    match creatures_mod.CreatureStore.find_slot_by_id(in self.rooms[to_slot].creatures, held_cid) {
+                        .Some(csi) => {
+                            self.rooms[to_slot].creatures.slots[csi].held_by_player_id = player_id
+                            self.rooms[to_slot].players.players[new_pslot].held_creature_id = held_cid
+                            self.rooms[to_slot].players.players[new_pslot].held_creature_kind = held_ckind
+                        }
+                        .None => {},
+                    }
+                }
+                .None => {},
+            }
         }
         RoomSim.restore_player_items(inout self.rooms[to_slot], new_pslot, dest.x, dest.y, g0, g1, back)
         env_mod.ShortcutHandler.set_cooldown(inout self.rooms[to_slot].shortcuts, env_mod.VESSEL_ENTITY_PLAYER, player_id, 24u16)
@@ -1942,11 +3104,13 @@ impl SimWorld {
         TickContext.{
             tick: tick,
             global_rain: self.meta.global_rain,
+            broken_anti_grav_factor: env_mod.BrokenAntiGravity.current_anti_gravity(in self.meta.broken_anti_grav),
             player_input: input,
             player_room_idx: self.meta.player_room_idx,
             player_karma: self.meta.save.karma,
             player_karma_cap: self.meta.save.karma_cap,
             karma_reinforced: self.meta.save.karma_reinforced,
+            malnourished: self.meta.save.malnourished,
             has_mark_of_communication: self.meta.save.has_mark_of_communication,
             slugcat_class: player_mod.slugcat_class_to_u8(self.meta.slugcat_class),
             moon_neurons_remaining: self.meta.save.moon_neurons_remaining,
@@ -1965,6 +3129,7 @@ impl SimWorld {
         Vec.clear(inout self.sound_hints)
         let tick = self.meta.tick
         env_mod.GlobalRain.step(inout self.meta.global_rain, tick)
+        env_mod.BrokenAntiGravity.step(inout self.meta.broken_anti_grav, tick)
         let ctx = Self.build_tick_context(in self, tick, in input)
         let n = Vec.len(self.rooms)
         for i in 0usize..n {
@@ -1983,6 +3148,7 @@ impl SimWorld {
         Vec.clear(inout self.sound_hints)
         let tick = self.meta.tick
         env_mod.GlobalRain.step(inout self.meta.global_rain, tick)
+        env_mod.BrokenAntiGravity.step(inout self.meta.broken_anti_grav, tick)
         let ctx = Self.build_tick_context(in self, tick, in input)
         if num_threads <= 1u32 {
             let n = Vec.len(self.rooms)
@@ -2041,6 +3207,16 @@ impl OverWorld {
             return
         }
         var out_food: i32 = 0i32
+        var out_food_q: u8 = 0u8
+        var out_maln: bool = false
+        var out_st_valid: bool = false
+        var out_st_kind: u8 = 0u8
+        var out_st_bites: u8 = 0u8
+        var out_st_subkind: u8 = 0u8
+        var out_st_pearl: u16 = 0u16
+        var out_held_cid: u32 = player_mod.INVALID_HELD_CREATURE
+        var out_held_ckind: u8 = 0u8
+        var out_carried_ac = Option.[creatures_mod.AbstractCreature].None
         var out_msc = player_mod.MscPlayerState.new(world.meta.slugcat_class, 0.0f32, 0.0f32)
         var g0 = CarriedItemSnapshot.none()
         var g1 = CarriedItemSnapshot.none()
@@ -2051,10 +3227,26 @@ impl OverWorld {
                 for pi in 0usize..Vec.len(world.rooms[old_slot].players.players) {
                     if world.rooms[old_slot].players.players[pi].alive and (world.rooms[old_slot].players.players[pi].player_id == pid) {
                         out_food = world.rooms[old_slot].players.players[pi].food_in_stomach
+                        out_food_q = world.rooms[old_slot].players.players[pi].food_quarters
+                        out_maln = world.rooms[old_slot].players.players[pi].malnourished
+                        out_st_valid = world.rooms[old_slot].players.players[pi].stomach_item_valid
+                        out_st_kind = world.rooms[old_slot].players.players[pi].stomach_item_kind
+                        out_st_bites = world.rooms[old_slot].players.players[pi].stomach_item_bites
+                        out_st_subkind = world.rooms[old_slot].players.players[pi].stomach_item_subkind
+                        out_st_pearl = world.rooms[old_slot].players.players[pi].stomach_item_pearl_id
+                        out_held_cid = world.rooms[old_slot].players.players[pi].held_creature_id
+                        out_held_ckind = world.rooms[old_slot].players.players[pi].held_creature_kind
                         out_msc = world.rooms[old_slot].players.players[pi].msc
                         player_mod.MscPlayerState.clear_active_abilities(inout out_msc)
                         out_msc.held_yeek_boost = false
                         break
+                    }
+                }
+                if out_held_cid != player_mod.INVALID_HELD_CREATURE {
+                    out_carried_ac = creatures_mod.CreatureStore.snapshot_abstract(in world.rooms[old_slot].creatures, out_held_cid)
+                    match out_carried_ac {
+                        .Some(_) => RoomSim.despawn_creature_by_id(inout world.rooms[old_slot], out_held_cid),
+                        .None => { out_held_cid = player_mod.INVALID_HELD_CREATURE },
                     }
                 }
                 let (cg0, cg1, cback) = RoomSim.capture_and_despawn_player_items(inout world.rooms[old_slot], pid)
@@ -2075,8 +3267,8 @@ impl OverWorld {
         let prev_sounds = world.meta.sound_hint_count
         let from_left = world.meta.pending_gate_from_left
 
-        var next_world = SimWorld.load_region_with_mods(in scenario, target_region_idx, cls, cycle_len, in prev_mods)
-        next_world.meta.save = move saved
+        // Pass the real SaveState into region population BEFORE rooms populate (OverWorld.cs, World.cs:93).
+        var next_world = SimWorld.load_region_for_gate(in scenario, target_region_idx, cls, cycle_len, in prev_mods, move saved)
         next_world.meta.global_rain = prev_rain
         next_world.meta.tick = prev_tick
         next_world.meta.kill_count = prev_kills
@@ -2086,7 +3278,7 @@ impl OverWorld {
         SimWorld.sync_rooms_from_save(inout next_world)
 
         // Reposition player on the opposite side of mid_x (from_left=true -> spawn right, from_left=false -> spawn left)
-        // and restore food + carried/back items + mark destination room visited on restored SaveState!
+        // and restore food + carried/back items + carried creature + mark destination room visited on restored SaveState!
         let dest_room = next_world.meta.player_room_idx
         match SimWorld.room_slot(in next_world, dest_room) {
             .Some(nslot) => {
@@ -2096,7 +3288,32 @@ impl OverWorld {
                 RoomSim.remove_player(inout next_world.rooms[nslot], pid)
                 let pslot = RoomSim.spawn_player(inout next_world.rooms[nslot], pid, cls, dest_pos.x, dest_pos.y, out_food)
                 if pslot < Vec.len(next_world.rooms[nslot].players.players) {
+                    next_world.rooms[nslot].players.players[pslot].food_quarters = out_food_q
+                    next_world.rooms[nslot].players.players[pslot].malnourished = out_maln
+                    next_world.rooms[nslot].players.players[pslot].stomach_item_valid = out_st_valid
+                    next_world.rooms[nslot].players.players[pslot].stomach_item_kind = out_st_kind
+                    next_world.rooms[nslot].players.players[pslot].stomach_item_bites = out_st_bites
+                    next_world.rooms[nslot].players.players[pslot].stomach_item_subkind = out_st_subkind
+                    next_world.rooms[nslot].players.players[pslot].stomach_item_pearl_id = out_st_pearl
                     next_world.rooms[nslot].players.players[pslot].msc = out_msc
+                    match out_carried_ac {
+                        .Some(ac) => {
+                            var ac_mut = ac
+                            let new_cid = next_world.meta.next_creature_id
+                            next_world.meta.next_creature_id = new_cid + 1u32
+                            ac_mut.creature_id = new_cid
+                            RoomSim.spawn_creature_from_abstract(inout next_world.rooms[nslot], in ac_mut, dest_pos.x, dest_pos.y)
+                            match creatures_mod.CreatureStore.find_slot_by_id(in next_world.rooms[nslot].creatures, new_cid) {
+                                .Some(csi) => {
+                                    next_world.rooms[nslot].creatures.slots[csi].held_by_player_id = pid
+                                    next_world.rooms[nslot].players.players[pslot].held_creature_id = new_cid
+                                    next_world.rooms[nslot].players.players[pslot].held_creature_kind = out_held_ckind
+                                }
+                                .None => {},
+                            }
+                        }
+                        .None => {},
+                    }
                 }
                 RoomSim.restore_player_items(inout next_world.rooms[nslot], pslot, dest_pos.x, dest_pos.y, g0, g1, back)
                 let rcode = scen.Scenario.region_code(in scenario, next_world.rooms[nslot].rm.region_idx) catch |_| String.from_str("SU")
@@ -2288,10 +3505,10 @@ impl ProcessManager {
         }
     }
 
-    // Finding 16: Wake from SleepScreen after hibernation back to Game.
+    // Finding 16: Wake from SleepScreen or StarveScreen after hibernation back to Game.
     pub fn wake_from_sleep(inout self: Self) {
         match self.state {
-            .SleepScreen => {
+            .SleepScreen | .StarveScreen => {
                 match core.replace(inout self.game, Option.[RainWorldGame].None) {
                     .Some(g_val) => {
                         var g = move g_val
@@ -2488,9 +3705,9 @@ test "carried items transfer unloaded exit restore hibernation gate preservation
         0usize,
         80.0f32,
         40.0f32,
-        CarriedItemSnapshot.{ valid: true, kind: items_mod.item_kind_to_u8(items_mod.ItemKind.DangleFruit), bites: 1u8, charges: 0u8, pearl_id: 0u16, organic_spear: false, pad1: 0u8 },
-        CarriedItemSnapshot.{ valid: true, kind: items_mod.item_kind_to_u8(items_mod.ItemKind.Rock), bites: 0u8, charges: 0u8, pearl_id: 0u16, organic_spear: false, pad1: 0u8 },
-        CarriedItemSnapshot.{ valid: true, kind: items_mod.item_kind_to_u8(items_mod.ItemKind.Spear), bites: 0u8, charges: 0u8, pearl_id: 0u16, organic_spear: false, pad1: 0u8 },
+        CarriedItemSnapshot.{ valid: true, kind: items_mod.item_kind_to_u8(items_mod.ItemKind.DangleFruit), bites: 1u8, charges: 0u8, pearl_id: 0u16, organic_spear: false, subkind: 0u8, food_points: 1i32 },
+        CarriedItemSnapshot.{ valid: true, kind: items_mod.item_kind_to_u8(items_mod.ItemKind.Rock), bites: 0u8, charges: 0u8, pearl_id: 0u16, organic_spear: false, subkind: 0u8, food_points: 0i32 },
+        CarriedItemSnapshot.{ valid: true, kind: items_mod.item_kind_to_u8(items_mod.ItemKind.Spear), bites: 0u8, charges: 0u8, pearl_id: 0u16, organic_spear: false, subkind: 0u8, food_points: 0i32 },
     )
     RoomSim.despawn_item(inout world.rooms[0usize], f_id)
     RoomSim.despawn_item(inout world.rooms[0usize], rk_id)
@@ -2618,7 +3835,7 @@ test "carried items transfer unloaded exit restore hibernation gate preservation
                 0usize,
                 80.0f32,
                 40.0f32,
-                CarriedItemSnapshot.{ valid: true, kind: items_mod.item_kind_to_u8(items_mod.ItemKind.Spear), bites: 0u8, charges: 0u8, pearl_id: 0u16, organic_spear: false, pad1: 0u8 },
+                CarriedItemSnapshot.{ valid: true, kind: items_mod.item_kind_to_u8(items_mod.ItemKind.Spear), bites: 0u8, charges: 0u8, pearl_id: 0u16, organic_spear: false, subkind: 0u8, food_points: 0i32 },
                 CarriedItemSnapshot.none(),
                 CarriedItemSnapshot.none(),
             )
@@ -2852,19 +4069,26 @@ test "tier1 r1 regression player transfer releases held cicada and clears boost"
     let c_hc = usize.from(w.rooms[0usize].creatures.slots[0usize].chunk_indices[0usize])
     w.rooms[0usize].chunks.kinematic[c_hc] = true
 
-    // Transfer player from room 0 to room 1 -> destination player has NO phantom boost, source Cicada is freed on next step!
+    // Transfer player from room 0 to room 1 -> carried Cicada transfers WITH Slugcat into room 1 (ShortcutHandler.cs)!
     Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.TransferPlayerToRoom(rcmd.TransferPlayerCmd.{
         player_id: pid, from_room: r0_idx, to_room: r1_idx, dest_exit_idx: 0u32, dest_tile_x: 4i32, dest_tile_y: 1i32,
     }))
     SimWorld.commit_all_room_cmds(inout w, in sc)
     SimWorld.step_sequential(inout w, in sc, in player_mod.PlayerInput.neutral())
 
-    assert(w.rooms[0usize].creatures.slots[0usize].held_by_player_id == creatures_mod.INVALID_CREATURE)
-    assert(!w.rooms[0usize].chunks.kinematic[c_hc])
-    assert(!w.rooms[0usize].creatures.cicadas.states[cti].carried_by_player)
+    assert(creatures_mod.CreatureStore.alive_count(in w.rooms[0usize].creatures) == 0u32)
+    assert(creatures_mod.CreatureStore.alive_count(in w.rooms[1usize].creatures) == 1u32)
     assert(Vec.len(w.rooms[1usize].players.players) >= 1usize)
-    assert(!w.rooms[1usize].players.players[0usize].held_creature_cicada_boost)
-    assert(!w.rooms[1usize].players.players[0usize].cicada_boost_heavy)
+    assert(w.rooms[1usize].players.players[0usize].held_creature_id == cid)
+    assert(w.rooms[1usize].creatures.slots[0usize].held_by_player_id == pid)
+    assert(w.rooms[1usize].players.players[0usize].held_creature_cicada_boost)
+
+    // And if a held creature's holder vanishes unexpectedly without transferring it, orphan cleanup still frees it!
+    w.rooms[1usize].players.players[0usize].held_creature_id = player_mod.INVALID_HELD_CREATURE
+    SimWorld.step_sequential(inout w, in sc, in player_mod.PlayerInput.neutral())
+    assert(w.rooms[1usize].creatures.slots[0usize].held_by_player_id == creatures_mod.INVALID_CREATURE)
+    let c1_hc = usize.from(w.rooms[1usize].creatures.slots[0usize].chunk_indices[0usize])
+    assert(!w.rooms[1usize].chunks.kinematic[c1_hc])
 
     scen.Scenario.close(inout sc)
 }
@@ -2963,7 +4187,7 @@ test "tier3 r1 regressions pearl_id cross room transfer echo idempotency and bid
         0usize,
         80.0f32,
         40.0f32,
-        CarriedItemSnapshot.{ valid: true, kind: items_mod.item_kind_to_u8(items_mod.ItemKind.Pearl), bites: 0u8, charges: 0u8, pearl_id: 19u16, organic_spear: false, pad1: 0u8 },
+        CarriedItemSnapshot.{ valid: true, kind: items_mod.item_kind_to_u8(items_mod.ItemKind.Pearl), bites: 0u8, charges: 0u8, pearl_id: 19u16, organic_spear: false, subkind: 0u8, food_points: 0i32 },
         CarriedItemSnapshot.none(),
         CarriedItemSnapshot.none(),
     )

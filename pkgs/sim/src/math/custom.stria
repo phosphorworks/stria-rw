@@ -152,6 +152,108 @@ pub fn pack_y_to_sim_ty(pack_y: i32, room_height: u32) -> i32 {
     i32.trunc(i64.from(room_height) - 1i64 - i64.from(pack_y))
 }
 
+// ---- Dynamic solid tile override boxes (ShelterDoor & RegionGate barriers, zero heap alloc) ----
+
+@flat
+pub struct TileSolidBox {
+    active: bool,
+    pad0: u8,
+    pad1: u16,
+    min_tx: i32,
+    max_tx: i32,
+    min_ty: i32,
+    max_ty: i32,
+}
+
+impl TileSolidBox {
+    @no_drop_alloc
+    pub fn inactive() -> Self {
+        Self.{
+            active: false,
+            pad0: 0u8,
+            pad1: 0u16,
+            min_tx: 0i32,
+            max_tx: -1i32,
+            min_ty: 0i32,
+            max_ty: -1i32,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn new(min_tx: i32, max_tx: i32, min_ty: i32, max_ty: i32) -> Self {
+        Self.{
+            active: true,
+            pad0: 0u8,
+            pad1: 0u16,
+            min_tx: min_tx,
+            max_tx: max_tx,
+            min_ty: min_ty,
+            max_ty: max_ty,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn contains(in self: Self, tx: i32, ty: i32) -> bool {
+        self.active and (tx >= self.min_tx) and (tx <= self.max_tx) and (ty >= self.min_ty) and (ty <= self.max_ty)
+    }
+}
+
+@flat
+pub struct TileSolidOverrides {
+    boxes: [TileSolidBox; 3],
+    has_any: bool,
+    pad0: u8,
+    pad1: u16,
+}
+
+impl TileSolidOverrides {
+    @no_drop_alloc
+    pub fn empty() -> Self {
+        let b = TileSolidBox.inactive()
+        Self.{
+            boxes: [b, b, b],
+            has_any: false,
+            pad0: 0u8,
+            pad1: 0u16,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn set_box(inout self: Self, slot: usize, b: TileSolidBox) {
+        if slot < 3usize {
+            self.boxes[slot] = b
+            self.has_any = self.boxes[0usize].active or self.boxes[1usize].active or self.boxes[2usize].active
+        }
+    }
+
+    @no_drop_alloc
+    pub fn is_solid_at(in self: Self, tx: i32, ty: i32) -> bool {
+        if !self.has_any {
+            return false
+        }
+        TileSolidBox.contains(in self.boxes[0usize], tx, ty) or
+            TileSolidBox.contains(in self.boxes[1usize], tx, ty) or
+            TileSolidBox.contains(in self.boxes[2usize], tx, ty)
+    }
+
+    pub fn hash_into(in self: Self, inout h: StateHasher) {
+        StateHasher.write_bool(inout h, self.has_any)
+        if !self.has_any {
+            return
+        }
+        for i in 0usize..3usize {
+            let b = self.boxes[i]
+            StateHasher.write_bool(inout h, b.active)
+            if b.active {
+                StateHasher.write_i32(inout h, b.min_tx)
+                StateHasher.write_i32(inout h, b.max_tx)
+                StateHasher.write_i32(inout h, b.min_ty)
+                StateHasher.write_i32(inout h, b.max_ty)
+            }
+        }
+    }
+}
+
 // Queries a room tile in Y-up simulation tile coordinates (sim_ty = 0 is bottom floor).
 pub fn query_room_tile(
     in scenario: scen.Scenario,
@@ -174,6 +276,25 @@ pub fn query_room_tile(
     }
     let pack_y = sim_ty_to_pack_y(sim_ty, rm.height)
     scen.Scenario.tile_at_entry(in scenario, in rm, u32.trunc(sim_tx), u32.trunc(pack_y)) catch |_| pworld.TileCell.air()
+}
+
+// Queries a room tile in Y-up simulation coordinates applying dynamic door/gate solidity overrides.
+pub fn query_room_tile_with_overrides(
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    in overrides: TileSolidOverrides,
+    sim_tx: i32,
+    sim_ty: i32,
+) -> pworld.TileCell {
+    if TileSolidOverrides.is_solid_at(in overrides, sim_tx, sim_ty) {
+        return pworld.TileCell.{
+            terrain: pworld.TERRAIN_SOLID,
+            flags: 0u8,
+            shortcut_type: pworld.SHORTCUT_NONE,
+            slope_dir: pworld.SLOPE_NONE,
+        }
+    }
+    query_room_tile(in scenario, in rm, sim_tx, sim_ty)
 }
 
 // Queries precomputed TerrainProximity in Y-up simulation tile coordinates.
@@ -242,17 +363,25 @@ pub fn lerp_and_tick(a: f32, b: f32, lerp_fac: f32, tick_step: f32) -> f32 {
     b
 }
 
+// Exact Rain World RWCustom.Custom.SCurve(x, k) mapping [0, 1] -> [0, 1].
 pub fn s_curve(x: f32, k: f32) -> f32 {
     let xc = math.clamp_f32(x, 0.0f32, 1.0f32)
     let x2 = (xc * 2.0f32) - 1.0f32
-    let kk = math.clamp_f32(k, -0.9999f32, 0.9999f32)
-    let denom = (1.0f32 - kk) + (kk * math.abs_f32(x2))
-    let curved = if !(math.abs_f32(denom) > 1.0e-6f32) {
-        x2
-    } else {
-        ((1.0f32 - kk) * x2) / denom
+    let kk = math.max_f32(k, 0.0001f32)
+    if x2 < 0.0f32 {
+        let xa = math.abs_f32(1.0f32 + x2)
+        let denom = (kk - xa) + 1.0f32
+        if !(math.abs_f32(denom) > 1.0e-6f32) {
+            return 0.0f32
+        }
+        return math.clamp_f32(((kk * xa) / denom) * 0.5f32, 0.0f32, 1.0f32)
     }
-    math.clamp_f32((curved * 0.5f32) + 0.5f32, 0.0f32, 1.0f32)
+    let k2 = -1.0f32 - kk
+    let denom = (k2 - x2) + 1.0f32
+    if !(math.abs_f32(denom) > 1.0e-6f32) {
+        return 1.0f32
+    }
+    math.clamp_f32(0.5f32 + (((k2 * x2) / denom) * 0.5f32), 0.0f32, 1.0f32)
 }
 
 pub fn clamped_map(val: f32, from_a: f32, from_b: f32, to_a: f32, to_b: f32) -> f32 {

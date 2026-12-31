@@ -31,6 +31,7 @@ import physics/chunks as pchunks
 import scenario as scen
 import std/core as core
 import std/math as math
+import std/text/str as str_mod
 import story/overseer as overseer_mod
 import world/cmd as rcmd
 import world/environment as env_mod
@@ -225,8 +226,12 @@ impl CreatureStore {
                 u8.trunc(ci),
             )
             c_indices[ci] = cidx
+            let cu = usize.from(cidx)
+            if sw.creature_kind_to_u8(kind) == sw.creature_kind_to_u8(sw.CreatureKind.Deer) {
+                // Rain Deer walk on tall stilt legs with non-colliding antlers so Slugcat passes beneath them cleanly.
+                chunks.collision_layer[cu] = 2u8
+            }
             if in_den {
-                let cu = usize.from(cidx)
                 chunks.collide_with_terrain[cu] = false
                 chunks.collide_with_objects[cu] = false
                 chunks.kinematic[cu] = true
@@ -297,6 +302,10 @@ impl CreatureStore {
             rain_tracker: trackers_mod.RainTracker.new(),
             social_memory: sw.SocialMemory.new(),
             pather: aimap_mod.StandardPather.new(room_idx),
+            lineage_group_id: 0u32,
+            lineage_step: 0u32,
+            lineage_chance: 0.0f32,
+            rain_death: 0.0f32,
         }
 
         if reused {
@@ -454,6 +463,9 @@ impl CreatureStore {
                     msc_scav_king_plates: msc_king_plates,
                     msc_firebug_eggs: msc_fb_eggs,
                     msc_slugpup_food: msc_pup_food,
+                    lineage_group_id: s.lineage_group_id,
+                    lineage_step: s.lineage_step,
+                    lineage_chance: s.lineage_chance,
                     social_memory: s.social_memory,
                 })
             }
@@ -493,6 +505,9 @@ impl CreatureStore {
         self.slots[i].health_state.dead = ac.dead
         self.slots[i].hunger = ac.hunger
         self.slots[i].sedation = ac.sedation
+        self.slots[i].lineage_group_id = ac.lineage_group_id
+        self.slots[i].lineage_step = ac.lineage_step
+        self.slots[i].lineage_chance = ac.lineage_chance
         self.slots[i].social_memory = ac.social_memory
         if self.slots[i].tier1_idx != INVALID_CREATURE {
             let ti = usize.from(self.slots[i].tier1_idx)
@@ -668,6 +683,7 @@ impl CreatureStore {
     ) {
         let i = usize.from(slot_idx)
         if (i < Vec.len(self.alive)) and self.alive[i] {
+            items_mod.ItemStore.release_spears_stuck_in_creature(inout items, inout chunks, self.slots[i].creature_id)
             let k = self.slots[i].kind
             let t2_idx = self.slots[i].tier2_idx
             let t3_idx = self.slots[i].tier3_idx
@@ -833,6 +849,10 @@ impl CreatureStore {
                 trackers_mod.RainTracker.hash_into(in s.rain_tracker, inout h)
                 sw.SocialMemory.hash_into(in s.social_memory, inout h)
                 aimap_mod.StandardPather.hash_into(in s.pather, inout h)
+                rwc.StateHasher.write_u32(inout h, s.lineage_group_id)
+                rwc.StateHasher.write_u32(inout h, s.lineage_step)
+                rwc.StateHasher.write_f32(inout h, s.lineage_chance)
+                rwc.StateHasher.write_f32(inout h, s.rain_death)
             }
         }
         lizard_mod.LizardPool.hash_into(in self.lizards, inout h)
@@ -903,7 +923,8 @@ impl DenSpawner {
     }
 
     // Populates all valid creatures for room_idx from world.rwbin SEC_SPAWNS (filtered by slugcat_mask, lineage & MSC gate!).
-    pub fn spawn_room_creatures_with_msc(
+    // Also records matched NONE lineage steps that roll to progress (WorldLoader.cs:1758-1762).
+    pub fn spawn_room_creatures_with_lineage(
         inout store: CreatureStore,
         inout chunks: pchunks.BodyChunkTable,
         in scenario: scen.Scenario,
@@ -912,6 +933,9 @@ impl DenSpawner {
         slugcat_mask: u64,
         msc_enabled: bool,
         world_seed: u32,
+        lineage_groups: view [u32],
+        lineage_steps: view [u32],
+        inout progressed_none_groups: Vec[u32],
         inout next_creature_id: u32,
     ) -> u32 needs Alloc {
         if (rm.spawn_count == 0u32) or (rm.width == 0u32) or (rm.height == 0u32) {
@@ -927,16 +951,36 @@ impl DenSpawner {
             if (sp.slugcat_mask != 0u64) and ((sp.slugcat_mask & slugcat_mask) == 0u64) {
                 continue
             }
-            // Lineage spawners start at step 0 on a fresh cycle (later cycles advance via SaveState.lineage_steps).
-            if (sp.is_lineage != 0u8) and (sp.lineage_step != 0u32) {
-                continue
+            // Lineage spawners match the current persisted lineage step for their lineage_group_id!
+            if sp.is_lineage != 0u8 {
+                var target_step: u32 = 0u32
+                let ln = Slice.len(lineage_groups)
+                for li in 0usize..ln {
+                    if (lineage_groups[li] == sp.lineage_group_id) and (li < Slice.len(lineage_steps)) {
+                        target_step = lineage_steps[li]
+                        break
+                    }
+                }
+                if sp.lineage_step != target_step {
+                    continue
+                }
             }
             let cname = scen.Scenario.world_string(in scenario, sp.creature_type_off, sp.creature_type_len) catch |_| {
                 continue
             }
-            let kind = match sw.CreatureKind.from_rw_name(String.as_str(cname)) {
+            let cname_s = String.as_str(cname)
+            let kind = match sw.CreatureKind.from_rw_name(cname_s) {
                 .Some(k) => k,
-                .None => { continue }
+                .None => {
+                    // WorldLoader.cs:1758 rolls ChanceToProgress for matched NONE lineage steps on world load.
+                    if (sp.is_lineage != 0u8) and (sp.lineage_group_id != 0u32) and (sp.lineage_chance > 0.0f32) and ((Slice.len(cname_s) == 0usize) or str_mod.eq_ignore_ascii_case(cname_s, "NONE")) {
+                        let roll = rwc.rng_f32(world_seed, room_idx, sp.lineage_group_id, 783u32)
+                        if (sp.lineage_chance >= 1.0f32) or (roll < sp.lineage_chance) {
+                            Vec.push(inout progressed_none_groups, sp.lineage_group_id)
+                        }
+                    }
+                    continue
+                }
             }
             if (!msc_enabled) and sw.creature_kind_is_msc(kind) {
                 continue
@@ -962,7 +1006,7 @@ impl DenSpawner {
                 let stagger_in_den = k >= 2u32
                 let den_delay = if stagger_in_den { u16.trunc(k * 20u32) } else { 0u16 }
                 let jitter_x = (f32.from(k % 3u32) - 1.0f32) * 4.0f32
-                let _ = CreatureStore.spawn(
+                let ch = CreatureStore.spawn(
                     inout store,
                     inout chunks,
                     cid,
@@ -976,10 +1020,98 @@ impl DenSpawner {
                     stagger_in_den,
                     den_delay,
                 )
+                if sp.is_lineage != 0u8 {
+                    let sidx = usize.from(ch.index)
+                    if sidx < Vec.len(store.slots) {
+                        store.slots[sidx].lineage_group_id = sp.lineage_group_id
+                        store.slots[sidx].lineage_step = sp.lineage_step
+                        store.slots[sidx].lineage_chance = sp.lineage_chance
+                    }
+                }
                 spawned = spawned + 1u32
             }
         }
         spawned
+    }
+
+    pub fn spawn_room_creatures_with_msc(
+        inout store: CreatureStore,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        room_idx: u32,
+        slugcat_mask: u64,
+        msc_enabled: bool,
+        world_seed: u32,
+        inout next_creature_id: u32,
+    ) -> u32 needs Alloc {
+        let empty_u32 = Vec.[u32].new()
+        var ignored_none = Vec.[u32].new()
+        Self.spawn_room_creatures_with_lineage(
+            inout store,
+            inout chunks,
+            in scenario,
+            in rm,
+            room_idx,
+            slugcat_mask,
+            msc_enabled,
+            world_seed,
+            Vec.as_slice(empty_u32),
+            Vec.as_slice(empty_u32),
+            inout ignored_none,
+            inout next_creature_id,
+        )
+    }
+
+    // Spawns an OFFSCREEN den creature (Vulture, KingVulture, Scavenger, MirosBird, Deer, Overseer) into a room.
+    pub fn spawn_offscreen_creature(
+        inout store: CreatureStore,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        room_idx: u32,
+        kind: sw.CreatureKind,
+        world_seed: u32,
+        lineage_group_id: u32,
+        lineage_step: u32,
+        lineage_chance: f32,
+        inout next_creature_id: u32,
+    ) -> CreatureHandle needs Alloc {
+        CreatureStore.prewarm(inout store, rm.width, rm.height)
+        let cid = next_creature_id
+        next_creature_id = next_creature_id + 1u32
+        let pseed = rwc.lowbias32(world_seed ^ (cid *% 0xC2B2_AE35u32) ^ (room_idx *% 0x27D4_EB2Fu32))
+        let spawn_pos = if sw.creature_kind_is_vulture(kind) {
+            let sx = f32.from(rm.width) * rwc.HALF_TILE
+            let sy = math.max_f32((f32.from(rm.height) * rwc.TILE_SIZE) - 24.0f32, 60.0f32)
+            rwc.Vec2.new(sx, sy)
+        } else {
+            let st = find_safe_creature_tile(in scenario, in rm, pseed)
+            rwc.tile_center(st.x, st.y)
+        }
+        let ch = CreatureStore.spawn(
+            inout store,
+            inout chunks,
+            cid,
+            kind,
+            pseed,
+            spawn_pos.x,
+            spawn_pos.y,
+            room_idx,
+            0xFFFF_FFFFu32,
+            0u32,
+            false,
+            0u16,
+        )
+        if lineage_group_id != 0u32 {
+            let sidx = usize.from(ch.index)
+            if sidx < Vec.len(store.slots) {
+                store.slots[sidx].lineage_group_id = lineage_group_id
+                store.slots[sidx].lineage_step = lineage_step
+                store.slots[sidx].lineage_chance = lineage_chance
+            }
+        }
+        ch
     }
 
     pub fn spawn_room_creatures(
@@ -1055,6 +1187,13 @@ pub fn finalize_creature_victim_harm(
             cicadas.states[usize.from(vt1)].carried_by_player = false
         }
         cpools.clear_holder_creature_boosts(inout players, in items, vcid, vkid == sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse))
+        for pi_dg in 0usize..Vec.len(players.players) {
+            if players.players[pi_dg].alive and (players.players[pi_dg].danger_grasp_creature_id == vcid) {
+                players.players[pi_dg].danger_grasp_creature_id = player_mod.INVALID_HELD_CREATURE
+                players.players[pi_dg].danger_grasp_time = 0u16
+                players.players[pi_dg].danger_grasp_throw_freed = false
+            }
+        }
     }
     if killed {
         store.slots[victim_idx].health_state.health = 0.0f32
@@ -1073,5 +1212,32 @@ pub fn finalize_creature_victim_harm(
             pad0: 0u8,
             pad1: 0u16,
         }))
+        let l_gid = store.slots[victim_idx].lineage_group_id
+        if attacker_is_player and (l_gid != 0u32) {
+            Vec.push(inout out_cmds, rcmd.RoomCmd.ProgressLineage(rcmd.ProgressLineageCmd.{
+                room_idx: room_idx,
+                creature_id: vcid,
+                lineage_group_id: l_gid,
+                lineage_chance: store.slots[victim_idx].lineage_chance,
+            }))
+        }
     }
+}
+
+// Returns true when an alive creature inside a shelter prevents safe sleep (ShelterDoor.cs).
+pub fn is_hostile_creature_for_shelter(kind: sw.CreatureKind, social_like: f32, comm_like: f32) -> bool {
+    let tpl = sw.StaticWorld.template(kind)
+    let total_like = math.clamp_f32((comm_like * 0.6f32) + (social_like * 0.7f32), -1.0f32, 1.0f32)
+    if tpl.tameable and ((social_like >= 0.5f32) or (total_like > 0.55f32)) {
+        return false
+    }
+    if sw.creature_kind_is_scavenger_family(kind) {
+        return total_like < -0.35f32
+    }
+    let rel = sw.StaticWorld.relationship(kind, sw.CreatureKind.Slugcat)
+    let rid = sw.relationship_type_to_u8(rel.kind)
+    if (rid == sw.relationship_type_to_u8(sw.RelationshipType.Eats)) or (rid == sw.relationship_type_to_u8(sw.RelationshipType.Attacks)) {
+        return true
+    }
+    tpl.danger_rating >= 0.35f32
 }

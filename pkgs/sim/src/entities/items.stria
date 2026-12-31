@@ -18,6 +18,18 @@ import world/environment as env_mod
 import world/cmd as rcmd
 
 pub const INVALID_ITEM: u32 = 0xFFFF_FFFFu32
+pub const INVALID_PLACED_IDX: u32 = 0xFFFF_FFFFu32
+
+// PlacedObject subkinds for items that share a base visual ItemKind without altering the 25-variant ItemKind enum.
+pub const SUBKIND_NONE: u8 = 0u8
+pub const SUBKIND_WATER_NUT: u8 = 1u8
+pub const SUBKIND_FLY_LURE: u8 = 2u8
+pub const SUBKIND_MUSHROOM: u8 = 3u8
+pub const SUBKIND_FIRECRACKER_PLANT: u8 = 4u8
+pub const SUBKIND_SEED_COB: u8 = 5u8
+pub const SUBKIND_SPORE_PLANT: u8 = 6u8
+pub const SUBKIND_JELLYFISH: u8 = 7u8
+pub const SUBKIND_JOKE_RIFLE: u8 = 8u8
 
 // Generational item handle preventing stale-slot aliasing when an item slot is despawned and reused.
 @flat
@@ -132,6 +144,25 @@ pub fn item_kind_from_u8(v: u8) -> ItemKind {
 @no_drop_alloc
 pub fn item_is_msc(k: ItemKind) -> bool {
     item_kind_to_u8(k) >= 17u8
+}
+
+// Matches Player.cs:11741 CanBeSwallowed (Spears, Masks, KarmaFlower, Mushroom, EnergyCell, and LillyPuck cannot be swallowed).
+@no_drop_alloc
+pub fn item_can_be_swallowed(k: ItemKind, subkind: u8, food: i32, max_food: i32) -> bool {
+    if subkind == SUBKIND_JOKE_RIFLE {
+        return false
+    }
+    if (subkind == SUBKIND_FLY_LURE) or (subkind == SUBKIND_FIRECRACKER_PLANT) or (subkind == SUBKIND_SPORE_PLANT) {
+        return true
+    }
+    if (subkind == SUBKIND_WATER_NUT) or (subkind == SUBKIND_SEED_COB) or (subkind == SUBKIND_JELLYFISH) or (subkind == SUBKIND_MUSHROOM) {
+        return false
+    }
+    match k {
+        .Rock | .Pearl | .FlashBang | .Lantern | .ScavengerBomb | .SporePuff | .BubbleGrass | .OverseerEye | .GreenNeuron | .SingularityBomb => true,
+        .NeuronFly | .FireEgg => food >= max_food,
+        _ => false,
+    }
 }
 
 pub fn item_is_edible(k: ItemKind) -> bool {
@@ -306,6 +337,15 @@ pub struct ItemStore {
     charges: Vec[u8],
     organic_spear: Vec[bool],
     vortex_timer: Vec[u16],
+    subkind: Vec[u8],
+    origin_room_idx: Vec[u32],
+    origin_placed_idx: Vec[u32],
+    origin_wait_cycles: Vec[u16],
+    origin_consumed: Vec[bool],
+    stuck_creature_id: Vec[u32],
+    stuck_chunk_idx: Vec[u32],
+    pinned_to_wall: Vec[bool],
+    pin_counter: Vec[u16],
     alive: Vec[bool],
     chunk_hits: Vec[ItemChunkHit],
     chunk_hit_len: usize,
@@ -345,6 +385,15 @@ impl ItemStore {
             charges: Vec.[u8].new(),
             organic_spear: Vec.[bool].new(),
             vortex_timer: Vec.[u16].new(),
+            subkind: Vec.[u8].new(),
+            origin_room_idx: Vec.[u32].new(),
+            origin_placed_idx: Vec.[u32].new(),
+            origin_wait_cycles: Vec.[u16].new(),
+            origin_consumed: Vec.[bool].new(),
+            stuck_creature_id: Vec.[u32].new(),
+            stuck_chunk_idx: Vec.[u32].new(),
+            pinned_to_wall: Vec.[bool].new(),
+            pin_counter: Vec.[u16].new(),
             alive: Vec.[bool].new(),
             chunk_hits: Vec.[ItemChunkHit].new(),
             chunk_hit_len: 0usize,
@@ -437,6 +486,15 @@ impl ItemStore {
                 self.charges[i] = chg
                 self.organic_spear[i] = false
                 self.vortex_timer[i] = 0u16
+                self.subkind[i] = SUBKIND_NONE
+                self.origin_room_idx[i] = INVALID_PLACED_IDX
+                self.origin_placed_idx[i] = INVALID_PLACED_IDX
+                self.origin_wait_cycles[i] = 0u16
+                self.origin_consumed[i] = false
+                self.stuck_creature_id[i] = INVALID_ITEM
+                self.stuck_chunk_idx[i] = pchunks.INVALID_CHUNK
+                self.pinned_to_wall[i] = false
+                self.pin_counter[i] = 0u16
                 self.alive[i] = true
                 return u32.trunc(i)
             }
@@ -476,8 +534,165 @@ impl ItemStore {
         Vec.push(inout self.charges, chg)
         Vec.push(inout self.organic_spear, false)
         Vec.push(inout self.vortex_timer, 0u16)
+        Vec.push(inout self.subkind, SUBKIND_NONE)
+        Vec.push(inout self.origin_room_idx, INVALID_PLACED_IDX)
+        Vec.push(inout self.origin_placed_idx, INVALID_PLACED_IDX)
+        Vec.push(inout self.origin_wait_cycles, 0u16)
+        Vec.push(inout self.origin_consumed, false)
+        Vec.push(inout self.stuck_creature_id, INVALID_ITEM)
+        Vec.push(inout self.stuck_chunk_idx, pchunks.INVALID_CHUNK)
+        Vec.push(inout self.pinned_to_wall, false)
+        Vec.push(inout self.pin_counter, 0u16)
         Vec.push(inout self.alive, true)
         idx
+    }
+
+    // Spawns a PlacedObject item with origin tracking for consumed_items cycle respawn (Room.cs:Loaded).
+    pub fn spawn_placed(
+        inout self: Self,
+        inout chunks: pchunks.BodyChunkTable,
+        k: ItemKind,
+        subkind: u8,
+        x: f32,
+        y: f32,
+        pearl_id: u16,
+        origin_room: u32,
+        origin_placed_idx: u32,
+        wait_cycles: u16,
+    ) -> u32 needs Alloc {
+        let idx = Self.spawn(inout self, inout chunks, k, x, y)
+        let i = usize.from(idx)
+        self.subkind[i] = subkind
+        self.pearl_id[i] = pearl_id
+        self.origin_room_idx[i] = origin_room
+        self.origin_placed_idx[i] = origin_placed_idx
+        self.origin_wait_cycles[i] = wait_cycles
+        self.origin_consumed[i] = false
+        if subkind == SUBKIND_SEED_COB {
+            self.bites[i] = 5u8
+            self.food_points[i] = 5i32
+        } else if subkind == SUBKIND_MUSHROOM {
+            self.bites[i] = 1u8
+            self.food_points[i] = 0i32
+        } else if subkind == SUBKIND_WATER_NUT {
+            self.bites[i] = 2u8
+            self.food_points[i] = 2i32
+        }
+        idx
+    }
+
+    // Reports a placed consumable item as consumed once (when picked up or eaten), matching AbstractConsumable.Consume.
+    pub fn mark_origin_consumed(
+        inout self: Self,
+        item_idx: u32,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        let i = usize.from(item_idx)
+        if (i >= Vec.len(self.alive)) or (!self.alive[i]) {
+            return
+        }
+        if (!self.origin_consumed[i]) and (self.origin_placed_idx[i] != INVALID_PLACED_IDX) and (self.origin_wait_cycles[i] > 0u16) {
+            self.origin_consumed[i] = true
+            Vec.push(inout out_cmds, rcmd.RoomCmd.ReportConsumedItem(rcmd.ConsumedItemCmd.{
+                room_idx: self.origin_room_idx[i],
+                obj_idx: self.origin_placed_idx[i],
+                wait_cycles: self.origin_wait_cycles[i],
+                pad0: 0u16,
+            }))
+        }
+    }
+
+    // Lodges a spear in a creature chunk and pins the creature against a solid wall behind it (Spear.cs:782-795).
+    pub fn lodge_in_creature(
+        inout self: Self,
+        inout chunks: pchunks.BodyChunkTable,
+        item_idx: u32,
+        creature_id: u32,
+        hit_chunk_idx: u32,
+        dir_x: f32,
+        dir_y: f32,
+        spear_dmg_bonus: f32,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        in overrides: rwc.TileSolidOverrides,
+    ) -> bool {
+        let i = usize.from(item_idx)
+        let hcu = usize.from(hit_chunk_idx)
+        if (i >= Vec.len(self.alive)) or (!self.alive[i]) or (hcu >= Vec.len(chunks.alive)) or (!chunks.alive[hcu]) {
+            return false
+        }
+        let k = self.kind[i]
+        let can_lodge = match k {
+            .Spear | .ElectricSpear | .LillyPuck => true,
+            _ => false,
+        }
+        if !can_lodge {
+            return false
+        }
+        self.mode[i] = ItemMode.StuckInCreature
+        self.stuck_creature_id[i] = creature_id
+        self.stuck_chunk_idx[i] = hit_chunk_idx
+        self.throw_timer[i] = 0u16
+
+        let cx = chunks.pos_x[hcu]
+        let cy = chunks.pos_y[hcu]
+        let cr = chunks.rad[hcu]
+        let tx = f32.to_i32_sat(math.floor_f32(cx * rwc.INV_TILE_SIZE))
+        let ty = f32.to_i32_sat(math.floor_f32(cy * rwc.INV_TILE_SIZE))
+        let step_x: i32 = if dir_x > 0.35f32 { 1i32 } else if dir_x < -0.35f32 { -1i32 } else { 0i32 }
+        let step_y: i32 = if dir_y > 0.35f32 { 1i32 } else if dir_y < -0.35f32 { -1i32 } else { 0i32 }
+
+        let cur_cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, tx, ty)
+        let behind_cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, tx + step_x, ty + step_y)
+        let pinned = (spear_dmg_bonus > 0.9f32) and ((step_x != 0i32) or (step_y != 0i32)) and (cur_cell.terrain == pworld.TERRAIN_AIR) and (behind_cell.terrain == pworld.TERRAIN_SOLID)
+        if pinned {
+            let tc = rwc.tile_center(tx, ty)
+            let px = tc.x + (f32.from(step_x) * (rwc.HALF_TILE - cr))
+            let py = tc.y + (f32.from(step_y) * (rwc.HALF_TILE - cr))
+            self.pinned_to_wall[i] = true
+            self.pin_counter[i] = 300u16
+            self.pin_x[i] = px
+            self.pin_y[i] = py
+            self.pin_tile_x[i] = tx
+            self.pin_tile_y[i] = ty
+            pchunks.BodyChunkTable.set_pos(inout chunks, hit_chunk_idx, px, py)
+            chunks.vel_x[hcu] = 0.0f32
+            chunks.vel_y[hcu] = 0.0f32
+        } else {
+            self.pinned_to_wall[i] = false
+            self.pin_counter[i] = 0u16
+            self.pin_x[i] = cx
+            self.pin_y[i] = cy
+        }
+        let sci = usize.from(self.chunk_idx[i])
+        if sci < Vec.len(chunks.alive) {
+            pchunks.BodyChunkTable.set_pos(inout chunks, self.chunk_idx[i], self.pin_x[i], self.pin_y[i])
+            chunks.collide_with_terrain[sci] = false
+            chunks.collide_with_objects[sci] = false
+            chunks.kinematic[sci] = true
+            chunks.vel_x[sci] = 0.0f32
+            chunks.vel_y[sci] = 0.0f32
+        }
+        pinned
+    }
+
+    // Releases any spears stuck in a creature when the creature despawns, enters a den/shortcut, or is removed.
+    pub fn release_spears_stuck_in_creature(
+        inout self: Self,
+        inout chunks: pchunks.BodyChunkTable,
+        creature_id: u32,
+    ) {
+        let n = Vec.len(self.alive)
+        let stuck_u8 = item_mode_to_u8(ItemMode.StuckInCreature)
+        for i in 0usize..n {
+            if self.alive[i] and (item_mode_to_u8(self.mode[i]) == stuck_u8) and (self.stuck_creature_id[i] == creature_id) {
+                self.stuck_creature_id[i] = INVALID_ITEM
+                self.stuck_chunk_idx[i] = pchunks.INVALID_CHUNK
+                self.pinned_to_wall[i] = false
+                self.pin_counter[i] = 0u16
+                Self.set_free(inout self, inout chunks, u32.trunc(i), 0.0f32, 1.5f32)
+            }
+        }
     }
 
     pub fn spawn_pearl(
@@ -547,6 +762,10 @@ impl ItemStore {
         self.mode[i] = ItemMode.Carried
         self.throw_timer[i] = 0u16
         self.dropped_by_player_id[i] = INVALID_ITEM
+        self.stuck_creature_id[i] = INVALID_ITEM
+        self.stuck_chunk_idx[i] = pchunks.INVALID_CHUNK
+        self.pinned_to_wall[i] = false
+        self.pin_counter[i] = 0u16
         let ci = usize.from(self.chunk_idx[i])
         if ci < Vec.len(chunks.alive) {
             chunks.collide_with_terrain[ci] = false
@@ -739,6 +958,7 @@ impl ItemStore {
         }
         let k = self.kind[i]
         let fp = if force_edible and (self.food_points[i] <= 0i32) { 1i32 } else { self.food_points[i] }
+        Self.mark_origin_consumed(inout self, item_idx, inout out_cmds)
         let ci = usize.from(self.chunk_idx[i])
         let px = if ci < Vec.len(chunks.alive) { chunks.pos_x[ci] } else { 0.0f32 }
         let py = if ci < Vec.len(chunks.alive) { chunks.pos_y[ci] } else { 0.0f32 }
@@ -778,6 +998,7 @@ impl ItemStore {
             let pickable = match self.mode[i] {
                 .Free => true,
                 .StuckInWall => allow_pull_spear,
+                .StuckInCreature => true,
                 _ => false,
             }
             if !pickable {
@@ -842,6 +1063,20 @@ impl ItemStore {
         in rm: pworld.RoomEntry,
         inout out_cmds: Vec[rcmd.RoomCmd],
     ) needs Alloc {
+        let no_ov = rwc.TileSolidOverrides.empty()
+        Self.step_with_msc_and_overrides(inout self, room_idx, msc_enabled, inout chunks, in scenario, in rm, in no_ov, inout out_cmds)
+    }
+
+    pub fn step_with_msc_and_overrides(
+        inout self: Self,
+        room_idx: u32,
+        msc_enabled: bool,
+        inout chunks: pchunks.BodyChunkTable,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        in overrides: rwc.TileSolidOverrides,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
         self.chunk_hit_len = 0usize
         self.impact_event_len = 0usize
         let n = Vec.len(self.alive)
@@ -875,13 +1110,65 @@ impl ItemStore {
                     chunks.collide_with_objects[ci] = false
                     chunks.kinematic[ci] = true
                 }
+                .StuckInCreature => {
+                    let hcu = usize.from(self.stuck_chunk_idx[i])
+                    if (self.stuck_chunk_idx[i] == pchunks.INVALID_CHUNK) or (hcu >= Vec.len(chunks.alive)) or (!chunks.alive[hcu]) or (chunks.owner_kind[hcu] != pchunks.OWNER_CREATURE) {
+                        self.stuck_creature_id[i] = INVALID_ITEM
+                        self.stuck_chunk_idx[i] = pchunks.INVALID_CHUNK
+                        self.pinned_to_wall[i] = false
+                        self.pin_counter[i] = 0u16
+                        Self.set_free(inout self, inout chunks, u32.trunc(i), 0.0f32, 1.5f32)
+                    } else if self.pinned_to_wall[i] and (!chunks.kinematic[hcu]) {
+                        if self.pin_counter[i] > 0u16 {
+                            self.pin_counter[i] = self.pin_counter[i] - 1u16
+                        }
+                        let dist_pin = rwc.dist(rwc.Vec2.new(chunks.pos_x[hcu], chunks.pos_y[hcu]), rwc.Vec2.new(self.pin_x[i], self.pin_y[i]))
+                        let v_mag = math.sqrt_f32((chunks.vel_x[hcu] * chunks.vel_x[hcu]) + (chunks.vel_y[hcu] * chunks.vel_y[hcu]))
+                        let dislodged = (self.pin_counter[i] == 0u16) or (dist_pin > (chunks.rad[hcu] * 8.0f32)) or ((self.pin_counter[i] < 160u16) and (v_mag > 24.0f32))
+                        if dislodged {
+                            self.pinned_to_wall[i] = false
+                            self.pin_counter[i] = 0u16
+                        } else {
+                            // Spear.cs:646 holds pinned creature chunk immobilized against the wall.
+                            chunks.pos_x[hcu] = self.pin_x[i]
+                            chunks.pos_y[hcu] = self.pin_y[i]
+                            chunks.vel_x[hcu] = 0.0f32
+                            chunks.vel_y[hcu] = 0.0f32
+                            chunks.pos_x[ci] = self.pin_x[i]
+                            chunks.pos_y[ci] = self.pin_y[i]
+                            chunks.last_pos_x[ci] = self.pin_x[i]
+                            chunks.last_pos_y[ci] = self.pin_y[i]
+                            chunks.vel_x[ci] = 0.0f32
+                            chunks.vel_y[ci] = 0.0f32
+                            chunks.collide_with_terrain[ci] = false
+                            chunks.collide_with_objects[ci] = false
+                            chunks.kinematic[ci] = true
+                        }
+                    } else {
+                        if self.pinned_to_wall[i] and chunks.kinematic[hcu] {
+                            self.pinned_to_wall[i] = false
+                            self.pin_counter[i] = 0u16
+                        }
+                        // Lodged in creature without wall pin: track the impaled chunk.
+                        chunks.pos_x[ci] = chunks.pos_x[hcu]
+                        chunks.pos_y[ci] = chunks.pos_y[hcu]
+                        chunks.last_pos_x[ci] = chunks.pos_x[hcu]
+                        chunks.last_pos_y[ci] = chunks.pos_y[hcu]
+                        chunks.vel_x[ci] = 0.0f32
+                        chunks.vel_y[ci] = 0.0f32
+                        chunks.collide_with_terrain[ci] = false
+                        chunks.collide_with_objects[ci] = false
+                        chunks.kinematic[ci] = true
+                    }
+                }
                 .Thrown => {
                     let start = rwc.Vec2.new(chunks.last_pos_x[ci], chunks.last_pos_y[ci])
                     let end = rwc.Vec2.new(chunks.pos_x[ci] + chunks.vel_x[ci], chunks.pos_y[ci] + chunks.vel_y[ci])
                     let ign_owner_kind = if self.thrower_is_creature[i] { pchunks.OWNER_CREATURE } else { pchunks.OWNER_PLAYER }
-                    let hit = pchunks.trace_projectile_ray(
+                    let hit = pchunks.trace_projectile_ray_with_overrides(
                         in scenario,
                         in rm,
+                        in overrides,
                         in chunks,
                         start,
                         end,
@@ -1167,6 +1454,17 @@ impl ItemStore {
                     rwc.StateHasher.write_bool(inout h, self.organic_spear[i])
                     rwc.StateHasher.write_u32(inout h, u32.from(self.vortex_timer[i]))
                     rwc.StateHasher.write_f32(inout h, self.throw_damage_mult[i])
+                }
+                if (self.subkind[i] != SUBKIND_NONE) or (self.origin_placed_idx[i] != INVALID_PLACED_IDX) or self.pinned_to_wall[i] or (self.stuck_creature_id[i] != INVALID_ITEM) {
+                    rwc.StateHasher.write_u8(inout h, self.subkind[i])
+                    rwc.StateHasher.write_u32(inout h, self.origin_room_idx[i])
+                    rwc.StateHasher.write_u32(inout h, self.origin_placed_idx[i])
+                    rwc.StateHasher.write_u32(inout h, u32.from(self.origin_wait_cycles[i]))
+                    rwc.StateHasher.write_bool(inout h, self.origin_consumed[i])
+                    rwc.StateHasher.write_u32(inout h, self.stuck_creature_id[i])
+                    rwc.StateHasher.write_u32(inout h, self.stuck_chunk_idx[i])
+                    rwc.StateHasher.write_bool(inout h, self.pinned_to_wall[i])
+                    rwc.StateHasher.write_u32(inout h, u32.from(self.pin_counter[i]))
                 }
             }
         }
