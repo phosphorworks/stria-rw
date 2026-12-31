@@ -2263,6 +2263,7 @@ pub struct SimWorld {
     meta: WorldMeta,
     rooms: Vec[RoomSim],
     room_to_slot: Vec[u32],
+    room_weights: Vec[u32],
     sound_hints: Vec[rcmd.SoundHintCmd],
 }
 
@@ -2508,29 +2509,82 @@ fn populate_offscreen_spawns(
     }
 }
 
+fn room_work_weight(in r: RoomSim) -> u32 {
+    if !r.active {
+        return 1u32
+    }
+    let cr = u32.trunc(Vec.len(r.creatures.alive))
+    let ch = u32.trunc(Vec.len(r.chunks.alive))
+    let pl = u32.trunc(Vec.len(r.players.players))
+    let wat: u32 = if r.water.enabled { 4u32 } else { 0u32 }
+    if (cr == 0u32) and (ch == 0u32) and (pl == 0u32) and (wat == 0u32) {
+        return 1u32
+    }
+    let base: u32 = 2u32 + (cr * 28u32) + (ch * 3u32) + (pl * 16u32) + wat
+    // Cap per-room weight so prefix sums never overflow u32 across 3,000+ rooms.
+    if base > 65535u32 { 65535u32 } else { base }
+}
+
+fn find_weight_split(prefix_w: view [u32], base_w: u32) -> usize {
+    let n = Slice.len(prefix_w)
+    if n <= 2usize {
+        return 1usize
+    }
+    if prefix_w[n - 1usize] <= base_w {
+        return n / 2usize
+    }
+    let total_w = prefix_w[n - 1usize] - base_w
+    let target = base_w + (total_w / 2u32)
+    var lo: usize = 0usize
+    var hi: usize = n - 1usize
+    loop {
+        if lo >= hi {
+            break
+        }
+        let m = lo + ((hi - lo) / 2usize)
+        if prefix_w[m] < target {
+            lo = m + 1usize
+        } else {
+            hi = m
+        }
+    }
+    let split = lo + 1usize
+    if split < 1usize { 1usize } else if split >= n { n - 1usize } else { split }
+}
+
 fn step_rooms_slice_par(
     move rooms: view mut [RoomSim],
+    prefix_w: view [u32],
+    base_w: u32,
     in scenario: scen.Scenario,
     in ctx: TickContext,
-    num_threads: u32,
+    task_budget: u32,
 ) needs Alloc, Tasks {
     var r = move rooms
     let n = Slice.len(r)
-    if (n == 0usize) or (num_threads <= 1u32) or (n <= 1usize) {
+    if (n == 0usize) or (task_budget <= 1u32) or (n <= 1usize) {
         for i in 0usize..n {
             RoomSim.step(inout r[i], in scenario, in ctx)
         }
         return
     }
-    let mid = n / 2usize
-    let left_threads = num_threads / 2u32
-    let right_threads = num_threads - left_threads
+    let has_pw = Slice.len(prefix_w) == n
+    let mid = if has_pw {
+        find_weight_split(prefix_w, base_w)
+    } else {
+        n / 2usize
+    }
+    let left_budget = task_budget / 2u32
+    let right_budget = task_budget - left_budget
     let (left, right) = Slice.split_at_mut(inout r, mid)
+    let left_pw = if has_pw { Slice.sub(prefix_w, 0usize, mid) } else { prefix_w }
+    let right_pw = if has_pw { Slice.sub(prefix_w, mid, n) } else { prefix_w }
+    let right_base = if has_pw { prefix_w[mid - 1usize] } else { 0u32 }
     scope |s| {
         let t_right = Scope.spawn(inout s, par || needs Alloc, Tasks {
-            step_rooms_slice_par(move right, in scenario, in ctx, right_threads)
+            step_rooms_slice_par(move right, right_pw, right_base, in scenario, in ctx, right_budget)
         })
-        step_rooms_slice_par(move left, in scenario, in ctx, left_threads)
+        step_rooms_slice_par(move left, left_pw, base_w, in scenario, in ctx, left_budget)
         Task.join(move t_right)
     }
 }
@@ -2966,6 +3020,7 @@ impl SimWorld {
             },
             rooms: move rms,
             room_to_slot: move room_to_slot,
+            room_weights: Vec.[u32].new(),
             sound_hints: Vec.[rcmd.SoundHintCmd].with_capacity(256usize),
         }
         w_out.meta.cycle_number = w_out.meta.save.cycle_number
@@ -2975,18 +3030,13 @@ impl SimWorld {
         move w_out
     }
 
-    // Loads a region in JollyCoop shared-screen local co-op mode (1 to 4 players).
-    pub fn load_region_jolly(
-        in scenario: scen.Scenario,
-        region_idx: u32,
+    // Configures JollyCoop players, colors, pup physics, and shared food pool onto an initialized SimWorld.
+    fn apply_jolly_setup(
+        inout w: Self,
         cls: player_mod.SlugcatClass,
-        cycle_length: i32,
-        in mods: mods_mod.EnabledMods,
+        in eff_mods: mods_mod.EnabledMods,
         in jolly_opts: jcoop.JollyOptions,
-    ) -> Self needs Alloc {
-        var eff_mods = mods
-        eff_mods.jolly = true
-        var w = Self.load_region_with_mods(in scenario, region_idx, cls, cycle_length, in eff_mods)
+    ) needs Alloc {
         let p_cnt = jcoop.JollyOptions.joined_count(in jolly_opts)
         w.meta.jolly_options = jolly_opts
         w.meta.player_count = p_cnt
@@ -3055,6 +3105,36 @@ impl SimWorld {
             }
             .None => {},
         }
+    }
+
+    // Loads a region in JollyCoop shared-screen local co-op mode (1 to 4 players).
+    pub fn load_region_jolly(
+        in scenario: scen.Scenario,
+        region_idx: u32,
+        cls: player_mod.SlugcatClass,
+        cycle_length: i32,
+        in mods: mods_mod.EnabledMods,
+        in jolly_opts: jcoop.JollyOptions,
+    ) -> Self needs Alloc {
+        var eff_mods = mods
+        eff_mods.jolly = true
+        var w = Self.load_region_with_mods(in scenario, region_idx, cls, cycle_length, in eff_mods)
+        Self.apply_jolly_setup(inout w, cls, in eff_mods, in jolly_opts)
+        move w
+    }
+
+    // Loads the entire world in JollyCoop shared-screen local co-op mode (1 to 4 players).
+    pub fn load_whole_world_jolly(
+        in scenario: scen.Scenario,
+        cls: player_mod.SlugcatClass,
+        cycle_length: i32,
+        in mods: mods_mod.EnabledMods,
+        in jolly_opts: jcoop.JollyOptions,
+    ) -> Self needs Alloc {
+        var eff_mods = mods
+        eff_mods.jolly = true
+        var w = Self.load_whole_world_with_mods(in scenario, cls, cycle_length, in eff_mods)
+        Self.apply_jolly_setup(inout w, cls, in eff_mods, in jolly_opts)
         move w
     }
 
@@ -3196,6 +3276,7 @@ impl SimWorld {
             },
             rooms: move rooms,
             room_to_slot: move room_to_slot,
+            room_weights: Vec.[u32].new(),
             sound_hints: Vec.[rcmd.SoundHintCmd].with_capacity(256usize),
         }
         // Sandbox play mode: run 30-frame creature/item settle pre-tick BEFORE spawning players (SandboxGameSession.cs:160-170).
@@ -5116,6 +5197,44 @@ impl SimWorld {
         }
     }
 
+    pub fn begin_tick_multi(inout self: Self, in inputs: [player_mod.PlayerInput; 4]) -> TickContext {
+        Vec.clear(inout self.sound_hints)
+        let tick = self.meta.tick
+        env_mod.GlobalRain.step(inout self.meta.global_rain, tick)
+        env_mod.BrokenAntiGravity.step(inout self.meta.broken_anti_grav, tick)
+        Self.build_tick_context_multi(in self, tick, in inputs)
+    }
+
+    pub fn step_room_slot(inout self: Self, slot: usize, in scenario: scen.Scenario, in ctx: TickContext) needs Alloc {
+        if slot < Vec.len(self.rooms) {
+            RoomSim.step(inout self.rooms[slot], in scenario, in ctx)
+        }
+    }
+
+    pub fn end_tick_multi(inout self: Self, in scenario: scen.Scenario, in inputs: [player_mod.PlayerInput; 4]) needs Alloc {
+        Self.commit_all_room_cmds(inout self, in scenario)
+        let m6c_active = (mods_mod.session_mode_to_u8(self.meta.session_mode) != 0u8) or
+            self.meta.enabled_mods.jolly or
+            self.meta.enabled_mods.expedition or
+            (self.meta.player_count > 1u8)
+        if m6c_active {
+            Self.step_m6c_post_commit(inout self, in scenario, in inputs)
+        }
+        self.meta.tick = self.meta.tick + 1u32
+    }
+
+    pub fn room_profile_stats(in self: Self, slot: usize) -> (u64, u64, u64, u32, u32, u32) {
+        if slot >= Vec.len(self.rooms) {
+            return (0u64, 0u64, 0u64, 0u32, 0u32, INVALID_ROOM)
+        }
+        let hits = self.rooms[slot].creatures.flow_cache.cache_hits
+        let misses = self.rooms[slot].creatures.flow_cache.cache_misses
+        let pskips = self.rooms[slot].chunks.proximity_skips
+        let cr_cnt = creatures_mod.CreatureStore.alive_count(in self.rooms[slot].creatures)
+        let ch_cnt = u32.trunc(Vec.len(self.rooms[slot].chunks.alive))
+        (hits, misses, pskips, cr_cnt, ch_cnt, self.rooms[slot].room_idx)
+    }
+
     pub fn step_sequential(inout self: Self, in scenario: scen.Scenario, in input: player_mod.PlayerInput) needs Alloc {
         let inputs: [player_mod.PlayerInput; 4] = [
             input,
@@ -5173,14 +5292,26 @@ impl SimWorld {
         env_mod.GlobalRain.step(inout self.meta.global_rain, tick)
         env_mod.BrokenAntiGravity.step(inout self.meta.broken_anti_grav, tick)
         let ctx = Self.build_tick_context_multi(in self, tick, in inputs)
-        if num_threads <= 1u32 {
-            let n = Vec.len(self.rooms)
+        let n = Vec.len(self.rooms)
+        if (num_threads <= 1u32) or (n <= 1usize) {
             for i in 0usize..n {
                 RoomSim.step(inout self.rooms[i], in scenario, in ctx)
             }
         } else {
+            if Vec.len(self.room_weights) != n {
+                Vec.resize(inout self.room_weights, n, 0u32)
+            }
+            var acc_w: u32 = 0u32
+            for wi in 0usize..n {
+                acc_w = acc_w + room_work_weight(in self.rooms[wi])
+                self.room_weights[wi] = acc_w
+            }
+            let budget = if usize.from(num_threads) > n { u32.trunc(n) } else { num_threads }
+            let rw_buf = core.replace(inout self.room_weights, Vec.[u32].new())
+            let pw_view = Vec.as_slice(rw_buf)
             let rooms_slice = Vec.as_mut_slice(inout self.rooms)
-            step_rooms_slice_par(move rooms_slice, in scenario, in ctx, num_threads)
+            step_rooms_slice_par(move rooms_slice, pw_view, 0u32, in scenario, in ctx, budget)
+            self.room_weights = move rw_buf
         }
         Self.commit_all_room_cmds(inout self, in scenario)
         let m6c_active = (mods_mod.session_mode_to_u8(self.meta.session_mode) != 0u8) or
@@ -6365,4 +6496,18 @@ test "tier3 r1 regressions pearl_id cross room transfer echo idempotency and bid
     assert(void_mod.void_sea_stage_to_u8(w.rooms[0usize].void_sea.stage) == void_mod.void_sea_stage_to_u8(void_mod.VoidSeaStage.Inactive))
 
     scen.Scenario.close(inout sc)
+}
+
+test "m7 weight-balanced scheduler split edge cases and whole-world jolly setup" {
+    // 1. find_weight_split handles skewed weights, n=2, n=3, and zero-weight slices without panic.
+    let pw_skew: [u32; 5] = [1u32, 2u32, 3u32, 1003u32, 1004u32]
+    let sp_skew = find_weight_split(Slice.as_view(pw_skew), 0u32)
+    assert((sp_skew >= 1usize) and (sp_skew < 5usize) and (sp_skew == 4usize))
+    let pw_two: [u32; 2] = [10u32, 20u32]
+    assert(find_weight_split(Slice.as_view(pw_two), 0u32) == 1usize)
+    let pw_three: [u32; 3] = [1u32, 101u32, 102u32]
+    let sp_three = find_weight_split(Slice.as_view(pw_three), 0u32)
+    assert((sp_three >= 1usize) and (sp_three < 3usize))
+    let pw_zero: [u32; 4] = [5u32, 5u32, 5u32, 5u32]
+    assert(find_weight_split(Slice.as_view(pw_zero), 5u32) == 2usize)
 }

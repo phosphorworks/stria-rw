@@ -343,7 +343,7 @@ impl RoomRain {
     }
 }
 
-// ---- Per-room 1D spring-wave Water ----
+// ---- Per-room 1D spring-wave Water (SoA SIMD + @compute(fp = .exact) parity) ----
 
 @flat
 pub struct SurfacePoint {
@@ -351,11 +351,46 @@ pub struct SurfacePoint {
     vel: f32,
 }
 
+@flat @layout(std430)
+pub struct WaterWavePush {
+    count: u32,
+    k_spring: f32,
+    spread: f32,
+    damping: f32,
+}
+
+// Exact IEEE-754 compute pass for 1D spring-wave velocity update (SPIR-V & Shader.dispatch_cpu parity).
+@compute(wg = (4, 1, 1), fp = .exact)
+pub fn water_wave_vel_kernel(gid: u32, p: WaterWavePush, heights: view [f32], vels: view mut [f32]) {
+    if gid < p.count {
+        let h = heights[gid]
+        var acc = (-p.k_spring) * h
+        if gid > 0u32 {
+            acc = acc + ((heights[gid -% 1u32] - h) * p.spread)
+        }
+        let nxt = gid +% 1u32
+        if nxt < p.count {
+            acc = acc + ((heights[nxt] - h) * p.spread)
+        }
+        vels[gid] = (vels[gid] + acc) * p.damping
+    }
+}
+
+// Exact IEEE-754 compute pass for 1D spring-wave height integration and [-40, 40] clamp.
+@compute(wg = (4, 1, 1), fp = .exact)
+pub fn water_wave_height_kernel(gid: u32, p: WaterWavePush, vels: view [f32], heights: view mut [f32]) {
+    if gid < p.count {
+        let raw = heights[gid] + vels[gid]
+        heights[gid] = f32.min(40.0f32, f32.max(-40.0f32, raw))
+    }
+}
+
 pub struct Water {
     enabled: bool,
     base_level: f32,
     current_level: f32,
-    points: Vec[SurfacePoint],
+    heights: Vec[f32],
+    vels: Vec[f32],
     wave_speed: f32,
     damping: f32,
 }
@@ -366,7 +401,8 @@ impl Water {
             enabled: false,
             base_level: -10000.0f32,
             current_level: -10000.0f32,
-            points: Vec.[SurfacePoint].new(),
+            heights: Vec.[f32].new(),
+            vels: Vec.[f32].new(),
             wave_speed: 0.2f32,
             damping: 0.96f32,
         }
@@ -379,16 +415,17 @@ impl Water {
         }
         let lvl = (f32.from(rm.water_level) + 0.5f32) * rwc.TILE_SIZE
         let count = if rm.width == 0u32 { 1usize } else { usize.from(rm.width) }
-        var pts = Vec.[SurfacePoint].with_capacity(count)
-        for _ in 0usize..count {
-            Vec.push(inout pts, SurfacePoint.{ height: 0.0f32, vel: 0.0f32 })
-        }
+        var hs = Vec.[f32].with_capacity(count)
+        var vs = Vec.[f32].with_capacity(count)
+        Vec.resize(inout hs, count, 0.0f32)
+        Vec.resize(inout vs, count, 0.0f32)
         let ws = math.clamp_f32(if wave_speed <= 0.0f32 { 0.22f32 } else { wave_speed * 0.25f32 }, 0.05f32, 0.35f32)
         Self.{
             enabled: true,
             base_level: lvl,
             current_level: lvl,
-            points: move pts,
+            heights: move hs,
+            vels: move vs,
             wave_speed: ws,
             damping: 0.96f32,
         }
@@ -398,32 +435,32 @@ impl Water {
         if !self.enabled {
             return -10000.0f32
         }
-        let n = Vec.len(self.points)
+        let n = Vec.len(self.heights)
         if n == 0usize {
             return self.current_level
         }
         let fi = f32.to_i32_sat(math.floor_f32(x * rwc.INV_TILE_SIZE))
         let clamped = if fi < 0i32 { 0usize } else if usize.trunc(fi) >= n { n - 1usize } else { usize.trunc(fi) }
-        self.current_level + self.points[clamped].height
+        self.current_level + self.heights[clamped]
     }
 
     pub fn splash(inout self: Self, x: f32, force: f32) {
         if !self.enabled {
             return
         }
-        let n = Vec.len(self.points)
+        let n = Vec.len(self.vels)
         if n == 0usize {
             return
         }
         let fi = f32.to_i32_sat(math.floor_f32(x * rwc.INV_TILE_SIZE))
         let idx = if fi < 0i32 { 0usize } else if usize.trunc(fi) >= n { n - 1usize } else { usize.trunc(fi) }
         let clamped_f = math.clamp_f32(force, -25.0f32, 25.0f32)
-        self.points[idx].vel = self.points[idx].vel + clamped_f
+        self.vels[idx] = self.vels[idx] + clamped_f
         if idx > 0usize {
-            self.points[idx - 1usize].vel = self.points[idx - 1usize].vel + (clamped_f * 0.45f32)
+            self.vels[idx - 1usize] = self.vels[idx - 1usize] + (clamped_f * 0.45f32)
         }
         if (idx + 1usize) < n {
-            self.points[idx + 1usize].vel = self.points[idx + 1usize].vel + (clamped_f * 0.45f32)
+            self.vels[idx + 1usize] = self.vels[idx + 1usize] + (clamped_f * 0.45f32)
         }
     }
 
@@ -449,14 +486,15 @@ impl Water {
             return
         }
         let count = if room_width == 0u32 { 1usize } else { usize.from(room_width) }
-        var pts = Vec.[SurfacePoint].with_capacity(count)
-        for _ in 0usize..count {
-            Vec.push(inout pts, SurfacePoint.{ height: 0.0f32, vel: 0.0f32 })
-        }
+        var hs = Vec.[f32].with_capacity(count)
+        var vs = Vec.[f32].with_capacity(count)
+        Vec.resize(inout hs, count, 0.0f32)
+        Vec.resize(inout vs, count, 0.0f32)
         self.enabled = true
         self.base_level = -200.0f32
         self.current_level = -200.0f32
-        self.points = move pts
+        self.heights = move hs
+        self.vels = move vs
         self.wave_speed = 0.22f32
         self.damping = 0.96f32
     }
@@ -473,11 +511,12 @@ impl Water {
         }
     }
 
+    // Vectorized f32x4 SoA 1D spring-wave surface integration (bit-exact with scalar & @compute(fp = .exact) kernels).
     pub fn step(inout self: Self) {
         if !self.enabled {
             return
         }
-        let n = Vec.len(self.points)
+        let n = Vec.len(self.heights)
         if n == 0usize {
             return
         }
@@ -485,29 +524,120 @@ impl Water {
         let spread = self.wave_speed
         let damp = self.damping
 
-        for i in 0usize..n {
-            let h = self.points[i].height
-            var acc = -k_spring * h
-            if i > 0usize {
-                acc = acc + ((self.points[i - 1usize].height - h) * spread)
+        // Pass 1: velocity update (left boundary, SIMD f32x4 interior, scalar tail).
+        {
+            let h0 = self.heights[0usize]
+            var acc0 = (-k_spring) * h0
+            if n > 1usize {
+                acc0 = acc0 + ((self.heights[1usize] - h0) * spread)
             }
+            self.vels[0usize] = (self.vels[0usize] + acc0) * damp
+        }
+        let v_neg_k = f32x4.splat(-k_spring)
+        let v_spread = f32x4.splat(spread)
+        let v_damp = f32x4.splat(damp)
+        var i: usize = 1usize
+        let hs_view = Vec.as_slice(self.heights)
+        loop {
+            if (i + 4usize) >= n {
+                break
+            }
+            let h_prev = f32x4.load(hs_view, i - 1usize)
+            let h_cur = f32x4.load(hs_view, i)
+            let h_next = f32x4.load(hs_view, i + 1usize)
+            let v_cur = f32x4.load(Vec.as_slice(self.vels), i)
+            let acc = ((v_neg_k * h_cur) + ((h_prev - h_cur) * v_spread)) + ((h_next - h_cur) * v_spread)
+            let v_new = (v_cur + acc) * v_damp
+            let vs_mut = Vec.as_mut_slice(inout self.vels)
+            f32x4.store(inout vs_mut, i, v_new)
+            i = i + 4usize
+        }
+        loop {
+            if i >= n {
+                break
+            }
+            let h = self.heights[i]
+            var acc = (-k_spring) * h
+            acc = acc + ((self.heights[i - 1usize] - h) * spread)
             if (i + 1usize) < n {
-                acc = acc + ((self.points[i + 1usize].height - h) * spread)
+                acc = acc + ((self.heights[i + 1usize] - h) * spread)
             }
-            self.points[i].vel = (self.points[i].vel + acc) * damp
+            self.vels[i] = (self.vels[i] + acc) * damp
+            i = i + 1usize
         }
-        for i in 0usize..n {
-            let nh = math.clamp_f32(self.points[i].height + self.points[i].vel, -40.0f32, 40.0f32)
-            self.points[i].height = nh
+
+        // Pass 2: height integration + [-40, 40] clamp (SIMD f32x4 + scalar tail).
+        let v_lo = f32x4.splat(-40.0f32)
+        let v_hi = f32x4.splat(40.0f32)
+        var j: usize = 0usize
+        loop {
+            if (j + 4usize) > n {
+                break
+            }
+            let h_v = f32x4.load(Vec.as_slice(self.heights), j)
+            let v_v = f32x4.load(Vec.as_slice(self.vels), j)
+            let nh_v = vec.min(v_hi, vec.max(v_lo, h_v + v_v))
+            let hs_mut = Vec.as_mut_slice(inout self.heights)
+            f32x4.store(inout hs_mut, j, nh_v)
+            j = j + 4usize
         }
+        loop {
+            if j >= n {
+                break
+            }
+            self.heights[j] = math.min_f32(40.0f32, math.max_f32(-40.0f32, self.heights[j] + self.vels[j]))
+            j = j + 1usize
+        }
+    }
+
+    // Steps the 1D wave grid through Stria's @compute(wg = (4, 1, 1), fp = .exact) kernels via Shader.dispatch_cpu.
+    pub fn step_compute_cpu(inout self: Self) {
+        if !self.enabled {
+            return
+        }
+        let n = Vec.len(self.heights)
+        if n == 0usize {
+            return
+        }
+        let nu = u32.trunc(n)
+        let wg_x = (nu + 3u32) / 4u32
+        let push_vel: Shader.Push[water_wave_vel_kernel] = Shader.Push.[water_wave_vel_kernel].{
+            count: nu,
+            k_spring: 0.06f32,
+            spread: self.wave_speed,
+            damping: self.damping,
+        }
+        let hs_v = Vec.as_slice(self.heights)
+        let vs_m = Vec.as_mut_slice(inout self.vels)
+        Shader.dispatch_cpu(water_wave_vel_kernel, (wg_x, 1u32, 1u32), push_vel, hs_v, vs_m)
+
+        let push_h: Shader.Push[water_wave_height_kernel] = Shader.Push.[water_wave_height_kernel].{
+            count: nu,
+            k_spring: 0.06f32,
+            spread: self.wave_speed,
+            damping: self.damping,
+        }
+        let vs_v = Vec.as_slice(self.vels)
+        let hs_m = Vec.as_mut_slice(inout self.heights)
+        Shader.dispatch_cpu(water_wave_height_kernel, (wg_x, 1u32, 1u32), push_h, vs_v, hs_m)
     }
 
     // Updates submersion on every alive chunk and splashes when non-kinematic chunks enter the water surface.
     pub fn apply_to_chunks(inout self: Self, inout chunks: pchunks.BodyChunkTable) {
         let n = Vec.len(chunks.alive)
         if !self.enabled {
-            for i in 0usize..n {
-                chunks.submersion[i] = 0.0f32
+            let z4 = f32x4.splat(0.0f32)
+            var zi: usize = 0usize
+            loop {
+                if (zi + 4usize) > n { break }
+                let sm = Vec.as_mut_slice(inout chunks.submersion)
+                f32x4.store(inout sm, zi, z4)
+                zi = zi + 4usize
+            }
+            loop {
+                if zi >= n { break }
+                chunks.submersion[zi] = 0.0f32
+                zi = zi + 1usize
             }
             return
         }
@@ -533,8 +663,18 @@ impl Water {
     ) needs Alloc {
         let n = Vec.len(chunks.alive)
         if !self.enabled {
-            for i in 0usize..n {
-                chunks.submersion[i] = 0.0f32
+            let z4 = f32x4.splat(0.0f32)
+            var zi: usize = 0usize
+            loop {
+                if (zi + 4usize) > n { break }
+                let sm = Vec.as_mut_slice(inout chunks.submersion)
+                f32x4.store(inout sm, zi, z4)
+                zi = zi + 4usize
+            }
+            loop {
+                if zi >= n { break }
+                chunks.submersion[zi] = 0.0f32
+                zi = zi + 1usize
             }
             return
         }
@@ -566,11 +706,11 @@ impl Water {
             return
         }
         rwc.StateHasher.write_f32(inout h, self.current_level)
-        let n = Vec.len(self.points)
+        let n = Vec.len(self.heights)
         rwc.StateHasher.write_u32(inout h, u32.trunc(n))
         for i in 0usize..n {
-            rwc.StateHasher.write_f32(inout h, self.points[i].height)
-            rwc.StateHasher.write_f32(inout h, self.points[i].vel)
+            rwc.StateHasher.write_f32(inout h, self.heights[i])
+            rwc.StateHasher.write_f32(inout h, self.vels[i])
         }
     }
 }
@@ -1071,7 +1211,7 @@ test "global rain state machine water waves and shortcut node_exit resolution" {
     for _ in 0u32..5u32 {
         Water.step(inout w)
     }
-    assert(math.abs_f32(w.points[3usize].height) > 0.01f32)
+    assert(math.abs_f32(w.heights[3usize]) > 0.01f32)
 
     // Regression (Finding 3): 2-room world where Room 0 has NODE_DEN at global node 0, NODE_EXIT at global node 1,
     // and Room 1 has NODE_EXIT at global node 2 (so dest_node_idx=2 >= Room 1's exit_count=1!).
@@ -1435,4 +1575,57 @@ test "shortcut room exit resolves conditional replacement target_exit_idx by slo
     }
     assert(saw_xfer)
     scen.Scenario.close(inout sc)
+}
+
+test "m7 simd water wave step matches @compute(fp = .exact) dispatch_cpu bit-for-bit and emits valid spirv" {
+    let rm = pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: 39u32, height: 20u32, water_level: 5i32, default_water: 5i32,
+        flags: pworld.ROOM_FLAG_HAS_WATER,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: 0u32,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }
+    var w_simd = Water.new_for_room(in rm, 0.88f32)
+    var w_kern = Water.new_for_room(in rm, 0.88f32)
+    Water.splash(inout w_simd, 100.0f32, -18.0f32)
+    Water.splash(inout w_kern, 100.0f32, -18.0f32)
+    Water.splash(inout w_simd, 540.0f32, 22.0f32)
+    Water.splash(inout w_kern, 540.0f32, 22.0f32)
+
+    for _ in 0u32..50u32 {
+        Water.step(inout w_simd)
+        Water.step_compute_cpu(inout w_kern)
+    }
+
+    var h_simd = rwc.StateHasher.new()
+    var h_kern = rwc.StateHasher.new()
+    Water.hash_into(in w_simd, inout h_simd)
+    Water.hash_into(in w_kern, inout h_kern)
+    assert(rwc.StateHasher.finish(in h_simd) == rwc.StateHasher.finish(in h_kern))
+
+    let spv_vel = Shader.spirv(water_wave_vel_kernel)
+    let spv_h = Shader.spirv(water_wave_height_kernel)
+    assert((Slice.len(spv_vel) >= 5usize) and (spv_vel[0usize] == 0x07230203u32))
+    assert((Slice.len(spv_h) >= 5usize) and (spv_h[0usize] == 0x07230203u32))
+
+    // Verify small widths (1..5) and NaN height lane parity between SIMD Water.step and @compute(fp = .exact) dispatch_cpu!
+    for w_sz in 1u32..6u32 {
+        var rm_s = rm
+        rm_s.width = w_sz
+        var ws = Water.new_for_room(in rm_s, 0.88f32)
+        var wk = Water.new_for_room(in rm_s, 0.88f32)
+        ws.heights[usize.from(w_sz - 1u32)] = math.nan_f32()
+        wk.heights[usize.from(w_sz - 1u32)] = math.nan_f32()
+        Water.step(inout ws)
+        Water.step_compute_cpu(inout wk)
+        var hs = rwc.StateHasher.new()
+        var hk = rwc.StateHasher.new()
+        Water.hash_into(in ws, inout hs)
+        Water.hash_into(in wk, inout hk)
+        assert(rwc.StateHasher.finish(in hs) == rwc.StateHasher.finish(in hk))
+    }
 }

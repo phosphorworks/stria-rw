@@ -26,6 +26,7 @@ struct SimOptions {
     threads: u32,
     verify_determinism: bool,
     print_hash: bool,
+    profile: bool,
     enabled_mods: rwsim.EnabledMods,
     slugcat_class: rwsim.SlugcatClass,
     session_mode: rwsim.SessionMode,
@@ -220,6 +221,7 @@ pub fn print_help() {
     print_line("  --burdens <csv>           Comma-separated Expedition burden IDs (e.g. bur-blinded,bur-hunted)")
     print_line("  --verify-determinism      Run 1-thread and T-thread runs (min 4) and assert bit-exact state_hash")
     print_line("  --state-hash              Print the final 64-bit deterministic state hash")
+    print_line("  --profile                 Profile per-room microseconds and flow-cache hit/miss counts (1T)")
 }
 
 fn parse_u32_decimal(s: Str) -> Option[u32] {
@@ -259,12 +261,11 @@ fn demo_input(t: u32) -> rwsim.PlayerInput {
     inp
 }
 
-fn run_once(
+fn load_sim_world(
     in sc: scen.Scenario,
     in opts: SimOptions,
     region_idx: u32,
-    threads: u32,
-) -> (u64, u64, usize, u32, u32) needs Alloc, Tasks {
+) -> Option[rwsim.SimWorld] needs Alloc {
     var world = match opts.session_mode {
         .ArenaCompetitive | .ArenaSandbox => {
             var arena_ridx: u32 = 0u32
@@ -279,7 +280,7 @@ fn run_once(
                         let ok_reg = scen.Scenario.region(in sc, ar) catch |_| {
                             arena_ridx = 0u32
                             scen.Scenario.region(in sc, 0u32) catch |_| {
-                                return (0u64, 0u64, 0usize, 0u32, 0u32)
+                                return Option.[rwsim.SimWorld].None
                             }
                         }
                         arena_ridx = ok_reg.first_room
@@ -302,44 +303,163 @@ fn run_once(
             }
         }
         .Story => {
-            if opts.enabled_mods.jolly or (opts.players > 1u8) {
+            if opts.whole_world {
+                if opts.enabled_mods.jolly or (opts.players > 1u8) {
+                    var jopts_w = rw_jolly.JollyOptions.default_with_players(opts.players, opts.slugcat_class)
+                    jopts_w.difficulty = opts.jolly_difficulty
+                    rwsim.SimWorld.load_whole_world_jolly(in sc, opts.slugcat_class, 1600i32, in opts.enabled_mods, in jopts_w)
+                } else {
+                    rwsim.SimWorld.load_whole_world_with_mods(in sc, opts.slugcat_class, 1600i32, in opts.enabled_mods)
+                }
+            } else if opts.enabled_mods.jolly or (opts.players > 1u8) {
                 var jopts = rw_jolly.JollyOptions.default_with_players(opts.players, opts.slugcat_class)
                 jopts.difficulty = opts.jolly_difficulty
                 rwsim.SimWorld.load_region_jolly(in sc, region_idx, opts.slugcat_class, 1600i32, in opts.enabled_mods, in jopts)
-            } else if opts.whole_world {
-                rwsim.SimWorld.load_whole_world_with_mods(in sc, opts.slugcat_class, 1600i32, in opts.enabled_mods)
             } else {
                 rwsim.SimWorld.load_region_with_mods(in sc, region_idx, opts.slugcat_class, 1600i32, in opts.enabled_mods)
             }
         }
     }
-    let loaded = rwsim.SimWorld.loaded_room_count(in world)
-    let init_creatures = rwsim.SimWorld.total_alive_creatures(in world)
-    // Spawn a deterministic trio of interactive items in the starting room.
-    if loaded > 0usize {
+    if rwsim.SimWorld.loaded_room_count(in world) > 0usize {
         let pr = world.meta.player_room_idx
         let _ = rwsim.SimWorld.spawn_item_in_room(inout world, pr, rwsim.ItemKind.Rock, 100.0f32, 100.0f32)
         let _ = rwsim.SimWorld.spawn_item_in_room(inout world, pr, rwsim.ItemKind.Spear, 120.0f32, 100.0f32)
         let _ = rwsim.SimWorld.spawn_item_in_room(inout world, pr, rwsim.ItemKind.DangleFruit, 140.0f32, 100.0f32)
     }
+    Option.[rwsim.SimWorld].Some(move world)
+}
+
+fn tick_inputs_for(in opts: SimOptions, t: u32) -> [rwsim.PlayerInput; 4] {
+    if opts.players > 1u8 {
+        [
+            demo_input(t),
+            demo_input(t + 17u32),
+            demo_input(t + 33u32),
+            demo_input(t + 51u32),
+        ]
+    } else {
+        [
+            demo_input(t),
+            rwsim.PlayerInput.neutral(),
+            rwsim.PlayerInput.neutral(),
+            rwsim.PlayerInput.neutral(),
+        ]
+    }
+}
+
+fn run_once(
+    in sc: scen.Scenario,
+    in opts: SimOptions,
+    region_idx: u32,
+    threads: u32,
+) -> (u64, u64, usize, u32, u32) needs Alloc, Tasks {
+    var world = match load_sim_world(in sc, in opts, region_idx) {
+        .Some(w) => move w,
+        .None => { return (0u64, 0u64, 0usize, 0u32, 0u32) }
+    }
+    let loaded = rwsim.SimWorld.loaded_room_count(in world)
+    let init_creatures = rwsim.SimWorld.total_alive_creatures(in world)
     let t0 = instant.Instant.now()
     for t in 0u32..opts.ticks {
-        if opts.players > 1u8 {
-            let inps: [rwsim.PlayerInput; 4] = [
-                demo_input(t),
-                demo_input(t + 17u32),
-                demo_input(t + 33u32),
-                demo_input(t + 51u32),
-            ]
-            rwsim.SimWorld.step_parallel_multi(inout world, in sc, in inps, threads)
-        } else {
-            let inp = demo_input(t)
-            rwsim.SimWorld.step_parallel(inout world, in sc, in inp, threads)
-        }
+        let inps = tick_inputs_for(in opts, t)
+        rwsim.SimWorld.step_parallel_multi(inout world, in sc, in inps, threads)
     }
     let elapsed_us = dur.Duration.as_micros(instant.Instant.elapsed(t0))
     let h = rwsim.SimWorld.state_hash(in world)
     let final_creatures = rwsim.SimWorld.total_alive_creatures(in world)
+    (h, elapsed_us, loaded, init_creatures, final_creatures)
+}
+
+fn run_profiled(
+    in sc: scen.Scenario,
+    in opts: SimOptions,
+    region_idx: u32,
+) -> (u64, u64, usize, u32, u32) needs Alloc {
+    var world = match load_sim_world(in sc, in opts, region_idx) {
+        .Some(w) => move w,
+        .None => { return (0u64, 0u64, 0usize, 0u32, 0u32) }
+    }
+    let loaded = rwsim.SimWorld.loaded_room_count(in world)
+    let init_creatures = rwsim.SimWorld.total_alive_creatures(in world)
+    var room_us = Vec.[u64].with_capacity(loaded)
+    Vec.resize(inout room_us, loaded, 0u64)
+    var commit_us: u64 = 0u64
+    let t0 = instant.Instant.now()
+    for t in 0u32..opts.ticks {
+        let inps = tick_inputs_for(in opts, t)
+        let ctx = rwsim.SimWorld.begin_tick_multi(inout world, in inps)
+        for s in 0usize..loaded {
+            let tr0 = instant.Instant.now()
+            rwsim.SimWorld.step_room_slot(inout world, s, in sc, in ctx)
+            room_us[s] = room_us[s] + dur.Duration.as_micros(instant.Instant.elapsed(tr0))
+        }
+        let tc0 = instant.Instant.now()
+        rwsim.SimWorld.end_tick_multi(inout world, in sc, in inps)
+        commit_us = commit_us + dur.Duration.as_micros(instant.Instant.elapsed(tc0))
+    }
+    let elapsed_us = dur.Duration.as_micros(instant.Instant.elapsed(t0))
+    let h = rwsim.SimWorld.state_hash(in world)
+    let final_creatures = rwsim.SimWorld.total_alive_creatures(in world)
+
+    var total_room_us: u64 = 0u64
+    var total_hits: u64 = 0u64
+    var total_misses: u64 = 0u64
+    var total_pskips: u64 = 0u64
+    for s in 0usize..loaded {
+        total_room_us = total_room_us + room_us[s]
+        let (fh, fm, ps, _, _, _) = rwsim.SimWorld.room_profile_stats(in world, s)
+        total_hits = total_hits + fh
+        total_misses = total_misses + fm
+        total_pskips = total_pskips + ps
+    }
+    print_line("--- Profile Summary ---")
+    print_kv_u64("  rooms_sum_us:  ", total_room_us)
+    print_kv_u64("  commit_sum_us: ", commit_us)
+    print_kv_u64("  flow_hits:     ", total_hits)
+    print_kv_u64("  flow_misses:   ", total_misses)
+    print_kv_u64("  prox_skips:    ", total_pskips)
+    print_line("  top 20 heaviest rooms:")
+
+    var picked = Vec.[bool].with_capacity(loaded)
+    Vec.resize(inout picked, loaded, false)
+    let top_n = if loaded < 20usize { loaded } else { 20usize }
+    let denom = if opts.ticks == 0u32 { 1u64 } else { u64.from(opts.ticks) }
+    for rank in 0usize..top_n {
+        var best_s = loaded
+        var best_u: u64 = 0u64
+        for s in 0usize..loaded {
+            if (!picked[s]) and ((best_s == loaded) or (room_us[s] > best_u)) {
+                best_s = s
+                best_u = room_us[s]
+            }
+        }
+        if best_s >= loaded {
+            break
+        }
+        picked[best_s] = true
+        let (fh, fm, _ps, cr_cnt, ch_cnt, ridx) = rwsim.SimWorld.room_profile_stats(in world, best_s)
+        let rname = scen.Scenario.room_name(in sc, ridx) catch |_| String.from_str("?")
+        let pct = if total_room_us > 0u64 { (best_u * 1000u64) / total_room_us } else { 0u64 }
+        var line = String.from_str("    #")
+        strconv.append_u64_radix(inout line, u64.from(rank + 1usize), 10u32, false)
+        String.push_str(inout line, " ")
+        String.push_str(inout line, String.as_str(rname))
+        String.push_str(inout line, "  us/tick=")
+        strconv.append_u64_radix(inout line, best_u / denom, 10u32, false)
+        String.push_str(inout line, "  pct=")
+        strconv.append_u64_radix(inout line, pct / 10u64, 10u32, false)
+        String.push_str(inout line, ".")
+        strconv.append_u64_radix(inout line, pct % 10u64, 10u32, false)
+        String.push_str(inout line, "%  cr=")
+        strconv.append_u64_radix(inout line, u64.from(cr_cnt), 10u32, false)
+        String.push_str(inout line, "  ch=")
+        strconv.append_u64_radix(inout line, u64.from(ch_cnt), 10u32, false)
+        String.push_str(inout line, "  fh=")
+        strconv.append_u64_radix(inout line, fh, 10u32, false)
+        String.push_str(inout line, "  fm=")
+        strconv.append_u64_radix(inout line, fm, 10u32, false)
+        std_io.write_line(String.as_str(line))
+    }
     (h, elapsed_us, loaded, init_creatures, final_creatures)
 }
 
@@ -380,11 +500,12 @@ fn execute_sim(in opts: SimOptions) -> i32 needs Alloc, Tasks {
     }
 
     let par_threads = if opts.verify_determinism and (opts.threads <= 1u32) { 4u32 } else { opts.threads }
+    let shown_threads = if opts.profile { 1u32 } else { par_threads }
     print_line("=== stria-rw sim Headless Simulation ===")
     print_kv_u64("  pack regions:  ", u64.from(st.region_count))
     print_kv_u64("  pack rooms:    ", u64.from(st.room_count))
     print_kv_u64("  ticks:         ", u64.from(opts.ticks))
-    print_kv_u64("  threads:       ", u64.from(par_threads))
+    print_kv_u64("  threads:       ", u64.from(shown_threads))
 
     if opts.verify_determinism {
         let (h1, us1, rooms1, ic1, fc1) = run_once(in sc, in opts, region_idx, 1u32)
@@ -405,7 +526,11 @@ fn execute_sim(in opts: SimOptions) -> i32 needs Alloc, Tasks {
         return 0i32
     }
 
-    let (h, us, loaded, init_cr, final_cr) = run_once(in sc, in opts, region_idx, opts.threads)
+    let (h, us, loaded, init_cr, final_cr) = if opts.profile {
+        run_profiled(in sc, in opts, region_idx)
+    } else {
+        run_once(in sc, in opts, region_idx, opts.threads)
+    }
     print_kv_u64("  loaded rooms:  ", u64.from(loaded))
     print_kv_u64("  creatures init: ", u64.from(init_cr))
     print_kv_u64("  creatures end: ", u64.from(final_cr))
@@ -438,6 +563,7 @@ fn parse_sim_args(in args: Vec[String]) -> SimParseResult needs Alloc {
         threads: 1u32,
         verify_determinism: false,
         print_hash: false,
+        profile: false,
         enabled_mods: rwsim.EnabledMods.vanilla(),
         slugcat_class: rwsim.SlugcatClass.Survivor,
         session_mode: rwsim.SessionMode.Story,
@@ -581,6 +707,9 @@ fn parse_sim_args(in args: Vec[String]) -> SimParseResult needs Alloc {
         } else if arg == "--state-hash" {
             opts.print_hash = true
             i = i + 1usize
+        } else if arg == "--profile" {
+            opts.profile = true
+            i = i + 1usize
         } else {
             var msg = String.from_str("Unknown argument: ")
             String.push_str(inout msg, arg)
@@ -600,6 +729,9 @@ fn parse_sim_args(in args: Vec[String]) -> SimParseResult needs Alloc {
     let is_arena_mode = match opts.session_mode { .ArenaCompetitive | .ArenaSandbox => true, _ => false }
     if (!is_arena_mode) and (opts.players > 1u8) and (!opts.enabled_mods.jolly) {
         return SimParseResult.Err(String.from_str("Multiplayer Story or Expedition mode requires --dlc jolly"))
+    }
+    if opts.profile and opts.verify_determinism {
+        return SimParseResult.Err(String.from_str("--profile and --verify-determinism cannot be combined"))
     }
     SimParseResult.Parsed(move opts)
 }
@@ -918,4 +1050,24 @@ test "rwsim cli argument parsing and help dispatch" {
         .Parsed(o) => assert(o.enabled_mods.expedition and o.enabled_mods.jolly and (o.players == 2u8)),
         _ => assert(false),
     }
+
+    // M7 R2 regression: --profile parses cleanly, rejects --verify-determinism combo, and allows --whole-world + --dlc jolly + --players 2.
+    var ok_prof = Vec.[String].new()
+    Vec.push(inout ok_prof, String.from_str("rwsim"))
+    Vec.push(inout ok_prof, String.from_str("--whole-world"))
+    Vec.push(inout ok_prof, String.from_str("--dlc"))
+    Vec.push(inout ok_prof, String.from_str("jolly"))
+    Vec.push(inout ok_prof, String.from_str("--players"))
+    Vec.push(inout ok_prof, String.from_str("2"))
+    Vec.push(inout ok_prof, String.from_str("--profile"))
+    match parse_sim_args(in ok_prof) {
+        .Parsed(o) => assert(o.profile and o.whole_world and o.enabled_mods.jolly and (o.players == 2u8)),
+        _ => assert(false),
+    }
+
+    var bad_pv = Vec.[String].new()
+    Vec.push(inout bad_pv, String.from_str("rwsim"))
+    Vec.push(inout bad_pv, String.from_str("--profile"))
+    Vec.push(inout bad_pv, String.from_str("--verify-determinism"))
+    match parse_sim_args(in bad_pv) { .Err(_) => {}, _ => assert(false) }
 }

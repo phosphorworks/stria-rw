@@ -319,7 +319,7 @@ impl RoomAImap {
                 if tpl.can_swim {
                     return (PathCost.allowed(tpl.tile_costs.water_cost), MOVE_KIND_SWIM)
                 }
-                return (PathCost.unwanted(tpl.tile_costs.water_cost * 3.0f32), MOVE_KIND_SWIM)
+                return (PathCost.unwanted(tpl.tile_costs.water_cost * 2.5f32), MOVE_KIND_SWIM)
             }
             if tpl.can_fly {
                 return (PathCost.allowed(tpl.tile_costs.air_cost), MOVE_KIND_FLY)
@@ -531,11 +531,20 @@ pub struct FlowFieldCache {
     cost_leg: Vec[u8],
     prev_dir: Vec[u8],
     prev_kind: Vec[u8],
+    prev_next: Vec[u32],
     heap_tile: Vec[u32],
     heap_res: Vec[f32],
     heap_leg: Vec[u8],
     heap_pos: Vec[u32],
     heap_len: usize,
+    // Precomputed per-room tile accessibility & shortcut slab (built once per room, zero steady-state allocs).
+    grid_tile_offset: u32,
+    grid_acc: Vec[u16],
+    grid_terrain: Vec[u8],
+    grid_prox: Vec[u8],
+    grid_sc_type: Vec[u8],
+    grid_sc_buf: ShortcutIndexBuf,
+    grid_sc_cnt: usize,
     // 4-slot LRU flow-field cache backed by flat contiguous buffers (zero per-query allocs).
     slot_valid: [bool; 4],
     slot_profile: [u32; 4],
@@ -553,6 +562,16 @@ pub struct FlowFieldCache {
 }
 
 const HEAP_POS_NONE: u32 = 0xFFFF_FFFFu32
+
+// Quantizes water_y on exact half-tile centers (ty * 20 + 10) so cache keys flip on the exact boundary as cy < water_y.
+@no_drop_alloc
+fn water_level_cache_key(water_y: f32) -> i32 {
+    if math.is_finite_f32(water_y) {
+        f32.to_i32_sat(math.ceil_f32((water_y - rwc.HALF_TILE) / rwc.TILE_SIZE))
+    } else {
+        -100000i32
+    }
+}
 
 fn heap_entry_better(res_a: f32, leg_a: u8, res_b: f32, leg_b: u8) -> bool {
     if leg_a != leg_b {
@@ -573,11 +592,19 @@ impl FlowFieldCache {
             cost_leg: Vec.[u8].new(),
             prev_dir: Vec.[u8].new(),
             prev_kind: Vec.[u8].new(),
+            prev_next: Vec.[u32].new(),
             heap_tile: Vec.[u32].new(),
             heap_res: Vec.[f32].new(),
             heap_leg: Vec.[u8].new(),
             heap_pos: Vec.[u32].new(),
             heap_len: 0usize,
+            grid_tile_offset: 0xFFFF_FFFFu32,
+            grid_acc: Vec.[u16].new(),
+            grid_terrain: Vec.[u8].new(),
+            grid_prox: Vec.[u8].new(),
+            grid_sc_type: Vec.[u8].new(),
+            grid_sc_buf: ShortcutIndexBuf.{ ..zeroed },
+            grid_sc_cnt: 0usize,
             slot_valid: [false, false, false, false],
             slot_profile: [0u32, 0u32, 0u32, 0u32],
             slot_room_tile_offset: [0u32, 0u32, 0u32, 0u32],
@@ -619,6 +646,7 @@ impl FlowFieldCache {
         Vec.resize(inout self.cost_leg, total, 3u8)
         Vec.resize(inout self.prev_dir, total, DIR_NONE)
         Vec.resize(inout self.prev_kind, total, MOVE_KIND_NONE)
+        Vec.resize(inout self.prev_next, total, 0u32)
         Vec.resize(inout self.heap_tile, total, 0u32)
         Vec.resize(inout self.heap_res, total, 1.0e9f32)
         Vec.resize(inout self.heap_leg, total, 3u8)
@@ -627,6 +655,12 @@ impl FlowFieldCache {
             self.heap_pos[i] = HEAP_POS_NONE
         }
         self.heap_len = 0usize
+        self.grid_tile_offset = 0xFFFF_FFFFu32
+        self.grid_sc_cnt = 0usize
+        Vec.resize(inout self.grid_acc, total, 0u16)
+        Vec.resize(inout self.grid_terrain, total, pworld.TERRAIN_SOLID)
+        Vec.resize(inout self.grid_prox, total, 0u8)
+        Vec.resize(inout self.grid_sc_type, total, 0u8)
 
         let cache_total = FLOW_CACHE_SLOTS * total
         Vec.resize(inout self.cached_dir, cache_total, DIR_NONE)
@@ -748,6 +782,752 @@ impl FlowFieldCache {
         (top_t, top_r, top_l)
     }
 
+    // Populates the precomputed per-room tile accessibility and shortcut slab ONCE per room (zero steady-state allocs).
+    fn ensure_grid(inout self: Self, in scenario: scen.Scenario, in rm: pworld.RoomEntry) {
+        if self.grid_tile_offset == rm.tile_offset {
+            return
+        }
+        let rw = i32.trunc(self.width)
+        let rh = i32.trunc(self.height)
+        let w_us = usize.from(self.width)
+        let border_solid = (rm.flags & pworld.ROOM_FLAG_BORDER_SOLID) != 0u32
+        // Pass 1: load terrain, flags, prox, aimap directly into contiguous Y-up arrays.
+        for ty in 0i32..rh {
+            let row_off = usize.from(u32.trunc(ty)) * w_us
+            for tx in 0i32..rw {
+                let idx = row_off + usize.from(u32.trunc(tx))
+                let cell = rwc.query_room_tile(in scenario, in rm, tx, ty)
+                self.grid_terrain[idx] = cell.terrain
+                self.grid_sc_type[idx] = cell.shortcut_type
+                if cell.terrain == pworld.TERRAIN_SOLID {
+                    self.grid_prox[idx] = 0u8
+                    self.grid_acc[idx] = 0u16
+                    continue
+                }
+                let prox = rwc.query_room_terrain_prox(in scenario, in rm, tx, ty)
+                let aim = rwc.query_room_aimap(in scenario, in rm, tx, ty)
+                self.grid_prox[idx] = prox
+                var flags: u16 = ACC_AIR
+                if ((cell.flags & pworld.TILE_FLAG_WATER) != 0u8) or ((aim & pworld.AIMAP_WATER) != 0u8) {
+                    flags = flags | ACC_WATER
+                }
+                if ((cell.flags & pworld.TILE_FLAG_VERTICAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_VERTICAL_POLE) != 0u8) {
+                    flags = flags | ACC_VPOLE
+                }
+                if ((cell.flags & pworld.TILE_FLAG_HORIZONTAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_HORIZONTAL_POLE) != 0u8) {
+                    flags = flags | ACC_HPOLE
+                }
+                if (cell.terrain == pworld.TERRAIN_SHORTCUT_ENTRANCE) or ((aim & pworld.AIMAP_SHORTCUT_ENTRANCE) != 0u8) {
+                    flags = flags | ACC_SHORTCUT
+                }
+                if (cell.flags & pworld.TILE_FLAG_HIVE) != 0u8 {
+                    flags = flags | ACC_HIVE
+                }
+                if cell.terrain == pworld.TERRAIN_SLOPE {
+                    flags = flags | ACC_SLOPE | ACC_FLOOR
+                }
+                if cell.terrain == pworld.TERRAIN_FLOOR {
+                    flags = flags | ACC_FLOOR
+                }
+                if (aim & pworld.AIMAP_FLOOR) != 0u8 {
+                    flags = flags | ACC_FLOOR
+                }
+                if (aim & pworld.AIMAP_CORRIDOR) != 0u8 {
+                    flags = flags | ACC_CORRIDOR
+                }
+                if ((cell.flags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8) or ((aim & pworld.AIMAP_CLIMB) != 0u8) {
+                    flags = flags | ACC_WALL
+                }
+                self.grid_acc[idx] = flags
+            }
+        }
+        // Pass 2: resolve neighbor-dependent FLOOR/CEILING/WALL/CORRIDOR bits from grid_terrain without re-querying Scenario.
+        for ty in 0i32..rh {
+            let row_off = usize.from(u32.trunc(ty)) * w_us
+            for tx in 0i32..rw {
+                let idx = row_off + usize.from(u32.trunc(tx))
+                if self.grid_terrain[idx] == pworld.TERRAIN_SOLID {
+                    continue
+                }
+                let near_border = border_solid and ((tx == 0i32) or (ty == 0i32) or (tx == (rw - 1i32)) or (ty == (rh - 1i32)))
+                if (self.grid_prox[idx] <= 1u8) or near_border {
+                    let below_t = if ty > 0i32 { self.grid_terrain[idx - w_us] } else if border_solid { pworld.TERRAIN_SOLID } else { pworld.TERRAIN_AIR }
+                    let above_t = if (ty + 1i32) < rh { self.grid_terrain[idx + w_us] } else if border_solid { pworld.TERRAIN_SOLID } else { pworld.TERRAIN_AIR }
+                    let left_t = if tx > 0i32 { self.grid_terrain[idx - 1usize] } else if border_solid { pworld.TERRAIN_SOLID } else { pworld.TERRAIN_AIR }
+                    let right_t = if (tx + 1i32) < rw { self.grid_terrain[idx + 1usize] } else if border_solid { pworld.TERRAIN_SOLID } else { pworld.TERRAIN_AIR }
+                    var flags = self.grid_acc[idx]
+                    if (below_t == pworld.TERRAIN_SOLID) or (below_t == pworld.TERRAIN_FLOOR) or (below_t == pworld.TERRAIN_SLOPE) {
+                        flags = flags | ACC_FLOOR
+                    }
+                    if above_t == pworld.TERRAIN_SOLID {
+                        flags = flags | ACC_CEILING
+                    }
+                    if (left_t == pworld.TERRAIN_SOLID) or (right_t == pworld.TERRAIN_SOLID) {
+                        flags = flags | ACC_WALL
+                    }
+                    if ((above_t == pworld.TERRAIN_SOLID) and (below_t == pworld.TERRAIN_SOLID)) or
+                        ((left_t == pworld.TERRAIN_SOLID) and (right_t == pworld.TERRAIN_SOLID)) {
+                        flags = flags | ACC_CORRIDOR
+                    }
+                    self.grid_acc[idx] = flags
+                }
+            }
+        }
+        // Pass 3: pre-index internal SHORTCUT_NORMAL pipes ONCE per room.
+        var sc_cnt: usize = 0usize
+        if rm.shortcut_count > 0u32 {
+            for si in 0u32..rm.shortcut_count {
+                if sc_cnt >= 64usize {
+                    break
+                }
+                let sp = scen.Scenario.shortcut(in scenario, rm.shortcut_first + si) catch |_| {
+                    continue
+                }
+                if sp.shortcut_type != pworld.SHORTCUT_NORMAL {
+                    continue
+                }
+                let sx = sp.start_x
+                let sy = rwc.pack_y_to_sim_ty(sp.start_y, rm.height)
+                let ex = sp.dest_x
+                let ey = rwc.pack_y_to_sim_ty(sp.dest_y, rm.height)
+                if (sx < 0i32) or (sy < 0i32) or (sx >= rw) or (sy >= rh) or (ex < 0i32) or (ey < 0i32) or (ex >= rw) or (ey >= rh) {
+                    continue
+                }
+                if (sx == ex) and (sy == ey) {
+                    continue
+                }
+                self.grid_sc_buf.sx[sc_cnt] = i16.trunc(sx)
+                self.grid_sc_buf.sy[sc_cnt] = i16.trunc(sy)
+                self.grid_sc_buf.ex[sc_cnt] = i16.trunc(ex)
+                self.grid_sc_buf.ey[sc_cnt] = i16.trunc(ey)
+                let plen = if sp.path_len > 65535u32 { 65535u16 } else if sp.path_len == 0u32 { 1u16 } else { u16.trunc(sp.path_len) }
+                self.grid_sc_buf.len[sc_cnt] = plen
+                sc_cnt = sc_cnt + 1usize
+            }
+        }
+        self.grid_sc_cnt = sc_cnt
+        self.grid_tile_offset = rm.tile_offset
+    }
+
+    @no_drop_alloc
+    fn grid_is_blocking(in self: Self, tx: i32, ty: i32) -> bool {
+        let idx = (usize.from(u32.trunc(ty)) * usize.from(self.width)) + usize.from(u32.trunc(tx))
+        let t = self.grid_terrain[idx]
+        (t == pworld.TERRAIN_SOLID) or (t == pworld.TERRAIN_SLOPE)
+    }
+
+    // O(1) tile PathCost lookup directly from precomputed grid arrays (exact parity with RoomAImap.tile_cost_for_template).
+    fn grid_tile_cost(
+        in self: Self,
+        idx: usize,
+        ty: i32,
+        water_y: f32,
+        in tpl: sw.CreatureTemplate,
+        is_rot: bool,
+    ) -> (PathCost, u8) {
+        if self.grid_terrain[idx] == pworld.TERRAIN_SOLID {
+            return (PathCost.illegal(), MOVE_KIND_NONE)
+        }
+        var flags = self.grid_acc[idx]
+        let cy = (f32.from(ty) * rwc.TILE_SIZE) + rwc.HALF_TILE
+        if cy < water_y {
+            flags = flags | ACC_WATER
+        }
+        let prox = self.grid_prox[idx]
+        let min_clearance: u8 = if tpl.body_chunk_radius >= 14.0f32 { 2u8 } else { 1u8 }
+        // Fast path: pure open air/water tile far from terrain with no special flags.
+        if flags == ACC_AIR {
+            if tpl.can_fly {
+                let tp: f32 = if (min_clearance >= 2u8) and (prox < min_clearance) { 4.0f32 } else { 0.0f32 }
+                return (PathCost.allowed(tpl.tile_costs.air_cost + tp), MOVE_KIND_FLY)
+            }
+            return (PathCost.illegal(), MOVE_KIND_NONE)
+        }
+        if flags == (ACC_AIR | ACC_WATER) {
+            let tp: f32 = if (min_clearance >= 2u8) and (prox < min_clearance) { 4.0f32 } else { 0.0f32 }
+            if tpl.can_swim {
+                return (PathCost.allowed(tpl.tile_costs.water_cost + tp), MOVE_KIND_SWIM)
+            }
+            return (PathCost.unwanted((tpl.tile_costs.water_cost * 2.5f32) + tp), MOVE_KIND_SWIM)
+        }
+
+        let tight_pen: f32 = if (min_clearance >= 2u8) and (prox < min_clearance) and ((flags & ACC_SHORTCUT) == 0u16) {
+            4.0f32
+        } else {
+            0.0f32
+        }
+        var best = PathCost.illegal()
+        var best_kind = MOVE_KIND_NONE
+
+        if ((flags & ACC_SHORTCUT) != 0u16) and tpl.can_use_shortcuts and ((!is_rot) or (self.grid_sc_type[idx] != pworld.SHORTCUT_NORMAL)) {
+            let c = PathCost.allowed(tpl.tile_costs.shortcut_cost)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_SHORTCUT
+            }
+        }
+        if (flags & ACC_WATER) != 0u16 {
+            let c = if tpl.can_swim {
+                PathCost.allowed(tpl.tile_costs.water_cost + tight_pen)
+            } else {
+                PathCost.unwanted((tpl.tile_costs.water_cost * 2.5f32) + tight_pen)
+            }
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_SWIM
+            }
+        }
+        if ((flags & ACC_FLOOR) != 0u16) and ((tpl.move_caps & sw.MOVE_WALK) != 0u32) {
+            let base = if (flags & ACC_SLOPE) != 0u16 { tpl.tile_costs.slope_cost } else { tpl.tile_costs.floor_cost }
+            let c = PathCost.allowed(base + tight_pen)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_WALK
+            }
+        }
+        if ((flags & ACC_CORRIDOR) != 0u16) and ((tpl.move_caps & sw.MOVE_CORRIDOR) != 0u32) {
+            let c = PathCost.allowed(tpl.tile_costs.corridor_cost)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_CLIMB
+            }
+        }
+        if ((flags & (ACC_VPOLE | ACC_HPOLE)) != 0u16) and tpl.can_climb_poles {
+            let c = PathCost.allowed(tpl.tile_costs.pole_cost + tight_pen)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_CLIMB
+            }
+        }
+        if ((flags & ACC_WALL) != 0u16) and tpl.can_climb_walls {
+            let c = PathCost.allowed(tpl.tile_costs.wall_cost + tight_pen)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_CLIMB
+            }
+        }
+        if ((flags & ACC_CEILING) != 0u16) and tpl.can_climb_ceilings {
+            let c = PathCost.allowed(tpl.tile_costs.ceiling_cost + tight_pen)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_CLIMB
+            }
+        }
+        if tpl.can_fly and ((flags & ACC_WATER) == 0u16) {
+            let c = PathCost.allowed(tpl.tile_costs.air_cost + tight_pen)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_FLY
+            }
+        }
+        (best, best_kind)
+    }
+
+    // O(1) edge check using precomputed grid arrays (exact parity with RoomAImap.can_step_edge).
+    fn grid_can_step_edge(
+        in self: Self,
+        fx: i32,
+        fy: i32,
+        tx: i32,
+        ty: i32,
+        t_idx: usize,
+        dest_cost: PathCost,
+        dest_kind: u8,
+        water_y: f32,
+        in tpl: sw.CreatureTemplate,
+        is_rot: bool,
+    ) -> (bool, PathCost, u8) {
+        let dx = tx - fx
+        let dy = ty - fy
+        let adx = if dx < 0i32 { -dx } else { dx }
+        let ady = if dy < 0i32 { -dy } else { dy }
+        let w_us = usize.from(self.width)
+        if (adx == 1i32) and (ady == 1i32) {
+            let c1_idx = (usize.from(u32.trunc(fy)) * w_us) + usize.from(u32.trunc(fx + dx))
+            let c2_idx = (usize.from(u32.trunc(fy + dy)) * w_us) + usize.from(u32.trunc(fx))
+            if (self.grid_terrain[c1_idx] == pworld.TERRAIN_SOLID) and (self.grid_terrain[c2_idx] == pworld.TERRAIN_SOLID) {
+                return (false, PathCost.illegal(), MOVE_KIND_NONE)
+            }
+        }
+        if !PathCost.is_traversable(dest_cost) {
+            if (dx == 0i32) and (dy == -1i32) and ((tpl.move_caps & sw.MOVE_WALK) != 0u32) {
+                if self.grid_terrain[t_idx] != pworld.TERRAIN_SOLID {
+                    for drop_d in 1i32..4i32 {
+                        let ly = ty - drop_d
+                        if ly < 0i32 {
+                            break
+                        }
+                        let l_idx = (usize.from(u32.trunc(ly)) * w_us) + usize.from(u32.trunc(tx))
+                        let (lc, _) = Self.grid_tile_cost(in self, l_idx, ly, water_y, in tpl, is_rot)
+                        if PathCost.is_traversable(lc) {
+                            return (true, PathCost.allowed(tpl.tile_costs.drop_cost), MOVE_KIND_DROP)
+                        }
+                    }
+                }
+            }
+            return (false, PathCost.illegal(), MOVE_KIND_NONE)
+        }
+        let dist_mult: f32 = if (adx == 1i32) and (ady == 1i32) { 1.414f32 } else { 1.0f32 }
+        var step_kind = dest_kind
+        var extra: f32 = 0.0f32
+        if (dy > 0i32) and (dest_kind == MOVE_KIND_WALK) and (!tpl.can_fly) {
+            if tpl.tile_costs.max_jump_tiles == 0u8 {
+                return (false, PathCost.illegal(), MOVE_KIND_NONE)
+            }
+            step_kind = MOVE_KIND_JUMP
+            extra = tpl.tile_costs.jump_cost
+        }
+        let edge_cost = PathCost.{
+            resistance: (dest_cost.resistance * dist_mult) + extra,
+            legality: dest_cost.legality,
+        }
+        (true, edge_cost, step_kind)
+    }
+
+    fn octile_dist(x0: i32, y0: i32, x1: i32, y1: i32) -> f32 {
+        let adx = if x0 >= x1 { x0 - x1 } else { x1 - x0 }
+        let ady = if y0 >= y1 { y0 - y1 } else { y1 - y0 }
+        if adx >= ady {
+            f32.from(adx) + (0.41421356f32 * f32.from(ady))
+        } else {
+            f32.from(ady) + (0.41421356f32 * f32.from(adx))
+        }
+    }
+
+    // Core reverse Dijkstra / A* search over precomputed grid arrays.
+    // When stop_at_from is true, uses an admissible heuristic (when no shortcuts) and stops as soon as from_u is settled.
+    fn run_reverse_search(
+        inout self: Self,
+        water_y: f32,
+        in tpl: sw.CreatureTemplate,
+        from_x: i32,
+        from_y: i32,
+        dest_x: i32,
+        dest_y: i32,
+        stop_at_from: bool,
+        max_exp: u32,
+        heur_weight: f32,
+    ) -> u32 {
+        let gen = Self.next_generation(inout self)
+        let rw = i32.trunc(self.width)
+        let rh = i32.trunc(self.height)
+        let w_us = usize.from(self.width)
+        let d_idx = (usize.from(u32.trunc(dest_y)) * w_us) + usize.from(u32.trunc(dest_x))
+        let f_idx = (usize.from(u32.trunc(from_y)) * w_us) + usize.from(u32.trunc(from_x))
+        let f_u32 = u32.trunc(f_idx)
+
+        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        let can_normal_shortcut = tpl.can_use_shortcuts and (!is_rot)
+        let sc_cnt = if can_normal_shortcut { self.grid_sc_cnt } else { 0usize }
+        let use_heur = stop_at_from and (heur_weight > 0.0f32)
+
+        self.seen_gen[d_idx] = gen
+        self.cost_res[d_idx] = 0.0f32
+        self.cost_leg[d_idx] = 0u8
+        self.prev_dir[d_idx] = DIR_NONE
+        self.prev_kind[d_idx] = MOVE_KIND_NONE
+        self.prev_next[d_idx] = u32.trunc(d_idx)
+        let h_start: f32 = if use_heur {
+            Self.octile_dist(dest_x, dest_y, from_x, from_y) * heur_weight
+        } else {
+            0.0f32
+        }
+        Self.heap_push_or_decrease(inout self, u32.trunc(d_idx), h_start, 0u8, false)
+
+        let can_gap_jump = (tpl.tile_costs.max_jump_tiles >= 2u8) and
+            (((tpl.move_caps & sw.MOVE_WALK) != 0u32) or tpl.can_climb_poles or tpl.can_climb_walls)
+        let max_jump_span: i32 = if tpl.tile_costs.max_jump_tiles > 4u8 { 4i32 } else { i32.from(tpl.tile_costs.max_jump_tiles) }
+        let can_drop = (!tpl.can_fly) and (((tpl.move_caps & sw.MOVE_WALK) != 0u32) or tpl.can_climb_poles or tpl.can_climb_walls)
+        let is_big_creature = tpl.body_chunk_radius >= 14.0f32
+
+        let n_dx: [i32; 8] = [1i32, -1i32, 0i32, 0i32, 1i32, -1i32, 1i32, -1i32]
+        let n_dy: [i32; 8] = [0i32, 0i32, 1i32, -1i32, 1i32, 1i32, -1i32, -1i32]
+        var expansions: u32 = 0u32
+
+        loop {
+            if (self.heap_len == 0usize) or (expansions >= max_exp) {
+                break
+            }
+            let (cur_u, _cur_f, _cur_l) = Self.heap_pop(inout self)
+            if stop_at_from and (cur_u == f_u32) {
+                break
+            }
+            let cur = usize.from(cur_u)
+            expansions = expansions + 1u32
+            let cy = i32.trunc(u32.trunc(cur / w_us))
+            let cx = i32.trunc(u32.trunc(cur % w_us))
+            let cur_cost = PathCost.{
+                resistance: self.cost_res[cur],
+                legality: path_legality_from_u8(self.cost_leg[cur]),
+            }
+            let (cur_dest_cost, cur_dest_kind) = Self.grid_tile_cost(in self, cur, cy, water_y, in tpl, is_rot)
+
+            // 1. Expand standard 8-neighbor reverse edges: neighbor (nx, ny) stepping forward into (cx, cy).
+            for ni in 0usize..8usize {
+                let nx = cx + n_dx[ni]
+                let ny = cy + n_dy[ni]
+                if (nx < 0i32) or (ny < 0i32) or (nx >= rw) or (ny >= rh) {
+                    continue
+                }
+                let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(nx))
+                if self.grid_terrain[n_idx] == pworld.TERRAIN_SOLID {
+                    continue
+                }
+                let (ok, edge_c, mkind) = Self.grid_can_step_edge(in self, nx, ny, cx, cy, cur, cur_dest_cost, cur_dest_kind, water_y, in tpl, is_rot)
+                if !ok {
+                    continue
+                }
+                let next_c = PathCost.add(cur_cost, edge_c)
+                let next_l = path_legality_rank(next_c.legality)
+                let visited = self.seen_gen[n_idx] == gen
+                if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
+                    self.seen_gen[n_idx] = gen
+                    self.cost_res[n_idx] = next_c.resistance
+                    self.cost_leg[n_idx] = next_l
+                    self.prev_dir[n_idx] = delta_to_dir(cx - nx, cy - ny)
+                    self.prev_kind[n_idx] = mkind
+                    self.prev_next[n_idx] = cur_u
+                    let prio = if use_heur {
+                        next_c.resistance + (Self.octile_dist(nx, ny, from_x, from_y) * heur_weight)
+                    } else {
+                        next_c.resistance
+                    }
+                    Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), prio, next_l, visited)
+                }
+            }
+
+            // 2. Expand internal SHORTCUT_NORMAL pipe edges (AImapper.cs:ShortCut).
+            if sc_cnt > 0usize {
+                for si in 0usize..sc_cnt {
+                    if (i32.from(self.grid_sc_buf.ex[si]) == cx) and (i32.from(self.grid_sc_buf.ey[si]) == cy) {
+                        let nx = i32.from(self.grid_sc_buf.sx[si])
+                        let ny = i32.from(self.grid_sc_buf.sy[si])
+                        let sc_edge = PathCost.allowed(tpl.tile_costs.shortcut_cost + (f32.from(self.grid_sc_buf.len[si]) * 0.25f32))
+                        let next_c = PathCost.add(cur_cost, sc_edge)
+                        let next_l = path_legality_rank(next_c.legality)
+                        let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(nx))
+                        let visited = self.seen_gen[n_idx] == gen
+                        if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
+                            self.seen_gen[n_idx] = gen
+                            self.cost_res[n_idx] = next_c.resistance
+                            self.cost_leg[n_idx] = next_l
+                            self.prev_dir[n_idx] = DIR_SHORTCUT
+                            self.prev_kind[n_idx] = MOVE_KIND_SHORTCUT
+                            self.prev_next[n_idx] = cur_u
+                            let prio = if use_heur {
+                                next_c.resistance + (Self.octile_dist(nx, ny, from_x, from_y) * heur_weight)
+                            } else {
+                                next_c.resistance
+                            }
+                            Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), prio, next_l, visited)
+                        }
+                    }
+                }
+            }
+
+            if PathCost.is_traversable(cur_dest_cost) {
+                // 3. Gap leaps (ReachOverGap 2..4 tiles, ReachUp/DoubleReachUp, SemiDiagonalReach).
+                if can_gap_jump {
+                    for sgn in 0i32..2i32 {
+                        let step_x: i32 = if sgn == 0i32 { 1i32 } else { -1i32 }
+                        var span: i32 = 2i32
+                        loop {
+                            if span > max_jump_span {
+                                break
+                            }
+                            let mid_x = cx - (step_x * (span - 1i32))
+                            if (mid_x < 0i32) or (mid_x >= rw) {
+                                break
+                            }
+                            if Self.grid_is_blocking(in self, mid_x, cy) {
+                                break
+                            }
+                            let nx = cx - (step_x * span)
+                            if (nx < 0i32) or (nx >= rw) {
+                                break
+                            }
+                            let n_idx = (usize.from(u32.trunc(cy)) * w_us) + usize.from(u32.trunc(nx))
+                            let (from_c, _) = Self.grid_tile_cost(in self, n_idx, cy, water_y, in tpl, is_rot)
+                            if PathCost.is_traversable(from_c) {
+                                let jump_edge = PathCost.{
+                                    resistance: cur_dest_cost.resistance + tpl.tile_costs.jump_cost + (f32.from(span - 1i32) * 0.5f32),
+                                    legality: cur_dest_cost.legality,
+                                }
+                                let next_c = PathCost.add(cur_cost, jump_edge)
+                                let next_l = path_legality_rank(next_c.legality)
+                                let visited = self.seen_gen[n_idx] == gen
+                                if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
+                                    self.seen_gen[n_idx] = gen
+                                    self.cost_res[n_idx] = next_c.resistance
+                                    self.cost_leg[n_idx] = next_l
+                                    self.prev_dir[n_idx] = delta_to_dir(step_x, 0i32)
+                                    self.prev_kind[n_idx] = MOVE_KIND_JUMP
+                                    self.prev_next[n_idx] = cur_u
+                                    let prio = if use_heur {
+                                        next_c.resistance + (Self.octile_dist(nx, cy, from_x, from_y) * heur_weight)
+                                    } else {
+                                        next_c.resistance
+                                    }
+                                    Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), prio, next_l, visited)
+                                }
+                            }
+                            span = span + 1i32
+                        }
+                    }
+
+                    let max_up: i32 = if max_jump_span >= 3i32 { 3i32 } else { 2i32 }
+                    var up_d: i32 = 2i32
+                    loop {
+                        if up_d > max_up {
+                            break
+                        }
+                        let ny = cy - up_d
+                        if ny < 0i32 {
+                            break
+                        }
+                        var up_clear = true
+                        for k in 1i32..up_d {
+                            if Self.grid_is_blocking(in self, cx, ny + k) {
+                                up_clear = false
+                                break
+                            }
+                        }
+                        if up_clear {
+                            let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(cx))
+                            let (from_c, _) = Self.grid_tile_cost(in self, n_idx, ny, water_y, in tpl, is_rot)
+                            if PathCost.is_traversable(from_c) {
+                                let jump_edge = PathCost.{
+                                    resistance: cur_dest_cost.resistance + tpl.tile_costs.jump_cost + (f32.from(up_d) * 0.55f32),
+                                    legality: cur_dest_cost.legality,
+                                }
+                                let next_c = PathCost.add(cur_cost, jump_edge)
+                                let next_l = path_legality_rank(next_c.legality)
+                                let visited = self.seen_gen[n_idx] == gen
+                                if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
+                                    self.seen_gen[n_idx] = gen
+                                    self.cost_res[n_idx] = next_c.resistance
+                                    self.cost_leg[n_idx] = next_l
+                                    self.prev_dir[n_idx] = DIR_U
+                                    self.prev_kind[n_idx] = MOVE_KIND_JUMP
+                                    self.prev_next[n_idx] = cur_u
+                                    let prio = if use_heur {
+                                        next_c.resistance + (Self.octile_dist(cx, ny, from_x, from_y) * heur_weight)
+                                    } else {
+                                        next_c.resistance
+                                    }
+                                    Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), prio, next_l, visited)
+                                }
+                            }
+                        }
+                        up_d = up_d + 1i32
+                    }
+
+                    let sd_dx: [i32; 6] = [2i32, -2i32, 2i32, -2i32, 1i32, -1i32]
+                    let sd_dy: [i32; 6] = [1i32, 1i32, -1i32, -1i32, 2i32, 2i32]
+                    for si in 0usize..6usize {
+                        let fdx = sd_dx[si]
+                        let fdy = sd_dy[si]
+                        let nx = cx - fdx
+                        let ny = cy - fdy
+                        if (nx < 0i32) or (ny < 0i32) or (nx >= rw) or (ny >= rh) {
+                            continue
+                        }
+                        let sx_step: i32 = if fdx > 0i32 { 1i32 } else { -1i32 }
+                        let sy_step: i32 = if fdy > 0i32 { 1i32 } else { -1i32 }
+                        let diag_blk = Self.grid_is_blocking(in self, nx + sx_step, ny + sy_step)
+                        if (fdx == 2i32) or (fdx == -2i32) {
+                            let m1_blk = Self.grid_is_blocking(in self, nx + sx_step, ny)
+                            let c1_blk = Self.grid_is_blocking(in self, nx, ny + sy_step)
+                            let c2_blk = Self.grid_is_blocking(in self, nx + (sx_step * 2i32), ny)
+                            if m1_blk or diag_blk or (c1_blk and c2_blk) {
+                                continue
+                            }
+                        } else {
+                            let m1_blk = Self.grid_is_blocking(in self, nx, ny + sy_step)
+                            let c1_blk = Self.grid_is_blocking(in self, nx + sx_step, ny)
+                            let c2_blk = Self.grid_is_blocking(in self, nx, ny + (sy_step * 2i32))
+                            if m1_blk or diag_blk or (c1_blk and c2_blk) {
+                                continue
+                            }
+                        }
+                        let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(nx))
+                        let (from_c, _) = Self.grid_tile_cost(in self, n_idx, ny, water_y, in tpl, is_rot)
+                        if !PathCost.is_traversable(from_c) {
+                            continue
+                        }
+                        let jump_edge = PathCost.{
+                            resistance: cur_dest_cost.resistance + tpl.tile_costs.jump_cost + 1.15f32,
+                            legality: cur_dest_cost.legality,
+                        }
+                        let next_c = PathCost.add(cur_cost, jump_edge)
+                        let next_l = path_legality_rank(next_c.legality)
+                        let visited = self.seen_gen[n_idx] == gen
+                        if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
+                            self.seen_gen[n_idx] = gen
+                            self.cost_res[n_idx] = next_c.resistance
+                            self.cost_leg[n_idx] = next_l
+                            self.prev_dir[n_idx] = delta_to_dir(fdx, fdy)
+                            self.prev_kind[n_idx] = MOVE_KIND_JUMP
+                            self.prev_next[n_idx] = cur_u
+                            let prio = if use_heur {
+                                next_c.resistance + (Self.octile_dist(nx, ny, from_x, from_y) * heur_weight)
+                            } else {
+                                next_c.resistance
+                            }
+                            Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), prio, next_l, visited)
+                        }
+                    }
+                }
+
+                // 4. DropToFloor / DropToClimb / DropToWater: vertical and 1-tile ledge dropoffs up to 8 tiles.
+                if can_drop {
+                    var drop_h: i32 = 2i32
+                    loop {
+                        if drop_h > 8i32 {
+                            break
+                        }
+                        let ny = cy + drop_h
+                        if ny >= rh {
+                            break
+                        }
+                        let col_idx = (usize.from(u32.trunc(ny - 1i32)) * w_us) + usize.from(u32.trunc(cx))
+                        let col_t = self.grid_terrain[col_idx]
+                        if (col_t == pworld.TERRAIN_SOLID) or (col_t == pworld.TERRAIN_SLOPE) or (col_t == pworld.TERRAIN_FLOOR) {
+                            break
+                        }
+                        let drop_edge = PathCost.{
+                            resistance: cur_dest_cost.resistance + tpl.tile_costs.drop_cost + (f32.from(drop_h) * 0.15f32),
+                            legality: cur_dest_cost.legality,
+                        }
+                        let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(cx))
+                        let (from_v, _) = Self.grid_tile_cost(in self, n_idx, ny, water_y, in tpl, is_rot)
+                        if PathCost.is_traversable(from_v) {
+                            let next_c = PathCost.add(cur_cost, drop_edge)
+                            let next_l = path_legality_rank(next_c.legality)
+                            let visited = self.seen_gen[n_idx] == gen
+                            if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
+                                self.seen_gen[n_idx] = gen
+                                self.cost_res[n_idx] = next_c.resistance
+                                self.cost_leg[n_idx] = next_l
+                                self.prev_dir[n_idx] = DIR_D
+                                self.prev_kind[n_idx] = MOVE_KIND_DROP
+                                self.prev_next[n_idx] = cur_u
+                                let prio = if use_heur {
+                                    next_c.resistance + (Self.octile_dist(cx, ny, from_x, from_y) * heur_weight)
+                                } else {
+                                    next_c.resistance
+                                }
+                                Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), prio, next_l, visited)
+                            }
+                        }
+                        let top_t = self.grid_terrain[n_idx]
+                        if (drop_h <= 6i32) and (top_t != pworld.TERRAIN_SOLID) and (top_t != pworld.TERRAIN_SLOPE) {
+                            for side in 0i32..2i32 {
+                                let ox: i32 = if side == 0i32 { -1i32 } else { 1i32 }
+                                let nx = cx + ox
+                                if (nx < 0i32) or (nx >= rw) {
+                                    continue
+                                }
+                                let ln_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(nx))
+                                let (from_l, _) = Self.grid_tile_cost(in self, ln_idx, ny, water_y, in tpl, is_rot)
+                                if PathCost.is_traversable(from_l) {
+                                    let l_edge = PathCost.{
+                                        resistance: drop_edge.resistance + 0.35f32,
+                                        legality: drop_edge.legality,
+                                    }
+                                    let next_c = PathCost.add(cur_cost, l_edge)
+                                    let next_l = path_legality_rank(next_c.legality)
+                                    let visited = self.seen_gen[ln_idx] == gen
+                                    if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[ln_idx], self.cost_leg[ln_idx]) {
+                                        self.seen_gen[ln_idx] = gen
+                                        self.cost_res[ln_idx] = next_c.resistance
+                                        self.cost_leg[ln_idx] = next_l
+                                        self.prev_dir[ln_idx] = delta_to_dir(-ox, -1i32)
+                                        self.prev_kind[ln_idx] = MOVE_KIND_DROP
+                                        self.prev_next[ln_idx] = cur_u
+                                        let prio = if use_heur {
+                                            next_c.resistance + (Self.octile_dist(nx, ny, from_x, from_y) * heur_weight)
+                                        } else {
+                                            next_c.resistance
+                                        }
+                                        Self.heap_push_or_decrease(inout self, u32.trunc(ln_idx), prio, next_l, visited)
+                                    }
+                                }
+                            }
+                        }
+                        drop_h = drop_h + 1i32
+                    }
+                }
+
+                // 5. Bidirectional BigCreatureShortCutSqueeze across a 1-tile neck.
+                if is_big_creature and tpl.can_use_shortcuts {
+                    let cur_is_sc = (self.grid_terrain[cur] == pworld.TERRAIN_SHORTCUT_ENTRANCE) and ((!is_rot) or (self.grid_sc_type[cur] != pworld.SHORTCUT_NORMAL))
+                    let sq_dx: [i32; 4] = [1i32, -1i32, 0i32, 0i32]
+                    let sq_dy: [i32; 4] = [0i32, 0i32, 1i32, -1i32]
+                    for qi in 0usize..4usize {
+                        let mx = cx + sq_dx[qi]
+                        let my = cy + sq_dy[qi]
+                        let nx = cx + (sq_dx[qi] * 2i32)
+                        let ny = cy + (sq_dy[qi] * 2i32)
+                        if (nx < 0i32) or (ny < 0i32) or (nx >= rw) or (ny >= rh) {
+                            continue
+                        }
+                        if Self.grid_is_blocking(in self, mx, my) {
+                            continue
+                        }
+                        let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(nx))
+                        let n_is_sc = (self.grid_terrain[n_idx] == pworld.TERRAIN_SHORTCUT_ENTRANCE) and ((!is_rot) or (self.grid_sc_type[n_idx] != pworld.SHORTCUT_NORMAL))
+                        if (!cur_is_sc) and (!n_is_sc) {
+                            continue
+                        }
+                        let (from_q, _) = Self.grid_tile_cost(in self, n_idx, ny, water_y, in tpl, is_rot)
+                        if !PathCost.is_traversable(from_q) {
+                            continue
+                        }
+                        let sq_dir = delta_to_dir(-sq_dx[qi], -sq_dy[qi])
+                        let sq_edge = PathCost.{
+                            resistance: cur_dest_cost.resistance + tpl.tile_costs.shortcut_cost + 1.5f32,
+                            legality: cur_dest_cost.legality,
+                        }
+                        let next_c = PathCost.add(cur_cost, sq_edge)
+                        let next_l = path_legality_rank(next_c.legality)
+                        let visited = self.seen_gen[n_idx] == gen
+                        if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
+                            self.seen_gen[n_idx] = gen
+                            self.cost_res[n_idx] = next_c.resistance
+                            self.cost_leg[n_idx] = next_l
+                            self.prev_dir[n_idx] = sq_dir
+                            self.prev_kind[n_idx] = MOVE_KIND_WALK
+                            self.prev_next[n_idx] = cur_u
+                            Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), next_c.resistance, next_l, visited)
+                        }
+                        let m_idx = (usize.from(u32.trunc(my)) * w_us) + usize.from(u32.trunc(mx))
+                        let (mid_q, _) = Self.grid_tile_cost(in self, m_idx, my, water_y, in tpl, is_rot)
+                        let m_visited = self.seen_gen[m_idx] == gen
+                        let mid_edge = PathCost.{
+                            resistance: cur_dest_cost.resistance + (tpl.tile_costs.shortcut_cost * 0.5f32) + 0.75f32,
+                            legality: cur_dest_cost.legality,
+                        }
+                        let mid_c = PathCost.add(cur_cost, mid_edge)
+                        let mid_l = path_legality_rank(mid_c.legality)
+                        if (!m_visited) or heap_entry_better(mid_c.resistance, mid_l, self.cost_res[m_idx], self.cost_leg[m_idx]) {
+                            self.seen_gen[m_idx] = gen
+                            self.cost_res[m_idx] = mid_c.resistance
+                            self.cost_leg[m_idx] = mid_l
+                            self.prev_dir[m_idx] = sq_dir
+                            self.prev_kind[m_idx] = MOVE_KIND_WALK
+                            self.prev_next[m_idx] = cur_u
+                            if PathCost.is_traversable(mid_q) {
+                                Self.heap_push_or_decrease(inout self, u32.trunc(m_idx), mid_c.resistance, mid_l, m_visited)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        gen
+    }
+
     // Builds or retrieves a cached reverse-Dijkstra flow field for (profile, dest_x, dest_y) and returns the optimal next step from (from_x, from_y).
     pub fn query_flow_step(
         inout self: Self,
@@ -797,13 +1577,16 @@ impl FlowFieldCache {
             }
         }
 
+        Self.ensure_grid(inout self, in scenario, in rm)
+        let w_us = usize.from(self.width)
+        let d_idx = (usize.from(u32.trunc(dest_y)) * w_us) + usize.from(u32.trunc(dest_x))
+        if self.grid_terrain[d_idx] == pworld.TERRAIN_SOLID {
+            return FlowStep.none()
+        }
+
         let profile = movement_profile_key(in tpl)
         let room_key = rm.tile_offset
-        let water_tile = if math.is_finite_f32(water_y) {
-            f32.to_i32_sat(math.floor_f32(water_y * rwc.INV_TILE_SIZE))
-        } else {
-            -100000i32
-        }
+        let water_tile = water_level_cache_key(water_y)
         var hit_slot: usize = FLOW_CACHE_SLOTS
         var oldest_slot: usize = 0usize
         var oldest_tick: u32 = 0xFFFF_FFFFu32
@@ -826,7 +1609,7 @@ impl FlowFieldCache {
         if hit_slot < FLOW_CACHE_SLOTS {
             self.slot_tick[hit_slot] = tick
             self.cache_hits = self.cache_hits + 1u64
-            let f_idx = (usize.from(u32.trunc(from_y)) * usize.from(self.width)) + usize.from(u32.trunc(from_x))
+            let f_idx = (usize.from(u32.trunc(from_y)) * w_us) + usize.from(u32.trunc(from_x))
             let base = hit_slot * self.cells
             let d = self.cached_dir[base + f_idx]
             if d == DIR_NONE {
@@ -848,408 +1631,9 @@ impl FlowFieldCache {
             }
         }
 
-        // Cache miss: run bounded reverse Dijkstra from (dest_x, dest_y) using generation-stamped scratch.
+        // Cache miss: run precomputed-grid reverse Dijkstra from (dest_x, dest_y).
         self.cache_misses = self.cache_misses + 1u64
-        let gen = Self.next_generation(inout self)
-        let w_us = usize.from(self.width)
-        let d_idx = (usize.from(u32.trunc(dest_y)) * w_us) + usize.from(u32.trunc(dest_x))
-        self.seen_gen[d_idx] = gen
-        self.cost_res[d_idx] = 0.0f32
-        self.cost_leg[d_idx] = 0u8
-        self.prev_dir[d_idx] = DIR_NONE
-        self.prev_kind[d_idx] = MOVE_KIND_NONE
-        Self.heap_push_or_decrease(inout self, u32.trunc(d_idx), 0.0f32, 0u8, false)
-
-        // Pre-index internal SHORTCUT_NORMAL pipes of this room into fixed stack storage (zero heap allocs).
-        // Rot creatures (DaddyLongLegs, BrotherLongLegs, TerrorLongLegs) cannot use SHORTCUT_NORMAL pipes.
-        let is_rot = sw.creature_kind_is_rot(tpl.kind)
-        let can_normal_shortcut = tpl.can_use_shortcuts and (!is_rot)
-        var sc_buf = ShortcutIndexBuf.{ ..zeroed }
-        var sc_cnt: usize = 0usize
-        if can_normal_shortcut and (rm.shortcut_count > 0u32) {
-            for si in 0u32..rm.shortcut_count {
-                if sc_cnt >= 64usize {
-                    break
-                }
-                let sp = scen.Scenario.shortcut(in scenario, rm.shortcut_first + si) catch |_| {
-                    continue
-                }
-                if sp.shortcut_type != pworld.SHORTCUT_NORMAL {
-                    continue
-                }
-                let sx = sp.start_x
-                let sy = rwc.pack_y_to_sim_ty(sp.start_y, rm.height)
-                let ex = sp.dest_x
-                let ey = rwc.pack_y_to_sim_ty(sp.dest_y, rm.height)
-                if (sx < 0i32) or (sy < 0i32) or (sx >= rw) or (sy >= rh) or (ex < 0i32) or (ey < 0i32) or (ex >= rw) or (ey >= rh) {
-                    continue
-                }
-                if (sx == ex) and (sy == ey) {
-                    continue
-                }
-                sc_buf.sx[sc_cnt] = i16.trunc(sx)
-                sc_buf.sy[sc_cnt] = i16.trunc(sy)
-                sc_buf.ex[sc_cnt] = i16.trunc(ex)
-                sc_buf.ey[sc_cnt] = i16.trunc(ey)
-                let plen = if sp.path_len > 65535u32 { 65535u16 } else if sp.path_len == 0u32 { 1u16 } else { u16.trunc(sp.path_len) }
-                sc_buf.len[sc_cnt] = plen
-                sc_cnt = sc_cnt + 1usize
-            }
-        }
-
-        let can_gap_jump = (tpl.tile_costs.max_jump_tiles >= 2u8) and
-            (((tpl.move_caps & sw.MOVE_WALK) != 0u32) or tpl.can_climb_poles or tpl.can_climb_walls)
-        let max_jump_span: i32 = if tpl.tile_costs.max_jump_tiles > 4u8 { 4i32 } else { i32.from(tpl.tile_costs.max_jump_tiles) }
-        let can_drop = (!tpl.can_fly) and (((tpl.move_caps & sw.MOVE_WALK) != 0u32) or tpl.can_climb_poles or tpl.can_climb_walls)
-        let is_big_creature = tpl.body_chunk_radius >= 14.0f32
-
-        let n_dx: [i32; 8] = [1i32, -1i32, 0i32, 0i32, 1i32, -1i32, 1i32, -1i32]
-        let n_dy: [i32; 8] = [0i32, 0i32, 1i32, -1i32, 1i32, 1i32, -1i32, -1i32]
-        var expansions: u32 = 0u32
-        let max_exp: u32 = u32.trunc(self.cells)
-
-        loop {
-            if (self.heap_len == 0usize) or (expansions >= max_exp) {
-                break
-            }
-            let (cur_u, cur_r, cur_l) = Self.heap_pop(inout self)
-            let cur = usize.from(cur_u)
-            if (cur_l > self.cost_leg[cur]) or ((cur_l == self.cost_leg[cur]) and (cur_r > self.cost_res[cur])) {
-                continue
-            }
-            expansions = expansions + 1u32
-            let cy = i32.trunc(u32.trunc(cur / w_us))
-            let cx = i32.trunc(u32.trunc(cur % w_us))
-            let cur_cost = PathCost.{ resistance: cur_r, legality: path_legality_from_u8(cur_l) }
-
-            // 1. Expand standard 8-neighbor reverse edges: neighbor (nx, ny) stepping forward into (cx, cy).
-            for ni in 0usize..8usize {
-                let nx = cx + n_dx[ni]
-                let ny = cy + n_dy[ni]
-                if (nx < 0i32) or (ny < 0i32) or (nx >= rw) or (ny >= rh) {
-                    continue
-                }
-                let (ok, edge_c, mkind) = RoomAImap.can_step_edge(in scenario, in rm, water_y, in tpl, nx, ny, cx, cy)
-                if !ok {
-                    continue
-                }
-                let next_c = PathCost.add(cur_cost, edge_c)
-                let next_l = path_legality_rank(next_c.legality)
-                let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(nx))
-                let visited = self.seen_gen[n_idx] == gen
-                if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
-                    self.seen_gen[n_idx] = gen
-                    self.cost_res[n_idx] = next_c.resistance
-                    self.cost_leg[n_idx] = next_l
-                    self.prev_dir[n_idx] = delta_to_dir(cx - nx, cy - ny)
-                    self.prev_kind[n_idx] = mkind
-                    Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), next_c.resistance, next_l, visited)
-                }
-            }
-
-            // 2. Expand internal SHORTCUT_NORMAL pipe edges (AImapper.cs:ShortCut): start tile steps into pipe to (cx, cy).
-            if sc_cnt > 0usize {
-                for si in 0usize..sc_cnt {
-                    if (i32.from(sc_buf.ex[si]) == cx) and (i32.from(sc_buf.ey[si]) == cy) {
-                        let nx = i32.from(sc_buf.sx[si])
-                        let ny = i32.from(sc_buf.sy[si])
-                        let sc_edge = PathCost.allowed(tpl.tile_costs.shortcut_cost + (f32.from(sc_buf.len[si]) * 0.25f32))
-                        let next_c = PathCost.add(cur_cost, sc_edge)
-                        let next_l = path_legality_rank(next_c.legality)
-                        let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(nx))
-                        let visited = self.seen_gen[n_idx] == gen
-                        if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
-                            self.seen_gen[n_idx] = gen
-                            self.cost_res[n_idx] = next_c.resistance
-                            self.cost_leg[n_idx] = next_l
-                            self.prev_dir[n_idx] = DIR_SHORTCUT
-                            self.prev_kind[n_idx] = MOVE_KIND_SHORTCUT
-                            Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), next_c.resistance, next_l, visited)
-                        }
-                    }
-                }
-            }
-
-            let (cur_dest_cost, _) = RoomAImap.tile_cost_for_template(in scenario, in rm, water_y, in tpl, cx, cy)
-            if PathCost.is_traversable(cur_dest_cost) {
-                // 3. Gap leaps (ReachOverGap 2..4 tiles, ReachUp/DoubleReachUp, SemiDiagonalReach) matching AImap.cs / AImapper.cs.
-                if can_gap_jump {
-                    // Horizontal gap leaps across 2..max_jump_span tiles.
-                    for sgn in 0i32..2i32 {
-                        let step_x: i32 = if sgn == 0i32 { 1i32 } else { -1i32 }
-                        var blocked = false
-                        var span: i32 = 2i32
-                        loop {
-                            if span > max_jump_span {
-                                break
-                            }
-                            let mid_x = cx - (step_x * (span - 1i32))
-                            if (mid_x < 0i32) or (mid_x >= rw) {
-                                break
-                            }
-                            if is_tile_blocking(rwc.query_room_tile(in scenario, in rm, mid_x, cy)) {
-                                blocked = true
-                                break
-                            }
-                            let nx = cx - (step_x * span)
-                            if (nx < 0i32) or (nx >= rw) {
-                                break
-                            }
-                            if !blocked {
-                                let (from_c, _) = RoomAImap.tile_cost_for_template(in scenario, in rm, water_y, in tpl, nx, cy)
-                                if PathCost.is_traversable(from_c) {
-                                    let jump_edge = PathCost.{
-                                        resistance: cur_dest_cost.resistance + tpl.tile_costs.jump_cost + (f32.from(span - 1i32) * 0.5f32),
-                                        legality: cur_dest_cost.legality,
-                                    }
-                                    let next_c = PathCost.add(cur_cost, jump_edge)
-                                    let next_l = path_legality_rank(next_c.legality)
-                                    let n_idx = (usize.from(u32.trunc(cy)) * w_us) + usize.from(u32.trunc(nx))
-                                    let visited = self.seen_gen[n_idx] == gen
-                                    if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
-                                        self.seen_gen[n_idx] = gen
-                                        self.cost_res[n_idx] = next_c.resistance
-                                        self.cost_leg[n_idx] = next_l
-                                        self.prev_dir[n_idx] = delta_to_dir(step_x, 0i32)
-                                        self.prev_kind[n_idx] = MOVE_KIND_JUMP
-                                        Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), next_c.resistance, next_l, visited)
-                                    }
-                                }
-                            }
-                            span = span + 1i32
-                        }
-                    }
-
-                    // Vertical ReachUp (dy=+2) and DoubleReachUp (dy=+3 if max_jump_span >= 3).
-                    let max_up: i32 = if max_jump_span >= 3i32 { 3i32 } else { 2i32 }
-                    var up_d: i32 = 2i32
-                    loop {
-                        if up_d > max_up {
-                            break
-                        }
-                        let ny = cy - up_d
-                        if ny < 0i32 {
-                            break
-                        }
-                        var up_clear = true
-                        for k in 1i32..up_d {
-                            if is_tile_blocking(rwc.query_room_tile(in scenario, in rm, cx, ny + k)) {
-                                up_clear = false
-                                break
-                            }
-                        }
-                        if up_clear {
-                            let (from_c, _) = RoomAImap.tile_cost_for_template(in scenario, in rm, water_y, in tpl, cx, ny)
-                            if PathCost.is_traversable(from_c) {
-                                let jump_edge = PathCost.{
-                                    resistance: cur_dest_cost.resistance + tpl.tile_costs.jump_cost + (f32.from(up_d) * 0.55f32),
-                                    legality: cur_dest_cost.legality,
-                                }
-                                let next_c = PathCost.add(cur_cost, jump_edge)
-                                let next_l = path_legality_rank(next_c.legality)
-                                let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(cx))
-                                let visited = self.seen_gen[n_idx] == gen
-                                if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
-                                    self.seen_gen[n_idx] = gen
-                                    self.cost_res[n_idx] = next_c.resistance
-                                    self.cost_leg[n_idx] = next_l
-                                    self.prev_dir[n_idx] = DIR_U
-                                    self.prev_kind[n_idx] = MOVE_KIND_JUMP
-                                    Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), next_c.resistance, next_l, visited)
-                                }
-                            }
-                        }
-                        up_d = up_d + 1i32
-                    }
-
-                    // SemiDiagonalReach jumps (AImapper.cs:364-374): (±2, ±1) and (±1, +2) with exact obstacle checks.
-                    let sd_dx: [i32; 6] = [2i32, -2i32, 2i32, -2i32, 1i32, -1i32]
-                    let sd_dy: [i32; 6] = [1i32, 1i32, -1i32, -1i32, 2i32, 2i32]
-                    for si in 0usize..6usize {
-                        let fdx = sd_dx[si]
-                        let fdy = sd_dy[si]
-                        let nx = cx - fdx
-                        let ny = cy - fdy
-                        if (nx < 0i32) or (ny < 0i32) or (nx >= rw) or (ny >= rh) {
-                            continue
-                        }
-                        let sx_step: i32 = if fdx > 0i32 { 1i32 } else { -1i32 }
-                        let sy_step: i32 = if fdy > 0i32 { 1i32 } else { -1i32 }
-                        let diag_blk = is_tile_blocking(rwc.query_room_tile(in scenario, in rm, nx + sx_step, ny + sy_step))
-                        if (fdx == 2i32) or (fdx == -2i32) {
-                            let m1_blk = is_tile_blocking(rwc.query_room_tile(in scenario, in rm, nx + sx_step, ny))
-                            let c1_blk = is_tile_blocking(rwc.query_room_tile(in scenario, in rm, nx, ny + sy_step))
-                            let c2_blk = is_tile_blocking(rwc.query_room_tile(in scenario, in rm, nx + (sx_step * 2i32), ny))
-                            if m1_blk or diag_blk or (c1_blk and c2_blk) {
-                                continue
-                            }
-                        } else {
-                            let m1_blk = is_tile_blocking(rwc.query_room_tile(in scenario, in rm, nx, ny + sy_step))
-                            let c1_blk = is_tile_blocking(rwc.query_room_tile(in scenario, in rm, nx + sx_step, ny))
-                            let c2_blk = is_tile_blocking(rwc.query_room_tile(in scenario, in rm, nx, ny + (sy_step * 2i32)))
-                            if m1_blk or diag_blk or (c1_blk and c2_blk) {
-                                continue
-                            }
-                        }
-                        let (from_c, _) = RoomAImap.tile_cost_for_template(in scenario, in rm, water_y, in tpl, nx, ny)
-                        if !PathCost.is_traversable(from_c) {
-                            continue
-                        }
-                        let jump_edge = PathCost.{
-                            resistance: cur_dest_cost.resistance + tpl.tile_costs.jump_cost + 1.15f32,
-                            legality: cur_dest_cost.legality,
-                        }
-                        let next_c = PathCost.add(cur_cost, jump_edge)
-                        let next_l = path_legality_rank(next_c.legality)
-                        let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(nx))
-                        let visited = self.seen_gen[n_idx] == gen
-                        if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
-                            self.seen_gen[n_idx] = gen
-                            self.cost_res[n_idx] = next_c.resistance
-                            self.cost_leg[n_idx] = next_l
-                            self.prev_dir[n_idx] = delta_to_dir(fdx, fdy)
-                            self.prev_kind[n_idx] = MOVE_KIND_JUMP
-                            Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), next_c.resistance, next_l, visited)
-                        }
-                    }
-                }
-
-                // 4. DropToFloor / DropToClimb / DropToWater (AImapper.cs:286-330): vertical and 1-tile ledge dropoffs up to 8 tiles.
-                if can_drop {
-                    var drop_h: i32 = 2i32
-                    loop {
-                        if drop_h > 8i32 {
-                            break
-                        }
-                        let ny = cy + drop_h
-                        if ny >= rh {
-                            break
-                        }
-                        // Stop at the first blocking or platform tile in column (cx, cy+1 .. ny-1).
-                        let col_cell = rwc.query_room_tile(in scenario, in rm, cx, ny - 1i32)
-                        if is_tile_blocking(col_cell) or (col_cell.terrain == pworld.TERRAIN_FLOOR) {
-                            break
-                        }
-                        let drop_edge = PathCost.{
-                            resistance: cur_dest_cost.resistance + tpl.tile_costs.drop_cost + (f32.from(drop_h) * 0.15f32),
-                            legality: cur_dest_cost.legality,
-                        }
-                        // Straight vertical drop from (cx, ny) -> (cx, cy).
-                        let (from_v, _) = RoomAImap.tile_cost_for_template(in scenario, in rm, water_y, in tpl, cx, ny)
-                        if PathCost.is_traversable(from_v) {
-                            let next_c = PathCost.add(cur_cost, drop_edge)
-                            let next_l = path_legality_rank(next_c.legality)
-                            let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(cx))
-                            let visited = self.seen_gen[n_idx] == gen
-                            if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
-                                self.seen_gen[n_idx] = gen
-                                self.cost_res[n_idx] = next_c.resistance
-                                self.cost_leg[n_idx] = next_l
-                                self.prev_dir[n_idx] = DIR_D
-                                self.prev_kind[n_idx] = MOVE_KIND_DROP
-                                Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), next_c.resistance, next_l, visited)
-                            }
-                        }
-                        // Ledge drop from (cx +/- 1, ny) stepping off into clear air at (cx, ny) and falling to (cx, cy).
-                        if (drop_h <= 6i32) and (!is_tile_blocking(rwc.query_room_tile(in scenario, in rm, cx, ny))) {
-                            for side in 0i32..2i32 {
-                                let ox: i32 = if side == 0i32 { -1i32 } else { 1i32 }
-                                let nx = cx + ox
-                                if (nx < 0i32) or (nx >= rw) {
-                                    continue
-                                }
-                                let (from_l, _) = RoomAImap.tile_cost_for_template(in scenario, in rm, water_y, in tpl, nx, ny)
-                                if PathCost.is_traversable(from_l) {
-                                    let l_edge = PathCost.{
-                                        resistance: drop_edge.resistance + 0.35f32,
-                                        legality: drop_edge.legality,
-                                    }
-                                    let next_c = PathCost.add(cur_cost, l_edge)
-                                    let next_l = path_legality_rank(next_c.legality)
-                                    let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(nx))
-                                    let visited = self.seen_gen[n_idx] == gen
-                                    if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
-                                        self.seen_gen[n_idx] = gen
-                                        self.cost_res[n_idx] = next_c.resistance
-                                        self.cost_leg[n_idx] = next_l
-                                        self.prev_dir[n_idx] = delta_to_dir(-ox, -1i32)
-                                        self.prev_kind[n_idx] = MOVE_KIND_DROP
-                                        Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), next_c.resistance, next_l, visited)
-                                    }
-                                }
-                            }
-                        }
-                        drop_h = drop_h + 1i32
-                    }
-                }
-
-                // 5. Bidirectional BigCreatureShortCutSqueeze (AImapper.cs:376-393): large creatures squeeze into and out of shortcut entrances across a 1-tile neck.
-                if is_big_creature and tpl.can_use_shortcuts {
-                    let cur_cell = rwc.query_room_tile(in scenario, in rm, cx, cy)
-                    let cur_is_sc = (cur_cell.terrain == pworld.TERRAIN_SHORTCUT_ENTRANCE) and ((!is_rot) or (cur_cell.shortcut_type != pworld.SHORTCUT_NORMAL))
-                    let sq_dx: [i32; 4] = [1i32, -1i32, 0i32, 0i32]
-                    let sq_dy: [i32; 4] = [0i32, 0i32, 1i32, -1i32]
-                    for qi in 0usize..4usize {
-                        let mx = cx + sq_dx[qi]
-                        let my = cy + sq_dy[qi]
-                        let nx = cx + (sq_dx[qi] * 2i32)
-                        let ny = cy + (sq_dy[qi] * 2i32)
-                        if (nx < 0i32) or (ny < 0i32) or (nx >= rw) or (ny >= rh) {
-                            continue
-                        }
-                        if is_tile_blocking(rwc.query_room_tile(in scenario, in rm, mx, my)) {
-                            continue
-                        }
-                        let n_cell = rwc.query_room_tile(in scenario, in rm, nx, ny)
-                        let n_is_sc = (n_cell.terrain == pworld.TERRAIN_SHORTCUT_ENTRANCE) and ((!is_rot) or (n_cell.shortcut_type != pworld.SHORTCUT_NORMAL))
-                        if (!cur_is_sc) and (!n_is_sc) {
-                            continue
-                        }
-                        let (from_q, _) = RoomAImap.tile_cost_for_template(in scenario, in rm, water_y, in tpl, nx, ny)
-                        if !PathCost.is_traversable(from_q) {
-                            continue
-                        }
-                        let sq_dir = delta_to_dir(-sq_dx[qi], -sq_dy[qi])
-                        let sq_edge = PathCost.{
-                            resistance: cur_dest_cost.resistance + tpl.tile_costs.shortcut_cost + 1.5f32,
-                            legality: cur_dest_cost.legality,
-                        }
-                        let next_c = PathCost.add(cur_cost, sq_edge)
-                        let next_l = path_legality_rank(next_c.legality)
-                        let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(nx))
-                        let visited = self.seen_gen[n_idx] == gen
-                        if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
-                            self.seen_gen[n_idx] = gen
-                            self.cost_res[n_idx] = next_c.resistance
-                            self.cost_leg[n_idx] = next_l
-                            self.prev_dir[n_idx] = sq_dir
-                            self.prev_kind[n_idx] = MOVE_KIND_WALK
-                            Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), next_c.resistance, next_l, visited)
-                        }
-                        // Populate intermediate neck tile (mx, my) so creatures continue cleanly across the neck.
-                        let (mid_q, _) = RoomAImap.tile_cost_for_template(in scenario, in rm, water_y, in tpl, mx, my)
-                        let m_idx = (usize.from(u32.trunc(my)) * w_us) + usize.from(u32.trunc(mx))
-                        let m_visited = self.seen_gen[m_idx] == gen
-                        let mid_edge = PathCost.{
-                            resistance: cur_dest_cost.resistance + (tpl.tile_costs.shortcut_cost * 0.5f32) + 0.75f32,
-                            legality: cur_dest_cost.legality,
-                        }
-                        let mid_c = PathCost.add(cur_cost, mid_edge)
-                        let mid_l = path_legality_rank(mid_c.legality)
-                        if (!m_visited) or heap_entry_better(mid_c.resistance, mid_l, self.cost_res[m_idx], self.cost_leg[m_idx]) {
-                            self.seen_gen[m_idx] = gen
-                            self.cost_res[m_idx] = mid_c.resistance
-                            self.cost_leg[m_idx] = mid_l
-                            self.prev_dir[m_idx] = sq_dir
-                            self.prev_kind[m_idx] = MOVE_KIND_WALK
-                            if PathCost.is_traversable(mid_q) {
-                                Self.heap_push_or_decrease(inout self, u32.trunc(m_idx), mid_c.resistance, mid_l, m_visited)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let gen = Self.run_reverse_search(inout self, water_y, in tpl, from_x, from_y, dest_x, dest_y, false, u32.trunc(self.cells), 0.0f32)
 
         // Copy solved flow field into LRU cache slot.
         let slot = oldest_slot
@@ -1294,6 +1678,212 @@ impl FlowFieldCache {
                 legality: path_legality_from_u8(self.cached_leg[base + f_idx]),
             },
         }
+    }
+
+    // Fast single-creature path query: checks O(1) dest validity & LRU cache first, then runs early-exit reverse A*/Dijkstra
+    // and extracts up to 16 path steps into caller's inline buffer (zero heap allocs, zero LRU thrashing).
+    pub fn query_path_fast(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        water_y: f32,
+        in tpl: sw.CreatureTemplate,
+        from_x: i32,
+        from_y: i32,
+        dest_x: i32,
+        dest_y: i32,
+        tick: u32,
+        inout out_x: [i16; 16],
+        inout out_y: [i16; 16],
+        inout out_dir: [u8; 16],
+        inout out_kind: [u8; 16],
+    ) -> (FlowStep, u8) {
+        let rw = i32.trunc(rm.width)
+        let rh = i32.trunc(rm.height)
+        if (from_x < 0i32) or (from_y < 0i32) or (from_x >= rw) or (from_y >= rh) or (dest_x < 0i32) or (dest_y < 0i32) or (dest_x >= rw) or (dest_y >= rh) {
+            return (FlowStep.none(), 0u8)
+        }
+        if (from_x == dest_x) and (from_y == dest_y) {
+            return (FlowStep.{
+                valid: true,
+                enter_shortcut: false,
+                dx: 0i8,
+                dy: 0i8,
+                move_kind: MOVE_KIND_NONE,
+                pad0: 0u8,
+                pad1: 0u16,
+                cost: PathCost.allowed(0.0f32),
+                }, 0u8)
+        }
+        if (!Self.is_prewarmed(in self)) or (self.width != rm.width) or (self.height != rm.height) {
+            let st = Self.query_flow_step(inout self, in scenario, in rm, water_y, in tpl, from_x, from_y, dest_x, dest_y, tick)
+            return (st, 0u8)
+        }
+
+        Self.ensure_grid(inout self, in scenario, in rm)
+        let w_us = usize.from(self.width)
+        let d_idx = (usize.from(u32.trunc(dest_y)) * w_us) + usize.from(u32.trunc(dest_x))
+        let f_idx = (usize.from(u32.trunc(from_y)) * w_us) + usize.from(u32.trunc(from_x))
+        if (self.grid_terrain[d_idx] == pworld.TERRAIN_SOLID) or (self.grid_terrain[f_idx] == pworld.TERRAIN_SOLID) {
+            return (FlowStep.none(), 0u8)
+        }
+
+        // O(1) non-traversable destination early-out (skip search when dest cannot be entered at all).
+        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        let (dcost, _) = Self.grid_tile_cost(in self, d_idx, dest_y, water_y, in tpl, is_rot)
+        if !PathCost.is_traversable(dcost) {
+            var drop_ok = false
+            if (tpl.move_caps & sw.MOVE_WALK) != 0u32 {
+                for dd in 1i32..4i32 {
+                    let ly = dest_y - dd
+                    if ly < 0i32 { break }
+                    let l_idx = (usize.from(u32.trunc(ly)) * w_us) + usize.from(u32.trunc(dest_x))
+                    let (lc, _) = Self.grid_tile_cost(in self, l_idx, ly, water_y, in tpl, is_rot)
+                    if PathCost.is_traversable(lc) {
+                        drop_ok = true
+                        break
+                    }
+                }
+            }
+            if !drop_ok {
+                return (FlowStep.none(), 0u8)
+            }
+        }
+
+        // Check existing LRU flow slots first (O(1) shared hit for players/exits/dens).
+        let profile = movement_profile_key(in tpl)
+        let room_key = rm.tile_offset
+        let water_tile = water_level_cache_key(water_y)
+        for s in 0usize..FLOW_CACHE_SLOTS {
+            if self.slot_valid[s] and (self.slot_profile[s] == profile) and (self.slot_room_tile_offset[s] == room_key) and (self.slot_water_tile[s] == water_tile) and (self.slot_dest_x[s] == dest_x) and (self.slot_dest_y[s] == dest_y) {
+                self.slot_tick[s] = tick
+                self.cache_hits = self.cache_hits + 1u64
+                let base = s * self.cells
+                let d = self.cached_dir[base + f_idx]
+                if d == DIR_NONE {
+                    return (FlowStep.none(), 0u8)
+                }
+                let (ddx, ddy) = dir_to_delta(d)
+                return (FlowStep.{
+                    valid: true,
+                    enter_shortcut: d == DIR_SHORTCUT,
+                    dx: ddx,
+                    dy: ddy,
+                    move_kind: self.cached_kind[base + f_idx],
+                    pad0: 0u8,
+                    pad1: 0u16,
+                    cost: PathCost.{
+                        resistance: self.cached_res[base + f_idx],
+                        legality: path_legality_from_u8(self.cached_leg[base + f_idx]),
+                    },
+                    }, 0u8)
+            }
+        }
+
+        // Cache miss: run fast early-exit reverse A* (octile heuristic weight 1.5, bounded to 1024 expansions so
+        // unreachable or giant-room roam queries never trigger a 12k-cell full-room LRU rebuild).
+        let cap_exp: u32 = if self.cells < 1024usize { u32.trunc(self.cells) } else { 1024u32 }
+        let gen = Self.run_reverse_search(inout self, water_y, in tpl, from_x, from_y, dest_x, dest_y, true, cap_exp, 1.5f32)
+        if (self.seen_gen[f_idx] != gen) or (self.prev_dir[f_idx] == DIR_NONE) {
+            self.cache_misses = self.cache_misses + 1u64
+            return (FlowStep.none(), 0u8)
+        }
+        self.cache_misses = self.cache_misses + 1u64
+
+        // Trace up to 16 steps forward from f_idx via prev_next into caller's inline path buffer.
+        var path_len: u8 = 0u8
+        var trace_idx = f_idx
+        for k in 0usize..16usize {
+            if (trace_idx == d_idx) or (self.seen_gen[trace_idx] != gen) {
+                break
+            }
+            let dir_k = self.prev_dir[trace_idx]
+            if dir_k == DIR_NONE {
+                break
+            }
+            let ty_k = i32.trunc(u32.trunc(trace_idx / w_us))
+            let tx_k = i32.trunc(u32.trunc(trace_idx % w_us))
+            out_x[k] = i16.trunc(tx_k)
+            out_y[k] = i16.trunc(ty_k)
+            out_dir[k] = dir_k
+            out_kind[k] = self.prev_kind[trace_idx]
+            path_len = u8.trunc(k + 1usize)
+            let nxt = usize.from(self.prev_next[trace_idx])
+            if (nxt == trace_idx) or (nxt >= self.cells) {
+                break
+            }
+            trace_idx = nxt
+        }
+
+        let d0 = self.prev_dir[f_idx]
+        let (ddx, ddy) = dir_to_delta(d0)
+        (FlowStep.{
+            valid: true,
+            enter_shortcut: d0 == DIR_SHORTCUT,
+            dx: ddx,
+            dy: ddy,
+            move_kind: self.prev_kind[f_idx],
+            pad0: 0u8,
+            pad1: 0u16,
+            cost: PathCost.{
+                resistance: self.cost_res[f_idx],
+                legality: path_legality_from_u8(self.cost_leg[f_idx]),
+            },
+            }, path_len)
+    }
+
+    // Fast precomputed-grid bounded reachability check (replaces slow Scenario-polling QuickConnectivity in PreyTracker).
+    pub fn quick_reachable_fast(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        water_y: f32,
+        in tpl: sw.CreatureTemplate,
+        from_x: i32,
+        from_y: i32,
+        dest_x: i32,
+        dest_y: i32,
+    ) -> bool {
+        let rw = i32.trunc(rm.width)
+        let rh = i32.trunc(rm.height)
+        if (from_x < 0i32) or (from_y < 0i32) or (from_x >= rw) or (from_y >= rh) or (dest_x < 0i32) or (dest_y < 0i32) or (dest_x >= rw) or (dest_y >= rh) {
+            return false
+        }
+        if (from_x == dest_x) and (from_y == dest_y) {
+            return true
+        }
+        if (!Self.is_prewarmed(in self)) or (self.width != rm.width) or (self.height != rm.height) {
+            return QuickConnectivity.search(in scenario, in rm, water_y, in tpl, from_x, from_y, dest_x, dest_y).reachable
+        }
+        Self.ensure_grid(inout self, in scenario, in rm)
+        let w_us = usize.from(self.width)
+        let d_idx = (usize.from(u32.trunc(dest_y)) * w_us) + usize.from(u32.trunc(dest_x))
+        let f_idx = (usize.from(u32.trunc(from_y)) * w_us) + usize.from(u32.trunc(from_x))
+        if (self.grid_terrain[d_idx] == pworld.TERRAIN_SOLID) or (self.grid_terrain[f_idx] == pworld.TERRAIN_SOLID) {
+            return false
+        }
+        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        let (dcost, _) = Self.grid_tile_cost(in self, d_idx, dest_y, water_y, in tpl, is_rot)
+        if !PathCost.is_traversable(dcost) {
+            var drop_ok = false
+            if (tpl.move_caps & sw.MOVE_WALK) != 0u32 {
+                for dd in 1i32..4i32 {
+                    let ly = dest_y - dd
+                    if ly < 0i32 { break }
+                    let l_idx = (usize.from(u32.trunc(ly)) * w_us) + usize.from(u32.trunc(dest_x))
+                    let (lc, _) = Self.grid_tile_cost(in self, l_idx, ly, water_y, in tpl, is_rot)
+                    if PathCost.is_traversable(lc) {
+                        drop_ok = true
+                        break
+                    }
+                }
+            }
+            if !drop_ok {
+                return false
+            }
+        }
+        let gen = Self.run_reverse_search(inout self, water_y, in tpl, from_x, from_y, dest_x, dest_y, true, 256u32, 1.0f32)
+        (self.seen_gen[f_idx] == gen) and (self.prev_dir[f_idx] != DIR_NONE)
     }
 }
 
@@ -2012,10 +2602,25 @@ pub struct StandardPather {
     last_move_kind: u8,
     want_exit_room: bool,
     repath_cooldown: u8,
+    cached_len: u8,
+    cached_pos: u8,
+    unreachable_ticks: u8,
+    cached_valid: bool,
     pad0: u16,
     target_exit_x: i32,
     target_exit_y: i32,
     target_next_room: u32,
+    cached_room_offset: u32,
+    cached_profile: u32,
+    cached_water_tile: i32,
+    cached_goal_x: i32,
+    cached_goal_y: i32,
+    cached_from_x: i32,
+    cached_from_y: i32,
+    cached_x: [i16; 16],
+    cached_y: [i16; 16],
+    cached_dir: [u8; 16],
+    cached_kind: [u8; 16],
 }
 
 impl StandardPather {
@@ -2030,19 +2635,41 @@ impl StandardPather {
             last_move_kind: MOVE_KIND_NONE,
             want_exit_room: false,
             repath_cooldown: 0u8,
+            cached_len: 0u8,
+            cached_pos: 0u8,
+            unreachable_ticks: 0u8,
+            cached_valid: false,
             pad0: 0u16,
             target_exit_x: 0i32,
             target_exit_y: 0i32,
             target_next_room: 0xFFFF_FFFFu32,
+            cached_room_offset: 0xFFFF_FFFFu32,
+            cached_profile: 0u32,
+            cached_water_tile: -100000i32,
+            cached_goal_x: 0i32,
+            cached_goal_y: 0i32,
+            cached_from_x: -1i32,
+            cached_from_y: -1i32,
+            cached_x: [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16],
+            cached_y: [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16],
+            cached_dir: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            cached_kind: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
         }
     }
 
     pub fn set_destination(inout self: Self, room_idx: u32, tx: i32, ty: i32) {
+        let changed = (!self.has_dest) or (self.dest_room != room_idx) or (self.dest_x != tx) or (self.dest_y != ty)
         self.dest_room = room_idx
         self.dest_x = tx
         self.dest_y = ty
         self.has_dest = true
-        self.repath_cooldown = 0u8
+        if changed {
+            self.repath_cooldown = 0u8
+            self.cached_valid = false
+            self.cached_len = 0u8
+            self.cached_pos = 0u8
+            self.unreachable_ticks = 0u8
+        }
     }
 
     pub fn clear_destination(inout self: Self) {
@@ -2051,9 +2678,13 @@ impl StandardPather {
         self.last_move_dx = 0i8
         self.last_move_dy = 0i8
         self.last_move_kind = MOVE_KIND_NONE
+        self.cached_valid = false
+        self.cached_len = 0u8
+        self.cached_pos = 0u8
+        self.unreachable_ticks = 0u8
     }
 
-    // Looks up the next movement step using FlowFieldCache (intra-room) or AbstractWorldNavigator (inter-room exit routing).
+    // Looks up the next movement step using inline 16-step path cache, FlowFieldCache, or AbstractWorldNavigator.
     pub fn follow_path(
         inout self: Self,
         inout cache: FlowFieldCache,
@@ -2103,7 +2734,8 @@ impl StandardPather {
             }
         }
 
-        if self.want_exit_room and (cur_x == goal_x) and (cur_y == goal_y) {
+        if (cur_x == goal_x) and (cur_y == goal_y) {
+            self.unreachable_ticks = 0u8
             self.last_move_dx = 0i8
             self.last_move_dy = 0i8
             self.last_move_kind = MOVE_KIND_NONE
@@ -2111,14 +2743,69 @@ impl StandardPather {
                 valid: true,
                 dx: 0i8,
                 dy: 0i8,
-                move_kind: MOVE_KIND_SHORTCUT,
-                enter_shortcut: true,
+                move_kind: if self.want_exit_room { MOVE_KIND_SHORTCUT } else { MOVE_KIND_NONE },
+                enter_shortcut: self.want_exit_room,
                 pad0: 0u8,
                 pad1: 0u16,
             }
         }
 
-        let step = FlowFieldCache.query_flow_step(
+        let profile = movement_profile_key(in tpl)
+        let water_tile = water_level_cache_key(water_y)
+
+        // Fast path 1: O(1) hit inside per-creature 16-step cached path!
+        if self.cached_valid and
+            (self.cached_room_offset == rm.tile_offset) and
+            (self.cached_profile == profile) and
+            (self.cached_water_tile == water_tile) and
+            (self.cached_goal_x == goal_x) and
+            (self.cached_goal_y == goal_y) {
+            let clen = usize.from(self.cached_len)
+            let start_k = usize.from(self.cached_pos)
+            let end_k = if (start_k + 3usize) < clen { start_k + 3usize } else { clen }
+            for k in start_k..end_k {
+                if (i32.from(self.cached_x[k]) == cur_x) and (i32.from(self.cached_y[k]) == cur_y) {
+                    self.cached_pos = u8.trunc(k)
+                    let dir_k = self.cached_dir[k]
+                    let (ddx, ddy) = dir_to_delta(dir_k)
+                    let mk = self.cached_kind[k]
+                    self.last_move_dx = ddx
+                    self.last_move_dy = ddy
+                    self.last_move_kind = mk
+                    return PathStep.{
+                        valid: true,
+                        dx: ddx,
+                        dy: ddy,
+                        move_kind: mk,
+                        enter_shortcut: dir_k == DIR_SHORTCUT,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                    }
+                }
+            }
+        }
+
+        // Fast path 2: skip re-searching the exact same unreachable (room, profile, water, cur, goal) query.
+        if (self.unreachable_ticks > 0u8) and
+            (self.cached_room_offset == rm.tile_offset) and
+            (self.cached_profile == profile) and
+            (self.cached_water_tile == water_tile) and
+            (self.cached_goal_x == goal_x) and
+            (self.cached_goal_y == goal_y) and
+            (self.cached_from_x == cur_x) and
+            (self.cached_from_y == cur_y) {
+            self.unreachable_ticks = self.unreachable_ticks - 1u8
+            self.last_move_dx = 0i8
+            self.last_move_dy = 0i8
+            self.last_move_kind = MOVE_KIND_NONE
+            return PathStep.none()
+        }
+
+        var tmp_x: [i16; 16] = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+        var tmp_y: [i16; 16] = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+        var tmp_dir: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        var tmp_kind: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let (step, plen) = FlowFieldCache.query_path_fast(
             inout cache,
             in scenario,
             in rm,
@@ -2129,12 +2816,41 @@ impl StandardPather {
             goal_x,
             goal_y,
             tick,
+            inout tmp_x,
+            inout tmp_y,
+            inout tmp_dir,
+            inout tmp_kind,
         )
+        self.cached_room_offset = rm.tile_offset
+        self.cached_profile = profile
+        self.cached_water_tile = water_tile
+        self.cached_goal_x = goal_x
+        self.cached_goal_y = goal_y
+        self.cached_from_x = cur_x
+        self.cached_from_y = cur_y
         if !step.valid {
+            self.cached_valid = false
+            self.cached_len = 0u8
+            self.cached_pos = 0u8
+            self.unreachable_ticks = 8u8
             self.last_move_dx = 0i8
             self.last_move_dy = 0i8
             self.last_move_kind = MOVE_KIND_NONE
             return PathStep.none()
+        }
+        self.unreachable_ticks = 0u8
+        if plen > 0u8 {
+            self.cached_valid = true
+            self.cached_len = plen
+            self.cached_pos = 0u8
+            self.cached_x = tmp_x
+            self.cached_y = tmp_y
+            self.cached_dir = tmp_dir
+            self.cached_kind = tmp_kind
+        } else {
+            self.cached_valid = false
+            self.cached_len = 0u8
+            self.cached_pos = 0u8
         }
         self.last_move_dx = step.dx
         self.last_move_dy = step.dy
@@ -2921,6 +3637,90 @@ test "fidelity p4 r1 regressions aimap semi-diag slope floor drop enter_shortcut
     assert(mb_out.valid and (!mb_out.enter_shortcut) and (mb_out.dx == 1i8))
     let mb_neck_out = FlowFieldCache.query_flow_step(inout fc, in sc, in rm, -1000.0f32, in miros, 19i32, 1i32, 20i32, 1i32, 11u32)
     assert(mb_neck_out.valid and (!mb_neck_out.enter_shortcut) and (mb_neck_out.dx == 1i8))
+
+    // 7. StandardPather inline 16-step path cache hits in O(1) without extra cache_misses, and zero steady-state allocs!
+    var p_fast = StandardPather.new(0u32)
+    StandardPather.set_destination(inout p_fast, 0u32, 20i32, 1i32)
+    var fc_fresh = FlowFieldCache.empty()
+    FlowFieldCache.prewarm(inout fc_fresh, w, h)
+    let m0 = fc_fresh.cache_misses
+    let s_a = StandardPather.follow_path(inout p_fast, inout fc_fresh, in sc, in rm, 0u32, -1000.0f32, 1u64, in cyan, 15i32, 1i32, 20u32)
+    assert(s_a.valid and (!s_a.enter_shortcut) and (s_a.dx == -1i8))
+    let m1 = fc_fresh.cache_misses
+    assert(m1 == (m0 + 1u64))
+    // Stepping along cached path to (14, 1) must hit inline cache with zero additional graph search!
+    let s_b = StandardPather.follow_path(inout p_fast, inout fc_fresh, in sc, in rm, 0u32, -1000.0f32, 1u64, in cyan, 14i32, 1i32, 21u32)
+    assert(s_b.valid and s_b.enter_shortcut)
+    assert(fc_fresh.cache_misses == m1)
+
+    // 8. StandardPather unreachable_ticks is keyed on (cur_x, cur_y): failing at an unreachable tile does NOT freeze next tick at a reachable tile or goal tile!
+    var p_un = StandardPather.new(0u32)
+    StandardPather.set_destination(inout p_un, 0u32, 20i32, 1i32)
+    let fail_mid = StandardPather.follow_path(inout p_un, inout fc_fresh, in sc, in rm, 0u32, -1000.0f32, 1u64, in cyan, 3i32, 1i32, 22u32)
+    assert(!fail_mid.valid)
+    let recover_ok = StandardPather.follow_path(inout p_un, inout fc_fresh, in sc, in rm, 0u32, -1000.0f32, 1u64, in cyan, 15i32, 1i32, 23u32)
+    assert(recover_ok.valid)
+    // Fail again at (3, 1), then arrive directly at goal (20, 1): must succeed immediately.
+    let _ = StandardPather.follow_path(inout p_un, inout fc_fresh, in sc, in rm, 0u32, -1000.0f32, 1u64, in cyan, 3i32, 1i32, 24u32)
+    let at_goal = StandardPather.follow_path(inout p_un, inout fc_fresh, in sc, in rm, 0u32, -1000.0f32, 1u64, in cyan, 20i32, 1i32, 25u32)
+    assert(at_goal.valid and (!at_goal.enter_shortcut))
+
+    // 9. water_level_cache_key flips across half-tile boundary 25.0 -> 35.0 (tile ty=1 center cy=30.0).
+    assert(water_level_cache_key(25.0f32) != water_level_cache_key(35.0f32))
+    assert(water_level_cache_key(30.0f32) == 1i32)
+    assert(water_level_cache_key(30.1f32) == 2i32)
+
+    // 10. quick_reachable_fast accepts airborne MOVE_KIND_DROP destination (9, 4) below platform (9, 5) above floor (9, 3)!
+    assert(FlowFieldCache.quick_reachable_fast(inout fc_fresh, in sc, in rm, -1000.0f32, in green, 9i32, 5i32, 9i32, 4i32))
+
+    // 11. Large 80x40 open room (>1024 cells) solves long-range (2,2)->(75,35) within the 1024-expansion A* budget!
+    var wb_big = pworld.WorldPackBuilder.new()
+    let bw: u32 = 80u32
+    let bh: u32 = 40u32
+    for x in 0u32..bw {
+        for py in 0u32..bh {
+            var c = pworld.TileCell.air()
+            if (x == 0u32) or (x == (bw - 1u32)) or (py == 0u32) or (py == (bh - 1u32)) {
+                c.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb_big.tiles, c)
+            Vec.push(inout wb_big.terrain_prox, if c.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 2u8 })
+            Vec.push(inout wb_big.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb_big, "REG_R6", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: bw, height: bh, water_level: -1i32, default_water: -1i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: bw * bh,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    var sc_big = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb_big) catch |_| Vec.[u8].new(),
+        empty_atlas_ai(), empty_audio_ai(), empty_images_ai(), empty_screens_ai(),
+    ) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    let rm_big = scen.Scenario.room(in sc_big, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc_big)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    let fly_tpl = sw.StaticWorld.template(sw.CreatureKind.CicadaA)
+    var fc_big = FlowFieldCache.empty()
+    FlowFieldCache.prewarm(inout fc_big, bw, bh)
+    var p_big = StandardPather.new(0u32)
+    StandardPather.set_destination(inout p_big, 0u32, 75i32, 35i32)
+    let st_big = StandardPather.follow_path(inout p_big, inout fc_big, in sc_big, in rm_big, 0u32, -1000.0f32, 1u64, in fly_tpl, 2i32, 2i32, 30u32)
+    assert(st_big.valid)
+    scen.Scenario.close(inout sc_big)
 
     scen.Scenario.close(inout sc)
 }
