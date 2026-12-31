@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Phase-locked procedural region threat music engine driving up to 8 stems on ONE shared Q32.32 fractional clock.
+// Phase-locked procedural region threat music engine matching ProceduralMusic.cs and MusicPiece.cs.
 
 module music/procedural
 
@@ -13,13 +13,25 @@ import codecs/core/media as cmedia
 import core/error as rerr
 import core/math as cmath
 import core/sound as sid
+import mic/modifiers as mods
 import pack/audio as paudio
 import pack/error as perr
 import pack/mmap/blob as mblob
 import std/math as math
+import std/text/str as str_mod
 
 pub const MAX_ACTIVE_STEMS: usize = 8usize
 pub const PROC_STEM_GROUP_INDEX: u8 = 0u8
+
+// Exact ProceduralMusic.cs:342 LerpAndTick constants (1/420 per tick = 0.0023809525).
+pub const PROC_VOL_LERP: f32 = 0.0003f32
+pub const PROC_VOL_TICK: f32 = 0.0023809525f32
+pub const PROC_THREAT_FLOOR: f32 = 0.05f32
+pub const PROC_RESCRAMBLE_TICKS: u32 = 150u32
+
+pub const DAY_NIGHT_ANY: u8 = 0u8
+pub const DAY_NIGHT_DAY: u8 = 1u8
+pub const DAY_NIGHT_NIGHT: u8 = 2u8
 
 @flat
 pub struct ProcTrackInfo {
@@ -27,6 +39,10 @@ pub struct ProcTrackInfo {
     clip_idx: u32,
     tags: u32,
     min_layer_threshold: f32,
+    day_night: u8,
+    mushroom: bool,
+    remain_in_panic: bool,
+    has_subregion: bool,
 }
 
 @flat
@@ -43,10 +59,15 @@ pub struct ProcMusicContext {
     karma: i32,
     high_karma: bool,
     day_night: f32,
+    day_night_mode: u8,
     danger: f32,
     neutral: f32,
     rain_intensity: f32,
+    underwater_fac: f32,
+    mushroom_mode: f32,
+    panic_mode: bool,
     ghost_suppression: f32,
+    drone_goal_mix: f32,
     master_scale: f32,
 }
 
@@ -58,10 +79,15 @@ impl ProcMusicContext {
             karma: 0i32,
             high_karma: false,
             day_night: 0.0f32,
+            day_night_mode: DAY_NIGHT_ANY,
             danger: 0.0f32,
             neutral: 1.0f32,
             rain_intensity: 0.0f32,
+            underwater_fac: 0.0f32,
+            mushroom_mode: 0.0f32,
+            panic_mode: false,
             ghost_suppression: 0.0f32,
+            drone_goal_mix: 1.0f32,
             master_scale: 1.0f32,
         }
     }
@@ -69,22 +95,27 @@ impl ProcMusicContext {
 
 pub struct ProceduralMusic {
     region_code: String,
+    current_subregion: String,
+    current_day_night: u8,
     loaded: bool,
     stem_group_started: bool,
+    use_one_layer_group: bool,
     tracks: Vec[ProcTrackInfo],
+    track_subregions: Vec[String],
     layers: Vec[ProcLayerInfo],
     layer_track_refs: Vec[u32],
     working_tracks: [u32; 8],
     working_clip_indices: [u32; 8],
     working_clips: [saudio.ClipId; 8],
     working_count: usize,
+    subtrack_volumes: [f32; 8],
     current_gains: [f32; 8],
     target_gains: [f32; 8],
-    fade_in_rate: f32,
-    fade_out_rate: f32,
-    rest_ticks: u32,
-    active_ticks: u32,
-    is_resting: bool,
+    piece_volume: f32,
+    audible_counter: u32,
+    silent_counter: u32,
+    rescramble_on_next_silence: bool,
+    rng: sid.AudioRng,
     working_set_offset: usize,
 }
 
@@ -92,12 +123,94 @@ fn clamp01(x: f32) -> f32 {
     cmath.clamp01_f32(x)
 }
 
-fn smooth_ramp(val: f32, lo: f32, hi: f32) -> f32 {
-    let v = cmath.clamp01_f32(val)
-    if hi <= lo {
-        return if v >= hi { 1.0f32 } else { 0.0f32 }
+// Exact RWCustom.Custom.LerpAndTick (Custom.cs:404-412).
+@no_drop_alloc
+fn lerp_and_tick(from: f32, to: f32, lerp_fac: f32, tick: f32) -> f32 {
+    let mid = from + ((to - from) * clamp01(lerp_fac))
+    if mid < to {
+        let up = mid + tick
+        if up < to { up } else { to }
+    } else {
+        let dn = mid - tick
+        if dn > to { dn } else { to }
     }
-    clamp01((v - lo) / (hi - lo))
+}
+
+// Extracts "{SubA|SubB}" substring from packed ProcMusicTrackEntry tags string.
+// Extracts the last non-empty {SubRegionA|SubRegionB} block matching ProceduralMusic.cs:145 overwrite order.
+fn extract_subregion_spec(tags_str: Str) -> String needs Alloc {
+    let n = Slice.len(tags_str)
+    var best_start: usize = 0usize
+    var best_end: usize = 0usize
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let rem = Slice.sub(tags_str, pos, n)
+        match str_mod.find(rem, "{") {
+            .Some(rel_lb) => {
+                let start = pos + rel_lb + 1usize
+                if start >= n {
+                    break
+                }
+                let after = Slice.sub(tags_str, start, n)
+                match str_mod.find(after, "}") {
+                    .Some(rel_rb) => {
+                        if rel_rb > 0usize {
+                            best_start = start
+                            best_end = start + rel_rb
+                        }
+                        pos = start + rel_rb + 1usize
+                    }
+                    .None => { break },
+                }
+            }
+            .None => { break },
+        }
+    }
+    if best_end > best_start {
+        return String.from_str(Slice.sub(tags_str, best_start, best_end))
+    }
+    String.new()
+}
+
+// Exact ProceduralMusic.Track.AllowedInSubRegion (ProceduralMusic.cs:37-50).
+fn allowed_in_subregion(spec: Str, active_subregion: Str) -> bool needs Alloc {
+    if Slice.len(spec) == 0usize {
+        return true
+    }
+    if Slice.len(active_subregion) == 0usize {
+        return false
+    }
+    let parts = str_mod.split(spec, "|")
+    for i in 0usize..Vec.len(parts) {
+        let item = str_mod.trim(str_mod.span_slice(spec, parts[i]))
+        if str_mod.eq_ignore_ascii_case(item, active_subregion) {
+            return true
+        }
+    }
+    false
+}
+
+// Exact ProceduralMusic.Track.AllowedInDayNight (ProceduralMusic.cs:52-59).
+@no_drop_alloc
+fn allowed_in_day_night(track_dn: u8, current_dn: u8) -> bool {
+    if (track_dn == DAY_NIGHT_ANY) or (current_dn == DAY_NIGHT_ANY) {
+        return true
+    }
+    track_dn == current_dn
+}
+
+fn effective_day_night(in ctx: ProcMusicContext) -> u8 {
+    if ctx.day_night_mode != DAY_NIGHT_ANY {
+        return ctx.day_night_mode
+    }
+    if clamp01(ctx.day_night) >= 0.5f32 {
+        DAY_NIGHT_NIGHT
+    } else {
+        DAY_NIGHT_ANY
+    }
 }
 
 impl ProceduralMusic {
@@ -105,9 +218,13 @@ impl ProceduralMusic {
         let inv = saudio.ClipId.invalid()
         Self.{
             region_code: String.new(),
+            current_subregion: String.new(),
+            current_day_night: DAY_NIGHT_DAY,
             loaded: false,
             stem_group_started: false,
+            use_one_layer_group: false,
             tracks: Vec.[ProcTrackInfo].new(),
+            track_subregions: Vec.[String].new(),
             layers: Vec.[ProcLayerInfo].new(),
             layer_track_refs: Vec.[u32].new(),
             working_tracks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
@@ -123,48 +240,20 @@ impl ProceduralMusic {
             ],
             working_clips: [inv, inv, inv, inv, inv, inv, inv, inv],
             working_count: 0usize,
+            subtrack_volumes: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
             current_gains: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
             target_gains: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
-            fade_in_rate: 1.0f32 / 80.0f32,
-            fade_out_rate: 1.0f32 / 140.0f32,
-            rest_ticks: 0u32,
-            active_ticks: 0u32,
-            is_resting: false,
+            piece_volume: 0.0f32,
+            audible_counter: 0u32,
+            silent_counter: 0u32,
+            rescramble_on_next_silence: false,
+            rng: sid.AudioRng.new(0x5052_4F43_4D55_5331u64),
             working_set_offset: 0usize,
         }
     }
 
     pub fn new() -> Self needs Alloc {
-        let inv = saudio.ClipId.invalid()
-        Self.{
-            region_code: String.new(),
-            loaded: false,
-            stem_group_started: false,
-            tracks: Vec.[ProcTrackInfo].new(),
-            layers: Vec.[ProcLayerInfo].new(),
-            layer_track_refs: Vec.[u32].new(),
-            working_tracks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
-            working_clip_indices: [
-                perr.INVALID_INDEX,
-                perr.INVALID_INDEX,
-                perr.INVALID_INDEX,
-                perr.INVALID_INDEX,
-                perr.INVALID_INDEX,
-                perr.INVALID_INDEX,
-                perr.INVALID_INDEX,
-                perr.INVALID_INDEX,
-            ],
-            working_clips: [inv, inv, inv, inv, inv, inv, inv, inv],
-            working_count: 0usize,
-            current_gains: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
-            target_gains: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
-            fade_in_rate: 1.0f32 / 80.0f32,
-            fade_out_rate: 1.0f32 / 140.0f32,
-            rest_ticks: 0u32,
-            active_ticks: 0u32,
-            is_resting: false,
-            working_set_offset: 0usize,
-        }
+        Self.empty()
     }
 
     pub fn is_loaded(in self: Self) -> bool {
@@ -173,6 +262,10 @@ impl ProceduralMusic {
 
     pub fn is_active(in self: Self) -> bool {
         self.stem_group_started
+    }
+
+    pub fn is_one_layer_group(in self: Self) -> bool {
+        self.use_one_layer_group
     }
 
     pub fn stem_count(in self: Self) -> usize {
@@ -187,11 +280,49 @@ impl ProceduralMusic {
         Vec.len(self.layers)
     }
 
+    pub fn piece_volume(in self: Self) -> f32 {
+        self.piece_volume
+    }
+
     pub fn current_stem_gain(in self: Self, idx: usize) -> f32 {
         if idx >= self.working_count {
             return 0.0f32
         }
         self.current_gains[idx]
+    }
+
+    pub fn current_subtrack_volume(in self: Self, idx: usize) -> f32 {
+        if idx >= self.working_count {
+            return 0.0f32
+        }
+        self.subtrack_volumes[idx]
+    }
+
+    pub fn working_track_index(in self: Self, idx: usize) -> Option[u32] {
+        if idx >= self.working_count {
+            return Option.[u32].None
+        }
+        Option.[u32].Some(self.working_tracks[idx])
+    }
+
+    pub fn set_subregion(inout self: Self, subregion: Str) needs Alloc {
+        if !str_mod.eq_ignore_ascii_case(String.as_str(self.current_subregion), subregion) {
+            self.current_subregion = String.from_str(subregion)
+            self.rescramble_on_next_silence = true
+            if self.silent_counter < 100u32 {
+                self.silent_counter = 100u32
+            }
+        }
+    }
+
+    pub fn set_day_night(inout self: Self, day_night_mode: u8) {
+        if (day_night_mode != DAY_NIGHT_ANY) and (day_night_mode != self.current_day_night) {
+            self.current_day_night = day_night_mode
+            self.rescramble_on_next_silence = true
+            if self.silent_counter < 100u32 {
+                self.silent_counter = 100u32
+            }
+        }
     }
 
     fn unpin_working_clips(inout self: Self, inout loader: sid.SoundLoader) {
@@ -209,6 +340,7 @@ impl ProceduralMusic {
         self.stem_group_started = false
         Self.unpin_working_clips(inout self, inout loader)
         for i in 0usize..MAX_ACTIVE_STEMS {
+            self.subtrack_volumes[i] = 0.0f32
             self.current_gains[i] = 0.0f32
             self.target_gains[i] = 0.0f32
         }
@@ -226,96 +358,138 @@ impl ProceduralMusic {
             self.stem_group_started = false
         }
         Self.unpin_working_clips(inout self, inout loader)
+        self.piece_volume = 0.0f32
         for i in 0usize..MAX_ACTIVE_STEMS {
+            self.subtrack_volumes[i] = 0.0f32
             self.current_gains[i] = 0.0f32
             self.target_gains[i] = 0.0f32
         }
     }
 
-    fn evaluate_track_gain(in self: Self, track_local_idx: usize, in ctx: ProcMusicContext) -> f32 {
-        if track_local_idx >= Vec.len(self.tracks) {
-            return 0.0f32
-        }
-        let tr = self.tracks[track_local_idx]
-        let threat = clamp01(ctx.threat)
-        let danger = math.max_f32(threat, clamp01(ctx.danger))
-        let neutral = clamp01(ctx.neutral)
-
-        // Compute layer activation weight from threshold (or default ramp across threat).
-        var layer_gain: f32 = 0.0f32
-        if Vec.len(self.layers) == 0usize {
-            layer_gain = math.max_f32(threat, if (tr.tags & paudio.PROC_TAG_NEUTRAL) != 0u32 { 0.35f32 * neutral } else { 0.0f32 })
-        } else {
-            let thr = tr.min_layer_threshold
-            if thr <= 0.001f32 {
-                // Layer 0 neutral/base layer ramps in early even at low threat.
-                layer_gain = smooth_ramp(math.max_f32(threat, 0.25f32 * neutral), 0.0f32, 0.25f32)
-            } else {
-                layer_gain = smooth_ramp(threat, math.max_f32(0.0f32, thr - 0.1f32), math.min_f32(1.0f32, thr + 0.15f32))
+    // Exact ProceduralMusic.BuildThreatLayerPool (ProceduralMusic.cs:192-248).
+    fn build_layer_pool(
+        in self: Self,
+        layer: ProcLayerInfo,
+        in already_used: Vec[u32],
+    ) -> Vec[u32] needs Alloc {
+        var pool = Vec.[u32].new()
+        let first_global = if Vec.len(self.tracks) > 0usize { self.tracks[0usize].pack_track_idx } else { 0u32 }
+        let track_n = u32.trunc(Vec.len(self.tracks))
+        for ri in 0u32..layer.ref_count {
+            let global_tref = self.layer_track_refs[usize.from(layer.first_ref + ri)]
+            if (global_tref < first_global) or (global_tref >= (first_global + track_n)) {
+                continue
+            }
+            let local_ti = global_tref - first_global
+            let tr = self.tracks[usize.from(local_ti)]
+            if tr.clip_idx == perr.INVALID_INDEX {
+                continue
+            }
+            var used = false
+            for ui in 0usize..Vec.len(already_used) {
+                if already_used[ui] == local_ti {
+                    used = true
+                    break
+                }
+            }
+            if used {
+                continue
+            }
+            if tr.mushroom {
+                Vec.push(inout pool, local_ti)
+                continue
+            }
+            let sub_ok = allowed_in_subregion(
+                String.as_str(self.track_subregions[usize.from(local_ti)]),
+                String.as_str(self.current_subregion),
+            )
+            let dn_ok = allowed_in_day_night(tr.day_night, self.current_day_night)
+            if sub_ok and dn_ok {
+                Vec.push(inout pool, local_ti)
             }
         }
-
-        // Apply PROC_TAG_* flags faithfully.
-        var tag_mult: f32 = 1.0f32
-        let has_neutral = (tr.tags & paudio.PROC_TAG_NEUTRAL) != 0u32
-        let has_danger = (tr.tags & paudio.PROC_TAG_DANGER) != 0u32
-        let has_hk = (tr.tags & paudio.PROC_TAG_HIGHKARMA) != 0u32
-        let has_day = (tr.tags & paudio.PROC_TAG_DAY) != 0u32
-        let has_night = (tr.tags & paudio.PROC_TAG_NIGHT) != 0u32
-
-        if has_hk and (!ctx.high_karma) and (ctx.karma < 4i32) {
-            return 0.0f32
-        }
-        if has_danger and (!has_neutral) {
-            tag_mult = tag_mult * smooth_ramp(danger, 0.1f32, 0.7f32)
-        } else if has_neutral and (!has_danger) {
-            tag_mult = tag_mult * (0.4f32 + (0.6f32 * neutral))
-        }
-        let dn = clamp01(ctx.day_night)
-        if has_day and (!has_night) {
-            tag_mult = tag_mult * (1.0f32 - dn)
-        } else if has_night and (!has_day) {
-            tag_mult = tag_mult * dn
-        }
-
-        let suppress = (1.0f32 - clamp01(ctx.ghost_suppression)) * (1.0f32 - (0.65f32 * clamp01(ctx.rain_intensity))) * clamp01(ctx.master_scale)
-        clamp01(layer_gain * tag_mult * suppress)
+        move pool
     }
 
-    // Deterministically selects up to 8 tracks covering the region's layers (or swaps working set on rest boundaries).
+    // Selects up to 8 tracks following ProceduralMusic.Reset (ProceduralMusic.cs:250-303):
+    // - ONELAYERGROUP picks ONE layer and plays all eligible tracks in that single layer.
+    // - Standard mode picks ONE unused eligible track per layer in ascending layer order.
     fn select_and_start_working_set(
         inout self: Self,
         inout mixer: saudio.MixerControl,
         inout loader: sid.SoundLoader,
         in pack: paudio.AudioPack,
-        start_offset: usize,
     ) -> usize needs Alloc fails rerr.RwAudioError {
         Self.stop(inout self, inout mixer, inout loader)?
-        let total = Vec.len(self.tracks)
-        if total == 0usize {
-            self.working_count = 0usize
+        let total_tracks = Vec.len(self.tracks)
+        if total_tracks == 0usize {
             return 0usize
+        }
+
+        var chosen = Vec.[u32].with_capacity(MAX_ACTIVE_STEMS)
+        let layer_n = Vec.len(self.layers)
+
+        if self.use_one_layer_group and (layer_n > 0usize) {
+            let pick_l = usize.trunc(sid.AudioRng.next_u64(inout self.rng) % u64.from(layer_n))
+            let empty_used = Vec.[u32].new()
+            let pool = Self.build_layer_pool(in self, self.layers[pick_l], in empty_used)
+            for i in 0usize..Vec.len(pool) {
+                if Vec.len(chosen) >= MAX_ACTIVE_STEMS {
+                    break
+                }
+                Vec.push(inout chosen, pool[i])
+            }
+        } else if layer_n > 0usize {
+            var used = Vec.[u32].with_capacity(MAX_ACTIVE_STEMS)
+            for li in 0usize..layer_n {
+                if Vec.len(chosen) >= MAX_ACTIVE_STEMS {
+                    break
+                }
+                let pool = Self.build_layer_pool(in self, self.layers[li], in used)
+                let plen = Vec.len(pool)
+                if plen > 0usize {
+                    let pick = usize.trunc(sid.AudioRng.next_u64(inout self.rng) % u64.from(plen))
+                    let t_local = pool[pick]
+                    Vec.push(inout used, t_local)
+                    Vec.push(inout chosen, t_local)
+                }
+            }
+        } else {
+            for ti in 0usize..total_tracks {
+                if Vec.len(chosen) >= MAX_ACTIVE_STEMS {
+                    break
+                }
+                let tr = self.tracks[ti]
+                if tr.clip_idx == perr.INVALID_INDEX {
+                    continue
+                }
+                let sub_ok = allowed_in_subregion(String.as_str(self.track_subregions[ti]), String.as_str(self.current_subregion))
+                let dn_ok = allowed_in_day_night(tr.day_night, self.current_day_night)
+                if tr.mushroom or (sub_ok and dn_ok) {
+                    Vec.push(inout chosen, u32.trunc(ti))
+                }
+            }
         }
 
         var selected: usize = 0usize
         var clips = Vec.[saudio.ClipId].with_capacity(MAX_ACTIVE_STEMS)
         var gains = Vec.[f32].with_capacity(MAX_ACTIVE_STEMS)
-
-        for step in 0usize..total {
+        for i in 0usize..Vec.len(chosen) {
             if selected >= MAX_ACTIVE_STEMS {
                 break
             }
-            let idx = (start_offset + step) % total
-            let cidx = self.tracks[idx].clip_idx
+            let local_ti = chosen[i]
+            let cidx = self.tracks[usize.from(local_ti)].clip_idx
             if cidx == perr.INVALID_INDEX {
                 continue
             }
             let cid = sid.SoundLoader.ensure_clip(inout loader, inout mixer, in pack, cidx, true) catch |_| {
                 continue
             }
-            self.working_tracks[selected] = u32.trunc(idx)
+            self.working_tracks[selected] = local_ti
             self.working_clip_indices[selected] = cidx
             self.working_clips[selected] = cid
+            self.subtrack_volumes[selected] = 0.0f32
             self.current_gains[selected] = 0.0f32
             self.target_gains[selected] = 0.0f32
             Vec.push(inout clips, cid)
@@ -344,7 +518,7 @@ impl ProceduralMusic {
         selected
     }
 
-    // Loads procedural music metadata for region_code from AudioPack and starts its phase-locked stem group.
+    // Loads procedural music metadata for region_code from v2 AudioPack and starts its phase-locked stem group.
     pub fn load_region(
         inout self: Self,
         inout mixer: saudio.MixerControl,
@@ -354,11 +528,16 @@ impl ProceduralMusic {
     ) -> bool needs Alloc fails rerr.RwAudioError {
         Self.stop(inout self, inout mixer, inout loader)?
         Vec.clear(inout self.tracks)
+        Vec.clear(inout self.track_subregions)
         Vec.clear(inout self.layers)
         Vec.clear(inout self.layer_track_refs)
         self.loaded = false
+        self.use_one_layer_group = false
         self.working_count = 0usize
         self.working_set_offset = 0usize
+        self.audible_counter = 0u32
+        self.silent_counter = 0u32
+        self.rescramble_on_next_silence = false
 
         let ridx = match paudio.AudioPack.find_proc_music(in pack, region_code) {
             .Some(i) => i,
@@ -369,21 +548,42 @@ impl ProceduralMusic {
         }
         self.region_code = String.from_str(region_code)
 
-        // Read all tracks for this region.
         for ti in 0u32..reg.track_count {
             let global_tidx = reg.first_track + ti
             let pt = paudio.AudioPack.proc_track(in pack, global_tidx) catch |e| {
                 fail rerr.RwAudioError.PackError(e)
+            }
+            if (pt.flags & paudio.PROC_TAG_ONE_LAYER_GROUP) != 0u32 {
+                self.use_one_layer_group = true
+            }
+            let has_day = (pt.flags & paudio.PROC_TAG_DAY) != 0u32
+            let has_night = (pt.flags & paudio.PROC_TAG_NIGHT) != 0u32
+            let dn: u8 = if has_day and (!has_night) {
+                DAY_NIGHT_DAY
+            } else if has_night and (!has_day) {
+                DAY_NIGHT_NIGHT
+            } else {
+                DAY_NIGHT_ANY
+            }
+            let has_sub = (pt.flags & paudio.PROC_TAG_SUBREGION) != 0u32
+            var sub_spec = String.new()
+            if has_sub and (pt.tags_len > 0u32) {
+                let tstr = paudio.AudioPack.read_string(in pack, pt.tags_off, pt.tags_len) catch |_| String.new()
+                sub_spec = extract_subregion_spec(String.as_str(tstr))
             }
             Vec.push(inout self.tracks, ProcTrackInfo.{
                 pack_track_idx: global_tidx,
                 clip_idx: pt.clip_idx,
                 tags: pt.flags,
                 min_layer_threshold: 1.0f32,
+                day_night: dn,
+                mushroom: (pt.flags & paudio.PROC_TAG_MUSHROOM) != 0u32,
+                remain_in_panic: (pt.flags & paudio.PROC_TAG_PANIC) != 0u32,
+                has_subregion: has_sub and (String.len(sub_spec) > 0usize),
             })
+            Vec.push(inout self.track_subregions, move sub_spec)
         }
 
-        // Read all layers and layer track references, computing each track's lowest activation threshold.
         for li in 0u32..reg.layer_count {
             let pl = paudio.AudioPack.proc_layer(in pack, reg.first_layer + li) catch |e| {
                 fail rerr.RwAudioError.PackError(e)
@@ -394,7 +594,6 @@ impl ProceduralMusic {
                     fail rerr.RwAudioError.PackError(e)
                 }
                 Vec.push(inout self.layer_track_refs, global_tref)
-                // Map global track index to local index within region.
                 if (global_tref >= reg.first_track) and (global_tref < (reg.first_track + reg.track_count)) {
                     let local_ti = usize.from(global_tref - reg.first_track)
                     if pl.threat_threshold < self.tracks[local_ti].min_layer_threshold {
@@ -410,21 +609,12 @@ impl ProceduralMusic {
             })
         }
 
-        // Tracks not listed in any layer default to threshold 0.0 so neutral/ambient stems remain usable.
-        for i in 0usize..Vec.len(self.tracks) {
-            if self.tracks[i].min_layer_threshold >= 0.999f32 {
-                if Vec.len(self.layers) == 0usize {
-                    self.tracks[i].min_layer_threshold = 0.0f32
-                }
-            }
-        }
-
         self.loaded = true
-        let started = Self.select_and_start_working_set(inout self, inout mixer, inout loader, in pack, 0usize)?
+        let started = Self.select_and_start_working_set(inout self, inout mixer, inout loader, in pack)?
         started > 0usize
     }
 
-    // Evaluates threat/karma/day-night/suppression tags at 40 Hz and ramps phase-locked stem layer gains smoothly.
+    // Exact ProceduralMusic.Update at 40 Hz (ProceduralMusic.cs:305-471, MusicPiece.cs:54).
     pub fn step_40hz(
         inout self: Self,
         inout mixer: saudio.MixerControl,
@@ -432,81 +622,128 @@ impl ProceduralMusic {
         in pack: paudio.AudioPack,
         in ctx: ProcMusicContext,
     ) needs Alloc fails rerr.RwAudioError {
-        if (!self.loaded) or (self.working_count == 0usize) {
+        if !self.loaded {
             return
         }
 
-        var max_gain: f32 = 0.0f32
-        for i in 0usize..self.working_count {
-            let local_ti = usize.from(self.working_tracks[i])
-            let target = Self.evaluate_track_gain(in self, local_ti, in ctx)
-            self.target_gains[i] = target
-            let cur = self.current_gains[i]
-            let next = if target > cur {
-                math.min_f32(target, cur + self.fade_in_rate)
-            } else {
-                math.max_f32(target, cur - self.fade_out_rate)
-            }
-            if math.abs_f32(next - cur) > 1.0e-4f32 {
-                if self.stem_group_started {
-                    var sent = true
-                    saudio.MixerControl.set_stem_layer_gain(
-                        inout mixer,
-                        PROC_STEM_GROUP_INDEX,
-                        u8.trunc(i),
-                        next,
-                    ) catch |_| {
-                        sent = false
-                    }
-                    if sent {
-                        self.current_gains[i] = next
-                    }
-                } else {
-                    self.current_gains[i] = next
-                }
-            }
-            if self.current_gains[i] > max_gain {
-                max_gain = self.current_gains[i]
+        let dn_now = effective_day_night(in ctx)
+        if (dn_now != DAY_NIGHT_ANY) and (dn_now != self.current_day_night) {
+            self.current_day_night = dn_now
+            self.rescramble_on_next_silence = true
+            if self.silent_counter < 100u32 {
+                self.silent_counter = 100u32
             }
         }
 
-        // Rest/active cycle tracking: when a region has >8 tracks, deterministically rotate the 8-stem set on rest boundaries.
-        if max_gain <= 0.005f32 {
-            self.rest_ticks = self.rest_ticks + 1u32
-            if (!self.is_resting) and (self.rest_ticks >= 40u32) {
-                self.is_resting = true
-                if Vec.len(self.tracks) > MAX_ACTIVE_STEMS {
-                    let next_off = (self.working_set_offset + MAX_ACTIVE_STEMS) % Vec.len(self.tracks)
-                    self.working_set_offset = next_off
-                    let _ = Self.select_and_start_working_set(
-                        inout self,
-                        inout mixer,
-                        inout loader,
-                        in pack,
-                        next_off,
-                    )?
+        let threat = clamp01(ctx.threat)
+        let scaled_threat = if threat < PROC_THREAT_FLOOR {
+            0.0f32
+        } else {
+            (threat - PROC_THREAT_FLOOR) / (1.0f32 - PROC_THREAT_FLOOR)
+        }
+        let mushroom_val = clamp01(ctx.mushroom_mode)
+        let vol_exp = paudio.AudioPack.volume_exponent(in pack)
+
+        // Exact ProceduralMusic.cs:382 goal volume (droneGoalMix * ghost suppression * master scale, no continuous rain/submersion attenuation).
+        let goal_mix = clamp01(
+            clamp01(ctx.drone_goal_mix) *
+            (1.0f32 - clamp01(ctx.ghost_suppression)) *
+            clamp01(ctx.master_scale),
+        )
+        self.piece_volume = lerp_and_tick(self.piece_volume, goal_mix, PROC_VOL_LERP, PROC_VOL_TICK)
+
+        let n_stems = self.working_count
+        var max_sub: f32 = 0.0f32
+        if n_stems > 0usize {
+            let nf = f32.from(u32.trunc(n_stems))
+            for i in 0usize..n_stems {
+                let local_ti = usize.from(self.working_tracks[i])
+                let tr = self.tracks[local_ti]
+                var sv = self.subtrack_volumes[i]
+                if tr.mushroom {
+                    if mushroom_val > 0.0f32 {
+                        sv = mushroom_val
+                    } else {
+                        sv = math.max_f32(0.0f32, sv - 0.025f32)
+                    }
+                } else {
+                    let lo = f32.from(u32.trunc(i)) / nf
+                    let hi = f32.from(u32.trunc(i + 1usize)) / nf
+                    sv = mods.inverse_lerp_f32(lo, hi, scaled_threat)
+                    sv = mods.inverse_lerp_f32(0.0f32, 0.5f32, sv)
+                    // <PA> panic filter: non-panic stems fade down during panic_mode.
+                    if ctx.panic_mode and (!tr.remain_in_panic) {
+                        sv = math.max_f32(0.0f32, self.subtrack_volumes[i] - 0.025f32)
+                    }
+                    // HIGHKARMA gate.
+                    if ((tr.tags & paudio.PROC_TAG_HIGHKARMA) != 0u32) and (!ctx.high_karma) and (ctx.karma < 4i32) {
+                        sv = 0.0f32
+                    }
+                }
+                sv = clamp01(sv)
+                self.subtrack_volumes[i] = sv
+                if sv > max_sub {
+                    max_sub = sv
+                }
+
+                // Exact MusicPiece.SubTrack.Update gain curve (MusicPiece.cs:54).
+                let out_gain = mods.apply_volume_exponent(sv * self.piece_volume, vol_exp)
+                self.target_gains[i] = out_gain
+                if math.abs_f32(out_gain - self.current_gains[i]) > 1.0e-4f32 {
+                    if self.stem_group_started {
+                        var sent = true
+                        saudio.MixerControl.set_stem_layer_gain(
+                            inout mixer,
+                            PROC_STEM_GROUP_INDEX,
+                            u8.trunc(i),
+                            out_gain,
+                        ) catch |_| {
+                            sent = false
+                        }
+                        if sent {
+                            self.current_gains[i] = out_gain
+                        }
+                    } else {
+                        self.current_gains[i] = out_gain
+                    }
                 }
             }
+        }
+
+        // Exact ProceduralMusic.cs:343-360 audible/silent rescramble state machine.
+        if (max_sub * self.piece_volume) > 0.0001f32 {
+            self.audible_counter = self.audible_counter + 1u32
+            self.silent_counter = 0u32
+            if self.audible_counter == PROC_RESCRAMBLE_TICKS {
+                self.rescramble_on_next_silence = true
+            }
         } else {
-            self.rest_ticks = 0u32
-            self.is_resting = false
-            self.active_ticks = self.active_ticks + 1u32
+            self.audible_counter = 0u32
+            self.silent_counter = self.silent_counter + 1u32
+            if (self.silent_counter >= PROC_RESCRAMBLE_TICKS) and self.rescramble_on_next_silence {
+                self.rescramble_on_next_silence = false
+                self.silent_counter = 0u32
+                self.working_set_offset = self.working_set_offset + 1usize
+                let _ = Self.select_and_start_working_set(inout self, inout mixer, inout loader, in pack)?
+            }
         }
     }
 }
 
+fn make_sine_clip_wav(freq: f64) -> Vec[u8] needs Alloc {
+    var pcm = cmedia.AudioPcmF32.new(48000u32, 1u16)
+    for i in 0usize..2400usize {
+        let ph = (math.TAU * freq * f64.from(i)) / 48000.0
+        Vec.push(inout pcm.samples, f32.trunc(math.sin(ph)) * 0.4f32)
+    }
+    codecs.encode_wav_pcm16(in pcm) catch |_| Vec.[u8].new()
+}
+
 fn make_proc_music_test_pack() -> paudio.AudioPack needs Alloc {
     var pb = paudio.AudioPackBuilder.new()
-    // Build 3 phase-locked sine stem WAVs (110 Hz neutral bass, 220 Hz danger pulse, 330 Hz high-karma lead).
     let freqs: [f64; 3] = [110.0, 220.0, 330.0]
     let names: [Str; 3] = ["TH_SU - BASS", "TH_SU - PERC", "TH_SU - KARMA"]
     for s in 0usize..3usize {
-        var pcm = cmedia.AudioPcmF32.new(48000u32, 1u16)
-        for i in 0usize..2400usize {
-            let ph = (math.TAU * freqs[s] * f64.from(i)) / 48000.0
-            Vec.push(inout pcm.samples, f32.trunc(math.sin(ph)) * 0.4f32)
-        }
-        let wav = codecs.encode_wav_pcm16(in pcm) catch |_| Vec.[u8].new()
         let _ = paudio.AudioPackBuilder.add_clip(
             inout pb,
             names[s],
@@ -516,11 +753,11 @@ fn make_proc_music_test_pack() -> paudio.AudioPack needs Alloc {
             16u8,
             48000u32,
             50u32,
-            move wav,
+            make_sine_clip_wav(freqs[s]),
         ) catch |_| 0u32
     }
     let ridx = paudio.AudioPackBuilder.begin_proc_music_region(inout pb, "SU") catch |_| 0u32
-    let t0 = paudio.AudioPackBuilder.add_proc_track(inout pb, ridx, "TH_SU - BASS", "NEUTRAL", paudio.PROC_TAG_NEUTRAL) catch |_| 0u32
+    let t0 = paudio.AudioPackBuilder.add_proc_track(inout pb, ridx, "TH_SU - BASS", "NEUTRAL <PA>", paudio.PROC_TAG_NEUTRAL | paudio.PROC_TAG_PANIC) catch |_| 0u32
     let t1 = paudio.AudioPackBuilder.add_proc_track(inout pb, ridx, "TH_SU - PERC", "DANGER", paudio.PROC_TAG_DANGER) catch |_| 0u32
     let t2 = paudio.AudioPackBuilder.add_proc_track(inout pb, ridx, "TH_SU - KARMA", "HIGHKARMA", paudio.PROC_TAG_HIGHKARMA) catch |_| 0u32
     let l0: [u32; 1] = [t0]
@@ -539,7 +776,7 @@ fn make_proc_music_test_pack() -> paudio.AudioPack needs Alloc {
     }
 }
 
-test "procedural music loads region stems and escalates layers by threat and high karma" {
+test "procedural music threat layer bands panic highkarma and nan safety" {
     var pack = make_proc_music_test_pack()
     let (mc_raw, _me) = saudio.create_mixer(saudio.MixerConfig.default()) catch |_| {
         assert(false)
@@ -555,35 +792,46 @@ test "procedural music loads region stems and escalates layers by threat and hig
     }
     assert(ok and ProceduralMusic.is_active(in pm) and (ProceduralMusic.stem_count(in pm) == 3usize))
 
-    // Low threat: neutral bass active, danger perc silent, high-karma silent.
+    // Below 0.05 floor -> all subtracks silent.
     var ctx = ProcMusicContext.default()
-    ctx.threat = 0.05f32
+    ctx.threat = 0.04f32
+    let _ = ProceduralMusic.step_40hz(inout pm, inout mixer, inout loader, in pack, in ctx) catch |_| assert(false)
+    assert(ProceduralMusic.current_subtrack_volume(in pm, 0usize) == 0.0f32)
+
+    // Moderate threat (0.25): stem 0 active (1.0), stems 1 and 2 silent, high_karma=false blocks stem 2.
+    ctx.threat = 0.25f32
     ctx.high_karma = false
-    for _ in 0..100 {
+    for _ in 0..450 {
         let _ = ProceduralMusic.step_40hz(inout pm, inout mixer, inout loader, in pack, in ctx) catch |_| assert(false)
     }
-    assert(ProceduralMusic.current_stem_gain(in pm, 0usize) > 0.5f32)
-    assert(ProceduralMusic.current_stem_gain(in pm, 1usize) < 0.05f32)
-    assert(ProceduralMusic.current_stem_gain(in pm, 2usize) == 0.0f32)
+    assert(ProceduralMusic.current_subtrack_volume(in pm, 0usize) > 0.99f32)
+    assert(ProceduralMusic.current_stem_gain(in pm, 0usize) > 0.95f32)
+    assert(ProceduralMusic.current_subtrack_volume(in pm, 1usize) == 0.0f32)
+    assert(ProceduralMusic.current_subtrack_volume(in pm, 2usize) == 0.0f32)
 
-    // High threat + high karma: all 3 phase-locked stems ramp up!
-    ctx.threat = 0.9f32
-    ctx.danger = 0.9f32
+    // High threat + high_karma -> all 3 stems ramp to 1.0!
+    ctx.threat = 0.95f32
     ctx.high_karma = true
-    for _ in 0..120 {
+    let _ = ProceduralMusic.step_40hz(inout pm, inout mixer, inout loader, in pack, in ctx) catch |_| assert(false)
+    assert(ProceduralMusic.current_subtrack_volume(in pm, 1usize) > 0.99f32)
+    assert(ProceduralMusic.current_subtrack_volume(in pm, 2usize) > 0.99f32)
+
+    // Panic mode keeps <PA> stem 0 active while non-panic stem 1 fades down cleanly.
+    ctx.panic_mode = true
+    for _ in 0..50 {
         let _ = ProceduralMusic.step_40hz(inout pm, inout mixer, inout loader, in pack, in ctx) catch |_| assert(false)
     }
-    assert(ProceduralMusic.current_stem_gain(in pm, 1usize) > 0.8f32)
-    assert(ProceduralMusic.current_stem_gain(in pm, 2usize) > 0.8f32)
+    assert(ProceduralMusic.current_subtrack_volume(in pm, 0usize) > 0.99f32)
+    assert(ProceduralMusic.current_subtrack_volume(in pm, 1usize) == 0.0f32)
 
-    // Regression (Finding 6): NaN/Inf context never produces NaN stem gains.
+    // NaN/Inf context never produces NaN stem gains.
     let nan = bitcast.[f32](0x7FC0_0000u32)
     var bad_ctx = ProcMusicContext.default()
     bad_ctx.threat = nan
-    bad_ctx.danger = nan
-    bad_ctx.neutral = nan
     bad_ctx.day_night = nan
     bad_ctx.rain_intensity = nan
+    bad_ctx.underwater_fac = nan
+    bad_ctx.mushroom_mode = nan
     bad_ctx.ghost_suppression = nan
     bad_ctx.master_scale = cmath.pos_inf_f32()
     let _ = ProceduralMusic.step_40hz(inout pm, inout mixer, inout loader, in pack, in bad_ctx) catch |_| assert(false)
@@ -592,11 +840,102 @@ test "procedural music loads region stems and escalates layers by threat and hig
         assert(cmath.is_finite_f32(g) and (g >= 0.0f32) and (g <= 1.0f32))
     }
 
-    // Regression (Finding 3): stopping ProceduralMusic unpins all region stem clips cleanly.
     let _ = ProceduralMusic.stop(inout pm, inout mixer, inout loader) catch |_| assert(false)
     for ci in 0u32..3u32 {
         assert(sid.SoundLoader.pin_count(in loader, ci) == 0u32)
     }
+    paudio.AudioPack.close(inout pack)
+}
 
+test "procedural music day night mushroom subregion prefixes and onelayergroup exclusivity" {
+    var pb = paudio.AudioPackBuilder.new()
+    let cnames: [Str; 6] = ["DAY_STEM", "NIGHT_STEM", "MUSH_STEM", "SUB_STEM", "OLG_A", "OLG_B"]
+    for i in 0usize..6usize {
+        let _ = paudio.AudioPackBuilder.add_clip(
+            inout pb,
+            cnames[i],
+            paudio.AUDIO_FMT_WAV,
+            paudio.AUDIO_CAT_MUSIC_PROC,
+            1u8,
+            16u8,
+            48000u32,
+            50u32,
+            make_sine_clip_wav(150.0 + (f64.from(i) * 40.0)),
+        ) catch |_| 0u32
+    }
+
+    // Region OE: {D}, {N}, {M}, {Sunken Pier|Outer Expanse} prefix filtering.
+    let r_oe = paudio.AudioPackBuilder.begin_proc_music_region(inout pb, "OE") catch |_| 0u32
+    let td = paudio.AudioPackBuilder.add_proc_track(inout pb, r_oe, "DAY_STEM", "NEUTRAL", paudio.PROC_TAG_NEUTRAL | paudio.PROC_TAG_DAY) catch |_| 0u32
+    let tn = paudio.AudioPackBuilder.add_proc_track(inout pb, r_oe, "NIGHT_STEM", "NEUTRAL", paudio.PROC_TAG_NEUTRAL | paudio.PROC_TAG_NIGHT) catch |_| 0u32
+    let tm = paudio.AudioPackBuilder.add_proc_track(inout pb, r_oe, "MUSH_STEM", "NEUTRAL", paudio.PROC_TAG_NEUTRAL | paudio.PROC_TAG_MUSHROOM) catch |_| 0u32
+    let ts = paudio.AudioPackBuilder.add_proc_track(inout pb, r_oe, "SUB_STEM", "NEUTRAL {Sunken Pier|Outer Expanse}", paudio.PROC_TAG_NEUTRAL | paudio.PROC_TAG_SUBREGION) catch |_| 0u32
+    let l_dn: [u32; 2] = [td, tn]
+    let l_m: [u32; 1] = [tm]
+    let l_s: [u32; 1] = [ts]
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, r_oe, 0u32, 0.0f32, Slice.as_view(l_dn)) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, r_oe, 1u32, 0.25f32, Slice.as_view(l_m)) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, r_oe, 2u32, 0.5f32, Slice.as_view(l_s)) catch |_| {}
+
+    // Region W1: ONELAYERGROUP with 2 mutually exclusive single-stem layers.
+    let r_w1 = paudio.AudioPackBuilder.begin_proc_music_region(inout pb, "W1") catch |_| 0u32
+    let ta = paudio.AudioPackBuilder.add_proc_track(inout pb, r_w1, "OLG_A", "NEUTRAL", paudio.PROC_TAG_NEUTRAL | paudio.PROC_TAG_ONE_LAYER_GROUP) catch |_| 0u32
+    let tb = paudio.AudioPackBuilder.add_proc_track(inout pb, r_w1, "OLG_B", "NEUTRAL", paudio.PROC_TAG_NEUTRAL | paudio.PROC_TAG_ONE_LAYER_GROUP) catch |_| 0u32
+    let la: [u32; 1] = [ta]
+    let lb: [u32; 1] = [tb]
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, r_w1, 0u32, 0.0f32, Slice.as_view(la)) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_proc_layer(inout pb, r_w1, 1u32, 0.25f32, Slice.as_view(lb)) catch |_| {}
+
+    let raw = paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
+    let lim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in lim) catch |_| mblob.MmapBlob.empty()
+    var pack = paudio.AudioPack.open_blob(move blob, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    let (mc_raw, _me) = saudio.create_mixer(saudio.MixerConfig.default()) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var mixer = move mc_raw
+    var loader = sid.SoundLoader.new()
+    var pm = ProceduralMusic.new()
+
+    // In DAY + Sunken Pier -> selects DAY_STEM (idx 0), MUSH_STEM (idx 1), SUB_STEM (idx 2).
+    ProceduralMusic.set_day_night(inout pm, DAY_NIGHT_DAY)
+    ProceduralMusic.set_subregion(inout pm, "Sunken Pier")
+    assert(ProceduralMusic.load_region(inout pm, inout mixer, inout loader, in pack, "OE") catch |_| false)
+    assert(ProceduralMusic.stem_count(in pm) == 3usize)
+    assert(match ProceduralMusic.working_track_index(in pm, 0usize) { .Some(v) => v == 0u32, .None => false })
+
+    // Mushroom stem responds directly to ctx.mushroom_mode while threat is 0.
+    var mctx = ProcMusicContext.default()
+    mctx.threat = 0.0f32
+    mctx.mushroom_mode = 0.8f32
+    let _ = ProceduralMusic.step_40hz(inout pm, inout mixer, inout loader, in pack, in mctx) catch |_| assert(false)
+    assert(math.approx_eq_f32(ProceduralMusic.current_subtrack_volume(in pm, 1usize), 0.8f32, 0.01f32))
+
+    // In NIGHT + Unmatched Subregion -> selects NIGHT_STEM (idx 1) and MUSH_STEM only (2 stems, SUB_STEM excluded!).
+    ProceduralMusic.set_day_night(inout pm, DAY_NIGHT_NIGHT)
+    ProceduralMusic.set_subregion(inout pm, "Other Subregion")
+    assert(ProceduralMusic.load_region(inout pm, inout mixer, inout loader, in pack, "OE") catch |_| false)
+    assert(ProceduralMusic.stem_count(in pm) == 2usize)
+    assert(match ProceduralMusic.working_track_index(in pm, 0usize) { .Some(v) => v == 1u32, .None => false })
+
+    // Finding 15: step_40hz with default ProcMusicContext preserves explicit set_day_night(DAY_NIGHT_NIGHT).
+    let _ = ProceduralMusic.step_40hz(inout pm, inout mixer, inout loader, in pack, in ProcMusicContext.default()) catch |_| assert(false)
+    assert(pm.current_day_night == DAY_NIGHT_NIGHT)
+
+    // Finding 21: extract_subregion_spec returns the last {..} block matching ProceduralMusic.cs:145.
+    let multi_sub = extract_subregion_spec("NEUTRAL {First} {Second|Third}")
+    assert(String.as_str(multi_sub) == "Second|Third")
+
+    // ONELAYERGROUP region W1 picks ONLY ONE layer (1 stem, never both!).
+    assert(ProceduralMusic.load_region(inout pm, inout mixer, inout loader, in pack, "W1") catch |_| false)
+    assert(ProceduralMusic.is_one_layer_group(in pm))
+    assert(ProceduralMusic.stem_count(in pm) == 1usize)
+
+    let _ = ProceduralMusic.stop(inout pm, inout mixer, inout loader) catch |_| assert(false)
     paudio.AudioPack.close(inout pack)
 }

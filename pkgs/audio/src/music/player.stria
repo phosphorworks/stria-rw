@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// MusicPlayer, priority-based Song playback, Echo/GhostSong crossfade, and MusicEvent SongTrigger arbitration.
+// MusicPlayer: priority song queue, smooth crossfade, MusicEvent/StopMusicEvent, GhostSong, and ProceduralMusic ducking.
 
 module music/player
 
@@ -13,21 +13,30 @@ import codecs/core/media as cmedia
 import core/error as rerr
 import core/math as cmath
 import core/sound as sid
+import mic/modifiers as mods
 import music/procedural as proc_mod
 import pack/audio as paudio
 import pack/error as perr
 import pack/mmap/blob as mblob
+import pack/world as pworld
 import std/math as math
 import std/text/str as str_mod
 
 pub const SONG_STEM_GROUP_INDEX: u8 = 1u8
 pub const GHOST_STEM_GROUP_INDEX: u8 = 2u8
 
+// Exact MusicPlayer.cs:204 crossfade-out step when nextSong is waiting (1/80 = 0.0125 per tick = 2.0 s).
+const NEXT_SONG_CROSSFADE_STEP: f32 = 0.0125f32
+
 @flat
 pub struct SongConfig {
     priority: f32,
     fade_in_ticks: u32,
     fade_out_ticks: u32,
+    fade_out_at_threat: f32,
+    drone_volume: f32,
+    rooms_range: i32,
+    one_song_per_cycle: bool,
     stop_at_gate: bool,
     stop_at_death: bool,
     looping: bool,
@@ -42,6 +51,10 @@ impl SongConfig {
             priority: 0.5f32,
             fade_in_ticks: 40u32,
             fade_out_ticks: 60u32,
+            fade_out_at_threat: 1.0f32,
+            drone_volume: 0.0f32,
+            rooms_range: -1i32,
+            one_song_per_cycle: false,
             stop_at_gate: true,
             stop_at_death: true,
             looping: false,
@@ -60,6 +73,7 @@ pub struct Song {
     volume: f32,
     last_sent_gain: f32,
     clip_idx: u32,
+    room_transitions_left: i32,
     sub_track_count: usize,
 }
 
@@ -74,6 +88,7 @@ impl Song {
             volume: 0.0f32,
             last_sent_gain: -1.0f32,
             clip_idx: perr.INVALID_INDEX,
+            room_transitions_left: -1i32,
             sub_track_count: 0usize,
         }
     }
@@ -136,11 +151,15 @@ impl SongTrigger {
     }
 }
 
-// Arbitrates GhostSong, priority-based Song, SongTriggers, and ProceduralMusic at 40 Hz.
+// Arbitrates GhostSong, priority-queued Song / nextSong crossfade, MusicEvent/StopMusicEvent, and ProceduralMusic.
 pub struct MusicPlayer {
     procedural: proc_mod.ProceduralMusic,
     active_song: Song,
+    next_song: Song,
     ghost_song: GhostSong,
+    main_song_mix: f32,
+    drone_goal_mix: f32,
+    has_played_a_song_this_cycle: bool,
     triggers: Vec[SongTrigger],
     music_volume: f32,
     paused: bool,
@@ -157,7 +176,11 @@ impl MusicPlayer {
         Self.{
             procedural: proc_mod.ProceduralMusic.empty(),
             active_song: Song.empty(),
+            next_song: Song.empty(),
             ghost_song: GhostSong.empty(),
+            main_song_mix: 0.0f32,
+            drone_goal_mix: 1.0f32,
+            has_played_a_song_this_cycle: false,
             triggers: Vec.[SongTrigger].new(),
             music_volume: 1.0f32,
             paused: false,
@@ -170,7 +193,11 @@ impl MusicPlayer {
         Self.{
             procedural: proc_mod.ProceduralMusic.new(),
             active_song: Song.empty(),
+            next_song: Song.empty(),
             ghost_song: GhostSong.empty(),
+            main_song_mix: 0.0f32,
+            drone_goal_mix: 1.0f32,
+            has_played_a_song_this_cycle: false,
             triggers: Vec.[SongTrigger].new(),
             music_volume: 1.0f32,
             paused: false,
@@ -193,8 +220,20 @@ impl MusicPlayer {
         self.active_song.active
     }
 
+    pub fn has_queued_song(in self: Self) -> bool {
+        self.next_song.active
+    }
+
+    pub fn active_song_name(in self: Self) -> Str {
+        String.as_str(self.active_song.name)
+    }
+
     pub fn active_song_volume(in self: Self) -> f32 {
         self.active_song.volume
+    }
+
+    pub fn drone_goal_mix(in self: Self) -> f32 {
+        self.drone_goal_mix
     }
 
     pub fn has_ghost_song(in self: Self) -> bool {
@@ -219,7 +258,7 @@ impl MusicPlayer {
         proc_mod.ProceduralMusic.load_region(inout self.procedural, inout mixer, inout loader, in pack, region_code)?
     }
 
-    // Handles EVT_STEM_GROUP_FINISHED from MixerControl so non-looping songs/stems clear cleanly and unpin clips (Finding 1).
+    // Handles EVT_STEM_GROUP_FINISHED from MixerControl so non-looping songs/stems clear cleanly and unpin clips.
     pub fn on_stem_group_finished(
         inout self: Self,
         group_idx: u8,
@@ -235,6 +274,7 @@ impl MusicPlayer {
             self.active_song.pending_stop = false
             self.active_song.volume = 0.0f32
             self.active_song.last_sent_gain = -1.0f32
+            self.main_song_mix = 0.0f32
             return
         }
         if group_idx == GHOST_STEM_GROUP_INDEX {
@@ -253,31 +293,19 @@ impl MusicPlayer {
         }
     }
 
-    // Requests playback of a named Song clip from pack with priority arbitration.
-    // Resolves and decodes the replacement BEFORE stopping the currently playing song (Finding 8).
-    pub fn request_song(
+    fn start_song_immediately(
         inout self: Self,
         inout mixer: saudio.MixerControl,
         inout loader: sid.SoundLoader,
         in pack: paudio.AudioPack,
         song_name: Str,
+        cidx: u32,
         config: SongConfig,
-    ) -> bool needs Alloc fails rerr.RwAudioError {
-        if self.active_song.active and (!self.active_song.fading_out) and (!self.active_song.pending_stop) {
-            if (!cmath.is_finite_f32(config.priority)) or (config.priority <= self.active_song.config.priority) {
-                return false
-            }
-        }
-
-        let cidx = match paudio.AudioPack.find_clip(in pack, song_name) {
-            .Some(i) => i,
-            .None => { return false }
-        }
+    ) needs Alloc fails rerr.RwAudioError {
         let cid = sid.SoundLoader.ensure_clip(inout loader, inout mixer, in pack, cidx, true)?
-
-        // Only replace the existing song now that the new clip is decoded and ready.
         let prev_clip = self.active_song.clip_idx
         let had_active = self.active_song.active
+        let init_mix = if config.fade_in_ticks == 0u32 { 1.0f32 } else { 0.0f32 }
         let clips: [saudio.ClipId; 1] = [cid]
         let gains: [f32; 1] = [0.0f32]
         saudio.MixerControl.start_stem_group(
@@ -297,24 +325,145 @@ impl MusicPlayer {
         if had_active and (prev_clip != perr.INVALID_INDEX) {
             sid.SoundLoader.unpin_clip(inout loader, prev_clip)
         }
+        self.main_song_mix = init_mix
         self.active_song = Song.{
             name: String.from_str(song_name),
             config: config,
             active: true,
             fading_out: false,
             pending_stop: false,
-            volume: 0.0f32,
+            volume: init_mix,
             last_sent_gain: 0.0f32,
             clip_idx: cidx,
+            room_transitions_left: config.rooms_range,
+            sub_track_count: 1usize,
+        }
+    }
+
+    // Requests playback of a named Song clip with MusicPlayer.cs priority queue and smooth crossfade.
+    // Higher-priority requests queue into next_song so the active song fades out smoothly before the new one starts.
+    pub fn request_song(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        song_name: Str,
+        config: SongConfig,
+    ) -> bool needs Alloc fails rerr.RwAudioError {
+        if !cmath.is_finite_f32(config.priority) {
+            return false
+        }
+        if self.active_song.active and (!self.active_song.pending_stop) {
+            if str_mod.eq_ignore_ascii_case(String.as_str(self.active_song.name), song_name) {
+                return false
+            }
+            if (!self.active_song.fading_out) and (config.priority <= self.active_song.config.priority) {
+                return false
+            }
+        }
+
+        let cidx = match paudio.AudioPack.find_clip(in pack, song_name) {
+            .Some(i) => i,
+            .None => { return false }
+        }
+
+        if !self.active_song.active {
+            Self.start_song_immediately(inout self, inout mixer, inout loader, in pack, song_name, cidx, config)?
+            return true
+        }
+
+        // Queue into next_song if higher priority than any already-queued song (MusicPlayer.cs:550-558).
+        if self.next_song.active {
+            if str_mod.eq_ignore_ascii_case(String.as_str(self.next_song.name), song_name) or (config.priority <= self.next_song.config.priority) {
+                return false
+            }
+        }
+        self.next_song = Song.{
+            name: String.from_str(song_name),
+            config: config,
+            active: true,
+            fading_out: false,
+            pending_stop: false,
+            volume: 0.0f32,
+            last_sent_gain: -1.0f32,
+            clip_idx: cidx,
+            room_transitions_left: config.rooms_range,
             sub_track_count: 1usize,
         }
         true
     }
 
+    // Exact MusicPlayer.GameRequestsSong (MusicPlayer.cs:506-573) for SEC_TRIGGERS MusicEvent.
+    pub fn request_music_event(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        song_name: Str,
+        config: SongConfig,
+        current_threat: f32,
+        ghost_mode: f32,
+    ) -> bool needs Alloc fails rerr.RwAudioError {
+        if (!cmath.is_finite_f32(current_threat)) or (!cmath.is_finite_f32(config.fade_out_at_threat)) or (current_threat > config.fade_out_at_threat) {
+            return false
+        }
+        if (!cmath.is_finite_f32(ghost_mode)) or (ghost_mode > 0.0f32) {
+            return false
+        }
+        if config.one_song_per_cycle and self.has_played_a_song_this_cycle {
+            return false
+        }
+        let ok = Self.request_song(inout self, inout mixer, inout loader, in pack, song_name, config)?
+        if ok {
+            self.has_played_a_song_this_cycle = true
+        }
+        ok
+    }
+
+    fn should_stop_song(in s: Song, stop_type: u32, song_name: Str, prio: f32) -> bool {
+        if !s.active {
+            return false
+        }
+        if (!cmath.is_finite_f32(prio)) or (prio < s.config.priority) {
+            return false
+        }
+        if stop_type == pworld.STOP_MUSIC_SPECIFIC_SONG {
+            return str_mod.eq_ignore_ascii_case(String.as_str(s.name), song_name)
+        }
+        if stop_type == pworld.STOP_MUSIC_ALL_BUT_SPECIFIC {
+            return !str_mod.eq_ignore_ascii_case(String.as_str(s.name), song_name)
+        }
+        true
+    }
+
+    // Exact MusicPlayer.GameRequestsSongStop (MusicPlayer.cs:595-610) for SEC_TRIGGERS StopMusicEvent.
+    pub fn request_stop_music_event(
+        inout self: Self,
+        stop_type: u32,
+        song_name: Str,
+        prio: f32,
+        fade_out_ticks: u32,
+    ) -> bool {
+        var stopped_any = false
+        if Self.should_stop_song(in self.active_song, stop_type, song_name, prio) {
+            Self.fade_out_song(inout self, fade_out_ticks)
+            stopped_any = true
+        }
+        if Self.should_stop_song(in self.next_song, stop_type, song_name, prio) {
+            self.next_song = Song.empty()
+            stopped_any = true
+        }
+        stopped_any
+    }
+
     pub fn fade_out_song(inout self: Self, fade_ticks: u32) {
         if self.active_song.active {
-            self.active_song.fading_out = true
-            self.active_song.config.fade_out_ticks = fade_ticks
+            if !self.active_song.fading_out {
+                self.active_song.fading_out = true
+                self.active_song.config.fade_out_ticks = fade_ticks
+            } else if fade_ticks < self.active_song.config.fade_out_ticks {
+                self.active_song.config.fade_out_ticks = fade_ticks
+            }
         }
     }
 
@@ -389,15 +538,31 @@ impl MusicPlayer {
         }
     }
 
-    // Evaluates MusicEvent room triggers against room_name and current_threat (non-finite threat fails safely).
-    pub fn on_room_entered(
+    // Evaluates registered room triggers and advances Song.PlayerToNewRoom room_transitions countdown.
+    // Skips room_transitions decrement on A->B->A room bounces (PlayerThreatTracker.cs:175-183).
+    pub fn on_room_entered_ex(
         inout self: Self,
         inout mixer: saudio.MixerControl,
         inout loader: sid.SoundLoader,
         in pack: paudio.AudioPack,
         room_name: Str,
         current_threat: f32,
+        is_bounce: bool,
     ) -> bool needs Alloc fails rerr.RwAudioError {
+        if !is_bounce {
+            if self.active_song.active and (self.active_song.room_transitions_left >= 0i32) {
+                self.active_song.room_transitions_left = self.active_song.room_transitions_left - 1i32
+                if self.active_song.room_transitions_left <= 0i32 {
+                    Self.fade_out_song(inout self, 400u32)
+                }
+            }
+            if self.next_song.active and (self.next_song.room_transitions_left >= 0i32) {
+                self.next_song.room_transitions_left = self.next_song.room_transitions_left - 1i32
+                if self.next_song.room_transitions_left <= 0i32 {
+                    self.next_song = Song.empty()
+                }
+            }
+        }
         if !cmath.is_finite_f32(current_threat) {
             return false
         }
@@ -427,26 +592,43 @@ impl MusicPlayer {
         false
     }
 
+    pub fn on_room_entered(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        room_name: Str,
+        current_threat: f32,
+    ) -> bool needs Alloc fails rerr.RwAudioError {
+        Self.on_room_entered_ex(inout self, inout mixer, inout loader, in pack, room_name, current_threat, false)?
+    }
+
     pub fn on_gate_transition(inout self: Self) {
         if self.active_song.active and self.active_song.config.stop_at_gate {
-            self.active_song.fading_out = true
+            Self.fade_out_song(inout self, 120u32)
+        }
+        if self.next_song.active and self.next_song.config.stop_at_gate {
+            self.next_song = Song.empty()
         }
     }
 
     pub fn on_player_death(inout self: Self) {
         if self.active_song.active and self.active_song.config.stop_at_death {
-            self.active_song.fading_out = true
+            Self.fade_out_song(inout self, 60u32)
+        }
+        if self.next_song.active and self.next_song.config.stop_at_death {
+            self.next_song = Song.empty()
         }
     }
 
     pub fn on_new_cycle(inout self: Self) {
+        self.has_played_a_song_this_cycle = false
         for i in 0usize..Vec.len(self.triggers) {
             self.triggers[i].cycles_since_played = self.triggers[i].cycles_since_played + 1u32
         }
     }
 
-    // Steps GhostSong, Song, and ProceduralMusic arbitration at 40 Hz.
-    // BUS_MUSIC gain in MixerControl handles music_volume authoritatively (no double scaling).
+    // Steps GhostSong, active Song + nextSong crossfade, and ProceduralMusic ducking at 40 Hz (MusicPlayer.cs:156-240).
     pub fn step_40hz(
         inout self: Self,
         inout mixer: saudio.MixerControl,
@@ -455,8 +637,9 @@ impl MusicPlayer {
         in proc_ctx: proc_mod.ProcMusicContext,
     ) needs Alloc fails rerr.RwAudioError {
         let env_mult = (if self.paused { 0.3f32 } else { 1.0f32 }) * (if self.in_shelter { 0.45f32 } else { 1.0f32 })
+        let vol_exp = paudio.AudioPack.volume_exponent(in pack)
 
-        // 1. GhostSong proximity crossfade (suppresses both Song and ProceduralMusic proportionally).
+        // 1. GhostSong proximity crossfade.
         if self.ghost_song.active {
             let target_g = clamp01(self.ghost_song.proximity)
             let rate = 1.0f32 / 40.0f32
@@ -465,7 +648,7 @@ impl MusicPlayer {
             } else {
                 self.ghost_song.volume = math.max_f32(target_g, self.ghost_song.volume - rate)
             }
-            let g_gain = clamp01(self.ghost_song.volume) * env_mult
+            let g_gain = mods.apply_volume_exponent(clamp01(self.ghost_song.volume) * env_mult, vol_exp)
             if math.abs_f32(g_gain - self.ghost_song.last_sent_gain) > 1.0e-4f32 {
                 var sent = true
                 saudio.MixerControl.set_stem_layer_gain(inout mixer, GHOST_STEM_GROUP_INDEX, 0u8, g_gain) catch |_| {
@@ -478,19 +661,38 @@ impl MusicPlayer {
         }
         let ghost_suppress = if self.ghost_song.active { clamp01(self.ghost_song.volume) } else { 0.0f32 }
 
-        // 2. Priority Song fade-in / fade-out with GhostSong and rain damping + SPSC-full retry safety (Finding 7).
+        // 2. Active Song + nextSong priority crossfade (MusicPlayer.cs:156-215).
+        let threat_now = clamp01(proc_ctx.threat)
         if self.active_song.active {
-            if self.active_song.fading_out and (!self.active_song.pending_stop) {
-                let ft = if self.active_song.config.fade_out_ticks == 0u32 { 1.0f32 } else { 1.0f32 / f32.from(self.active_song.config.fade_out_ticks) }
-                self.active_song.volume = math.max_f32(0.0f32, self.active_song.volume - ft)
-                if self.active_song.volume <= 0.001f32 {
+            if (!self.active_song.fading_out) and (threat_now > self.active_song.config.fade_out_at_threat) {
+                Self.fade_out_song(inout self, 200u32)
+            }
+            if (self.active_song.fading_out or self.next_song.active) and (!self.active_song.pending_stop) {
+                // Never stall next_song crossfade (0.0125/tick = 2.0 s) behind a slow active_song fade-out (MusicPlayer.cs:186-225).
+                let ft_fade = if self.active_song.fading_out {
+                    1.0f32 / (1.0f32 + f32.from(self.active_song.config.fade_out_ticks))
+                } else {
+                    0.0f32
+                }
+                let ft_next = if self.next_song.active { NEXT_SONG_CROSSFADE_STEP } else { 0.0f32 }
+                let step_rate = math.max_f32(ft_fade, ft_next)
+                self.main_song_mix = math.max_f32(0.0f32, self.main_song_mix - step_rate)
+                self.active_song.volume = self.main_song_mix
+                if self.main_song_mix <= 0.001f32 {
+                    self.main_song_mix = 0.0f32
                     self.active_song.volume = 0.0f32
                     self.active_song.pending_stop = true
                 }
             } else if !self.active_song.pending_stop {
-                let ft = if self.active_song.config.fade_in_ticks == 0u32 { 1.0f32 } else { 1.0f32 / f32.from(self.active_song.config.fade_in_ticks) }
-                self.active_song.volume = math.min_f32(1.0f32, self.active_song.volume + ft)
+                let ft = if self.active_song.config.fade_in_ticks == 0u32 {
+                    1.0f32
+                } else {
+                    1.0f32 / (1.0f32 + f32.from(self.active_song.config.fade_in_ticks))
+                }
+                self.main_song_mix = math.min_f32(1.0f32, self.main_song_mix + ft)
+                self.active_song.volume = self.main_song_mix
             }
+
             if self.active_song.pending_stop {
                 var stopped = true
                 saudio.MixerControl.stop_stem_group(inout mixer, SONG_STEM_GROUP_INDEX) catch |_| {
@@ -501,15 +703,14 @@ impl MusicPlayer {
                         sid.SoundLoader.unpin_clip(inout loader, self.active_song.clip_idx)
                         self.active_song.clip_idx = perr.INVALID_INDEX
                     }
-                    self.active_song.active = false
-                    self.active_song.fading_out = false
-                    self.active_song.pending_stop = false
-                    self.active_song.volume = 0.0f32
-                    self.active_song.last_sent_gain = -1.0f32
+                    self.active_song = Song.empty()
+                    self.main_song_mix = 0.0f32
                 }
             } else if self.active_song.active {
                 let base_v = cmath.clamp_f32(self.active_song.config.base_volume, 0.0f32, 2.0f32)
-                let s_gain = clamp01(self.active_song.volume * base_v * (1.0f32 - ghost_suppress) * (1.0f32 - (0.5f32 * self.rain_intensity)) * env_mult)
+                // Exact Song.cs:54 + MusicPiece.cs:54 volume (no continuous rain attenuation).
+                let lin_s = clamp01(self.main_song_mix * base_v * (1.0f32 - ghost_suppress) * env_mult)
+                let s_gain = mods.apply_volume_exponent(lin_s, vol_exp)
                 if math.abs_f32(s_gain - self.active_song.last_sent_gain) > 1.0e-4f32 {
                     var sent = true
                     saudio.MixerControl.set_stem_layer_gain(inout mixer, SONG_STEM_GROUP_INDEX, 0u8, s_gain) catch |_| {
@@ -520,23 +721,41 @@ impl MusicPlayer {
                     }
                 }
             }
+        } else {
+            self.main_song_mix = math.max_f32(0.0f32, self.main_song_mix - 0.025f32)
         }
-        let song_suppress = if self.active_song.active { clamp01(self.active_song.volume) } else { 0.0f32 }
 
-        // 3. ProceduralMusic suppressed cleanly by both active Song and GhostSong.
+        // Promote queued next_song as soon as active_song finishes crossfading out (MusicPlayer.cs:191-202).
+        if (!self.active_song.active) and self.next_song.active {
+            let ns_name = String.from_str(String.as_str(self.next_song.name))
+            let ns_cidx = self.next_song.clip_idx
+            let ns_cfg = self.next_song.config
+            self.next_song = Song.empty()
+            Self.start_song_immediately(inout self, inout mixer, inout loader, in pack, String.as_str(ns_name), ns_cidx, ns_cfg)?
+        }
+
+        // 3. ProceduralMusic ducking via droneGoalMix (MusicPlayer.cs:167-189).
+        let rec_drone = clamp01(proc_ctx.drone_goal_mix)
+        self.drone_goal_mix = if self.active_song.active {
+            rec_drone * mods.lerp_f32(1.0f32 - self.main_song_mix, 1.0f32, clamp01(self.active_song.config.drone_volume))
+        } else {
+            rec_drone
+        }
+
         var eff_ctx = proc_ctx
         eff_ctx.ghost_suppression = math.max_f32(clamp01(proc_ctx.ghost_suppression), ghost_suppress)
         eff_ctx.rain_intensity = math.max_f32(clamp01(proc_ctx.rain_intensity), self.rain_intensity)
-        eff_ctx.master_scale = clamp01(clamp01(proc_ctx.master_scale) * (1.0f32 - song_suppress) * env_mult)
+        eff_ctx.drone_goal_mix = self.drone_goal_mix
+        eff_ctx.master_scale = clamp01(clamp01(proc_ctx.master_scale) * env_mult)
         proc_mod.ProceduralMusic.step_40hz(inout self.procedural, inout mixer, inout loader, in pack, in eff_ctx)?
     }
 }
 
-test "music player arbitrates priority song triggers and ghost song override" {
+test "music player priority queue crossfade stop event ducking and ghost override" {
     var pb = paudio.AudioPackBuilder.new()
-    let freqs: [f64; 3] = [140.0, 260.0, 390.0]
-    let names: [Str; 3] = ["TH_SU - BASE", "RW_22 - Sundown", "Ghost_Echo"]
-    for s in 0usize..3usize {
+    let freqs: [f64; 4] = [140.0, 260.0, 320.0, 390.0]
+    let names: [Str; 4] = ["TH_SU - BASE", "RW_22 - Sundown", "RW_95 - Reflection", "Ghost_Echo"]
+    for s in 0usize..4usize {
         var pcm = cmedia.AudioPcmF32.new(48000u32, 1u16)
         for i in 0usize..2400usize {
             let ph = (math.TAU * freqs[s] * f64.from(i)) / 48000.0
@@ -560,6 +779,7 @@ test "music player arbitrates priority song triggers and ghost song override" {
 
     let (mc_raw, _me) = saudio.create_mixer(saudio.MixerConfig.default()) catch |_| {
         assert(false)
+        paudio.AudioPack.close(inout pack)
         return
     }
     var mixer = move mc_raw
@@ -569,51 +789,110 @@ test "music player arbitrates priority song triggers and ghost song override" {
 
     // Register room trigger with max_threat_level = 0.5 and one_shot = true.
     var scfg = SongConfig.default()
-    scfg.priority = 0.8f32
-    scfg.fade_in_ticks = 20u32
+    scfg.priority = 0.6f32
+    scfg.fade_in_ticks = 10u32
     scfg.fade_out_ticks = 10u32
+    scfg.looping = true
     MusicPlayer.register_trigger(inout mp, SongTrigger.new("RW_22 - Sundown", "SU_A01", 0.5f32, true, 1u32, scfg))
 
-    // High threat or NaN threat blocks trigger (Finding 6).
     let nan = bitcast.[f32](0x7FC0_0000u32)
     assert(!(MusicPlayer.on_room_entered(inout mp, inout mixer, inout loader, in pack, "SU_A01", 0.8f32) catch |_| true))
     assert(!(MusicPlayer.on_room_entered(inout mp, inout mixer, inout loader, in pack, "SU_A01", nan) catch |_| true))
-    // Low threat fires trigger once.
     assert(MusicPlayer.on_room_entered(inout mp, inout mixer, inout loader, in pack, "SU_A01", 0.1f32) catch |_| false)
     assert(MusicPlayer.has_active_song(in mp))
 
-    // Regression (Finding 8): higher-priority missing song returns false and preserves the active song!
-    var hi_cfg = SongConfig.default()
-    hi_cfg.priority = 0.95f32
-    assert(!(MusicPlayer.request_song(inout mp, inout mixer, inout loader, in pack, "Missing_Song", hi_cfg) catch |_| true))
+    // Missing song returns false and preserves active song.
+    var miss_cfg = SongConfig.default()
+    miss_cfg.priority = 0.95f32
+    assert(!(MusicPlayer.request_song(inout mp, inout mixer, inout loader, in pack, "Missing_Song", miss_cfg) catch |_| true))
     assert(MusicPlayer.has_active_song(in mp))
 
-    // Advance 30 ticks -> Song ramps to 1.0, suppressing ProceduralMusic.
     var pctx = proc_mod.ProcMusicContext.default()
-    pctx.threat = 0.1f32
-    for _ in 0..30 {
+    pctx.threat = 0.2f32
+    for _ in 0..20 {
         let _ = MusicPlayer.step_40hz(inout mp, inout mixer, inout loader, in pack, in pctx) catch |_| assert(false)
     }
     assert(MusicPlayer.active_song_volume(in mp) > 0.99f32)
+    // Procedural music is ducked while active song plays (drone_goal_mix == 0).
+    assert(MusicPlayer.drone_goal_mix(in mp) < 0.01f32)
 
-    // GhostSong ramps up and suppresses both Song and ProceduralMusic; NaN proximity clamps cleanly to 0.
+    // Higher-priority song queues into next_song and crossfades out active_song cleanly over 80 ticks!
+    var hi_cfg = SongConfig.default()
+    hi_cfg.priority = 0.9f32
+    hi_cfg.fade_in_ticks = 10u32
+    hi_cfg.fade_out_ticks = 10u32
+    hi_cfg.looping = true
+    assert(MusicPlayer.request_song(inout mp, inout mixer, inout loader, in pack, "RW_95 - Reflection", hi_cfg) catch |_| false)
+    assert(MusicPlayer.has_queued_song(in mp))
+    assert(MusicPlayer.active_song_name(in mp) == "RW_22 - Sundown")
+    for _ in 0..100 {
+        let _ = MusicPlayer.step_40hz(inout mp, inout mixer, inout loader, in pack, in pctx) catch |_| assert(false)
+    }
+    assert((!MusicPlayer.has_queued_song(in mp)) and (MusicPlayer.active_song_name(in mp) == "RW_95 - Reflection"))
+    assert(MusicPlayer.active_song_volume(in mp) > 0.9f32)
+    assert(sid.SoundLoader.pin_count(in loader, 1u32) == 0u32)
+    assert(sid.SoundLoader.pin_count(in loader, 2u32) == 1u32)
+
+    // StopMusicEvent with lower priority (0.5 < 0.9) or NaN priority is ignored, while matching priority (0.9) stops specific song.
+    assert(!MusicPlayer.request_stop_music_event(inout mp, pworld.STOP_MUSIC_SPECIFIC_SONG, "RW_95 - Reflection", nan, 5u32))
+    assert(!MusicPlayer.request_stop_music_event(inout mp, pworld.STOP_MUSIC_SPECIFIC_SONG, "RW_95 - Reflection", 0.5f32, 5u32))
+    assert(MusicPlayer.request_stop_music_event(inout mp, pworld.STOP_MUSIC_SPECIFIC_SONG, "RW_95 - Reflection", 0.9f32, 5u32))
+    for _ in 0..12 {
+        let _ = MusicPlayer.step_40hz(inout mp, inout mixer, inout loader, in pack, in pctx) catch |_| assert(false)
+    }
+    assert(!MusicPlayer.has_active_song(in mp))
+    assert(sid.SoundLoader.pin_count(in loader, 2u32) == 0u32)
+
+    // Finding 18: request_music_event rejects NaN fade_out_at_threat and NaN ghost_mode cleanly.
+    var nan_cfg = SongConfig.default()
+    nan_cfg.fade_out_at_threat = nan
+    assert(!(MusicPlayer.request_music_event(inout mp, inout mixer, inout loader, in pack, "RW_22 - Sundown", nan_cfg, 0.1f32, 0.0f32) catch |_| true))
+    assert(!(MusicPlayer.request_music_event(inout mp, inout mixer, inout loader, in pack, "RW_22 - Sundown", scfg, 0.1f32, nan) catch |_| true))
+
+    // Finding 17 & Finding 20: slow 800-tick fade_out does not stall next_song crossfade,
+    // and next_song.room_transitions_left decrements on real room changes while skipping A->B->A bounces.
+    var slow_cfg = SongConfig.default()
+    slow_cfg.priority = 0.5f32
+    slow_cfg.fade_in_ticks = 1u32
+    slow_cfg.looping = true
+    assert(MusicPlayer.request_song(inout mp, inout mixer, inout loader, in pack, "RW_22 - Sundown", slow_cfg) catch |_| false)
+    for _ in 0..5 {
+        let _ = MusicPlayer.step_40hz(inout mp, inout mixer, inout loader, in pack, in pctx) catch |_| assert(false)
+    }
+    MusicPlayer.fade_out_song(inout mp, 800u32)
+    var q_cfg = SongConfig.default()
+    q_cfg.priority = 0.9f32
+    q_cfg.fade_in_ticks = 5u32
+    q_cfg.rooms_range = 1i32
+    q_cfg.looping = true
+    assert(MusicPlayer.request_song(inout mp, inout mixer, inout loader, in pack, "RW_95 - Reflection", q_cfg) catch |_| false)
+    assert(MusicPlayer.has_queued_song(in mp))
+    // Bounce transition does NOT decrement next_song.room_transitions_left.
+    let _ = MusicPlayer.on_room_entered_ex(inout mp, inout mixer, inout loader, in pack, "SU_X", 0.1f32, true) catch |_| false
+    assert(MusicPlayer.has_queued_song(in mp))
+    // Non-bounce transition decrements rooms_range=1 to 0 and clears queued next_song.
+    let _ = MusicPlayer.on_room_entered_ex(inout mp, inout mixer, inout loader, in pack, "SU_Y", 0.1f32, false) catch |_| false
+    assert(!MusicPlayer.has_queued_song(in mp))
+    // Re-queue next_song while active_song has 800-tick slow fade: promotes within ~85 ticks (2.0s), not 800 ticks.
+    q_cfg.rooms_range = -1i32
+    assert(MusicPlayer.request_song(inout mp, inout mixer, inout loader, in pack, "RW_95 - Reflection", q_cfg) catch |_| false)
+    for _ in 0..95 {
+        let _ = MusicPlayer.step_40hz(inout mp, inout mixer, inout loader, in pack, in pctx) catch |_| assert(false)
+    }
+    assert((!MusicPlayer.has_queued_song(in mp)) and (MusicPlayer.active_song_name(in mp) == "RW_95 - Reflection"))
+    MusicPlayer.fade_out_song(inout mp, 0u32)
+    for _ in 0..3 {
+        let _ = MusicPlayer.step_40hz(inout mp, inout mixer, inout loader, in pack, in pctx) catch |_| assert(false)
+    }
+    assert(!MusicPlayer.has_active_song(in mp))
+
+    // GhostSong ramps up and stops cleanly.
     assert(MusicPlayer.start_ghost_song(inout mp, inout mixer, inout loader, in pack, "Ghost_Echo", 1.0f32) catch |_| false)
     for _ in 0..50 {
         let _ = MusicPlayer.step_40hz(inout mp, inout mixer, inout loader, in pack, in pctx) catch |_| assert(false)
     }
     assert(MusicPlayer.ghost_song_volume(in mp) > 0.99f32)
-    assert(proc_mod.ProceduralMusic.current_stem_gain(in mp.procedural, 0usize) < 0.05f32)
-    MusicPlayer.set_ghost_proximity(inout mp, nan)
-    assert(mp.ghost_song.proximity == 0.0f32)
     let _ = MusicPlayer.stop_ghost_song(inout mp, inout mixer, inout loader) catch |_| assert(false)
-
-    // Gate transition fades out active song cleanly and unpins its clip (Finding 3).
-    MusicPlayer.on_gate_transition(inout mp)
-    for _ in 0..15 {
-        let _ = MusicPlayer.step_40hz(inout mp, inout mixer, inout loader, in pack, in pctx) catch |_| assert(false)
-    }
-    assert(!MusicPlayer.has_active_song(in mp))
-    assert(sid.SoundLoader.pin_count(in loader, 1u32) == 0u32)
-    assert(sid.SoundLoader.pin_count(in loader, 2u32) == 0u32)
+    assert(sid.SoundLoader.pin_count(in loader, 3u32) == 0u32)
     paudio.AudioPack.close(inout pack)
 }

@@ -1,0 +1,300 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Real-time Butterworth biquad low-pass filter matching VirtualMicrophone.cs underwater and muffling acoustics.
+
+module core/filter
+
+import audio as saudio
+import core/error as rerr
+import core/math as cmath
+import std/math as math
+
+pub const LPF_MAX_CUTOFF_HZ: f32 = 22000.0f32
+pub const LPF_MIN_CUTOFF_HZ: f32 = 1500.0f32
+pub const LPF_BYPASS_THRESHOLD_HZ: f32 = 21500.0f32
+
+// Quantized LPF bucket IDs used by SoundLoader to cache muffled clips per voice without affecting bypass voices.
+pub const LPF_BUCKET_DRY: u8 = 0u8
+pub const LPF_BUCKET_LIGHT: u8 = 1u8
+pub const LPF_BUCKET_MEDIUM: u8 = 2u8
+pub const LPF_BUCKET_DEEP: u8 = 3u8
+pub const LPF_BUCKET_UNDERWATER: u8 = 4u8
+
+const BUTTERWORTH_Q: f64 = 0.7071067811865476
+
+// Computes exact Rain World VirtualMicrophone.SetLowPassCutOff cutoff frequency in Hz (VirtualMicrophone.cs:166-180).
+// effect is in [0, 1] (underwater / submerged muffling) and ignore_effects is in [0, 1] (1.0 = full bypass).
+@no_drop_alloc
+pub fn low_pass_cutoff_hz(effect: f32, ignore_effects: f32) -> f32 {
+    let eff = cmath.clamp01_f32(effect) * (1.0f32 - cmath.clamp01_f32(ignore_effects))
+    if eff <= 0.0f32 {
+        return LPF_MAX_CUTOFF_HZ
+    }
+    let t = f32.sqrt(eff)
+    LPF_MAX_CUTOFF_HZ + ((LPF_MIN_CUTOFF_HZ - LPF_MAX_CUTOFF_HZ) * t)
+}
+
+// Maps a continuous cutoff frequency in Hz to a discrete LPF cache bucket (0 = dry bypass).
+@no_drop_alloc
+pub fn cutoff_to_bucket(cutoff_hz: f32) -> u8 {
+    let fc = cmath.sanitize_f32(cutoff_hz, LPF_MAX_CUTOFF_HZ)
+    if fc >= LPF_BYPASS_THRESHOLD_HZ {
+        return LPF_BUCKET_DRY
+    }
+    if fc >= 10000.0f32 {
+        return LPF_BUCKET_LIGHT
+    }
+    if fc >= 5000.0f32 {
+        return LPF_BUCKET_MEDIUM
+    }
+    if fc >= 2500.0f32 {
+        return LPF_BUCKET_DEEP
+    }
+    LPF_BUCKET_UNDERWATER
+}
+
+// Returns the representative cutoff frequency in Hz for a discrete LPF cache bucket.
+@no_drop_alloc
+pub fn bucket_cutoff_hz(bucket: u8) -> f32 {
+    if bucket == LPF_BUCKET_LIGHT { return 12000.0f32 }
+    if bucket == LPF_BUCKET_MEDIUM { return 6500.0f32 }
+    if bucket == LPF_BUCKET_DEEP { return 3200.0f32 }
+    if bucket == LPF_BUCKET_UNDERWATER { return LPF_MIN_CUTOFF_HZ }
+    LPF_MAX_CUTOFF_HZ
+}
+
+// 2nd-order Butterworth stereo RBJ biquad low-pass filter (Direct Form II Transposed, @no_drop_alloc).
+@flat
+pub struct BiquadLowPass {
+    sample_rate: u32,
+    cutoff_hz: f32,
+    bypass: bool,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1_l: f32,
+    z2_l: f32,
+    z1_r: f32,
+    z2_r: f32,
+}
+
+impl BiquadLowPass {
+    @no_drop_alloc
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = if sample_rate < 8000u32 { 48000u32 } else { sample_rate }
+        Self.{
+            sample_rate: sr,
+            cutoff_hz: LPF_MAX_CUTOFF_HZ,
+            bypass: true,
+            b0: 1.0f32,
+            b1: 0.0f32,
+            b2: 0.0f32,
+            a1: 0.0f32,
+            a2: 0.0f32,
+            z1_l: 0.0f32,
+            z2_l: 0.0f32,
+            z1_r: 0.0f32,
+            z2_r: 0.0f32,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn reset(inout self: Self) {
+        self.z1_l = 0.0f32
+        self.z2_l = 0.0f32
+        self.z1_r = 0.0f32
+        self.z2_r = 0.0f32
+    }
+
+    @no_drop_alloc
+    pub fn is_bypass(in self: Self) -> bool {
+        self.bypass
+    }
+
+    @no_drop_alloc
+    pub fn cutoff_hz(in self: Self) -> f32 {
+        self.cutoff_hz
+    }
+
+    // Recomputes RBJ 2nd-order Butterworth LPF coefficients for cutoff_hz without clearing filter delay state.
+    @no_drop_alloc
+    pub fn set_cutoff(inout self: Self, cutoff_hz: f32) {
+        let nyquist = f32.from(self.sample_rate) * 0.48f32
+        let raw_fc = cmath.sanitize_f32(cutoff_hz, LPF_MAX_CUTOFF_HZ)
+        self.cutoff_hz = cmath.clamp_f32(raw_fc, 80.0f32, LPF_MAX_CUTOFF_HZ)
+        if (self.cutoff_hz >= LPF_BYPASS_THRESHOLD_HZ) or (self.cutoff_hz >= nyquist) {
+            self.bypass = true
+            self.b0 = 1.0f32
+            self.b1 = 0.0f32
+            self.b2 = 0.0f32
+            self.a1 = 0.0f32
+            self.a2 = 0.0f32
+            Self.reset(inout self)
+            return
+        }
+        self.bypass = false
+        let w0 = (math.TAU * f64.from(self.cutoff_hz)) / f64.from(self.sample_rate)
+        let cos_w0 = math.cos(w0)
+        let sin_w0 = math.sin(w0)
+        let alpha = sin_w0 / (2.0 * BUTTERWORTH_Q)
+        let a0 = 1.0 + alpha
+        let inv_a0 = 1.0 / a0
+        let one_minus_cos = 1.0 - cos_w0
+        self.b0 = f32.trunc((one_minus_cos * 0.5) * inv_a0)
+        self.b1 = f32.trunc(one_minus_cos * inv_a0)
+        self.b2 = self.b0
+        self.a1 = f32.trunc((-2.0 * cos_w0) * inv_a0)
+        self.a2 = f32.trunc((1.0 - alpha) * inv_a0)
+    }
+
+    @no_drop_alloc
+    pub fn set_effect(inout self: Self, effect: f32, ignore_effects: f32) {
+        Self.set_cutoff(inout self, low_pass_cutoff_hz(effect, ignore_effects))
+    }
+
+    // Processes mono or stereo interleaved f32 PCM samples in place with zero allocations.
+    @no_drop_alloc
+    pub fn process_interleaved(inout self: Self, inout samples: view mut [f32], channels: u16) {
+        if self.bypass or (channels == 0u16) {
+            return
+        }
+        let n = Slice.len(samples)
+        let b0 = self.b0
+        let b1 = self.b1
+        let b2 = self.b2
+        let a1 = self.a1
+        let a2 = self.a2
+        if channels == 1u16 {
+            var z1 = self.z1_l
+            var z2 = self.z2_l
+            for i in 0usize..n {
+                let x = samples[i]
+                let y = (b0 * x) + z1
+                z1 = ((b1 * x) - (a1 * y)) + z2
+                z2 = (b2 * x) - (a2 * y)
+                samples[i] = y
+            }
+            self.z1_l = z1
+            self.z2_l = z2
+            return
+        }
+        if channels == 2u16 {
+            let frames = n / 2usize
+            var z1l = self.z1_l
+            var z2l = self.z2_l
+            var z1r = self.z1_r
+            var z2r = self.z2_r
+            for f in 0usize..frames {
+                let base = f * 2usize
+                let xl = samples[base]
+                let yl = (b0 * xl) + z1l
+                z1l = ((b1 * xl) - (a1 * yl)) + z2l
+                z2l = (b2 * xl) - (a2 * yl)
+                samples[base] = yl
+
+                let xr = samples[base + 1usize]
+                let yr = (b0 * xr) + z1r
+                z1r = ((b1 * xr) - (a1 * yr)) + z2r
+                z2r = (b2 * xr) - (a2 * yr)
+                samples[base + 1usize] = yr
+            }
+            self.z1_l = z1l
+            self.z2_l = z2l
+            self.z1_r = z1r
+            self.z2_r = z2r
+        }
+    }
+}
+
+// Creates a low-pass filtered copy of clip at cutoff_hz while preserving sample rate, channels, and loop points.
+pub fn filter_audio_clip(
+    in clip: saudio.AudioClip,
+    cutoff_hz: f32,
+) -> saudio.AudioClip needs Alloc fails rerr.RwAudioError {
+    let sr = saudio.AudioClip.sample_rate(in clip)
+    let ch = saudio.AudioClip.channels(in clip)
+    let ls = saudio.AudioClip.loop_start(in clip)
+    let le = saudio.AudioClip.loop_end(in clip)
+    let src = saudio.AudioClip.samples(in clip)
+    let n = Slice.len(src)
+
+    var copy = Vec.[f32].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout copy, src[i])
+    }
+    var lpf = BiquadLowPass.new(sr)
+    BiquadLowPass.set_cutoff(inout lpf, cutoff_hz)
+    var mut_s = Vec.as_mut_slice(inout copy)
+    BiquadLowPass.process_interleaved(inout lpf, inout mut_s, ch)
+
+    if le > ls {
+        saudio.AudioClip.with_loop(move copy, sr, ch, ls, le) catch |e| {
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+    } else {
+        saudio.AudioClip.new(move copy, sr, ch) catch |e| {
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+    }
+}
+
+fn measure_rms(samples: view [f32]) -> f32 {
+    let n = Slice.len(samples)
+    if n == 0usize {
+        return 0.0f32
+    }
+    var acc: f64 = 0.0
+    for i in 0usize..n {
+        let s = f64.from(samples[i])
+        acc = acc + (s * s)
+    }
+    f32.trunc(math.sqrt(acc / f64.from(n)))
+}
+
+test "biquad lpf matches virtualmicrophone cutoff curve and ignore_effects bypass" {
+    // Exact VirtualMicrophone.cs:179 cutoff formula: lerp(22000, 1500, sqrt(effect * (1 - ignore_effects))).
+    assert(low_pass_cutoff_hz(0.0f32, 0.0f32) == 22000.0f32)
+    assert(math.approx_eq_f32(low_pass_cutoff_hz(1.0f32, 0.0f32), 1500.0f32, 0.5f32))
+    assert(math.approx_eq_f32(low_pass_cutoff_hz(0.25f32, 0.0f32), 11750.0f32, 1.0f32))
+    // Full ignore_effects = 1.0 completely bypasses underwater LPF.
+    assert(low_pass_cutoff_hz(1.0f32, 1.0f32) == 22000.0f32)
+    assert(cutoff_to_bucket(low_pass_cutoff_hz(1.0f32, 1.0f32)) == LPF_BUCKET_DRY)
+    assert(cutoff_to_bucket(low_pass_cutoff_hz(1.0f32, 0.0f32)) == LPF_BUCKET_UNDERWATER)
+
+    // Frequency selectivity test at 48 kHz with 1500 Hz underwater cutoff:
+    // 400 Hz passes cleanly (~1.0x RMS), while 6000 Hz is strongly attenuated (<0.12x RMS).
+    var low_tone = Vec.[f32].with_capacity(4800usize)
+    var high_tone = Vec.[f32].with_capacity(4800usize)
+    for i in 0usize..4800usize {
+        let pl = (math.TAU * 400.0 * f64.from(i)) / 48000.0
+        let ph = (math.TAU * 6000.0 * f64.from(i)) / 48000.0
+        Vec.push(inout low_tone, f32.trunc(math.sin(pl)) * 0.5f32)
+        Vec.push(inout high_tone, f32.trunc(math.sin(ph)) * 0.5f32)
+    }
+    let low_dry = measure_rms(Vec.as_slice(low_tone))
+    let high_dry = measure_rms(Vec.as_slice(high_tone))
+
+    var lpf_low = BiquadLowPass.new(48000u32)
+    BiquadLowPass.set_effect(inout lpf_low, 1.0f32, 0.0f32)
+    var low_m = Vec.as_mut_slice(inout low_tone)
+    BiquadLowPass.process_interleaved(inout lpf_low, inout low_m, 1u16)
+
+    var lpf_high = BiquadLowPass.new(48000u32)
+    BiquadLowPass.set_effect(inout lpf_high, 1.0f32, 0.0f32)
+    var high_m = Vec.as_mut_slice(inout high_tone)
+    BiquadLowPass.process_interleaved(inout lpf_high, inout high_m, 1u16)
+
+    let low_wet = measure_rms(Slice.sub(Vec.as_slice(low_tone), 480usize, 4800usize))
+    let high_wet = measure_rms(Slice.sub(Vec.as_slice(high_tone), 480usize, 4800usize))
+    assert((low_wet / low_dry) > 0.95f32)
+    assert((high_wet / high_dry) < 0.12f32)
+
+    // Entering bypass resets filter delay state so re-enabling LPF never clicks from stale history.
+    assert((lpf_high.z1_l != 0.0f32) or (lpf_high.z2_l != 0.0f32))
+    BiquadLowPass.set_cutoff(inout lpf_high, LPF_MAX_CUTOFF_HZ)
+    assert(BiquadLowPass.is_bypass(in lpf_high))
+    assert((lpf_high.z1_l == 0.0f32) and (lpf_high.z2_l == 0.0f32) and (lpf_high.z1_r == 0.0f32) and (lpf_high.z2_r == 0.0f32))
+}

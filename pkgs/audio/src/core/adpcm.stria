@@ -1,0 +1,319 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Pure-Stria IMA-ADPCM decoder for FMOD FSB5 interleaved blocks and raw IMA-ADPCM payloads.
+
+module core/adpcm
+
+import codecs/core/error as cerr
+import codecs/core/media as cmedia
+import codecs/fsb5/types as ft
+import std/encoding/bin as bin
+
+const IMA_INDEX_TABLE: [i32; 16] = [
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+]
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+
+// FMOD FSB5 IMA-ADPCM block layout: 4-byte state header (sample 0) plus 32 bytes (64 nibbles) = 65 samples per channel.
+pub const FSB5_IMA_BYTES_PER_CH: usize = 36usize
+pub const FSB5_IMA_SAMPLES_PER_BLOCK: usize = 65usize
+
+@flat
+pub struct ImaState {
+    predictor: i32,
+    step_index: i32,
+}
+
+impl ImaState {
+    @no_drop_alloc
+    pub fn new(predictor: i32, step_index: i32) -> Self {
+        let p = if predictor < -32768 {
+            -32768
+        } else if predictor > 32767 {
+            32767
+        } else {
+            predictor
+        }
+        let si = if step_index < 0 {
+            0
+        } else if step_index > 88 {
+            88
+        } else {
+            step_index
+        }
+        Self.{ predictor: p, step_index: si }
+    }
+
+    @no_drop_alloc
+    pub fn decode_nibble(inout self: Self, nibble: u8) -> i32 {
+        let code = nibble & 0x0Fu8
+        let step = IMA_STEP_TABLE[usize.from(self.step_index)]
+        var diff = step >> 3
+        if (code & 1u8) != 0u8 {
+            diff = diff + (step >> 2)
+        }
+        if (code & 2u8) != 0u8 {
+            diff = diff + (step >> 1)
+        }
+        if (code & 4u8) != 0u8 {
+            diff = diff + step
+        }
+        if (code & 8u8) != 0u8 {
+            self.predictor = self.predictor - diff
+        } else {
+            self.predictor = self.predictor + diff
+        }
+        if self.predictor < -32768 {
+            self.predictor = -32768
+        } else if self.predictor > 32767 {
+            self.predictor = 32767
+        }
+        self.step_index = self.step_index + IMA_INDEX_TABLE[usize.from(code)]
+        if self.step_index < 0 {
+            self.step_index = 0
+        } else if self.step_index > 88 {
+            self.step_index = 88
+        }
+        self.predictor
+    }
+}
+
+// Decodes FMOD FSB5 interleaved IMA-ADPCM blocks (36 bytes per channel, 65 samples per block).
+// Matches FMOD/vgmstream: sample 0 is the block header i16 predictor, followed by 64 nibbles per channel.
+// Channels <= 2 use 4-byte (8-nibble) word interleave. Channels > 2 use 2-byte (4-nibble) interleave.
+pub fn decode_fsb5_ima_adpcm_bytes(
+    data: view [u8],
+    channels: u16,
+    sample_rate: u32,
+    declared_frames: u32,
+    in limits: cerr.DecodeLimits,
+) -> cmedia.AudioPcmF32 needs Alloc fails cerr.CodecError {
+    if (channels == 0u16) or (channels > 8u16) or (sample_rate == 0u32) {
+        fail cerr.CodecError.InvalidHeader
+    }
+    let ch = usize.from(channels)
+    let block_bytes = FSB5_IMA_BYTES_PER_CH * ch
+    let data_len = Slice.len(data)
+    if data_len < block_bytes {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    let block_count = data_len / block_bytes
+    let avail_frames = u64.from(block_count) * u64.from(FSB5_IMA_SAMPLES_PER_BLOCK)
+    let target_frames_u64 = if (declared_frames > 0u32) and (u64.from(declared_frames) <= avail_frames) {
+        u64.from(declared_frames)
+    } else {
+        avail_frames
+    }
+    let total_samples_u64 = target_frames_u64 * u64.from(ch)
+    let _ = cerr.DecodeLimits.validate_bytes(in limits, total_samples_u64 * 4u64)?
+    let target_frames = usize.trunc(target_frames_u64)
+
+    var out = Vec.[f32].with_capacity(usize.trunc(total_samples_u64))
+    Vec.resize(inout out, usize.trunc(total_samples_u64), 0.0f32)
+    var dst = Vec.as_mut_slice(inout out)
+
+    var states: [ImaState; 8] = [
+        ImaState.new(0, 0),
+        ImaState.new(0, 0),
+        ImaState.new(0, 0),
+        ImaState.new(0, 0),
+        ImaState.new(0, 0),
+        ImaState.new(0, 0),
+        ImaState.new(0, 0),
+        ImaState.new(0, 0),
+    ]
+
+    var frame_out: usize = 0usize
+    for b in 0usize..block_count {
+        if frame_out >= target_frames {
+            break
+        }
+        let boff = b * block_bytes
+        // Read per-channel 4-byte IMA block headers and emit header predictor as sample 0.
+        for c in 0usize..ch {
+            let hoff = boff + (c * 4usize)
+            let pred = i32.from(bin.read_i16_le(data, hoff))
+            let si = i32.from(data[hoff + 2usize])
+            states[c] = ImaState.new(pred, si)
+            if frame_out < target_frames {
+                dst[(frame_out * ch) + c] = f32.from(states[c].predictor) / 32768.0f32
+            }
+        }
+        let payload_off = boff + (ch * 4usize)
+        if ch <= 2usize {
+            // Mono / stereo FMOD Xbox-style IMA-ADPCM: 8 groups of 4 bytes (8 nibbles) per channel.
+            for g in 0usize..8usize {
+                let goff = payload_off + (g * ch * 4usize)
+                for c in 0usize..ch {
+                    let coff = goff + (c * 4usize)
+                    let base_f = frame_out + 1usize + (g * 8usize)
+                    for bi in 0usize..4usize {
+                        let byte_val = data[coff + bi]
+                        let n0 = ImaState.decode_nibble(inout states[c], byte_val & 0x0Fu8)
+                        let n1 = ImaState.decode_nibble(inout states[c], (byte_val >> 4u8) & 0x0Fu8)
+                        let f0 = base_f + (bi * 2usize)
+                        if f0 < target_frames {
+                            dst[(f0 * ch) + c] = f32.from(n0) / 32768.0f32
+                        }
+                        if (f0 + 1usize) < target_frames {
+                            dst[((f0 + 1usize) * ch) + c] = f32.from(n1) / 32768.0f32
+                        }
+                    }
+                }
+            }
+        } else {
+            // Multichannel (>2 ch) FMOD IMA-ADPCM: 16 groups of 2 bytes (4 nibbles) per channel.
+            for g in 0usize..16usize {
+                let goff = payload_off + (g * ch * 2usize)
+                for c in 0usize..ch {
+                    let coff = goff + (c * 2usize)
+                    let base_f = frame_out + 1usize + (g * 4usize)
+                    for bi in 0usize..2usize {
+                        let byte_val = data[coff + bi]
+                        let n0 = ImaState.decode_nibble(inout states[c], byte_val & 0x0Fu8)
+                        let n1 = ImaState.decode_nibble(inout states[c], (byte_val >> 4u8) & 0x0Fu8)
+                        let f0 = base_f + (bi * 2usize)
+                        if f0 < target_frames {
+                            dst[(f0 * ch) + c] = f32.from(n0) / 32768.0f32
+                        }
+                        if (f0 + 1usize) < target_frames {
+                            dst[((f0 + 1usize) * ch) + c] = f32.from(n1) / 32768.0f32
+                        }
+                    }
+                }
+            }
+        }
+        frame_out = frame_out + FSB5_IMA_SAMPLES_PER_BLOCK
+    }
+
+    cmedia.AudioPcmF32.with_samples(sample_rate, channels, move out)
+}
+
+// Decodes an FSB5 IMA-ADPCM sample from an already-parsed Fsb5Bank.
+pub fn decode_fsb5_ima_adpcm_sample(
+    in bank: ft.Fsb5Bank,
+    bank_bytes: view [u8],
+    sample_index: usize,
+    in limits: cerr.DecodeLimits,
+) -> cmedia.AudioPcmF32 needs Alloc fails cerr.CodecError {
+    if sample_index >= Vec.len(bank.samples) {
+        fail cerr.CodecError.IndexOutOfRange
+    }
+    let slice = ft.Fsb5Bank.sample_slice(in bank, bank_bytes, sample_index)?
+    let meta = bank.samples[sample_index]
+    decode_fsb5_ima_adpcm_bytes(slice, meta.channels, meta.sample_rate, meta.sample_count, in limits)?
+}
+
+test "ima adpcm decoder handles mono stereo clamping and fsb5 block layout" {
+    // 1. Single-nibble predictor and step-index progression checks.
+    var st = ImaState.new(0, 0)
+    let p1 = ImaState.decode_nibble(inout st, 0x07u8)
+    assert((p1 > 0) and (st.step_index == 8))
+    let p2 = ImaState.decode_nibble(inout st, 0x0Fu8)
+    assert((p2 < p1) and (st.step_index == 16))
+
+    // Clamping check at extreme predictor and step_index bounds.
+    var hi = ImaState.new(32700, 88)
+    assert(ImaState.decode_nibble(inout hi, 0x07u8) == 32767)
+    assert(hi.step_index == 88)
+    var lo = ImaState.new(-32700, 88)
+    assert(ImaState.decode_nibble(inout lo, 0x0Fu8) == -32768)
+    assert(lo.step_index == 88)
+
+    // 2. Mono FSB5 block (36 bytes -> 65 samples: sample 0 = exact header predictor + 64 nibbles).
+    var mblk = Vec.[u8].new()
+    Vec.resize(inout mblk, 36usize, 0u8)
+    // Predictor = +8192 (0x2000), step_index = 10 (step = 19).
+    mblk[0usize] = 0x00u8
+    mblk[1usize] = 0x20u8
+    mblk[2usize] = 10u8
+    // First byte nibbles: 0x07 (+big step), 0x07 (+big step).
+    mblk[4usize] = 0x77u8
+    let lim = cerr.DecodeLimits.default_limits()
+    let mpcm = decode_fsb5_ima_adpcm_bytes(Vec.as_slice(mblk), 1u16, 44100u32, 0u32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(in mpcm.samples) == 65usize)
+    assert(mpcm.samples[0usize] == 0.25f32)
+    assert(mpcm.samples[1usize] > mpcm.samples[0usize])
+    assert(mpcm.samples[2usize] > mpcm.samples[1usize])
+
+    // 3. Stereo FSB5 IMA-ADPCM block (2 * 36 = 72 bytes -> 65 stereo frames = 130 samples, 4-byte interleave).
+    var blk = Vec.[u8].new()
+    Vec.resize(inout blk, 72usize, 0u8)
+    // Channel 0 header: predictor = +16384 (+0.5), step_index = 20.
+    blk[0usize] = 0x00u8
+    blk[1usize] = 0x40u8
+    blk[2usize] = 20u8
+    // Channel 1 header: predictor = -16384 (-0.5), step_index = 20.
+    blk[4usize] = 0x00u8
+    blk[5usize] = 0xC0u8
+    blk[6usize] = 20u8
+    // Group 0: bytes [8..12) belong to ch0 (drive UP with 0x77), bytes [12..16) belong to ch1 (drive DOWN with 0xFF).
+    for bi in 0usize..4usize {
+        blk[8usize + bi] = 0x77u8
+        blk[12usize + bi] = 0xFFu8
+    }
+
+    let pcm = decode_fsb5_ima_adpcm_bytes(Vec.as_slice(blk), 2u16, 44100u32, 65u32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert((pcm.sample_rate == 44100u32) and (pcm.channels == 2u16))
+    assert(Vec.len(in pcm.samples) == 130usize)
+    // Frame 0 is exact header predictors (+0.5 and -0.5).
+    assert((pcm.samples[0usize] == 0.5f32) and (pcm.samples[1usize] == -0.5f32))
+    // 4-byte interleave drives ch0 upward across frames 1..8 and ch1 downward across frames 1..8.
+    assert(pcm.samples[(8usize * 2usize) + 0usize] > 0.55f32)
+    assert(pcm.samples[(8usize * 2usize) + 1usize] < -0.55f32)
+
+    // 4. Multichannel 4-ch FSB5 block (4 * 36 = 144 bytes -> 65 frames = 260 samples, 2-byte interleave).
+    var qblk = Vec.[u8].new()
+    Vec.resize(inout qblk, 144usize, 0u8)
+    qblk[0usize] = 0x00u8
+    qblk[1usize] = 0x20u8
+    qblk[2usize] = 20u8
+    qblk[4usize] = 0x00u8
+    qblk[5usize] = 0xE0u8
+    qblk[6usize] = 20u8
+    qblk[8usize] = 0x00u8
+    qblk[9usize] = 0x40u8
+    qblk[10usize] = 20u8
+    qblk[12usize] = 0x00u8
+    qblk[13usize] = 0xC0u8
+    qblk[14usize] = 20u8
+    // Group 0 payload starts at offset 16: 2 bytes per channel (ch0=up, ch1=down, ch2=up, ch3=down).
+    qblk[16usize] = 0x77u8
+    qblk[17usize] = 0x77u8
+    qblk[18usize] = 0xFFu8
+    qblk[19usize] = 0xFFu8
+    qblk[20usize] = 0x77u8
+    qblk[21usize] = 0x77u8
+    qblk[22usize] = 0xFFu8
+    qblk[23usize] = 0xFFu8
+    let qpcm = decode_fsb5_ima_adpcm_bytes(Vec.as_slice(qblk), 4u16, 48000u32, 0u32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(in qpcm.samples) == 260usize)
+    assert((qpcm.samples[0usize] == 0.25f32) and (qpcm.samples[1usize] == -0.25f32))
+    assert((qpcm.samples[2usize] == 0.5f32) and (qpcm.samples[3usize] == -0.5f32))
+    assert(qpcm.samples[(4usize * 4usize) + 0usize] > 0.26f32)
+    assert(qpcm.samples[(4usize * 4usize) + 1usize] < -0.26f32)
+    assert(qpcm.samples[(4usize * 4usize) + 2usize] > 0.51f32)
+    assert(qpcm.samples[(4usize * 4usize) + 3usize] < -0.51f32)
+}

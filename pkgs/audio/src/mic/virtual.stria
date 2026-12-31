@@ -12,14 +12,18 @@ import audio/mixer/voice as svoice
 import codecs as codecs
 import codecs/core/media as cmedia
 import core/error as rerr
+import core/filter as lpf_mod
 import core/sound as sid
 import mic/emitter as emit
 import mic/modifiers as mods
 import pack/audio as paudio
 import pack/error as perr
 import pack/mmap/blob as mblob
+import pack/world as pworld
 import sim/world/cmd as rcmd
 import std/math as math
+import std/text/parse as tparse
+import std/text/str as str_mod
 
 const PARAM_EPSILON: f32 = 1.0e-4f32
 const DEFAULT_ROOM_FADE_TICKS: u32 = 8u32
@@ -27,6 +31,8 @@ const DEFAULT_ROOM_FADE_TICKS: u32 = 8u32
 // Pause-safe disembodied UI sound controller on BUS_UI with zero spatialization.
 pub struct MenuMicrophone {
     ui_volume: f32,
+    volume_exponent: f32,
+    applied_vol_exp: f32,
     rng: sid.AudioRng,
     variant_scratch: Vec[sid.ResolvedVariant],
     triggered_count: u64,
@@ -36,6 +42,8 @@ impl MenuMicrophone {
     pub fn empty() -> Self {
         Self.{
             ui_volume: 1.0f32,
+            volume_exponent: mods.DEFAULT_VOLUME_EXPONENT,
+            applied_vol_exp: mods.DEFAULT_VOLUME_EXPONENT,
             rng: sid.AudioRng.new(1u64),
             variant_scratch: Vec.[sid.ResolvedVariant].new(),
             triggered_count: 0u64,
@@ -45,27 +53,40 @@ impl MenuMicrophone {
     pub fn new(seed: u64) -> Self needs Alloc {
         Self.{
             ui_volume: 1.0f32,
+            volume_exponent: mods.DEFAULT_VOLUME_EXPONENT,
+            applied_vol_exp: mods.DEFAULT_VOLUME_EXPONENT,
             rng: sid.AudioRng.new(seed ^ 0x4D45_4E55_5F55_4931u64),
             variant_scratch: Vec.[sid.ResolvedVariant].with_capacity(8usize),
             triggered_count: 0u64,
         }
     }
 
-    // Sets BUS_UI gain authoritatively via MixerControl (no double-scaling on voice gain).
+    // Sets BUS_UI gain authoritatively via MixerControl using Rain World's volumeExponent curve (MenuMicrophone.cs:73).
     pub fn set_ui_volume(
         inout self: Self,
         inout mixer: saudio.MixerControl,
         vol: f32,
     ) fails rerr.RwAudioError {
         let clamped = mods.clamp_f32(vol, 0.0f32, 2.0f32)
-        self.ui_volume = clamped
-        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_UI, clamped) catch |e| {
+        let exp = self.volume_exponent
+        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_UI, mods.apply_volume_exponent(clamped, exp)) catch |e| {
             fail rerr.RwAudioError.MixerError(move e)
         }
+        self.ui_volume = clamped
+        self.applied_vol_exp = exp
     }
 
     pub fn sync_ui_volume(inout self: Self, vol: f32) {
         self.ui_volume = mods.clamp_f32(vol, 0.0f32, 2.0f32)
+    }
+
+    fn sync_pack_exponent(inout self: Self, inout mixer: saudio.MixerControl, in pack: paudio.AudioPack) {
+        let pack_exp = paudio.AudioPack.volume_exponent(in pack)
+        self.volume_exponent = pack_exp
+        if math.abs_f32(pack_exp - self.applied_vol_exp) > 1.0e-4f32 {
+            let v = self.ui_volume
+            let _ = Self.set_ui_volume(inout self, inout mixer, v) catch |_| {}
+        }
     }
 
     pub fn triggered_count(in self: Self) -> u64 {
@@ -81,6 +102,7 @@ impl MenuMicrophone {
         vol: f32,
         pitch: f32,
     ) -> u32 needs Alloc fails rerr.RwAudioError {
+        Self.sync_pack_exponent(inout self, inout mixer, in pack)
         let sidx = match paudio.AudioPack.find_sound_id(in pack, name) {
             .Some(i) => i,
             .None => { fail rerr.RwAudioError.SoundIdNotFound(String.from_str(name)) }
@@ -95,8 +117,9 @@ impl MenuMicrophone {
             var pp = saudio.PlayParams.for_clip(cid)
             pp.bus = svoice.BUS_UI
             pp.priority = 220u8
-            // BUS_UI gain in MixerControl handles ui_volume authoritatively.
-            pp.gain = mods.clamp_f32(rv.volume * vol, 0.0f32, 2.0f32)
+            // Exact MenuMicrophone.cs:73 exponent curve. BUS_UI gain in MixerControl applies ui_volume^exp.
+            let vol_exp = paudio.AudioPack.volume_exponent(in pack)
+            pp.gain = mods.apply_volume_exponent(rv.volume * vol, vol_exp)
             pp.pan = 0.0f32
             pp.pitch = mods.clamp_f32(rv.pitch * pitch, 0.1f32, 4.0f32)
             pp.looping = false
@@ -128,6 +151,7 @@ pub struct VirtualMicrophone {
     viewed_room_idx: u32,
     ctx: mods.AcousticContext,
     bus_vols: mods.BusVolumes,
+    applied_vol_exp: f32,
     rain_intensity: f32,
     rng: sid.AudioRng,
     emitters: emit.EmitterPool,
@@ -141,6 +165,7 @@ impl VirtualMicrophone {
             viewed_room_idx: 0u32,
             ctx: mods.AcousticContext.default(),
             bus_vols: mods.BusVolumes.default(),
+            applied_vol_exp: mods.DEFAULT_VOLUME_EXPONENT,
             rain_intensity: 0.0f32,
             rng: sid.AudioRng.new(1u64),
             emitters: emit.EmitterPool.empty(),
@@ -154,6 +179,7 @@ impl VirtualMicrophone {
             viewed_room_idx: 0u32,
             ctx: mods.AcousticContext.default(),
             bus_vols: mods.BusVolumes.default(),
+            applied_vol_exp: mods.DEFAULT_VOLUME_EXPONENT,
             rain_intensity: 0.0f32,
             rng: sid.AudioRng.new(seed),
             emitters: emit.EmitterPool.new(),
@@ -186,6 +212,21 @@ impl VirtualMicrophone {
         self.ctx.screen_height = mods.clamp_f32(height, 64.0f32, 16384.0f32)
     }
 
+    pub fn set_camera(inout self: Self, cam_x: f32, cam_y: f32) {
+        self.ctx.camera_x = mods.sanitize_f32(cam_x, 0.0f32)
+        self.ctx.camera_y = mods.sanitize_f32(cam_y, 0.0f32)
+        self.ctx.has_camera_pos = true
+    }
+
+    pub fn set_water_level(inout self: Self, has_water: bool, water_y: f32) {
+        self.ctx.has_water = has_water
+        self.ctx.water_level_y = mods.sanitize_f32(water_y, -10000.0f32)
+    }
+
+    pub fn set_doppler_block(inout self: Self, block: f32) {
+        self.ctx.doppler_block = mods.clamp_f32(block, 0.0f32, 1.0f32)
+    }
+
     pub fn set_environment(
         inout self: Self,
         underwater_fac: f32,
@@ -201,26 +242,39 @@ impl VirtualMicrophone {
         self.ctx.paused = paused
     }
 
+    // Applies master + SFX + music + ambient + UI sliders using Rain World's volumeExponent curve.
     pub fn set_bus_volumes(
         inout self: Self,
         inout mixer: saudio.MixerControl,
         vols: mods.BusVolumes,
     ) fails rerr.RwAudioError {
         self.bus_vols = vols
+        let exp = self.ctx.volume_exponent
         saudio.MixerControl.set_master_gain(inout mixer, mods.clamp_f32(vols.master, 0.0f32, 2.0f32)) catch |e| {
             fail rerr.RwAudioError.MixerError(move e)
         }
-        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_SFX, mods.clamp_f32(vols.sfx, 0.0f32, 2.0f32)) catch |e| {
+        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_SFX, mods.apply_volume_exponent(vols.sfx, exp)) catch |e| {
             fail rerr.RwAudioError.MixerError(move e)
         }
-        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_MUSIC, mods.clamp_f32(vols.music, 0.0f32, 2.0f32)) catch |e| {
+        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_MUSIC, mods.apply_volume_exponent(vols.music, exp)) catch |e| {
             fail rerr.RwAudioError.MixerError(move e)
         }
-        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_AMBIENCE, mods.clamp_f32(vols.ambient, 0.0f32, 2.0f32)) catch |e| {
+        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_AMBIENCE, mods.apply_volume_exponent(vols.ambient, exp)) catch |e| {
             fail rerr.RwAudioError.MixerError(move e)
         }
-        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_UI, mods.clamp_f32(vols.ui, 0.0f32, 2.0f32)) catch |e| {
+        saudio.MixerControl.set_bus_gain(inout mixer, svoice.BUS_UI, mods.apply_volume_exponent(vols.ui, exp)) catch |e| {
             fail rerr.RwAudioError.MixerError(move e)
+        }
+        self.applied_vol_exp = exp
+    }
+
+    fn sync_pack_globals(inout self: Self, inout mixer: saudio.MixerControl, in pack: paudio.AudioPack) {
+        self.ctx.global_volume = paudio.AudioPack.global_volume(in pack)
+        let pack_exp = paudio.AudioPack.volume_exponent(in pack)
+        self.ctx.volume_exponent = pack_exp
+        if math.abs_f32(pack_exp - self.applied_vol_exp) > 1.0e-4f32 {
+            let vols = self.bus_vols
+            let _ = Self.set_bus_volumes(inout self, inout mixer, vols) catch |_| {}
         }
     }
 
@@ -238,8 +292,41 @@ impl VirtualMicrophone {
 
     fn evaluate_slot_modifiers(in self: Self, in slot: emit.EmitterSlot) -> mods.SoundModifiers {
         match slot.kind {
-            .Disembodied => mods.evaluate_disembodied(in self.ctx, in self.bus_vols, slot.base_vol, slot.base_pitch, false),
-            .Rectangular => {
+            .Disembodied => mods.evaluate_disembodied_ex(
+                in self.ctx,
+                in self.bus_vols,
+                slot.base_vol,
+                slot.base_pitch,
+                slot.ignore_effects,
+                false,
+            ),
+            .AmbientOmni => mods.evaluate_ambient_omni(
+                in self.ctx,
+                in self.bus_vols,
+                slot.base_vol,
+                slot.base_pitch,
+            ),
+            .AmbientDirectional => mods.evaluate_ambient_directional(
+                in self.ctx,
+                in self.bus_vols,
+                slot.base_vol,
+                slot.base_pitch,
+                slot.dir_x,
+                slot.dir_y,
+                slot.doppler_fac,
+            ),
+            .AmbientSpot => mods.evaluate_ambient_spot(
+                in self.ctx,
+                in self.bus_vols,
+                slot.base_vol,
+                slot.base_pitch,
+                slot.pos_x,
+                slot.pos_y,
+                slot.spot_rad,
+                slot.spot_taper,
+                slot.doppler_fac,
+            ),
+            .Rectangular | .AmbientLoop => {
                 let (cx, cy) = mods.closest_point_in_rect(
                     self.ctx.listener_x,
                     self.ctx.listener_y,
@@ -248,64 +335,36 @@ impl VirtualMicrophone {
                     slot.rect_max_x,
                     slot.rect_max_y,
                 )
-                mods.evaluate_positioned(
+                mods.evaluate_positioned_ex(
                     in self.ctx,
                     in self.bus_vols,
                     slot.base_vol,
                     slot.base_pitch,
                     0.0f32,
-                    slot.min_distance,
-                    slot.max_distance,
+                    slot.range_fac,
+                    slot.ignore_effects,
                     cx,
                     cy,
                     0.0f32,
                     0.0f32,
                     slot.room_idx == self.viewed_room_idx,
                     slot.terrain_occlusion,
-                    false,
                 )
             }
-            .AmbientLoop => {
-                let (cx, cy) = mods.closest_point_in_rect(
-                    self.ctx.listener_x,
-                    self.ctx.listener_y,
-                    slot.rect_min_x,
-                    slot.rect_min_y,
-                    slot.rect_max_x,
-                    slot.rect_max_y,
-                )
-                mods.evaluate_positioned(
-                    in self.ctx,
-                    in self.bus_vols,
-                    slot.base_vol,
-                    slot.base_pitch,
-                    0.0f32,
-                    slot.min_distance,
-                    slot.max_distance,
-                    cx,
-                    cy,
-                    0.0f32,
-                    0.0f32,
-                    slot.room_idx == self.viewed_room_idx,
-                    slot.terrain_occlusion,
-                    true,
-                )
-            }
-            _ => mods.evaluate_positioned(
+            _ => mods.evaluate_positioned_ex(
                 in self.ctx,
                 in self.bus_vols,
                 slot.base_vol,
                 slot.base_pitch,
                 slot.doppler_fac,
-                slot.min_distance,
-                slot.max_distance,
+                slot.range_fac,
+                slot.ignore_effects,
                 slot.pos_x,
                 slot.pos_y,
                 slot.vel_x,
                 slot.vel_y,
                 slot.room_idx == self.viewed_room_idx,
                 slot.terrain_occlusion,
-                false,
             ),
         }
     }
@@ -328,8 +387,8 @@ impl VirtualMicrophone {
             let next_opt = emit.EmitterPool.next_live_sibling(in self.emitters, cur)
             let idx = usize.from(cur.index)
             let vid = self.emitters.slots[idx].voice_id
-            let cidx = emit.EmitterPool.release_slot(inout self.emitters, idx)
-            sid.SoundLoader.unpin_clip(inout loader, cidx)
+            let (cidx, bkt) = emit.EmitterPool.release_slot_ex(inout self.emitters, idx)
+            sid.SoundLoader.unpin_clip_bucket(inout loader, cidx, bkt)
             if saudio.VoiceId.is_valid(vid) {
                 let _ = saudio.MixerControl.stop_voice(inout mixer, vid) catch |_| {}
             }
@@ -355,8 +414,7 @@ impl VirtualMicrophone {
         bus: u8,
         priority: u8,
     ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
-        self.ctx.global_volume = paudio.AudioPack.global_volume(in pack)
-        self.ctx.volume_exponent = paudio.AudioPack.volume_exponent(in pack)
+        Self.sync_pack_globals(inout self, inout mixer, in pack)
         let sidx = match paudio.AudioPack.find_sound_id(in pack, name) {
             .Some(i) => i,
             .None => { fail rerr.RwAudioError.SoundIdNotFound(String.from_str(name)) }
@@ -375,15 +433,18 @@ impl VirtualMicrophone {
             slot.base_vol = rv.volume * vol
             slot.base_pitch = rv.pitch * pitch
             slot.doppler_fac = rv.doppler_fac
+            slot.range_fac = rv.range_fac
+            slot.ignore_effects = rv.ignore_effects
             slot.min_distance = rv.min_distance
             slot.max_distance = rv.max_distance
             let m = Self.evaluate_slot_modifiers(in self, in slot)
+            slot.lpf_bucket = m.lpf_bucket
             // Skip inaudible non-looping one-shots to avoid wasting voices.
             if (!slot.looping) and (!m.audible) {
                 continue
             }
-            // Pin clip for the lifetime of this emitter (including one-shots, unpinned on voice finish/stop).
-            let cid = sid.SoundLoader.ensure_clip(inout loader, inout mixer, in pack, rv.clip_idx, true) catch |e| {
+            // Pin clip (in its LPF bucket) for the lifetime of this emitter.
+            let cid = sid.SoundLoader.ensure_clip_with_lpf(inout loader, inout mixer, in pack, rv.clip_idx, m.lpf_bucket, true) catch |e| {
                 Self.rollback_chain(inout self, inout mixer, inout loader, first_handle)
                 fail move e
             }
@@ -396,7 +457,7 @@ impl VirtualMicrophone {
             pp.looping = slot.looping
             pp.spatial = false
             let vid = saudio.MixerControl.play(inout mixer, pp) catch |e| {
-                sid.SoundLoader.unpin_clip(inout loader, rv.clip_idx)
+                sid.SoundLoader.unpin_clip_bucket(inout loader, rv.clip_idx, m.lpf_bucket)
                 Self.rollback_chain(inout self, inout mixer, inout loader, first_handle)
                 fail rerr.RwAudioError.MixerError(move e)
             }
@@ -406,7 +467,7 @@ impl VirtualMicrophone {
             slot.last_pitch = m.pitch
             let handle = emit.EmitterPool.alloc_slot(inout self.emitters, slot) catch |e| {
                 let _ = saudio.MixerControl.stop_voice(inout mixer, vid) catch |_| {}
-                sid.SoundLoader.unpin_clip(inout loader, rv.clip_idx)
+                sid.SoundLoader.unpin_clip_bucket(inout loader, rv.clip_idx, m.lpf_bucket)
                 Self.rollback_chain(inout self, inout mixer, inout loader, first_handle)
                 fail move e
             }
@@ -544,6 +605,247 @@ impl VirtualMicrophone {
         Self.spawn_resolved_emitter(inout self, inout mixer, inout loader, in pack, name, slot, vol, pitch, svoice.BUS_AMBIENCE, 170u8)?
     }
 
+    fn spawn_ambient_clip_slot(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        sample_name: Str,
+        template: emit.EmitterSlot,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        Self.sync_pack_globals(inout self, inout mixer, in pack)
+        let cidx = match find_ambient_clip_idx(in pack, sample_name) {
+            .Some(i) => i,
+            .None => { return emit.EmitterHandle.invalid() }
+        }
+        var slot = template
+        slot.clip_idx = cidx
+        slot.looping = true
+        slot.sample_hash = hash_ascii_lower(sample_name)
+        let m = Self.evaluate_slot_modifiers(in self, in slot)
+        slot.lpf_bucket = m.lpf_bucket
+        let cid = sid.SoundLoader.ensure_clip_with_lpf(inout loader, inout mixer, in pack, cidx, m.lpf_bucket, true)?
+        var pp = saudio.PlayParams.for_clip(cid)
+        pp.bus = svoice.BUS_AMBIENCE
+        pp.priority = 175u8
+        pp.gain = m.gain
+        pp.pan = m.pan
+        pp.pitch = m.pitch
+        pp.looping = true
+        pp.spatial = false
+        let vid = saudio.MixerControl.play(inout mixer, pp) catch |e| {
+            sid.SoundLoader.unpin_clip_bucket(inout loader, cidx, m.lpf_bucket)
+            fail rerr.RwAudioError.MixerError(move e)
+        }
+        slot.voice_id = vid
+        slot.last_gain = m.gain
+        slot.last_pan = m.pan
+        slot.last_pitch = m.pitch
+        let handle = emit.EmitterPool.alloc_slot(inout self.emitters, slot) catch |e| {
+            let _ = saudio.MixerControl.stop_voice(inout mixer, vid) catch |_| {}
+            sid.SoundLoader.unpin_clip_bucket(inout loader, cidx, m.lpf_bucket)
+            fail move e
+        }
+        self.triggered_count = self.triggered_count + 1u64
+        handle
+    }
+
+    pub fn play_ambient_omni(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        sample_name: Str,
+        room_idx: u32,
+        vol: f32,
+        pitch: f32,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        var slot = emit.EmitterSlot.empty()
+        slot.kind = emit.SoundEmitterKind.AmbientOmni
+        slot.room_idx = room_idx
+        slot.base_vol = vol
+        slot.base_pitch = pitch
+        slot.doppler_fac = 0.0f32
+        Self.spawn_ambient_clip_slot(inout self, inout mixer, inout loader, in pack, sample_name, slot)?
+    }
+
+    pub fn play_ambient_directional(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        sample_name: Str,
+        room_idx: u32,
+        vol: f32,
+        pitch: f32,
+        dir_deg: f32,
+        doppler_fac: f32,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        let (dx, dy) = mods.deg_to_vec(dir_deg)
+        var slot = emit.EmitterSlot.empty()
+        slot.kind = emit.SoundEmitterKind.AmbientDirectional
+        slot.room_idx = room_idx
+        slot.base_vol = vol
+        slot.base_pitch = pitch
+        slot.dir_x = dx
+        slot.dir_y = dy
+        slot.doppler_fac = doppler_fac
+        Self.spawn_ambient_clip_slot(inout self, inout mixer, inout loader, in pack, sample_name, slot)?
+    }
+
+    pub fn play_ambient_spot(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        sample_name: Str,
+        room_idx: u32,
+        vol: f32,
+        pitch: f32,
+        pos_x: f32,
+        pos_y: f32,
+        rad: f32,
+        taper: f32,
+        doppler_fac: f32,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        var slot = emit.EmitterSlot.empty()
+        slot.kind = emit.SoundEmitterKind.AmbientSpot
+        slot.room_idx = room_idx
+        slot.base_vol = vol
+        slot.base_pitch = pitch
+        slot.pos_x = pos_x
+        slot.pos_y = pos_y
+        slot.spot_rad = rad
+        slot.spot_taper = taper
+        slot.doppler_fac = doppler_fac
+        Self.spawn_ambient_clip_slot(inout self, inout mixer, inout loader, in pack, sample_name, slot)?
+    }
+
+    // Syncs RoomSettings AmbientSounds (OMNI, DIR, SPOT) on room entry matching VirtualMicrophone.NewRoom (lines 690-740).
+    // Preserves matching OMNI ambient loops seamlessly across rooms and spawns DIR/SPOT emitters for the new room.
+    pub fn sync_room_ambients(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        in world: pworld.WorldPack,
+        room_idx: u32,
+    ) -> u32 needs Alloc {
+        let rm = pworld.WorldPack.room(in world, room_idx) catch |_| {
+            return 0u32
+        }
+        // Collect hashes of OMNI ambients in the new room so matching OMNI emitters persist seamlessly.
+        // VirtualMicrophone.cs:1200-1215 excludes rwtw_sigil.ogg so sigil ambients always restart on room entry.
+        var new_omni_hashes = Vec.[u64].new()
+        for i in 0u32..rm.ambient_sound_count {
+            let am = pworld.WorldPack.ambient_sound(in world, rm.ambient_sound_first + i) catch |_| { continue }
+            if am.kind == pworld.AMBIENT_OMNI {
+                let sname = pworld.WorldPack.read_string(in world, am.sample_off, am.sample_len) catch |_| { continue }
+                let s = String.as_str(sname)
+                if str_mod.eq_ignore_ascii_case(s, "rwtw_sigil.ogg") or str_mod.eq_ignore_ascii_case(s, "rwtw_sigil") {
+                    continue
+                }
+                Vec.push(inout new_omni_hashes, hash_ascii_lower(s))
+            }
+        }
+
+        // Fade out existing room ambient emitters unless they are a matching OMNI sound.
+        let n_slots = Vec.len(self.emitters.slots)
+        for si in 0usize..n_slots {
+            if !self.emitters.slots[si].active {
+                continue
+            }
+            let is_amb = match self.emitters.slots[si].kind {
+                .AmbientOmni | .AmbientDirectional | .AmbientSpot => true,
+                _ => false,
+            }
+            if !is_amb {
+                continue
+            }
+            let is_omni = match self.emitters.slots[si].kind {
+                .AmbientOmni => true,
+                _ => false,
+            }
+            var keep = false
+            if is_omni {
+                let sh = self.emitters.slots[si].sample_hash
+                for hi in 0usize..Vec.len(new_omni_hashes) {
+                    if new_omni_hashes[hi] == sh {
+                        keep = true
+                        break
+                    }
+                }
+            }
+            if keep {
+                self.emitters.slots[si].room_idx = room_idx
+                self.emitters.slots[si].fading_out = false
+                self.emitters.slots[si].pending_stop = false
+                self.emitters.slots[si].fade_gain = 1.0f32
+            } else {
+                self.emitters.slots[si].fading_out = true
+                self.emitters.slots[si].fade_rate = 1.0f32 / f32.from(DEFAULT_ROOM_FADE_TICKS)
+            }
+        }
+
+        var spawned: u32 = 0u32
+        for i in 0u32..rm.ambient_sound_count {
+            let am = pworld.WorldPack.ambient_sound(in world, rm.ambient_sound_first + i) catch |_| { continue }
+            let sname_s = pworld.WorldPack.read_string(in world, am.sample_off, am.sample_len) catch |_| { continue }
+            let sname = String.as_str(sname_s)
+            if Slice.len(sname) == 0usize {
+                continue
+            }
+            if am.kind == pworld.AMBIENT_OMNI {
+                let sh = hash_ascii_lower(sname)
+                var updated = false
+                for si in 0usize..Vec.len(self.emitters.slots) {
+                    if self.emitters.slots[si].active and (!self.emitters.slots[si].fading_out) and (!self.emitters.slots[si].pending_stop) {
+                        let is_omni = match self.emitters.slots[si].kind {
+                            .AmbientOmni => true,
+                            _ => false,
+                        }
+                        if is_omni and (self.emitters.slots[si].sample_hash == sh) {
+                            self.emitters.slots[si].base_vol = am.volume
+                            self.emitters.slots[si].base_pitch = am.pitch
+                            self.emitters.slots[si].room_idx = room_idx
+                            updated = true
+                            break
+                        }
+                    }
+                }
+                if !updated {
+                    let h = Self.play_ambient_omni(inout self, inout mixer, inout loader, in pack, sname, room_idx, am.volume, am.pitch) catch |_| emit.EmitterHandle.invalid()
+                    if emit.EmitterHandle.is_valid(h) {
+                        spawned = spawned + 1u32
+                    }
+                }
+            } else if am.kind == pworld.AMBIENT_DIRECTIONAL {
+                let ex_s = if am.extra_len > 0u32 {
+                    pworld.WorldPack.read_string(in world, am.extra_off, am.extra_len) catch |_| String.new()
+                } else {
+                    String.new()
+                }
+                let (dir_deg, doppler) = parse_dir_extra(String.as_str(ex_s))
+                let h = Self.play_ambient_directional(inout self, inout mixer, inout loader, in pack, sname, room_idx, am.volume, am.pitch, dir_deg, doppler) catch |_| emit.EmitterHandle.invalid()
+                if emit.EmitterHandle.is_valid(h) {
+                    spawned = spawned + 1u32
+                }
+            } else if am.kind == pworld.AMBIENT_SPOT {
+                let ex_s = if am.extra_len > 0u32 {
+                    pworld.WorldPack.read_string(in world, am.extra_off, am.extra_len) catch |_| String.new()
+                } else {
+                    String.new()
+                }
+                let (rad, doppler, taper) = parse_spot_extra(String.as_str(ex_s))
+                let h = Self.play_ambient_spot(inout self, inout mixer, inout loader, in pack, sname, room_idx, am.volume, am.pitch, am.x, am.y, rad, taper, doppler) catch |_| emit.EmitterHandle.invalid()
+                if emit.EmitterHandle.is_valid(h) {
+                    spawned = spawned + 1u32
+                }
+            }
+        }
+        spawned
+    }
+
     pub fn update_chunk_position(
         inout self: Self,
         h: emit.EmitterHandle,
@@ -591,12 +893,12 @@ impl VirtualMicrophone {
                     }
                 }
                 if stopped {
-                    let cidx = emit.EmitterPool.release_slot(inout self.emitters, idx)
-                    sid.SoundLoader.unpin_clip(inout loader, cidx)
+                    let (cidx, bkt) = emit.EmitterPool.release_slot_ex(inout self.emitters, idx)
+                    sid.SoundLoader.unpin_clip_bucket(inout loader, cidx, bkt)
                 }
             } else {
-                let cidx = emit.EmitterPool.release_slot(inout self.emitters, idx)
-                sid.SoundLoader.unpin_clip(inout loader, cidx)
+                let (cidx, bkt) = emit.EmitterPool.release_slot_ex(inout self.emitters, idx)
+                sid.SoundLoader.unpin_clip_bucket(inout loader, cidx, bkt)
             }
             match next_opt {
                 .Some(nxt) => { cur = nxt },
@@ -617,8 +919,8 @@ impl VirtualMicrophone {
     ) {
         if (ev.kind == scmd.EVT_VOICE_FINISHED) or (ev.kind == scmd.EVT_VOICE_STOLEN) {
             let vid = saudio.VoiceId.{ index: ev.index, generation: ev.generation }
-            let cidx = emit.EmitterPool.on_voice_finished(inout self.emitters, vid)
-            sid.SoundLoader.unpin_clip(inout loader, cidx)
+            let (cidx, bkt) = emit.EmitterPool.on_voice_finished_ex(inout self.emitters, vid)
+            sid.SoundLoader.unpin_clip_bucket(inout loader, cidx, bkt)
         }
     }
 
@@ -674,8 +976,7 @@ impl VirtualMicrophone {
         inout loader: sid.SoundLoader,
         in pack: paudio.AudioPack,
     ) fails rerr.RwAudioError {
-        self.ctx.global_volume = paudio.AudioPack.global_volume(in pack)
-        self.ctx.volume_exponent = paudio.AudioPack.volume_exponent(in pack)
+        Self.sync_pack_globals(inout self, inout mixer, in pack)
 
         // Sync listener position to MixerControl (best-effort if ring temporarily full).
         let listener = spatial.Listener.{
@@ -718,12 +1019,12 @@ impl VirtualMicrophone {
                         stopped = false
                     }
                     if stopped {
-                        let cidx = emit.EmitterPool.release_slot(inout self.emitters, i)
-                        sid.SoundLoader.unpin_clip(inout loader, cidx)
+                        let (cidx, bkt) = emit.EmitterPool.release_slot_ex(inout self.emitters, i)
+                        sid.SoundLoader.unpin_clip_bucket(inout loader, cidx, bkt)
                     }
                 } else {
-                    let cidx = emit.EmitterPool.release_slot(inout self.emitters, i)
-                    sid.SoundLoader.unpin_clip(inout loader, cidx)
+                    let (cidx, bkt) = emit.EmitterPool.release_slot_ex(inout self.emitters, i)
+                    sid.SoundLoader.unpin_clip_bucket(inout loader, cidx, bkt)
                 }
                 continue
             }
@@ -763,6 +1064,83 @@ impl VirtualMicrophone {
         }
     }
 
+    // Swaps active looping and ambient emitters between LPF buckets when underwater_fac or submersion changes
+    // (VirtualMicrophone.cs:184, 366, AmbientSoundPlayer.cs:55). Uses a 2-tick hysteresis debounce to prevent thrash.
+    pub fn sync_lpf_buckets(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+    ) -> u32 needs Alloc {
+        var swapped: u32 = 0u32
+        let n = Vec.len(self.emitters.slots)
+        for i in 0usize..n {
+            if !self.emitters.slots[i].active {
+                continue
+            }
+            let slot_snap = self.emitters.slots[i]
+            if (!slot_snap.looping) or slot_snap.fading_out or slot_snap.pending_stop or (slot_snap.clip_idx == perr.INVALID_INDEX) {
+                continue
+            }
+            let m = Self.evaluate_slot_modifiers(in self, in slot_snap)
+            if m.lpf_bucket == slot_snap.lpf_bucket {
+                self.emitters.slots[i].lpf_pending_bucket = m.lpf_bucket
+                self.emitters.slots[i].lpf_debounce_ticks = 0u8
+                continue
+            }
+            if m.lpf_bucket != slot_snap.lpf_pending_bucket {
+                self.emitters.slots[i].lpf_pending_bucket = m.lpf_bucket
+                self.emitters.slots[i].lpf_debounce_ticks = 1u8
+                continue
+            }
+            let ticks = slot_snap.lpf_debounce_ticks + 1u8
+            if ticks < 2u8 {
+                self.emitters.slots[i].lpf_debounce_ticks = ticks
+                continue
+            }
+            let new_cid = sid.SoundLoader.ensure_clip_with_lpf(
+                inout loader,
+                inout mixer,
+                in pack,
+                slot_snap.clip_idx,
+                m.lpf_bucket,
+                true,
+            ) catch |_| { continue }
+            let is_amb = match slot_snap.kind {
+                .AmbientOmni | .AmbientDirectional | .AmbientSpot | .AmbientLoop => true,
+                _ => false,
+            }
+            let target_gain = m.gain * slot_snap.fade_gain
+            var pp = saudio.PlayParams.for_clip(new_cid)
+            pp.bus = if is_amb { svoice.BUS_AMBIENCE } else { svoice.BUS_SFX }
+            pp.priority = if is_amb { 175u8 } else { 180u8 }
+            pp.gain = target_gain
+            pp.pan = m.pan
+            pp.pitch = m.pitch
+            pp.looping = true
+            pp.spatial = false
+            let new_vid = saudio.MixerControl.play(inout mixer, pp) catch |_| {
+                sid.SoundLoader.unpin_clip_bucket(inout loader, slot_snap.clip_idx, m.lpf_bucket)
+                continue
+            }
+            let old_vid = slot_snap.voice_id
+            let old_bucket = slot_snap.lpf_bucket
+            self.emitters.slots[i].voice_id = new_vid
+            self.emitters.slots[i].lpf_bucket = m.lpf_bucket
+            self.emitters.slots[i].lpf_pending_bucket = m.lpf_bucket
+            self.emitters.slots[i].lpf_debounce_ticks = 0u8
+            self.emitters.slots[i].last_gain = target_gain
+            self.emitters.slots[i].last_pan = m.pan
+            self.emitters.slots[i].last_pitch = m.pitch
+            if saudio.VoiceId.is_valid(old_vid) {
+                let _ = saudio.MixerControl.stop_voice(inout mixer, old_vid) catch |_| {}
+            }
+            sid.SoundLoader.unpin_clip_bucket(inout loader, slot_snap.clip_idx, old_bucket)
+            swapped = swapped + 1u32
+        }
+        swapped
+    }
+
     // Standalone 40 Hz step that drains RT voice events and updates emitters.
     pub fn step_40hz(
         inout self: Self,
@@ -780,6 +1158,93 @@ impl VirtualMicrophone {
     }
 }
 
+fn hash_ascii_lower(s: Str) -> u64 {
+    var h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let prime: u64 = 0x0000_0100_0000_01B3u64
+    for i in 0usize..Slice.len(s) {
+        var b = s[i]
+        if (b >= 65u8) and (b <= 90u8) {
+            b = b + 32u8
+        }
+        h = (h ^ u64.from(b)) *% prime
+    }
+    h
+}
+
+fn find_ambient_clip_idx(in pack: paudio.AudioPack, sample_name: Str) -> Option[u32] {
+    match paudio.AudioPack.find_clip(in pack, sample_name) {
+        .Some(idx) => { return Option.[u32].Some(idx) }
+        .None => {},
+    }
+    let n = Slice.len(sample_name)
+    if n > 4usize {
+        let tail = Slice.sub(sample_name, n - 4usize, n)
+        if str_mod.eq_ignore_ascii_case(tail, ".ogg") or str_mod.eq_ignore_ascii_case(tail, ".wav") {
+            let stem = Slice.sub(sample_name, 0usize, n - 4usize)
+            return paudio.AudioPack.find_clip(in pack, stem)
+        }
+    }
+    Option.[u32].None
+}
+
+fn parse_f32_def(s: Str, fallback: f32) -> f32 {
+    let t = str_mod.trim(s)
+    if Slice.len(t) == 0usize {
+        return fallback
+    }
+    let v = tparse.parse_f64(t) catch |_| {
+        return fallback
+    }
+    f32.trunc(v)
+}
+
+// Parses DIR extra "<dirDeg>[><dopplerFac...]" matching DirectionalSound.cs:20-32.
+fn parse_dir_extra(extra: Str) -> (f32, f32) needs Alloc {
+    if Slice.len(extra) == 0usize {
+        return (180.0f32, 0.0f32)
+    }
+    let parts = str_mod.split(extra, "><")
+    let dir_deg = if Vec.len(parts) >= 1usize {
+        parse_f32_def(str_mod.span_slice(extra, parts[0usize]), 180.0f32)
+    } else {
+        180.0f32
+    }
+    let doppler = if Vec.len(parts) >= 2usize {
+        parse_f32_def(str_mod.span_slice(extra, parts[1usize]), 0.0f32)
+    } else {
+        0.0f32
+    }
+    (dir_deg, doppler)
+}
+
+// Parses SPOT extra "<posX><posY><radHX><radHY><dopplerFac><taper...>" matching SpotSound.cs:35-48.
+fn parse_spot_extra(extra: Str) -> (f32, f32, f32) needs Alloc {
+    if Slice.len(extra) == 0usize {
+        return (50.0f32, 0.0f32, 0.1f32)
+    }
+    let parts = str_mod.split(extra, "><")
+    var rad: f32 = 50.0f32
+    if Vec.len(parts) >= 4usize {
+        let rx = parse_f32_def(str_mod.span_slice(extra, parts[2usize]), -35.355f32)
+        let ry = parse_f32_def(str_mod.span_slice(extra, parts[3usize]), -35.355f32)
+        let r = f32.sqrt((rx * rx) + (ry * ry))
+        if r > 1.0f32 {
+            rad = r
+        }
+    }
+    let doppler = if Vec.len(parts) >= 5usize {
+        parse_f32_def(str_mod.span_slice(extra, parts[4usize]), 0.0f32)
+    } else {
+        0.0f32
+    }
+    let taper = if Vec.len(parts) >= 6usize {
+        parse_f32_def(str_mod.span_slice(extra, parts[5usize]), 0.1f32)
+    } else {
+        0.1f32
+    }
+    (rad, doppler, taper)
+}
+
 fn make_test_wav_pack() -> paudio.AudioPack needs Alloc {
     var pb = paudio.AudioPackBuilder.new()
     var pcm = cmedia.AudioPcmF32.new(48000u32, 1u16)
@@ -795,7 +1260,9 @@ fn make_test_wav_pack() -> paudio.AudioPack needs Alloc {
     let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s2, "tone_a", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32) catch |_| {}
     let s3 = paudio.AudioPackBuilder.begin_sound_id(inout pb, "PlayAll_Dual", paudio.SOUND_FLAG_PLAY_ALL, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1000.0f32) catch |_| 0u32
     let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s3, "tone_a", 1.0f32, 0.8f32, 0.8f32, 1.0f32, 1.0f32, 1.0f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.set_last_variant_extra(inout pb, 0.0f32, 0u16) catch |_| {}
     let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s3, "tone_a", 1.0f32, 0.6f32, 0.6f32, 1.1f32, 1.1f32, 1.0f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.set_last_variant_extra(inout pb, 0.0f32, 1u16) catch |_| {}
     let raw = paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
     let lim = perr.PackLimits.default_limits()
     let blob = mblob.MmapBlob.from_vec(move raw, in lim) catch |_| mblob.MmapBlob.empty()
@@ -936,7 +1403,7 @@ test "virtual microphone active upkeep room transition and pause-safe menu mic" 
         emit.EmitterHandle.invalid()
     }
     assert(emit.EmitterPool.begin_fade_out(inout svmic.emitters, h_fade, 1u32))
-    assert(VirtualMicrophone.update_chunk_position(inout svmic, h_move, 900.0f32, 200.0f32, 0.0f32, 0.0f32))
+    assert(VirtualMicrophone.update_chunk_position(inout svmic, h_move, 1000.0f32, 200.0f32, 0.0f32, 0.0f32))
     // Saturate the 64-slot SPSC ring.
     for _ in 0..80 {
         let _ = saudio.MixerControl.set_master_gain(inout smix, 1.0f32) catch |_| { break }
@@ -956,6 +1423,213 @@ test "virtual microphone active upkeep room transition and pause-safe menu mic" 
     let _ = VirtualMicrophone.step_40hz(inout svmic, inout smix, inout sloader, in pack) catch |_| assert(false)
     assert(!emit.EmitterPool.is_alive(in svmic.emitters, h_fade))
     assert(svmic.emitters.slots[usize.from(h_move.index)].last_pan > 0.5f32)
+
+    paudio.AudioPack.close(inout pack)
+}
+
+test "virtual microphone underwater biquad lpf ignore_effects bypass and omni dir spot ambients" {
+    var pb = paudio.AudioPackBuilder.new()
+    // High-frequency 6 kHz sine clip so underwater 1500 Hz LPF attenuates strongly while ignore_effects=1 bypasses.
+    var hi_pcm = cmedia.AudioPcmF32.new(48000u32, 1u16)
+    for i in 0usize..4800usize {
+        let ph = (math.TAU * 6000.0 * f64.from(i)) / 48000.0
+        Vec.push(inout hi_pcm.samples, f32.trunc(math.sin(ph)) * 0.6f32)
+    }
+    let wav_hi = codecs.encode_wav_pcm16(in hi_pcm) catch |_| Vec.[u8].new()
+    let wav_amb = codecs.encode_wav_pcm16(in hi_pcm) catch |_| Vec.[u8].new()
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "hi_tone", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 100u32, move wav_hi) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "AM_ENV-Wind", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_AMBIENT, 1u8, 16u8, 48000u32, 100u32, move wav_amb) catch |_| 0u32
+
+    let s_norm = paudio.AudioPackBuilder.begin_sound_id(inout pb, "Normal_Hi", 0u32, 0.0f32, 0.8f32, 1.0f32, 0.0f32, 0.0f32, 1000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_norm, "hi_tone", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.set_last_variant_extra(inout pb, 0.0f32, 0u16) catch |_| {}
+
+    let s_ign = paudio.AudioPackBuilder.begin_sound_id(inout pb, "Ignore_Hi", paudio.SOUND_FLAG_IGNORE_EFFECTS, 0.0f32, 0.8f32, 1.0f32, 0.0f32, 0.0f32, 1000.0f32) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.set_sound_id_extras(inout pb, s_ign, 1.0f32, 1.0f32, 0.0f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.add_sound_variant(inout pb, s_ign, "hi_tone", 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32) catch |_| {}
+    let _ = paudio.AudioPackBuilder.set_last_variant_extra(inout pb, 1.0f32, 0u16) catch |_| {}
+
+    let raw = paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
+    let plim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in plim) catch |_| mblob.MmapBlob.empty()
+    var pack = paudio.AudioPack.open_blob(move blob, in plim) catch |_| {
+        assert(false)
+        return
+    }
+
+    var mcfg = saudio.MixerConfig.default()
+    mcfg.smooth_ms = 0.0f32
+    let (mc1, me1) = saudio.create_mixer(mcfg) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    let (mc2, me2) = saudio.create_mixer(mcfg) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var mix1 = move mc1
+    var eng1 = move me1
+    var mix2 = move mc2
+    var eng2 = move me2
+    var ld1 = sid.SoundLoader.new()
+    var ld2 = sid.SoundLoader.new()
+    var vm1 = VirtualMicrophone.new(10u64)
+    var vm2 = VirtualMicrophone.new(10u64)
+    VirtualMicrophone.new_room(inout vm1, 0u32, 683.0f32, 384.0f32)
+    VirtualMicrophone.new_room(inout vm2, 0u32, 683.0f32, 384.0f32)
+    VirtualMicrophone.set_environment(inout vm1, 1.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    VirtualMicrophone.set_environment(inout vm2, 1.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+
+    let h1 = VirtualMicrophone.play_sound(inout vm1, inout mix1, inout ld1, in pack, "Normal_Hi", 0u32, 683.0f32, 384.0f32, 1.0f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    let h2 = VirtualMicrophone.play_sound(inout vm2, inout mix2, inout ld2, in pack, "Ignore_Hi", 0u32, 683.0f32, 384.0f32, 1.0f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    assert(emit.EmitterHandle.is_valid(h1) and emit.EmitterHandle.is_valid(h2))
+    assert(vm1.emitters.slots[usize.from(h1.index)].lpf_bucket == lpf_mod.LPF_BUCKET_UNDERWATER)
+    assert(vm2.emitters.slots[usize.from(h2.index)].lpf_bucket == lpf_mod.LPF_BUCKET_DRY)
+
+    var b1 = Vec.[f32].new()
+    var b2 = Vec.[f32].new()
+    Vec.resize(inout b1, 4800usize, 0.0f32)
+    Vec.resize(inout b2, 4800usize, 0.0f32)
+    var m1 = Vec.as_mut_slice(inout b1)
+    var m2 = Vec.as_mut_slice(inout b2)
+    saudio.MixerEngine.render_block(inout eng1, inout m1)
+    saudio.MixerEngine.render_block(inout eng2, inout m2)
+
+    var rms1: f64 = 0.0
+    var rms2: f64 = 0.0
+    for i in 480usize..4800usize {
+        rms1 = rms1 + (f64.from(b1[i]) * f64.from(b1[i]))
+        rms2 = rms2 + (f64.from(b2[i]) * f64.from(b2[i]))
+    }
+    // Underwater 6 kHz tone is heavily low-pass filtered while ignore_effects=1.0 stays bright!
+    assert((rms1 * 25.0) < rms2)
+
+    // Verify OMNI, DIR, and SPOT ambient sound playback and stem extension stripping ("AM_ENV-Wind.ogg").
+    VirtualMicrophone.set_environment(inout vm1, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let ho = VirtualMicrophone.play_ambient_omni(inout vm1, inout mix1, inout ld1, in pack, "AM_ENV-Wind.ogg", 0u32, 0.6f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    let hd = VirtualMicrophone.play_ambient_directional(inout vm1, inout mix1, inout ld1, in pack, "AM_ENV-Wind.ogg", 0u32, 0.6f32, 1.0f32, 90.0f32, 0.5f32) catch |_| emit.EmitterHandle.invalid()
+    let hs = VirtualMicrophone.play_ambient_spot(inout vm1, inout mix1, inout ld1, in pack, "AM_ENV-Wind.ogg", 0u32, 0.6f32, 1.0f32, 800.0f32, 384.0f32, 100.0f32, 0.2f32, 0.0f32) catch |_| emit.EmitterHandle.invalid()
+    assert(emit.EmitterHandle.is_valid(ho) and emit.EmitterHandle.is_valid(hd) and emit.EmitterHandle.is_valid(hs))
+    assert(vm1.emitters.slots[usize.from(ho.index)].last_pan == 0.0f32)
+    assert(vm1.emitters.slots[usize.from(hd.index)].last_pan > 0.99f32)
+    assert(vm1.emitters.slots[usize.from(hs.index)].last_pan > 0.2f32)
+
+    // Finding 5: active AmbientOmni transitions from DRY -> UNDERWATER when diving and back to DRY on surfacing.
+    assert(vm1.emitters.slots[usize.from(ho.index)].lpf_bucket == lpf_mod.LPF_BUCKET_DRY)
+    VirtualMicrophone.set_environment(inout vm1, 1.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let _ = VirtualMicrophone.sync_lpf_buckets(inout vm1, inout mix1, inout ld1, in pack)
+    let sw_down = VirtualMicrophone.sync_lpf_buckets(inout vm1, inout mix1, inout ld1, in pack)
+    assert(sw_down >= 1u32)
+    assert(vm1.emitters.slots[usize.from(ho.index)].lpf_bucket == lpf_mod.LPF_BUCKET_UNDERWATER)
+    VirtualMicrophone.set_environment(inout vm1, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let _ = VirtualMicrophone.sync_lpf_buckets(inout vm1, inout mix1, inout ld1, in pack)
+    let sw_up = VirtualMicrophone.sync_lpf_buckets(inout vm1, inout mix1, inout ld1, in pack)
+    assert(sw_up >= 1u32)
+    assert(vm1.emitters.slots[usize.from(ho.index)].lpf_bucket == lpf_mod.LPF_BUCKET_DRY)
+
+    // Finding 1 & Finding 7: sync_room_ambients resurrects pending_stop OMNI cleanly and excludes rwtw_sigil.ogg.
+    var wb = pworld.WorldPackBuilder.new()
+    let _ = pworld.WorldPackBuilder.add_region(inout wb, "SU", pworld.RegionEntry.{
+        code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+        default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+        first_room: 0u32, room_count: 1u32, first_gate: 0u32, gate_count: 0u32,
+        first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+        first_template: 0u32, template_count: 0u32,
+    }) catch |_| 0u32
+    let wind_ref = pworld.WorldPackBuilder.intern(inout wb, "AM_ENV-Wind.ogg") catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    let sigil_ref = pworld.WorldPackBuilder.intern(inout wb, "rwtw_sigil.ogg") catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    Vec.push(inout wb.ambient_sounds, pworld.AmbientSoundEntry.{
+        kind: pworld.AMBIENT_OMNI, pad0: 0u8, pad1: 0u16,
+        sample_off: wind_ref.off, sample_len: wind_ref.len,
+        x: 0.0f32, y: 0.0f32, volume: 0.6f32, pitch: 1.0f32, extra_off: 0u32, extra_len: 0u32,
+    })
+    Vec.push(inout wb.ambient_sounds, pworld.AmbientSoundEntry.{
+        kind: pworld.AMBIENT_OMNI, pad0: 0u8, pad1: 0u16,
+        sample_off: sigil_ref.off, sample_len: sigil_ref.len,
+        x: 0.0f32, y: 0.0f32, volume: 0.5f32, pitch: 1.0f32, extra_off: 0u32, extra_len: 0u32,
+    })
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SU_AMB", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: 4u32, height: 4u32, water_level: -1i32, default_water: -1i32, flags: 0u32,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: 0u32,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 2u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    let wraw = pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new()
+    let wblob = mblob.MmapBlob.from_vec(move wraw, in plim) catch |_| mblob.MmapBlob.empty()
+    var wpack = pworld.WorldPack.open_blob(move wblob, in plim) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    // Mark existing OMNI wind slot as pending_stop, then re-enter room: must clear pending_stop and stay alive.
+    vm1.emitters.slots[usize.from(ho.index)].fading_out = true
+    vm1.emitters.slots[usize.from(ho.index)].pending_stop = true
+    let _ = VirtualMicrophone.sync_room_ambients(inout vm1, inout mix1, inout ld1, in pack, in wpack, 0u32)
+    assert(!vm1.emitters.slots[usize.from(ho.index)].pending_stop)
+    assert(!vm1.emitters.slots[usize.from(ho.index)].fading_out)
+    let _ = VirtualMicrophone.step_40hz(inout vm1, inout mix1, inout ld1, in pack) catch |_| assert(false)
+    assert(vm1.emitters.slots[usize.from(ho.index)].active)
+
+    // Sigil OMNI emitter is never kept across rooms (always marked fading_out on sync_room_ambients).
+    let sig_slot = usize.from(ho.index)
+    vm1.emitters.slots[sig_slot].sample_hash = hash_ascii_lower("rwtw_sigil.ogg")
+    let _ = VirtualMicrophone.sync_room_ambients(inout vm1, inout mix1, inout ld1, in pack, in wpack, 0u32)
+    assert(vm1.emitters.slots[sig_slot].fading_out)
+    pworld.WorldPack.close(inout wpack)
+
+    // Finding 3: MenuMicrophone.set_ui_volume applies Rain World's volumeExponent curve (0.5^1.8 ~= 0.287).
+    var mm_full = MenuMicrophone.new(1u64)
+    var mm_half = MenuMicrophone.new(1u64)
+    let (umc1, ume1) = saudio.create_mixer(mcfg) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    let (umc2, ume2) = saudio.create_mixer(mcfg) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var umix1 = move umc1
+    var ueng1 = move ume1
+    var umix2 = move umc2
+    var ueng2 = move ume2
+    var uld1 = sid.SoundLoader.new()
+    var uld2 = sid.SoundLoader.new()
+    let _ = MenuMicrophone.set_ui_volume(inout mm_full, inout umix1, 1.0f32) catch |_| assert(false)
+    let _ = MenuMicrophone.set_ui_volume(inout mm_half, inout umix2, 0.5f32) catch |_| assert(false)
+    let _ = MenuMicrophone.play_sound_name(inout mm_full, inout umix1, inout uld1, in pack, "Normal_Hi", 0.8f32, 1.0f32) catch |_| 0u32
+    let _ = MenuMicrophone.play_sound_name(inout mm_half, inout umix2, inout uld2, in pack, "Normal_Hi", 0.8f32, 1.0f32) catch |_| 0u32
+    var ub1 = Vec.[f32].new()
+    var ub2 = Vec.[f32].new()
+    Vec.resize(inout ub1, 2400usize, 0.0f32)
+    Vec.resize(inout ub2, 2400usize, 0.0f32)
+    var um1 = Vec.as_mut_slice(inout ub1)
+    var um2 = Vec.as_mut_slice(inout ub2)
+    saudio.MixerEngine.render_block(inout ueng1, inout um1)
+    saudio.MixerEngine.render_block(inout ueng2, inout um2)
+    var urms1: f64 = 0.0
+    var urms2: f64 = 0.0
+    for i in 0usize..2400usize {
+        urms1 = urms1 + (f64.from(ub1[i]) * f64.from(ub1[i]))
+        urms2 = urms2 + (f64.from(ub2[i]) * f64.from(ub2[i]))
+    }
+    let uratio = math.sqrt(urms2 / urms1)
+    assert((uratio > 0.25) and (uratio < 0.33))
 
     paudio.AudioPack.close(inout pack)
 }
