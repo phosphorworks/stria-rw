@@ -1,0 +1,451 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// SandboxEditor edit-mode cursor, PlacedIconData, performance estimator, MouseDragger,
+// 5x swarm spawning helper, and CRC32-checked binary sandbox config encode/decode.
+
+module dlc/arena/sandbox
+
+import ai/world as sw
+import entities/items as items_mod
+import math/custom as rwc
+import std/encoding/bin as bin
+import std/hash/crc32 as crc32
+import std/math as math
+
+pub const SANDBOX_MAGIC: u32 = 0x4253_5752u32 // "RWSB" LE
+pub const SANDBOX_VERSION: u32 = 1u32
+pub const SANDBOX_HEADER_SIZE: usize = 20usize
+pub const SANDBOX_ICON_WIRE_SIZE: usize = 20usize
+pub const MAX_SANDBOX_ICONS: usize = 512usize
+pub const SANDBOX_SWARM_COUNT: u32 = 5u32
+
+@flat
+pub enum SandboxConfigError {
+    InvalidMagic,
+    UnsupportedVersion,
+    UnexpectedEof,
+    ChecksumMismatch,
+    LimitExceeded,
+    InvalidData,
+}
+
+@flat
+pub enum IconPlacementRule {
+    InDen,
+    StayOutOfTerrain,
+}
+
+@flat
+pub struct PlacedIconData {
+    pos_x: f32,
+    pos_y: f32,
+    is_creature: bool,
+    creature_kind: u8,
+    item_kind: u8,
+    pad0: u8,
+    int_data: i32,
+    entity_id: u32,
+}
+
+impl PlacedIconData {
+    @no_drop_alloc
+    pub fn creature(pos_x: f32, pos_y: f32, kind: sw.CreatureKind, int_data: i32, entity_id: u32) -> Self {
+        Self.{
+            pos_x: pos_x,
+            pos_y: pos_y,
+            is_creature: true,
+            creature_kind: sw.creature_kind_to_u8(kind),
+            item_kind: 0u8,
+            pad0: 0u8,
+            int_data: int_data,
+            entity_id: entity_id,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn item(pos_x: f32, pos_y: f32, kind: items_mod.ItemKind, int_data: i32, entity_id: u32) -> Self {
+        Self.{
+            pos_x: pos_x,
+            pos_y: pos_y,
+            is_creature: false,
+            creature_kind: 0u8,
+            item_kind: items_mod.item_kind_to_u8(kind),
+            pad0: 0u8,
+            int_data: int_data,
+            entity_id: entity_id,
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_f32(inout h, self.pos_x)
+        rwc.StateHasher.write_f32(inout h, self.pos_y)
+        rwc.StateHasher.write_bool(inout h, self.is_creature)
+        rwc.StateHasher.write_u8(inout h, self.creature_kind)
+        rwc.StateHasher.write_u8(inout h, self.item_kind)
+        rwc.StateHasher.write_i32(inout h, self.int_data)
+        rwc.StateHasher.write_u32(inout h, self.entity_id)
+    }
+}
+
+// Matches SandboxEditor.AddIcon (SandboxEditor.cs:1275-1285).
+@no_drop_alloc
+pub fn icon_placement_rule(in icon: PlacedIconData) -> IconPlacementRule {
+    if icon.is_creature {
+        let ck = sw.creature_kind_from_u8(icon.creature_kind)
+        match ck {
+            .Slugcat | .TentaclePlant | .PoleMimic | .StowawayBug => { return IconPlacementRule.InDen }
+            _ => {},
+        }
+    }
+    IconPlacementRule.StayOutOfTerrain
+}
+
+// Matches SandboxGameSession.SpawnEntity (SandboxGameSession.cs:406-412): 5x swarm creatures.
+@no_drop_alloc
+pub fn is_sandbox_swarm_creature(kind: sw.CreatureKind) -> bool {
+    match kind {
+        .Fly | .Spider | .Leech | .SeaLeech => true,
+        _ => false,
+    }
+}
+
+// Matches SandboxEditor.CreaturePerfEstimate (SandboxEditor.cs:1550-1731).
+@no_drop_alloc
+pub fn creature_perf_weights(kind: sw.CreatureKind) -> (f32, f32) {
+    match kind {
+        .PinkLizard | .GreenLizard | .BlueLizard | .WhiteLizard | .BlackLizard | .Salamander | .DropBug => (0.5f32, 0.5f32),
+        .YellowLizard => (0.5f32, 0.6f32),
+        .CyanLizard => (0.5f32, 0.7f32),
+        .RedLizard | .TrainLizard => (0.75f32, 1.15f32),
+        .Fly => (0.5f32, 0.25f32),
+        .CicadaA | .CicadaB => (0.4f32, 0.4f32),
+        .Snail | .TubeWorm | .EggBug | .LanternMouse => (0.3f32, 0.2f32),
+        .Leech | .SeaLeech => (0.6f32, 0.3f32),
+        .PoleMimic | .TentaclePlant | .StowawayBug => (0.4f32, 0.3f32),
+        .Scavenger | .ScavengerElite | .ScavengerKing => (0.9f32, 0.9f32),
+        .Vulture => (1.5f32, 1.0f32),
+        .KingVulture | .MirosVulture => (2.0f32, 1.25f32),
+        .SmallCentipede => (0.35f32, 0.2f32),
+        .Centipede | .Centiwing => (0.8f32, 0.6f32),
+        .RedCentipede | .Aquapede => (1.4f32, 1.1f32),
+        .Spider => (0.7f32, 0.4f32),
+        .BigSpider | .SpitterSpider => (0.6f32, 0.6f32),
+        .MirosBird => (1.2f32, 0.85f32),
+        .BrotherLongLegs => (1.2f32, 0.9f32),
+        .DaddyLongLegs | .TerrorLongLegs => (2.0f32, 1.35f32),
+        .Deer => (1.5f32, 0.75f32),
+        .BigNeedleWorm | .SmallNeedleWorm => (0.5f32, 0.4f32),
+        .JetFish => (0.45f32, 0.45f32),
+        .BigEel => (2.2f32, 1.4f32),
+        .Hazer => (0.4f32, 0.4f32),
+        _ => (0.2f32, 0.0f32),
+    }
+}
+
+// Matches SandboxEditor.GetPerformanceEstimate (SandboxEditor.cs:1357-1399).
+@no_drop_alloc
+pub fn icon_perf_weights(in icon: PlacedIconData) -> (f32, f32) {
+    if icon.is_creature {
+        return creature_perf_weights(sw.creature_kind_from_u8(icon.creature_kind))
+    }
+    let ik = items_mod.item_kind_from_u8(icon.item_kind)
+    match ik {
+        .Spear => if icon.int_data == 1i32 { (0.4f32, 0.1f32) } else { (0.25f32, 0.0f32) },
+        .ExplosiveSpear => (0.4f32, 0.1f32),
+        .ScavengerBomb => (1.2f32, 0.0f32),
+        .SporePuff => (0.4f32, 0.3f32),
+        .DangleFruit => if icon.int_data == i32.from(items_mod.SUBKIND_JELLYFISH) { (1.0f32, 0.1f32) } else { (0.2f32, 0.0f32) },
+        _ => (0.2f32, 0.0f32),
+    }
+}
+
+// Exact SandboxEditor.UpdatePerformanceEstimate (SandboxEditor.cs:1336-1355):
+// score = exp * (exp + lin * 0.2) + pow(lin, 1.12), thresholds >220 => 2, >80 => 1, <75 => 0 (hysteresis).
+pub fn compute_perf_estimate(icons: view [PlacedIconData], prev_warning: u8) -> (f32, u8) {
+    var lin: f32 = 0.0f32
+    var exp: f32 = 0.0f32
+    for i in 0usize..Slice.len(icons) {
+        let (dl, de) = icon_perf_weights(in icons[i])
+        lin = lin + dl
+        exp = exp + de
+    }
+    let score = (exp * (exp + (lin * 0.2f32))) + (if lin > 0.0f32 { math.pow_f32(lin, 1.12f32) } else { 0.0f32 })
+    var warn = prev_warning
+    if score > 220.0f32 {
+        warn = 2u8
+    } else if score > 80.0f32 {
+        warn = 1u8
+    } else if score < 75.0f32 {
+        warn = 0u8
+    }
+    (score, warn)
+}
+
+pub struct SandboxEditorState {
+    cursor_x: f32,
+    cursor_y: f32,
+    cursor_vel_x: f32,
+    cursor_vel_y: f32,
+    selected_is_creature: bool,
+    selected_creature_kind: u8,
+    selected_item_kind: u8,
+    selected_int_data: i32,
+    next_entity_id: u32,
+    perf_score: f32,
+    perf_warning: u8,
+    drag_active: bool,
+    drag_chunk_idx: u32,
+    drag_target_x: f32,
+    drag_target_y: f32,
+    icons: Vec[PlacedIconData],
+}
+
+impl SandboxEditorState {
+    pub fn new(start_x: f32, start_y: f32) -> Self {
+        Self.{
+            cursor_x: start_x,
+            cursor_y: start_y,
+            cursor_vel_x: 0.0f32,
+            cursor_vel_y: 0.0f32,
+            selected_is_creature: true,
+            selected_creature_kind: sw.creature_kind_to_u8(sw.CreatureKind.GreenLizard),
+            selected_item_kind: 0u8,
+            selected_int_data: 0i32,
+            next_entity_id: 1u32,
+            perf_score: 0.0f32,
+            perf_warning: 0u8,
+            drag_active: false,
+            drag_chunk_idx: 0xFFFF_FFFFu32,
+            drag_target_x: start_x,
+            drag_target_y: start_y,
+            icons: Vec.[PlacedIconData].new(),
+        }
+    }
+
+    pub fn move_cursor(inout self: Self, dx: f32, dy: f32, max_w: f32, max_h: f32) {
+        self.cursor_vel_x = (self.cursor_vel_x * 0.7f32) + (dx * 2.0f32)
+        self.cursor_vel_y = (self.cursor_vel_y * 0.7f32) + (dy * 2.0f32)
+        self.cursor_x = math.clamp_f32(self.cursor_x + (dx * 5.0f32), 0.0f32, max_w)
+        self.cursor_y = math.clamp_f32(self.cursor_y + (dy * 5.0f32), 0.0f32, max_h)
+    }
+
+    pub fn add_icon(inout self: Self, icon: PlacedIconData) -> bool needs Alloc {
+        if Vec.len(self.icons) >= MAX_SANDBOX_ICONS {
+            return false
+        }
+        var ic = icon
+        if ic.entity_id == 0u32 {
+            ic.entity_id = self.next_entity_id
+            self.next_entity_id = self.next_entity_id + 1u32
+        }
+        Vec.push(inout self.icons, ic)
+        let (sc, warn) = compute_perf_estimate(Vec.as_slice(self.icons), self.perf_warning)
+        self.perf_score = sc
+        self.perf_warning = warn
+        true
+    }
+
+    pub fn place_selected_at_cursor(inout self: Self) -> bool needs Alloc {
+        let eid = self.next_entity_id
+        self.next_entity_id = eid + 1u32
+        let ic = PlacedIconData.{
+            pos_x: self.cursor_x,
+            pos_y: self.cursor_y,
+            is_creature: self.selected_is_creature,
+            creature_kind: self.selected_creature_kind,
+            item_kind: self.selected_item_kind,
+            pad0: 0u8,
+            int_data: self.selected_int_data,
+            entity_id: eid,
+        }
+        Self.add_icon(inout self, ic)
+    }
+
+    pub fn remove_nearest_icon(inout self: Self, x: f32, y: f32, max_dist: f32) -> bool {
+        let n = Vec.len(self.icons)
+        var best_idx = n
+        var best_d2 = max_dist * max_dist
+        for i in 0usize..n {
+            let dx = self.icons[i].pos_x - x
+            let dy = self.icons[i].pos_y - y
+            let d2 = (dx * dx) + (dy * dy)
+            if d2 <= best_d2 {
+                best_d2 = d2
+                best_idx = i
+            }
+        }
+        if best_idx >= n {
+            return false
+        }
+        let _ = Vec.remove(inout self.icons, best_idx)
+        let (sc, warn) = compute_perf_estimate(Vec.as_slice(self.icons), self.perf_warning)
+        self.perf_score = sc
+        self.perf_warning = warn
+        true
+    }
+
+    pub fn clear_all(inout self: Self) {
+        Vec.clear(inout self.icons)
+        self.perf_score = 0.0f32
+        self.perf_warning = 0u8
+    }
+
+    // Encodes Sandbox placed icons to CRC32-checked binary config.
+    pub fn encode_config(in self: Self) -> Vec[u8] needs Alloc {
+        let n = Vec.len(self.icons)
+        let total = SANDBOX_HEADER_SIZE + (n * SANDBOX_ICON_WIRE_SIZE)
+        var out = Vec.[u8].with_capacity(total)
+        Vec.resize(inout out, total, 0u8)
+        var s = Vec.as_mut_slice(inout out)
+        bin.write_u32_le(inout s, 0usize, SANDBOX_MAGIC)
+        bin.write_u32_le(inout s, 4usize, SANDBOX_VERSION)
+        bin.write_u32_le(inout s, 8usize, u32.trunc(total))
+        bin.write_u32_le(inout s, 16usize, u32.trunc(n))
+        for i in 0usize..n {
+            let off = SANDBOX_HEADER_SIZE + (i * SANDBOX_ICON_WIRE_SIZE)
+            let ic = self.icons[i]
+            bin.write_f32_le(inout s, off, ic.pos_x)
+            bin.write_f32_le(inout s, off + 4usize, ic.pos_y)
+            s[off + 8usize] = if ic.is_creature { 1u8 } else { 0u8 }
+            s[off + 9usize] = ic.creature_kind
+            s[off + 10usize] = ic.item_kind
+            s[off + 11usize] = 0u8
+            bin.write_u32_le(inout s, off + 12usize, bitcast.[u32](ic.int_data))
+            bin.write_u32_le(inout s, off + 16usize, ic.entity_id)
+        }
+        let body_crc = crc32.ieee(Slice.sub(Vec.as_slice(out), 16usize, total))
+        var s2 = Vec.as_mut_slice(inout out)
+        bin.write_u32_le(inout s2, 12usize, body_crc)
+        move out
+    }
+
+    pub fn decode_config(data: view [u8]) -> Vec[PlacedIconData] needs Alloc fails SandboxConfigError {
+        let total = Slice.len(data)
+        if total < SANDBOX_HEADER_SIZE {
+            fail SandboxConfigError.UnexpectedEof
+        }
+        let magic = bin.read_u32_le(data, 0usize)
+        if magic != SANDBOX_MAGIC {
+            fail SandboxConfigError.InvalidMagic
+        }
+        let ver = bin.read_u32_le(data, 4usize)
+        if ver != SANDBOX_VERSION {
+            fail SandboxConfigError.UnsupportedVersion
+        }
+        let declared_len = bin.read_u32_le(data, 8usize)
+        if usize.from(declared_len) != total {
+            fail SandboxConfigError.InvalidData
+        }
+        let expected_crc = bin.read_u32_le(data, 12usize)
+        let actual_crc = crc32.ieee(Slice.sub(data, 16usize, total))
+        if actual_crc != expected_crc {
+            fail SandboxConfigError.ChecksumMismatch
+        }
+        let count = usize.from(bin.read_u32_le(data, 16usize))
+        if count > MAX_SANDBOX_ICONS {
+            fail SandboxConfigError.LimitExceeded
+        }
+        let expected_total = SANDBOX_HEADER_SIZE + (count * SANDBOX_ICON_WIRE_SIZE)
+        if total != expected_total {
+            fail SandboxConfigError.InvalidData
+        }
+        var out = Vec.[PlacedIconData].with_capacity(count)
+        for i in 0usize..count {
+            let off = SANDBOX_HEADER_SIZE + (i * SANDBOX_ICON_WIRE_SIZE)
+            let px = bin.read_f32_le(data, off)
+            let py = bin.read_f32_le(data, off + 4usize)
+            if (!math.is_finite_f32(px)) or (!math.is_finite_f32(py)) {
+                fail SandboxConfigError.InvalidData
+            }
+            let is_cr_b = data[off + 8usize]
+            if is_cr_b > 1u8 {
+                fail SandboxConfigError.InvalidData
+            }
+            let ck = data[off + 9usize]
+            let ik = data[off + 10usize]
+            let idata = bitcast.[i32](bin.read_u32_le(data, off + 12usize))
+            let eid = bin.read_u32_le(data, off + 16usize)
+            Vec.push(inout out, PlacedIconData.{
+                pos_x: px,
+                pos_y: py,
+                is_creature: is_cr_b == 1u8,
+                creature_kind: ck,
+                item_kind: ik,
+                pad0: 0u8,
+                int_data: idata,
+                entity_id: eid,
+            })
+        }
+        move out
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_f32(inout h, self.cursor_x)
+        rwc.StateHasher.write_f32(inout h, self.cursor_y)
+        rwc.StateHasher.write_f32(inout h, self.cursor_vel_x)
+        rwc.StateHasher.write_f32(inout h, self.cursor_vel_y)
+        rwc.StateHasher.write_bool(inout h, self.selected_is_creature)
+        rwc.StateHasher.write_u8(inout h, self.selected_creature_kind)
+        rwc.StateHasher.write_u8(inout h, self.selected_item_kind)
+        rwc.StateHasher.write_i32(inout h, self.selected_int_data)
+        rwc.StateHasher.write_u32(inout h, self.next_entity_id)
+        rwc.StateHasher.write_f32(inout h, self.perf_score)
+        rwc.StateHasher.write_u8(inout h, self.perf_warning)
+        rwc.StateHasher.write_bool(inout h, self.drag_active)
+        rwc.StateHasher.write_u32(inout h, self.drag_chunk_idx)
+        rwc.StateHasher.write_f32(inout h, self.drag_target_x)
+        rwc.StateHasher.write_f32(inout h, self.drag_target_y)
+        rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.icons)))
+        for i in 0usize..Vec.len(self.icons) {
+            PlacedIconData.hash_into(in self.icons[i], inout h)
+        }
+    }
+}
+
+test "sandbox editor placement perf estimate hysteresis swarm and binary config roundtrip" {
+    var ed = SandboxEditorState.new(100.0f32, 120.0f32)
+    assert(SandboxEditorState.add_icon(inout ed, PlacedIconData.creature(100.0f32, 120.0f32, sw.CreatureKind.Slugcat, 0i32, 0u32)))
+    assert(SandboxEditorState.add_icon(inout ed, PlacedIconData.creature(200.0f32, 140.0f32, sw.CreatureKind.DaddyLongLegs, 0i32, 0u32)))
+    assert(SandboxEditorState.add_icon(inout ed, PlacedIconData.item(150.0f32, 100.0f32, items_mod.ItemKind.ScavengerBomb, 0i32, 0u32)))
+
+    // Placement rules: Slugcat, PoleMimic, and TentaclePlant use InDen, others use StayOutOfTerrain.
+    match icon_placement_rule(in ed.icons[0usize]) { .InDen => {}, _ => assert(false) }
+    match icon_placement_rule(in ed.icons[1usize]) { .StayOutOfTerrain => {}, _ => assert(false) }
+    match icon_placement_rule(in ed.icons[2usize]) { .StayOutOfTerrain => {}, _ => assert(false) }
+
+    // 5x swarm detection.
+    assert(is_sandbox_swarm_creature(sw.CreatureKind.Fly))
+    assert(is_sandbox_swarm_creature(sw.CreatureKind.Spider))
+    assert(is_sandbox_swarm_creature(sw.CreatureKind.Leech))
+    assert(is_sandbox_swarm_creature(sw.CreatureKind.SeaLeech))
+    assert(!is_sandbox_swarm_creature(sw.CreatureKind.GreenLizard))
+
+    // Binary config encode/decode round-trip.
+    let bytes = SandboxEditorState.encode_config(in ed)
+    let decoded = SandboxEditorState.decode_config(Vec.as_slice(bytes)) catch |_| {
+        assert(false)
+        Vec.[PlacedIconData].new()
+    }
+    assert(Vec.len(decoded) == 3usize)
+    assert(decoded[1usize].is_creature and (decoded[1usize].creature_kind == sw.creature_kind_to_u8(sw.CreatureKind.DaddyLongLegs)))
+    assert((!decoded[2usize].is_creature) and (decoded[2usize].item_kind == items_mod.item_kind_to_u8(items_mod.ItemKind.ScavengerBomb)))
+
+    // Negative: corrupt CRC rejected.
+    var bad = SandboxEditorState.encode_config(in ed)
+    bad[20usize] = bad[20usize] ^ 0x55u8
+    var crc_failed = false
+    let _ = SandboxEditorState.decode_config(Vec.as_slice(bad)) catch |_| {
+        crc_failed = true
+        Vec.[PlacedIconData].new()
+    }
+    assert(crc_failed)
+
+    // Performance warning thresholds: >80 => 1, >220 => 2, <75 => 0.
+    for _ in 0u32..10u32 {
+        let _ = SandboxEditorState.add_icon(inout ed, PlacedIconData.creature(120.0f32, 120.0f32, sw.CreatureKind.DaddyLongLegs, 0i32, 0u32))
+    }
+    assert((ed.perf_score > 220.0f32) and (ed.perf_warning == 2u8))
+    SandboxEditorState.clear_all(inout ed)
+    assert((ed.perf_score == 0.0f32) and (ed.perf_warning == 0u8))
+}

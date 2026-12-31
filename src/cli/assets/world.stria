@@ -2526,10 +2526,266 @@ fn region_filter_allows(in region_filter: Vec[String], code: Str) -> bool {
     false
 }
 
+pub fn region_filter_contains_arena(in region_filter: Vec[String]) -> bool {
+    for i in 0usize..Vec.len(region_filter) {
+        if str_mod.eq_ignore_ascii_case(String.as_str(region_filter[i]), "ARENA") {
+            return true
+        }
+    }
+    false
+}
+
+fn is_arena_level_geom_file(rel_path: Str) -> bool needs Alloc {
+    let fname = match fs_path.file_name(rel_path) {
+        .Some(f) => f,
+        .None => { return false }
+    }
+    let low = str_mod.to_ascii_lower(fname)
+    let ls = String.as_str(low)
+    if !str_mod.ends_with(ls, ".txt") {
+        return false
+    }
+    if str_mod.ends_with(ls, "_settings.txt") or
+        str_mod.ends_with(ls, "_arena.txt") or
+        str_mod.ends_with(ls, "_properties.txt") or
+        str_mod.contains(ls, "unlockall") {
+        return false
+    }
+    true
+}
+
+fn compile_arena_levels_region(
+    in vfs: vfs_mod.LayeredVfs,
+    inout wb: pw.WorldPackBuilder,
+    inout compiled_rooms: Vec[CompiledRoomRef],
+    inout room_name_to_idx: strmap.StrMap[u32],
+) needs Alloc fails cerr.CompilerError {
+    let level_files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, "levels", ".txt")
+    if Vec.len(level_files) == 0usize {
+        return
+    }
+    let next_reg_idx = u32.trunc(Vec.len(wb.regions))
+    let first_room = u32.trunc(Vec.len(wb.rooms))
+    var room_count: u32 = 0u32
+    let empty_tpl_map = strmap.StrMap.[usize].new()
+    let empty_tpls = Vec.[CompiledTemplate].new()
+
+    for fi in 0usize..Vec.len(level_files) {
+        let rel = String.as_str(level_files[fi])
+        // Only direct children of levels/ (rejects challenges/ and any other nested directory, MultiplayerMenu.cs:265-279).
+        let is_direct_level = match fs_path.parent(rel) {
+            .Some(parent_dir) => str_mod.eq_ignore_ascii_case(parent_dir, "levels"),
+            .None => false,
+        }
+        if !is_direct_level {
+            continue
+        }
+        if !is_arena_level_geom_file(rel) {
+            continue
+        }
+        let stem = match fs_path.file_stem(rel) {
+            .Some(s) => s,
+            .None => { continue }
+        }
+        let rlow = str_mod.to_ascii_lower(stem)
+        if strmap.StrMap.contains(in room_name_to_idx, String.as_str(rlow)) {
+            continue
+        }
+        let abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, rel) {
+            .Some(p) => move p,
+            .None => { continue }
+        }
+        let gtxt = fs_ops.read_to_string(String.as_str(abs)) catch |_| String.new()
+        if String.len(gtxt) == 0usize {
+            continue
+        }
+        var geom = parse_room_geometry(String.as_str(gtxt)) catch |_| { continue }
+        if (geom.width == 0u32) or (geom.height == 0u32) {
+            continue
+        }
+        var flags: u32 = 0u32
+        if geom.water_level >= 0i32 { flags = flags | pw.ROOM_FLAG_HAS_WATER }
+        if geom.border_solid { flags = flags | pw.ROOM_FLAG_BORDER_SOLID }
+
+        let sc_first = u32.trunc(Vec.len(wb.shortcuts))
+        let node_first = u32.trunc(Vec.len(wb.nodes))
+        trace_shortcuts_and_nodes(inout geom, flags, inout wb)
+        let sc_count = u32.trunc(Vec.len(wb.shortcuts)) - sc_first
+        let node_count = u32.trunc(Vec.len(wb.nodes)) - node_first
+
+        let prox_off = u32.trunc(Vec.len(wb.terrain_prox))
+        let ai_off = u32.trunc(Vec.len(wb.aimap))
+        compute_terrain_prox_and_aimap(in geom, inout wb)
+
+        let cam_first = u32.trunc(Vec.len(wb.cameras))
+        let cam_count = u32.trunc(Vec.len(geom.cameras))
+        for ci in 0usize..Vec.len(geom.cameras) {
+            Vec.push(inout wb.cameras, geom.cameras[ci])
+        }
+        let tile_off = u32.trunc(Vec.len(wb.tiles))
+        let tile_len = u32.trunc(Vec.len(geom.tiles))
+        for ti in 0usize..Vec.len(geom.tiles) {
+            Vec.push(inout wb.tiles, geom.tiles[ti])
+        }
+
+        // Emit RoomExit entries for each NODE_EXIT in the arena room so ArenaGameSession spawn/den logic finds them!
+        let cur_room_idx = u32.trunc(Vec.len(wb.rooms))
+        let exit_first = u32.trunc(Vec.len(wb.exits))
+        var exit_count: u32 = 0u32
+        for ni in 0u32..node_count {
+            let nd = wb.nodes[usize.from(node_first + ni)]
+            if nd.node_type == pw.NODE_EXIT {
+                Vec.push(inout wb.exits, pw.RoomExit.{
+                    room_idx: cur_room_idx,
+                    exit_idx: exit_count,
+                    target_room_idx: perr.INVALID_INDEX,
+                    target_exit_idx: perr.INVALID_INDEX,
+                    tile_x: nd.tile_x,
+                    tile_y: nd.tile_y,
+                    target_name_off: 0u32,
+                    target_name_len: 0u32,
+                    conditional_slugcat_mask: ALL_SLUGCATS_MASK,
+                })
+                exit_count = exit_count + 1u32
+            }
+        }
+
+        var ef_f = u32.trunc(Vec.len(wb.effects))
+        var ef_c: u32 = 0u32
+        var ob_f = u32.trunc(Vec.len(wb.placed_objects))
+        var ob_c: u32 = 0u32
+        var am_f = u32.trunc(Vec.len(wb.ambient_sounds))
+        var am_c: u32 = 0u32
+        var settings_idx = perr.INVALID_INDEX
+        var room_effects = Vec.[ParsedEffectRec].new()
+        var room_ambients = Vec.[ParsedAmbientRec].new()
+        var settings_rel = String.from_str("levels/")
+        String.push_str(inout settings_rel, stem)
+        String.push_str(inout settings_rel, "_settings.txt")
+        let arena_settings_txt = match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(settings_rel)) {
+            .Some(sp_abs) => {
+                let st_raw = fs_ops.read_to_string(String.as_str(sp_abs)) catch |_| String.new()
+                if String.len(st_raw) > 0usize { Option.[String].Some(move st_raw) } else { Option.[String].None }
+            }
+            .None => Option.[String].None,
+        }
+        match move arena_settings_txt {
+            .Some(stxt) => {
+                let base_st = pw.RoomSettingsEntry.default_entry()
+                var st = parse_settings_into(
+                    String.as_str(stxt),
+                    base_st,
+                    in empty_tpl_map,
+                    in empty_tpls,
+                    -1i32,
+                    false,
+                    cur_room_idx,
+                    inout wb,
+                    inout room_effects,
+                    inout room_ambients,
+                    inout ob_f,
+                    inout ob_c,
+                ) catch |_| { fail cerr.CompilerError.PackError }
+                let snref = pw.WorldPackBuilder.intern(inout wb, stem) catch |_| { fail cerr.CompilerError.PackError }
+                st.name_off = snref.off
+                st.name_len = snref.len
+                settings_idx = u32.trunc(Vec.len(wb.settings))
+                Vec.push(inout wb.settings, st)
+            }
+            .None => {},
+        }
+        emit_room_effects_and_ambients(
+            in room_effects,
+            in room_ambients,
+            inout wb,
+            inout ef_f,
+            inout ef_c,
+            inout am_f,
+            inout am_c,
+        ) catch |_| { fail cerr.CompilerError.PackError }
+
+        let added_idx = pw.WorldPackBuilder.add_room(inout wb, stem, pw.RoomEntry.{
+            name_off: 0u32,
+            name_len: 0u32,
+            region_idx: next_reg_idx,
+            subregion_idx: perr.INVALID_INDEX,
+            width: geom.width,
+            height: geom.height,
+            water_level: geom.water_level,
+            default_water: geom.default_water,
+            flags: flags,
+            camera_first: cam_first,
+            camera_count: cam_count,
+            tile_offset: tile_off,
+            tile_len: tile_len,
+            exit_first: exit_first,
+            exit_count: exit_count,
+            shortcut_first: sc_first,
+            shortcut_count: sc_count,
+            node_first: node_first,
+            node_count: node_count,
+            placed_obj_first: ob_f,
+            placed_obj_count: ob_c,
+            effect_first: ef_f,
+            effect_count: ef_c,
+            ambient_sound_first: am_f,
+            ambient_sound_count: am_c,
+            spawn_first: 0u32,
+            spawn_count: 0u32,
+            settings_template_idx: perr.INVALID_INDEX,
+            settings_idx: settings_idx,
+            terrain_prox_offset: prox_off,
+            aimap_offset: ai_off,
+            reserved: 0u32,
+        }) catch |_| { fail cerr.CompilerError.PackError }
+        let _ = strmap.StrMap.insert(inout room_name_to_idx, String.as_str(rlow), added_idx)
+        Vec.push(inout compiled_rooms, CompiledRoomRef.{
+            name: String.from_str(stem),
+            region_code: String.from_str("arena"),
+            camera_count: if cam_count > 0u32 { cam_count } else { 1u32 },
+            room_idx: added_idx,
+        })
+        room_count = room_count + 1u32
+    }
+
+    if room_count > 0u32 {
+        let disp_ref = pw.WorldPackBuilder.intern(inout wb, "Arena") catch |_| { fail cerr.CompilerError.PackError }
+        let _ = pw.WorldPackBuilder.add_region(inout wb, "ARENA", pw.RegionEntry.{
+            code_off: 0u32,
+            code_len: 0u32,
+            display_name_off: disp_ref.off,
+            display_name_len: disp_ref.len,
+            default_palette: 0i32,
+            water_palette: 0i32,
+            first_prop: 0u32,
+            prop_count: 0u32,
+            first_room: first_room,
+            room_count: room_count,
+            first_gate: 0u32,
+            gate_count: 0u32,
+            first_shelter: 0u32,
+            shelter_count: 0u32,
+            first_subregion: 0u32,
+            subregion_count: 0u32,
+            first_template: 0u32,
+            template_count: 0u32,
+        }) catch |_| { fail cerr.CompilerError.PackError }
+    }
+}
+
 // Compiles all regions, rooms, geometry, shortcuts, proximity/AImap, settings, gates, spawns, and dialogues.
 pub fn compile_world(
     in vfs: vfs_mod.LayeredVfs,
     in region_filter: Vec[String],
+    inout wb: pw.WorldPackBuilder,
+) -> Vec[CompiledRoomRef] needs Alloc fails cerr.CompilerError {
+    compile_world_with_arenas(in vfs, in region_filter, region_filter_contains_arena(in region_filter), inout wb)?
+}
+
+pub fn compile_world_with_arenas(
+    in vfs: vfs_mod.LayeredVfs,
+    in region_filter: Vec[String],
+    include_arenas: bool,
     inout wb: pw.WorldPackBuilder,
 ) -> Vec[CompiledRoomRef] needs Alloc fails cerr.CompilerError {
     pw.WorldPackBuilder.populate_default_static_world(inout wb) catch |_| { fail cerr.CompilerError.PackError }
@@ -3499,6 +3755,10 @@ pub fn compile_world(
             .Some(ridx) => { mcmut[mci].room_b_idx = ridx }
             .None => {},
         }
+    }
+
+    if include_arenas {
+        compile_arena_levels_region(in vfs, inout wb, inout compiled_rooms, inout room_name_to_idx)?
     }
 
     move compiled_rooms
