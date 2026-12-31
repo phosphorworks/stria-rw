@@ -122,6 +122,8 @@ pub struct TickContext {
     moon_heart_restored: bool,
     campaign_ending_u8: u8,
     visited_echoes_mask: u32,
+    primed_echoes_mask: u32,
+    cycle_number: u32,
     slugcat_mask: u64,
     enabled_mods: mods_mod.EnabledMods,
     communities: sw.CreatureCommunities,
@@ -1408,9 +1410,10 @@ impl RoomSim {
                 oracle_mod.SLOracleState.sync_from_save_with_msc(inout sl, ctx.moon_neurons_remaining, ctx.revived_by_hunter, ctx.moon_heart_restored)
             }
             let eaten_n = items.neurons_eaten_this_tick
-            oracle_mod.SLOracleState.step_with_msc(
+            oracle_mod.SLOracleState.step_with_msc_class(
                 inout sl,
                 ridx,
+                ctx.slugcat_class,
                 player_present,
                 rwc.Vec2.new(player_x, player_y),
                 ctx.has_mark_of_communication,
@@ -1513,12 +1516,15 @@ impl RoomSim {
 
         if self.echo.enabled {
             var ec = self.echo
-            let already_vis = (ec.echo_id < 32u8) and ((ctx.visited_echoes_mask & (1u32 << u32.from(ec.echo_id))) != 0u32)
-            if already_vis {
-                ec.visited = true
-                ec.stage = echo_mod.EchoStage.Complete
+            let ebit = if ec.echo_id < 32u8 { 1u32 << u32.from(ec.echo_id) } else { 0u32 }
+            let saved_talked: u8 = if (ctx.visited_echoes_mask & ebit) != 0u32 {
+                echo_mod.ECHO_TALKED_MET
+            } else if (ctx.primed_echoes_mask & ebit) != 0u32 {
+                echo_mod.ECHO_TALKED_PRIMED
+            } else {
+                echo_mod.ECHO_TALKED_UNVISITED
             }
-            echo_mod.EchoState.step(
+            echo_mod.EchoState.step_with_msc(
                 inout ec,
                 ridx,
                 player_present,
@@ -1527,6 +1533,9 @@ impl RoomSim {
                 ctx.player_karma,
                 ctx.player_karma_cap,
                 ctx.karma_reinforced,
+                saved_talked,
+                ctx.enabled_mods.msc,
+                ctx.cycle_number,
                 inout out_cmds,
             )
             self.echo = ec
@@ -2834,13 +2843,17 @@ impl SimWorld {
                     }
                     .OracleMoonEvent(c) => {
                         let cur_n = i32.from(self.meta.save.moon_neurons_remaining) + c.neurons_delta
-                        self.meta.save.moon_neurons_remaining = if cur_n < 0i32 { 0u8 } else if cur_n > 5i32 { 5u8 } else { u8.trunc(cur_n) }
+                        let max_n = i32.from(save_mod.MOON_MAX_SAVED_NEURONS)
+                        self.meta.save.moon_neurons_remaining = if cur_n < 0i32 { 0u8 } else if cur_n > max_n { save_mod.MOON_MAX_SAVED_NEURONS } else { u8.trunc(cur_n) }
                         if c.revived_by_hunter {
                             self.meta.save.revived_by_hunter = true
                         }
                         if c.pearl_id > 0u16 {
                             save_mod.SaveState.mark_pearl_read(inout self.meta.save, c.pearl_id)
                         }
+                    }
+                    .EchoPrimed(c) => {
+                        save_mod.SaveState.mark_echo_primed(inout self.meta.save, c.echo_id)
                     }
                     .EchoEncounterComplete(c) => {
                         let ename = echo_mod.echo_room_name(c.echo_id)
@@ -2876,7 +2889,9 @@ impl SimWorld {
                                 self.meta.save.slugpups_unlocked = true
                             } else if c.event_kind == rcmd.MSC_EVENT_MOON_HEART_RESTORED {
                                 self.meta.save.moon_heart_restored = true
-                                self.meta.save.moon_neurons_remaining = 5u8
+                                if self.meta.save.moon_neurons_remaining < 5u8 {
+                                    self.meta.save.moon_neurons_remaining = 5u8
+                                }
                             } else if c.event_kind == rcmd.MSC_EVENT_BROADCAST_SENT {
                                 self.meta.save.spearmaster_broadcast_sent = true
                             } else if c.event_kind == rcmd.MSC_EVENT_CHIEFTAIN_DEFEATED {
@@ -3057,6 +3072,7 @@ impl SimWorld {
 
     pub fn sync_rooms_from_save(inout self: Self) {
         let emask = save_mod.SaveState.visited_echoes_mask(in self.meta.save)
+        let pmask = save_mod.SaveState.primed_echoes_mask(in self.meta.save)
         let moon_n = self.meta.save.moon_neurons_remaining
         let rev_h = self.meta.save.revived_by_hunter
         let moon_hr = self.meta.save.moon_heart_restored
@@ -3082,12 +3098,19 @@ impl SimWorld {
             }
             if self.rooms[i].echo.enabled {
                 let eid = self.rooms[i].echo.echo_id
-                let vis = (eid < 32u8) and ((emask & (1u32 << u32.from(eid))) != 0u32)
+                let ebit = if eid < 32u8 { 1u32 << u32.from(eid) } else { 0u32 }
+                let vis = (emask & ebit) != 0u32
+                let prm = (pmask & ebit) != 0u32
                 self.rooms[i].echo.visited = vis
                 if vis {
+                    self.rooms[i].echo.primed_state = echo_mod.ECHO_TALKED_MET
                     self.rooms[i].echo.stage = echo_mod.EchoStage.Complete
-                } else if echo_mod.echo_stage_to_u8(self.rooms[i].echo.stage) == echo_mod.echo_stage_to_u8(echo_mod.EchoStage.Complete) {
+                } else {
+                    self.rooms[i].echo.primed_state = if prm { echo_mod.ECHO_TALKED_PRIMED } else { echo_mod.ECHO_TALKED_UNVISITED }
                     self.rooms[i].echo.stage = echo_mod.EchoStage.Dormant
+                    self.rooms[i].echo.sequence_ticks = 0u16
+                    self.rooms[i].echo.fade_progress = 0.0f32
+                    self.rooms[i].echo.blue_flash_emitted = false
                 }
             }
             if self.rooms[i].void_sea.enabled {
@@ -3119,6 +3142,8 @@ impl SimWorld {
             moon_heart_restored: self.meta.save.moon_heart_restored,
             campaign_ending_u8: rcmd.campaign_ending_to_u8(self.meta.save.campaign_completed),
             visited_echoes_mask: save_mod.SaveState.visited_echoes_mask(in self.meta.save),
+            primed_echoes_mask: save_mod.SaveState.primed_echoes_mask(in self.meta.save),
+            cycle_number: self.meta.save.cycle_number,
             slugcat_mask: player_mod.slugcat_conditional_mask(self.meta.slugcat_class),
             enabled_mods: self.meta.enabled_mods,
             communities: self.meta.save.communities,
