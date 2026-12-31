@@ -79,8 +79,31 @@ pub fn strip_cr(s: Str) -> Str {
     s
 }
 
+// Unescapes literal "\n" sequences (as used by Rain World ModManager modify/ directives) into newlines.
+pub fn unescape_newlines(s: Str) -> String needs Alloc {
+    let n = Slice.len(s)
+    var out = String.with_capacity(n)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        if (s[i] == 92u8) and ((i + 1usize) < n) and (s[i + 1usize] == 110u8) {
+            String.push_str(inout out, "\n")
+            i = i + 2usize
+        } else {
+            String.push_str(inout out, Slice.sub(s, i, i + 1usize))
+            i = i + 1usize
+        }
+    }
+    move out
+}
+
 fn split_clean_lines(text: Str) -> Vec[String] needs Alloc {
     let clean = strip_bom(text)
+    if Slice.len(clean) == 0usize {
+        return Vec.[String].new()
+    }
     let spans = str_mod.split_lines(clean)
     var out = Vec.[String].with_capacity(Vec.len(spans))
     for i in 0usize..Vec.len(spans) {
@@ -101,6 +124,492 @@ fn join_lines(in lines: Vec[String]) -> String needs Alloc {
     }
     move out
 }
+
+fn push_expanded_lines(inout dst: Vec[String], text: Str) needs Alloc {
+    if !str_mod.contains(text, "\n") {
+        Vec.push(inout dst, String.from_str(text))
+        return
+    }
+    let spans = str_mod.split_lines(text)
+    for i in 0usize..Vec.len(spans) {
+        Vec.push(inout dst, String.from_str(strip_cr(str_mod.span_slice(text, spans[i]))))
+    }
+}
+
+// ---- Lightweight regex matcher for [FINDREGEX] and [FINDLINEREGEX] ----
+
+@flat
+struct RegexMatch {
+    start: usize,
+    end: usize,
+}
+
+fn is_ascii_word(ch: u8) -> bool {
+    ((ch >= 48u8) and (ch <= 57u8)) or
+        ((ch >= 65u8) and (ch <= 90u8)) or
+        ((ch >= 97u8) and (ch <= 122u8)) or
+        (ch == 95u8)
+}
+
+fn is_ascii_space(ch: u8) -> bool {
+    (ch == 32u8) or (ch == 9u8) or (ch == 10u8) or (ch == 13u8)
+}
+
+fn is_word_boundary(text: Str, pos: usize) -> bool {
+    let n = Slice.len(text)
+    let left_w = if pos > 0usize { is_ascii_word(text[pos - 1usize]) } else { false }
+    let right_w = if pos < n { is_ascii_word(text[pos]) } else { false }
+    left_w != right_w
+}
+
+fn match_char_class(pat: Str, cls_start: usize, cls_end: usize, ch: u8) -> bool {
+    var pos = cls_start
+    var negate = false
+    if (pos < cls_end) and (pat[pos] == 94u8) {
+        negate = true
+        pos = pos + 1usize
+    }
+    var matched = false
+    loop {
+        if pos >= cls_end {
+            break
+        }
+        var c_lo = pat[pos]
+        if (c_lo == 92u8) and ((pos + 1usize) < cls_end) {
+            let esc = pat[pos + 1usize]
+            pos = pos + 2usize
+            if esc == 100u8 {
+                if (ch >= 48u8) and (ch <= 57u8) { matched = true }
+                continue
+            } else if esc == 68u8 {
+                if !((ch >= 48u8) and (ch <= 57u8)) { matched = true }
+                continue
+            } else if esc == 119u8 {
+                if is_ascii_word(ch) { matched = true }
+                continue
+            } else if esc == 87u8 {
+                if !is_ascii_word(ch) { matched = true }
+                continue
+            } else if esc == 115u8 {
+                if is_ascii_space(ch) { matched = true }
+                continue
+            } else if esc == 83u8 {
+                if !is_ascii_space(ch) { matched = true }
+                continue
+            }
+            c_lo = esc
+        } else {
+            pos = pos + 1usize
+        }
+        if ((pos + 1usize) < cls_end) and (pat[pos] == 45u8) {
+            var c_hi = pat[pos + 1usize]
+            if (c_hi == 92u8) and ((pos + 2usize) < cls_end) {
+                c_hi = pat[pos + 2usize]
+                pos = pos + 3usize
+            } else {
+                pos = pos + 2usize
+            }
+            if (ch >= c_lo) and (ch <= c_hi) {
+                matched = true
+            }
+        } else if ch == c_lo {
+            matched = true
+        }
+    }
+    if negate { !matched } else { matched }
+}
+
+// Finds the closing ')' for '(' at open_pos, respecting escapes and [...].
+fn find_group_end(pat: Str, open_pos: usize, limit: usize) -> usize {
+    var depth: usize = 1usize
+    var p = open_pos + 1usize
+    var in_cls = false
+    loop {
+        if p >= limit {
+            return limit
+        }
+        let ch = pat[p]
+        if ch == 92u8 {
+            p = p + 2usize
+            continue
+        }
+        if in_cls {
+            if ch == 93u8 { in_cls = false }
+            p = p + 1usize
+            continue
+        }
+        if ch == 91u8 {
+            in_cls = true
+        } else if ch == 40u8 {
+            depth = depth + 1usize
+        } else if ch == 41u8 {
+            depth = depth - 1usize
+            if depth == 0usize {
+                return p
+            }
+        }
+        p = p + 1usize
+    }
+}
+
+fn find_class_end(pat: Str, open_pos: usize, limit: usize) -> usize {
+    var p = open_pos + 1usize
+    if (p < limit) and (pat[p] == 94u8) { p = p + 1usize }
+    if (p < limit) and (pat[p] == 93u8) { p = p + 1usize }
+    loop {
+        if p >= limit { return limit }
+        if pat[p] == 92u8 {
+            p = p + 2usize
+            continue
+        }
+        if pat[p] == 93u8 {
+            return p
+        }
+        p = p + 1usize
+    }
+}
+
+// Matches a single non-group atom at pat[pi] against text[ti] and returns true on match.
+fn match_atom_byte(pat: Str, pi: usize, atom_end: usize, ch: u8) -> bool {
+    let c = pat[pi]
+    if c == 46u8 {
+        return ch != 10u8
+    }
+    if c == 91u8 {
+        return match_char_class(pat, pi + 1usize, atom_end - 1usize, ch)
+    }
+    if (c == 92u8) and ((pi + 1usize) < atom_end) {
+        let esc = pat[pi + 1usize]
+        if esc == 100u8 { return (ch >= 48u8) and (ch <= 57u8) }
+        if esc == 68u8 { return !((ch >= 48u8) and (ch <= 57u8)) }
+        if esc == 119u8 { return is_ascii_word(ch) }
+        if esc == 87u8 { return !is_ascii_word(ch) }
+        if esc == 115u8 { return is_ascii_space(ch) }
+        if esc == 83u8 { return !is_ascii_space(ch) }
+        return ch == esc
+    }
+    ch == c
+}
+
+// Recursive backtracking regex engine for a branch pat[p_start..p_end] anchored at text[ti].
+fn regex_match_alt(pat: Str, p_start: usize, p_end: usize, text: Str, ti: usize, depth: usize) -> Option[usize] needs Alloc {
+    if depth > 64usize {
+        return Option.[usize].None
+    }
+    // Split top-level '|' alternations inside [p_start, p_end).
+    var b_start = p_start
+    var p = p_start
+    var paren: usize = 0usize
+    var in_cls = false
+    loop {
+        if p >= p_end {
+            return regex_match_seq(pat, b_start, p_end, text, ti, depth + 1usize)
+        }
+        let ch = pat[p]
+        if ch == 92u8 {
+            p = p + 2usize
+            continue
+        }
+        if in_cls {
+            if ch == 93u8 { in_cls = false }
+            p = p + 1usize
+            continue
+        }
+        if ch == 91u8 {
+            in_cls = true
+        } else if ch == 40u8 {
+            paren = paren + 1usize
+        } else if (ch == 41u8) and (paren > 0usize) {
+            paren = paren - 1usize
+        } else if (ch == 124u8) and (paren == 0usize) {
+            match regex_match_seq(pat, b_start, p, text, ti, depth + 1usize) {
+                .Some(end_pos) => { return Option.[usize].Some(end_pos) }
+                .None => {},
+            }
+            b_start = p + 1usize
+        }
+        p = p + 1usize
+    }
+}
+
+fn regex_match_seq(pat: Str, pi: usize, p_end: usize, text: Str, ti: usize, depth: usize) -> Option[usize] needs Alloc {
+    if depth > 64usize {
+        return Option.[usize].None
+    }
+    if pi >= p_end {
+        return Option.[usize].Some(ti)
+    }
+    let ch = pat[pi]
+    let tlen = Slice.len(text)
+
+    // Zero-width assertions.
+    if ch == 94u8 {
+        if ti != 0usize { return Option.[usize].None }
+        return regex_match_seq(pat, pi + 1usize, p_end, text, ti, depth + 1usize)
+    }
+    if ch == 36u8 {
+        if ti != tlen { return Option.[usize].None }
+        return regex_match_seq(pat, pi + 1usize, p_end, text, ti, depth + 1usize)
+    }
+    if (ch == 92u8) and ((pi + 1usize) < p_end) and (pat[pi + 1usize] == 98u8) {
+        if !is_word_boundary(text, ti) { return Option.[usize].None }
+        return regex_match_seq(pat, pi + 2usize, p_end, text, ti, depth + 1usize)
+    }
+
+    // Parse atom span [pi, atom_end) and optional quantifier.
+    var is_group = false
+    var atom_end = pi + 1usize
+    if ch == 40u8 {
+        let gend = find_group_end(pat, pi, p_end)
+        atom_end = if gend < p_end { gend + 1usize } else { p_end }
+        is_group = true
+    } else if ch == 91u8 {
+        let cend = find_class_end(pat, pi, p_end)
+        atom_end = if cend < p_end { cend + 1usize } else { p_end }
+    } else if (ch == 92u8) and ((pi + 1usize) < p_end) {
+        atom_end = pi + 2usize
+    }
+
+    var quant: u8 = 0u8
+    var lazy = false
+    var next_pi = atom_end
+    if atom_end < p_end {
+        let q = pat[atom_end]
+        if (q == 42u8) or (q == 43u8) or (q == 63u8) {
+            quant = q
+            next_pi = atom_end + 1usize
+            // Record optional non-greedy '?' after quantifier.
+            if (next_pi < p_end) and (pat[next_pi] == 63u8) {
+                lazy = true
+                next_pi = next_pi + 1usize
+            }
+        }
+    }
+
+    if is_group {
+        var inner_start = pi + 1usize
+        let inner_end = if atom_end > inner_start { atom_end - 1usize } else { inner_start }
+        // Support non-capturing (?:...) group prefix.
+        if ((inner_start + 1usize) < inner_end) and (pat[inner_start] == 63u8) and (pat[inner_start + 1usize] == 58u8) {
+            inner_start = inner_start + 2usize
+        }
+        if quant == 63u8 {
+            if lazy {
+                match regex_match_seq(pat, next_pi, p_end, text, ti, depth + 1usize) {
+                    .Some(end_p) => { return Option.[usize].Some(end_p) }
+                    .None => {},
+                }
+                match regex_match_alt(pat, inner_start, inner_end, text, ti, depth + 1usize) {
+                    .Some(mid) => { return regex_match_seq(pat, next_pi, p_end, text, mid, depth + 1usize) }
+                    .None => { return Option.[usize].None }
+                }
+            }
+            match regex_match_alt(pat, inner_start, inner_end, text, ti, depth + 1usize) {
+                .Some(mid) => match regex_match_seq(pat, next_pi, p_end, text, mid, depth + 1usize) {
+                    .Some(end_p) => { return Option.[usize].Some(end_p) }
+                    .None => {},
+                },
+                .None => {},
+            }
+            return regex_match_seq(pat, next_pi, p_end, text, ti, depth + 1usize)
+        }
+        if (quant == 42u8) or (quant == 43u8) {
+            // Collect all repetition end positions (bounded to avoid zero-width loops).
+            var ends = Vec.[usize].new()
+            var cur = ti
+            if quant == 42u8 {
+                Vec.push(inout ends, ti)
+            }
+            loop {
+                if Vec.len(ends) >= 258usize {
+                    break
+                }
+                match regex_match_alt(pat, inner_start, inner_end, text, cur, depth + 1usize) {
+                    .Some(nxt) => {
+                        if nxt <= cur {
+                            break
+                        }
+                        Vec.push(inout ends, nxt)
+                        cur = nxt
+                    }
+                    .None => { break }
+                }
+            }
+            let end_cnt = Vec.len(ends)
+            if end_cnt == 0usize {
+                return Option.[usize].None
+            }
+            if lazy {
+                for k in 0usize..end_cnt {
+                    match regex_match_seq(pat, next_pi, p_end, text, ends[k], depth + 1usize) {
+                        .Some(end_p) => { return Option.[usize].Some(end_p) }
+                        .None => {},
+                    }
+                }
+            } else {
+                var k = end_cnt
+                loop {
+                    if k == 0usize {
+                        break
+                    }
+                    k = k - 1usize
+                    match regex_match_seq(pat, next_pi, p_end, text, ends[k], depth + 1usize) {
+                        .Some(end_p) => { return Option.[usize].Some(end_p) }
+                        .None => {},
+                    }
+                }
+            }
+            return Option.[usize].None
+        }
+        match regex_match_alt(pat, inner_start, inner_end, text, ti, depth + 1usize) {
+            .Some(mid) => { return regex_match_seq(pat, next_pi, p_end, text, mid, depth + 1usize) }
+            .None => { return Option.[usize].None }
+        }
+    }
+
+    if quant == 0u8 {
+        if (ti < tlen) and match_atom_byte(pat, pi, atom_end, text[ti]) {
+            return regex_match_seq(pat, next_pi, p_end, text, ti + 1usize, depth + 1usize)
+        }
+        return Option.[usize].None
+    }
+    if quant == 63u8 {
+        if lazy {
+            match regex_match_seq(pat, next_pi, p_end, text, ti, depth + 1usize) {
+                .Some(end_p) => { return Option.[usize].Some(end_p) }
+                .None => {},
+            }
+            if (ti < tlen) and match_atom_byte(pat, pi, atom_end, text[ti]) {
+                return regex_match_seq(pat, next_pi, p_end, text, ti + 1usize, depth + 1usize)
+            }
+            return Option.[usize].None
+        }
+        if (ti < tlen) and match_atom_byte(pat, pi, atom_end, text[ti]) {
+            match regex_match_seq(pat, next_pi, p_end, text, ti + 1usize, depth + 1usize) {
+                .Some(end_p) => { return Option.[usize].Some(end_p) }
+                .None => {},
+            }
+        }
+        return regex_match_seq(pat, next_pi, p_end, text, ti, depth + 1usize)
+    }
+
+    // '*' or '+' single-byte atom: iterate upward when lazy, downward when greedy.
+    let min_rep: usize = if quant == 43u8 { 1usize } else { 0usize }
+    var max_ti = ti
+    loop {
+        if (max_ti >= tlen) or !match_atom_byte(pat, pi, atom_end, text[max_ti]) {
+            break
+        }
+        max_ti = max_ti + 1usize
+    }
+    if (max_ti - ti) < min_rep {
+        return Option.[usize].None
+    }
+    if lazy {
+        var try_ti = ti + min_rep
+        loop {
+            match regex_match_seq(pat, next_pi, p_end, text, try_ti, depth + 1usize) {
+                .Some(end_p) => { return Option.[usize].Some(end_p) }
+                .None => {},
+            }
+            if try_ti >= max_ti {
+                break
+            }
+            try_ti = try_ti + 1usize
+        }
+        return Option.[usize].None
+    }
+    var try_ti = max_ti
+    loop {
+        match regex_match_seq(pat, next_pi, p_end, text, try_ti, depth + 1usize) {
+            .Some(end_p) => { return Option.[usize].Some(end_p) }
+            .None => {},
+        }
+        if try_ti <= (ti + min_rep) {
+            break
+        }
+        try_ti = try_ti - 1usize
+    }
+    Option.[usize].None
+}
+
+fn regex_find_from(text: Str, pat: Str, from: usize) -> Option[RegexMatch] needs Alloc {
+    let tlen = Slice.len(text)
+    let plen = Slice.len(pat)
+    if plen == 0usize {
+        return Option.[RegexMatch].None
+    }
+    var start = from
+    loop {
+        if start > tlen {
+            break
+        }
+        match regex_match_alt(pat, 0usize, plen, text, start, 0usize) {
+            .Some(end_p) => { return Option.[RegexMatch].Some(RegexMatch.{ start: start, end: end_p }) }
+            .None => {},
+        }
+        start = start + 1usize
+    }
+    Option.[RegexMatch].None
+}
+
+fn regex_find_all(text: Str, pat: Str) -> Vec[RegexMatch] needs Alloc {
+    var out = Vec.[RegexMatch].new()
+    let tlen = Slice.len(text)
+    var pos: usize = 0usize
+    loop {
+        if pos > tlen {
+            break
+        }
+        match regex_find_from(text, pat, pos) {
+            .Some(m) => {
+                Vec.push(inout out, m)
+                pos = if m.end > m.start { m.end } else { m.start + 1usize }
+            }
+            .None => { break }
+        }
+    }
+    move out
+}
+
+fn substr_find_all(text: Str, needle: Str) -> Vec[RegexMatch] needs Alloc {
+    var out = Vec.[RegexMatch].new()
+    let nlen = Slice.len(needle)
+    let tlen = Slice.len(text)
+    if nlen == 0usize {
+        return move out
+    }
+    var pos: usize = 0usize
+    loop {
+        if pos > tlen {
+            break
+        }
+        let tail = Slice.sub(text, pos, tlen)
+        match str_mod.find(tail, needle) {
+            .Some(rel) => {
+                let s = pos + rel
+                Vec.push(inout out, RegexMatch.{ start: s, end: s + nlen })
+                pos = s + nlen
+            }
+            .None => { break }
+        }
+    }
+    move out
+}
+
+fn substr_find_all_word_bounded(text: Str, needle: Str) -> Vec[RegexMatch] needs Alloc {
+    let raw = substr_find_all(text, needle)
+    var out = Vec.[RegexMatch].new()
+    for i in 0usize..Vec.len(raw) {
+        let m = raw[i]
+        if is_word_boundary(text, m.start) and is_word_boundary(text, m.end) {
+            Vec.push(inout out, m)
+        }
+    }
+    move out
+}
+
+// ---- [MERGE] handlers (world_*.txt sections & RoomSettings list-union merge) ----
 
 fn is_world_section_header(s: Str) -> bool {
     (s == "ROOMS") or
@@ -152,9 +661,156 @@ fn flush_merge_section(inout base: Vec[String], sec: Str, in cur_lines: Vec[Stri
     }
 }
 
-// Merges a Rain World [MERGE] block into base lines (handles world_*.txt sections and KV files).
-fn apply_merge_block(inout base: Vec[String], in block: Vec[String]) needs Alloc {
-    // Check if block uses world_*.txt section headers.
+fn is_room_settings_list_key(key: Str) -> bool {
+    (key == "Effects") or
+        (key == "PlacedObjects") or
+        (key == "AmbientSounds") or
+        (key == "Triggers")
+}
+
+fn is_room_settings_path(rel_path: Str) -> bool needs Alloc {
+    if Slice.len(rel_path) == 0usize {
+        return false
+    }
+    let low = str_mod.to_ascii_lower(rel_path)
+    let ls = String.as_str(low)
+    str_mod.ends_with(ls, "_settings.txt") or
+        str_mod.contains(ls, "_settingstemplate_") or
+        str_mod.contains(ls, "_settings-")
+}
+
+fn block_looks_like_room_settings(in block: Vec[String]) -> bool {
+    for i in 0usize..Vec.len(block) {
+        let line = str_mod.trim(String.as_str(block[i]))
+        match str_mod.find(line, ":") {
+            .Some(colon) => {
+                let k = str_mod.trim(Slice.sub(line, 0usize, colon))
+                if is_room_settings_list_key(k) or (k == "FadePalette") or (k == "Template") {
+                    return true
+                }
+            }
+            .None => {},
+        }
+    }
+    false
+}
+
+// Splits a room-settings list value on ", " matching Regex.Split(Custom.ValidateSpacedDelimiter(val, ","), ", ")
+// (ModManager.cs:3108-3180, RoomSettings.cs:1416-1425). Never falls back to bare "," so multi-slider Effects
+// and comma-bearing PlacedObjects (such as Rainbow) stay intact.
+fn split_settings_list_items(val: Str) -> Vec[String] needs Alloc {
+    var out = Vec.[String].new()
+    if Slice.len(str_mod.trim(val)) == 0usize {
+        return move out
+    }
+    let spans = str_mod.split(val, ", ")
+    for i in 0usize..Vec.len(spans) {
+        var item = str_mod.trim(str_mod.span_slice(val, spans[i]))
+        if str_mod.ends_with(item, ",") {
+            item = str_mod.trim(Slice.sub(item, 0usize, Slice.len(item) - 1usize))
+        }
+        if Slice.len(item) > 0usize {
+            Vec.push(inout out, String.from_str(item))
+        }
+    }
+    move out
+}
+
+fn count_csv_items(s: Str) -> usize needs Alloc {
+    let parts = str_mod.split(s, ",")
+    Vec.len(parts)
+}
+
+// Rain World ModManager.MergeRoomSettings: key-value overlay with list-union merging for
+// Effects, PlacedObjects, AmbientSounds, and Triggers (ModManager.cs:3108-3180).
+fn merge_room_settings(inout base: Vec[String], in block: Vec[String]) needs Alloc {
+    var lines_out = Vec.[String].new()
+    var key_to_idx = strmap.StrMap.[usize].new()
+
+    for pass in 0usize..2usize {
+        let src_len = if pass == 0usize { Vec.len(base) } else { Vec.len(block) }
+        for j in 0usize..src_len {
+            let raw = if pass == 0usize { String.as_str(base[j]) } else { String.as_str(block[j]) }
+            let colon = match str_mod.find(raw, ":") {
+                .Some(c) => c,
+                .None => { continue }
+            }
+            let key = str_mod.trim(Slice.sub(raw, 0usize, colon))
+            if Slice.len(key) == 0usize {
+                continue
+            }
+            let val = Slice.sub(raw, colon + 1usize, Slice.len(raw))
+            match strmap.StrMap.get(in key_to_idx, key) {
+                .Some(idx) => {
+                    if is_room_settings_list_key(key) {
+                        let existing_raw = String.as_str(lines_out[idx])
+                        let ex_colon = match str_mod.find(existing_raw, ":") {
+                            .Some(c) => c,
+                            .None => 0usize,
+                        }
+                        let ex_val = Slice.sub(existing_raw, ex_colon + 1usize, Slice.len(existing_raw))
+                        let ex_items = split_settings_list_items(ex_val)
+                        let new_items = split_settings_list_items(val)
+                        var seen = strmap.StrMap.[bool].new()
+                        var merged = String.from_str(key)
+                        String.push_str(inout merged, ": ")
+                        var added: usize = 0usize
+                        for k in 0usize..Vec.len(ex_items) {
+                            let it = String.as_str(ex_items[k])
+                            if !strmap.StrMap.contains(in seen, it) {
+                                let _ = strmap.StrMap.insert(inout seen, it, true)
+                                if added > 0usize {
+                                    String.push_str(inout merged, ", ")
+                                }
+                                String.push_str(inout merged, it)
+                                added = added + 1usize
+                            }
+                        }
+                        for k in 0usize..Vec.len(new_items) {
+                            let it = String.as_str(new_items[k])
+                            if !strmap.StrMap.contains(in seen, it) {
+                                let _ = strmap.StrMap.insert(inout seen, it, true)
+                                if added > 0usize {
+                                    String.push_str(inout merged, ", ")
+                                }
+                                String.push_str(inout merged, it)
+                                added = added + 1usize
+                            }
+                        }
+                        if added > 0usize {
+                            String.push_str(inout merged, ", ")
+                        }
+                        var lm = Vec.as_mut_slice(inout lines_out)
+                        lm[idx] = move merged
+                    } else if key == "FadePalette" {
+                        let existing_raw = String.as_str(lines_out[idx])
+                        let ex_colon = match str_mod.find(existing_raw, ":") {
+                            .Some(c) => c,
+                            .None => 0usize,
+                        }
+                        let ex_val = Slice.sub(existing_raw, ex_colon + 1usize, Slice.len(existing_raw))
+                        if count_csv_items(val) >= count_csv_items(ex_val) {
+                            var lm = Vec.as_mut_slice(inout lines_out)
+                            lm[idx] = String.from_str(raw)
+                        }
+                    } else {
+                        var lm = Vec.as_mut_slice(inout lines_out)
+                        lm[idx] = String.from_str(raw)
+                    }
+                }
+                .None => {
+                    let idx = Vec.len(lines_out)
+                    let _ = strmap.StrMap.insert(inout key_to_idx, key, idx)
+                    Vec.push(inout lines_out, String.from_str(raw))
+                }
+            }
+        }
+    }
+    base = move lines_out
+}
+
+// Merges a Rain World [MERGE] block into base lines (handles world_*.txt sections, RoomSettings, and KV files).
+fn apply_merge_block_for_path(inout base: Vec[String], in block: Vec[String], rel_path: Str) needs Alloc {
     var has_sections = false
     for i in 0usize..Vec.len(block) {
         let t = str_mod.trim(String.as_str(block[i]))
@@ -164,7 +820,11 @@ fn apply_merge_block(inout base: Vec[String], in block: Vec[String]) needs Alloc
         }
     }
     if !has_sections {
-        // Key-value merge (properties.txt / settings.txt): append lines directly.
+        if is_room_settings_path(rel_path) or block_looks_like_room_settings(in block) {
+            merge_room_settings(inout base, in block)
+            return
+        }
+        // Generic key-value merge (properties.txt / locks.txt / sounds.txt): append lines directly.
         for i in 0usize..Vec.len(block) {
             let line = String.as_str(block[i])
             if Slice.len(str_mod.trim(line)) > 0usize {
@@ -203,137 +863,169 @@ fn apply_merge_block(inout base: Vec[String], in block: Vec[String]) needs Alloc
     }
 }
 
-fn replace_first_substr(haystack: Str, needle: Str, replacement: Str) -> String needs Alloc {
-    match str_mod.find(haystack, needle) {
-        .Some(pos) => {
-            var out = String.with_capacity((Slice.len(haystack) - Slice.len(needle)) + Slice.len(replacement))
-            String.push_str(inout out, Slice.sub(haystack, 0usize, pos))
-            String.push_str(inout out, replacement)
-            String.push_str(inout out, Slice.sub(haystack, pos + Slice.len(needle), Slice.len(haystack)))
-            move out
-        }
-        .None => String.from_str(haystack),
-    }
+const FIND_NONE: u8 = 0u8
+const FIND_SUBSTR: u8 = 1u8
+const FIND_LINE_CONTAINS: u8 = 2u8
+const FIND_REGEX: u8 = 3u8
+const FIND_LINE_REGEX: u8 = 4u8
+const FIND_LINE_START: u8 = 5u8
+const FIND_LINE_END: u8 = 6u8
+const FIND_TARGET_LINE: u8 = 7u8
+
+const REP_SUBSTITUTE: u8 = 0u8
+const REP_BEFORE: u8 = 1u8
+const REP_AFTER: u8 = 2u8
+
+struct ReplaceOp {
+    find_kind: u8,
+    rep_kind: u8,
+    pattern: String,
+    target_line: usize,
+    replace_with: String,
+    occurrence: usize,
+    seen: i64,
 }
 
-// Applies Rain World's modify/ text file patch directives onto base_text.
-pub fn apply_modify_directives(base_text: Str, patch_text: Str) -> String needs Alloc {
+struct AddAtLineOp {
+    line_idx: usize,
+    text: String,
+}
+
+fn apply_line_rep(source_line: Str, rep_with: Str, rep_kind: u8) -> String needs Alloc {
+    if rep_kind == REP_SUBSTITUTE {
+        return String.from_str(rep_with)
+    }
+    if rep_kind == REP_BEFORE {
+        var out = String.with_capacity(Slice.len(rep_with) + Slice.len(source_line))
+        String.push_str(inout out, rep_with)
+        String.push_str(inout out, source_line)
+        return move out
+    }
+    if rep_kind == REP_AFTER {
+        var out = String.with_capacity(Slice.len(source_line) + Slice.len(rep_with))
+        String.push_str(inout out, source_line)
+        String.push_str(inout out, rep_with)
+        return move out
+    }
+    String.from_str(source_line)
+}
+
+fn apply_single_match_rep(source: Str, m: RegexMatch, rep_with: Str, rep_kind: u8) -> String needs Alloc {
+    let prefix = Slice.sub(source, 0usize, m.start)
+    let matched = Slice.sub(source, m.start, m.end)
+    let suffix = Slice.sub(source, m.end, Slice.len(source))
+    var out = String.with_capacity(Slice.len(source) + Slice.len(rep_with))
+    String.push_str(inout out, prefix)
+    if rep_kind == REP_SUBSTITUTE {
+        String.push_str(inout out, rep_with)
+    } else if rep_kind == REP_BEFORE {
+        String.push_str(inout out, rep_with)
+        String.push_str(inout out, matched)
+    } else if rep_kind == REP_AFTER {
+        String.push_str(inout out, matched)
+        String.push_str(inout out, rep_with)
+    }
+    String.push_str(inout out, suffix)
+    move out
+}
+
+fn apply_all_matches_rep(source: Str, in matches: Vec[RegexMatch], rep_with: Str, rep_kind: u8) -> String needs Alloc {
+    if Vec.len(matches) == 0usize {
+        return String.from_str(source)
+    }
+    var out = String.with_capacity(Slice.len(source) + (Vec.len(matches) * Slice.len(rep_with)))
+    var prev: usize = 0usize
+    for i in 0usize..Vec.len(matches) {
+        let m = matches[i]
+        if m.start > prev {
+            String.push_str(inout out, Slice.sub(source, prev, m.start))
+        }
+        let matched = Slice.sub(source, m.start, m.end)
+        if rep_kind == REP_SUBSTITUTE {
+            String.push_str(inout out, rep_with)
+        } else if rep_kind == REP_BEFORE {
+            String.push_str(inout out, rep_with)
+            String.push_str(inout out, matched)
+        } else if rep_kind == REP_AFTER {
+            String.push_str(inout out, matched)
+            String.push_str(inout out, rep_with)
+        }
+        prev = m.end
+    }
+    if prev < Slice.len(source) {
+        String.push_str(inout out, Slice.sub(source, prev, Slice.len(source)))
+    }
+    move out
+}
+
+// Applies Rain World's modify/ text file patch directives onto base_text (ModManager.cs:1584-2060).
+pub fn apply_modify_directives_for_path(base_text: Str, patch_text: Str, rel_path: Str) -> String needs Alloc {
     var base = split_clean_lines(base_text)
     let patch = split_clean_lines(patch_text)
-    var cursor: usize = 0usize
-    var has_match = false
-    var match_is_substr = false
-    var match_needle = String.new()
-    var i: usize = 0usize
     let plen = Vec.len(patch)
 
+    var merge_blocks = Vec.[Vec[String]].new()
+    var add_at_end = Vec.[String].new()
+    var add_at_line = Vec.[AddAtLineOp].new()
+    var ops = Vec.[ReplaceOp].new()
+
+    var cur_find_kind: u8 = FIND_NONE
+    var cur_pattern = String.new()
+    var cur_target_line: usize = 0usize
+
+    var i: usize = 0usize
     loop {
         if i >= plen {
             break
         }
         let line = String.as_str(patch[i])
-        let trimmed = str_mod.trim(line)
 
-        if trimmed == "[MERGE]" {
+        if str_mod.starts_with(line, "[MERGE]") {
             var block = Vec.[String].new()
+            let first_rest = str_mod.trim(Slice.sub(line, 7usize, Slice.len(line)))
+            if Slice.len(first_rest) > 0usize {
+                Vec.push(inout block, String.from_str(first_rest))
+            }
             i = i + 1usize
             loop {
                 if i >= plen {
                     break
                 }
                 let bl = String.as_str(patch[i])
-                if str_mod.trim(bl) == "[ENDMERGE]" {
+                if str_mod.contains(bl, "[ENDMERGE]") {
+                    let cleaned = str_mod.replace(bl, "[ENDMERGE]", "")
+                    if Slice.len(str_mod.trim(String.as_str(cleaned))) > 0usize {
+                        Vec.push(inout block, move cleaned)
+                    }
                     i = i + 1usize
                     break
                 }
                 Vec.push(inout block, String.from_str(bl))
                 i = i + 1usize
             }
-            apply_merge_block(inout base, in block)
+            Vec.push(inout merge_blocks, move block)
             continue
         }
 
         if str_mod.starts_with(line, "[ADD]") {
-            let payload = Slice.sub(line, 5usize, Slice.len(line))
-            Vec.push(inout base, String.from_str(payload))
+            let payload = unescape_newlines(Slice.sub(line, 5usize, Slice.len(line)))
+            Vec.push(inout add_at_end, move payload)
             i = i + 1usize
             continue
         }
 
-        if str_mod.starts_with(line, "[FINDLINESTART]") {
-            let needle = Slice.sub(line, 15usize, Slice.len(line))
-            has_match = false
-            match_is_substr = false
-            match_needle = String.new()
-            for j in 0usize..Vec.len(base) {
-                if str_mod.starts_with(String.as_str(base[j]), needle) {
-                    cursor = j
-                    has_match = true
-                    break
-                }
-            }
-            i = i + 1usize
-            continue
-        }
-
-        if str_mod.starts_with(line, "[FINDLINE]") {
-            let needle = Slice.sub(line, 10usize, Slice.len(line))
-            has_match = false
-            match_is_substr = false
-            match_needle = String.new()
-            for j in 0usize..Vec.len(base) {
-                if String.as_str(base[j]) == needle {
-                    cursor = j
-                    has_match = true
-                    break
-                }
-            }
-            i = i + 1usize
-            continue
-        }
-
-        if str_mod.starts_with(line, "[FIND]") {
-            let needle = Slice.sub(line, 6usize, Slice.len(line))
-            has_match = false
-            match_is_substr = false
-            match_needle = String.new()
-            for j in 0usize..Vec.len(base) {
-                if str_mod.contains(String.as_str(base[j]), needle) {
-                    cursor = j
-                    has_match = true
-                    match_is_substr = true
-                    match_needle = String.from_str(needle)
-                    break
-                }
-            }
-            i = i + 1usize
-            continue
-        }
-
-        if str_mod.starts_with(line, "[REPLACE_") {
-            // Format: [REPLACE_N]new_text (replaces N lines starting at cursor; empty removes them).
-            let rest = Slice.sub(line, 9usize, Slice.len(line))
+        if str_mod.starts_with(line, "[ADD_") {
+            let rest = Slice.sub(line, 5usize, Slice.len(line))
             match str_mod.find(rest, "]") {
                 .Some(rb) => {
-                    let count_str = Slice.sub(rest, 0usize, rb)
-                    let rep_text = Slice.sub(rest, rb + 1usize, Slice.len(rest))
-                    let del_count = usize.trunc(strconv.parse_u64_radix(count_str, 10u32) catch |_| 1u64)
-                    if has_match and (cursor < Vec.len(base)) {
-                        var rebuilt = Vec.[String].with_capacity(Vec.len(base))
-                        for j in 0usize..cursor {
-                            Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
-                        }
-                        if Slice.len(rep_text) > 0usize {
-                            Vec.push(inout rebuilt, String.from_str(rep_text))
-                        }
-                        let rem = Vec.len(base) - cursor
-                        let skip_end = if del_count < rem { cursor + del_count } else { Vec.len(base) }
-                        for j in skip_end..Vec.len(base) {
-                            Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
-                        }
-                        base = move rebuilt
-                        has_match = false
-                        match_is_substr = false
+                    let n_str = Slice.sub(rest, 0usize, rb)
+                    let idx_val = strconv.parse_u64_radix(n_str, 10u32) catch |_| 0xFFFF_FFFF_FFFF_FFFFu64
+                    if idx_val != 0xFFFF_FFFF_FFFF_FFFFu64 {
+                        let payload = unescape_newlines(Slice.sub(rest, rb + 1usize, Slice.len(rest)))
+                        Vec.push(inout add_at_line, AddAtLineOp.{
+                            line_idx: usize.trunc(idx_val),
+                            text: move payload,
+                        })
                     }
                 }
                 .None => {},
@@ -342,94 +1034,330 @@ pub fn apply_modify_directives(base_text: Str, patch_text: Str) -> String needs 
             continue
         }
 
-        if str_mod.starts_with(line, "[REPLACE]") {
-            let rep_text = Slice.sub(line, 9usize, Slice.len(line))
-            if has_match and (cursor < Vec.len(base)) {
-                var rebuilt = Vec.[String].with_capacity(Vec.len(base))
-                for j in 0usize..cursor {
-                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
-                }
-                if match_is_substr and (String.len(match_needle) > 0usize) {
-                    let replaced_line = replace_first_substr(
-                        String.as_str(base[cursor]),
-                        String.as_str(match_needle),
-                        rep_text,
-                    )
-                    Vec.push(inout rebuilt, move replaced_line)
-                } else if Slice.len(rep_text) > 0usize {
-                    Vec.push(inout rebuilt, String.from_str(rep_text))
-                }
-                for j in (cursor + 1usize)..Vec.len(base) {
-                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
-                }
-                base = move rebuilt
-                has_match = false
-                match_is_substr = false
+        if str_mod.starts_with(line, "[FINDLINESTART]") {
+            cur_find_kind = FIND_LINE_START
+            cur_pattern = unescape_newlines(Slice.sub(line, 15usize, Slice.len(line)))
+            cur_target_line = 0usize
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[FINDLINEEND]") {
+            cur_find_kind = FIND_LINE_END
+            cur_pattern = unescape_newlines(Slice.sub(line, 13usize, Slice.len(line)))
+            cur_target_line = 0usize
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[FINDLINEREGEX]") {
+            cur_find_kind = FIND_LINE_REGEX
+            cur_pattern = unescape_newlines(Slice.sub(line, 15usize, Slice.len(line)))
+            cur_target_line = 0usize
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[FINDREGEX]") {
+            cur_find_kind = FIND_REGEX
+            cur_pattern = unescape_newlines(Slice.sub(line, 11usize, Slice.len(line)))
+            cur_target_line = 0usize
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[FINDLINE]") {
+            cur_find_kind = FIND_LINE_CONTAINS
+            cur_pattern = unescape_newlines(Slice.sub(line, 10usize, Slice.len(line)))
+            cur_target_line = 0usize
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[FIND]") {
+            cur_find_kind = FIND_SUBSTR
+            cur_pattern = unescape_newlines(Slice.sub(line, 6usize, Slice.len(line)))
+            cur_target_line = 0usize
+            i = i + 1usize
+            continue
+        }
+
+        if str_mod.starts_with(line, "[TARGETLINE]") {
+            let n_str = str_mod.trim(Slice.sub(line, 12usize, Slice.len(line)))
+            let n_val = strconv.parse_u64_radix(n_str, 10u32) catch |_| 0u64
+            if n_val > 0u64 {
+                cur_find_kind = FIND_TARGET_LINE
+                cur_pattern = String.new()
+                cur_target_line = usize.trunc(n_val)
+            } else {
+                cur_find_kind = FIND_NONE
+                cur_target_line = 0usize
             }
             i = i + 1usize
             continue
         }
 
-        if str_mod.starts_with(line, "[ADDAFTER]") {
-            let add_text = Slice.sub(line, 10usize, Slice.len(line))
-            if has_match and (cursor < Vec.len(base)) {
-                var rebuilt = Vec.[String].with_capacity(Vec.len(base) + 1usize)
-                for j in 0usize..(cursor + 1usize) {
-                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
-                }
-                Vec.push(inout rebuilt, String.from_str(add_text))
-                for j in (cursor + 1usize)..Vec.len(base) {
-                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
-                }
-                base = move rebuilt
-                cursor = cursor + 1usize
+        if cur_find_kind != FIND_NONE {
+            if str_mod.starts_with(line, "[REPLACE]") {
+                let rep = unescape_newlines(Slice.sub(line, 9usize, Slice.len(line)))
+                Vec.push(inout ops, ReplaceOp.{
+                    find_kind: cur_find_kind,
+                    rep_kind: REP_SUBSTITUTE,
+                    pattern: String.from_str(String.as_str(cur_pattern)),
+                    target_line: cur_target_line,
+                    replace_with: move rep,
+                    occurrence: 0usize,
+                    seen: 0i64,
+                })
+                i = i + 1usize
+                continue
             }
-            i = i + 1usize
-            continue
-        }
-
-        if str_mod.starts_with(line, "[ADDBEFORE]") {
-            let add_text = Slice.sub(line, 11usize, Slice.len(line))
-            if has_match and (cursor < Vec.len(base)) {
-                var rebuilt = Vec.[String].with_capacity(Vec.len(base) + 1usize)
-                for j in 0usize..cursor {
-                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
-                }
-                Vec.push(inout rebuilt, String.from_str(add_text))
-                for j in cursor..Vec.len(base) {
-                    Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
-                }
-                base = move rebuilt
-                cursor = cursor + 1usize
+            if str_mod.starts_with(line, "[ADDBEFORE]") {
+                let rep = unescape_newlines(Slice.sub(line, 11usize, Slice.len(line)))
+                Vec.push(inout ops, ReplaceOp.{
+                    find_kind: cur_find_kind,
+                    rep_kind: REP_BEFORE,
+                    pattern: String.from_str(String.as_str(cur_pattern)),
+                    target_line: cur_target_line,
+                    replace_with: move rep,
+                    occurrence: 0usize,
+                    seen: 0i64,
+                })
+                i = i + 1usize
+                continue
             }
-            i = i + 1usize
-            continue
-        }
-
-        if str_mod.starts_with(line, "[REMOVE]") {
-            if has_match and (cursor < Vec.len(base)) {
-                var rebuilt = Vec.[String].with_capacity(Vec.len(base))
-                for j in 0usize..Vec.len(base) {
-                    if j != cursor {
-                        Vec.push(inout rebuilt, String.from_str(String.as_str(base[j])))
+            if str_mod.starts_with(line, "[ADDAFTER]") {
+                let rep = unescape_newlines(Slice.sub(line, 10usize, Slice.len(line)))
+                Vec.push(inout ops, ReplaceOp.{
+                    find_kind: cur_find_kind,
+                    rep_kind: REP_AFTER,
+                    pattern: String.from_str(String.as_str(cur_pattern)),
+                    target_line: cur_target_line,
+                    replace_with: move rep,
+                    occurrence: 0usize,
+                    seen: 0i64,
+                })
+                i = i + 1usize
+                continue
+            }
+            if str_mod.starts_with(line, "[REMOVE]") {
+                Vec.push(inout ops, ReplaceOp.{
+                    find_kind: cur_find_kind,
+                    rep_kind: REP_SUBSTITUTE,
+                    pattern: String.from_str(String.as_str(cur_pattern)),
+                    target_line: cur_target_line,
+                    replace_with: String.new(),
+                    occurrence: 0usize,
+                    seen: 0i64,
+                })
+                i = i + 1usize
+                continue
+            }
+            // Indexed N-th occurrence directives: [REPLACE_N], [ADDBEFORE_N], [ADDAFTER_N] (1-indexed!).
+            var idx_rep_kind: u8 = 255u8
+            var idx_prefix_len: usize = 0usize
+            if str_mod.starts_with(line, "[REPLACE_") {
+                idx_rep_kind = REP_SUBSTITUTE
+                idx_prefix_len = 9usize
+            } else if str_mod.starts_with(line, "[ADDBEFORE_") {
+                idx_rep_kind = REP_BEFORE
+                idx_prefix_len = 11usize
+            } else if str_mod.starts_with(line, "[ADDAFTER_") {
+                idx_rep_kind = REP_AFTER
+                idx_prefix_len = 10usize
+            }
+            if idx_rep_kind != 255u8 {
+                let rest = Slice.sub(line, idx_prefix_len, Slice.len(line))
+                match str_mod.find(rest, "]") {
+                    .Some(rb) => {
+                        let occ_str = Slice.sub(rest, 0usize, rb)
+                        let occ_val = strconv.parse_u64_radix(occ_str, 10u32) catch |_| 0u64
+                        if occ_val > 0u64 {
+                            let rep = unescape_newlines(Slice.sub(rest, rb + 1usize, Slice.len(rest)))
+                            Vec.push(inout ops, ReplaceOp.{
+                                find_kind: cur_find_kind,
+                                rep_kind: idx_rep_kind,
+                                pattern: String.from_str(String.as_str(cur_pattern)),
+                                target_line: cur_target_line,
+                                replace_with: move rep,
+                                occurrence: usize.trunc(occ_val),
+                                seen: 0i64,
+                            })
+                        }
                     }
+                    .None => {},
                 }
-                base = move rebuilt
-                has_match = false
+                i = i + 1usize
+                continue
             }
-            i = i + 1usize
-            continue
         }
 
         i = i + 1usize
     }
+
+    // Apply line/substring modifications + [ADD_N] + [ADD].
+    if (Vec.len(ops) > 0usize) or (Vec.len(add_at_line) > 0usize) or (Vec.len(add_at_end) > 0usize) {
+        var rebuilt = Vec.[String].with_capacity(Vec.len(base) + Vec.len(add_at_end) + Vec.len(add_at_line))
+        let base_len = Vec.len(base)
+        for li in 0usize..base_len {
+            for ai in 0usize..Vec.len(add_at_line) {
+                if add_at_line[ai].line_idx == li {
+                    push_expanded_lines(inout rebuilt, String.as_str(add_at_line[ai].text))
+                }
+            }
+            var cur_line = String.from_str(String.as_str(base[li]))
+            let orig_was_empty = Slice.len(str_mod.trim(String.as_str(cur_line))) == 0usize
+            var modified_this_line = false
+            for oi in 0usize..Vec.len(ops) {
+                var omut = Vec.as_mut_slice(inout ops)
+                let fk = omut[oi].find_kind
+                let rk = omut[oi].rep_kind
+                let occ = omut[oi].occurrence
+                if (occ > 0usize) and (omut[oi].seen < 0i64) {
+                    continue
+                }
+                let pat = String.as_str(omut[oi].pattern)
+                let rep = String.as_str(omut[oi].replace_with)
+                let tline = omut[oi].target_line
+                let cur_s = String.as_str(cur_line)
+
+                if occ == 0usize {
+                    if fk == FIND_SUBSTR {
+                        let ms = substr_find_all(cur_s, pat)
+                        if Vec.len(ms) > 0usize {
+                            cur_line = apply_all_matches_rep(cur_s, in ms, rep, rk)
+                            modified_this_line = true
+                        }
+                    } else if fk == FIND_REGEX {
+                        let ms = regex_find_all(cur_s, pat)
+                        if Vec.len(ms) > 0usize {
+                            cur_line = apply_all_matches_rep(cur_s, in ms, rep, rk)
+                            modified_this_line = true
+                        }
+                    } else if fk == FIND_LINE_CONTAINS {
+                        if str_mod.contains(cur_s, pat) {
+                            cur_line = apply_line_rep(cur_s, rep, rk)
+                            modified_this_line = true
+                        }
+                    } else if fk == FIND_LINE_REGEX {
+                        match regex_find_from(cur_s, pat, 0usize) {
+                            .Some(_) => {
+                                cur_line = apply_line_rep(cur_s, rep, rk)
+                                modified_this_line = true
+                            }
+                            .None => {},
+                        }
+                    } else if fk == FIND_LINE_START {
+                        if str_mod.starts_with(cur_s, pat) {
+                            cur_line = apply_line_rep(cur_s, rep, rk)
+                            modified_this_line = true
+                        }
+                    } else if fk == FIND_LINE_END {
+                        if str_mod.ends_with(cur_s, pat) {
+                            cur_line = apply_line_rep(cur_s, rep, rk)
+                            modified_this_line = true
+                        }
+                    } else if fk == FIND_TARGET_LINE {
+                        if (li + 1usize) == tline {
+                            cur_line = apply_line_rep(cur_s, rep, rk)
+                            modified_this_line = true
+                        }
+                    }
+                } else {
+                    // 1-indexed N-th occurrence matching ModManager.cs:1940-2040.
+                    // [FIND] + N-th occurrence enforces \b word boundaries (ModManager.cs:1951).
+                    if (fk == FIND_SUBSTR) or (fk == FIND_REGEX) {
+                        let ms = if fk == FIND_SUBSTR {
+                            substr_find_all_word_bounded(cur_s, pat)
+                        } else {
+                            regex_find_all(cur_s, pat)
+                        }
+                        let mcnt = Vec.len(ms)
+                        if mcnt > 0usize {
+                            let seen_u = usize.trunc(omut[oi].seen)
+                            if (seen_u + mcnt) < occ {
+                                omut[oi].seen = omut[oi].seen + i64.trunc(mcnt)
+                            } else {
+                                let target_idx = occ - seen_u - 1usize
+                                if target_idx < mcnt {
+                                    cur_line = apply_single_match_rep(cur_s, ms[target_idx], rep, rk)
+                                    modified_this_line = true
+                                }
+                                omut[oi].seen = -1i64
+                            }
+                        }
+                    } else {
+                        var line_matched = false
+                        if fk == FIND_LINE_CONTAINS {
+                            line_matched = str_mod.contains(cur_s, pat)
+                        } else if fk == FIND_LINE_REGEX {
+                            line_matched = match regex_find_from(cur_s, pat, 0usize) {
+                                .Some(_) => true,
+                                .None => false,
+                            }
+                        } else if fk == FIND_LINE_START {
+                            line_matched = str_mod.starts_with(cur_s, pat)
+                        } else if fk == FIND_LINE_END {
+                            line_matched = str_mod.ends_with(cur_s, pat)
+                        } else if fk == FIND_TARGET_LINE {
+                            line_matched = (li + 1usize) == tline
+                        }
+                        if line_matched {
+                            let next_seen = omut[oi].seen + 1i64
+                            if usize.trunc(next_seen) >= occ {
+                                cur_line = apply_line_rep(cur_s, rep, rk)
+                                modified_this_line = true
+                                omut[oi].seen = -1i64
+                            } else {
+                                omut[oi].seen = next_seen
+                            }
+                        }
+                    }
+                }
+            }
+            if Slice.len(str_mod.trim(String.as_str(cur_line))) > 0usize {
+                push_expanded_lines(inout rebuilt, String.as_str(cur_line))
+            } else if orig_was_empty and !modified_this_line {
+                Vec.push(inout rebuilt, String.new())
+            }
+        }
+        // Any [ADD_N] with line_idx >= base_len appends at the end.
+        for ai in 0usize..Vec.len(add_at_line) {
+            if add_at_line[ai].line_idx >= base_len {
+                push_expanded_lines(inout rebuilt, String.as_str(add_at_line[ai].text))
+            }
+        }
+        for ei in 0usize..Vec.len(add_at_end) {
+            push_expanded_lines(inout rebuilt, String.as_str(add_at_end[ei]))
+        }
+        base = move rebuilt
+    }
+
+    // Apply all [MERGE] blocks.
+    for mi in 0usize..Vec.len(merge_blocks) {
+        apply_merge_block_for_path(inout base, in merge_blocks[mi], rel_path)
+    }
+
     join_lines(in base)
+}
+
+pub fn apply_modify_directives(base_text: Str, patch_text: Str) -> String needs Alloc {
+    apply_modify_directives_for_path(base_text, patch_text, "")
+}
+
+// One enabled mod's folder tiers ordered highest-to-lowest priority:
+// [mods/<mod>/<game_version>/, mods/<mod>/newest/, mods/<mod>/].
+struct ModLayer {
+    tiers: Vec[String],
 }
 
 pub struct LayeredVfs {
     data_dir: String,
     streaming_dir: String,
-    mod_roots: Vec[String],
+    console_dir: String,
+    merged_dir: String,
+    // Ordered lowest-to-highest mod priority across enabled mods.
+    mod_layers: Vec[ModLayer],
 }
 
 impl LayeredVfs {
@@ -449,22 +1377,104 @@ impl LayeredVfs {
             .Some(d) => move d,
             .None => { fail cerr.CompilerError.MissingGameDir }
         }
-        var mod_roots = Vec.[String].new()
+        let sa_str = String.as_str(sa_dir)
+
+        // Read GameVersion.txt if present (e.g. "v1.11.8") to resolve version-targeted mod folders.
+        var game_version = String.new()
+        match resolve_case_insensitive(sa_str, "GameVersion.txt") {
+            .Some(vp) => {
+                if fs_ops.is_file(String.as_str(vp)) {
+                    let raw_v = fs_ops.read_to_string(String.as_str(vp)) catch |_| String.new()
+                    game_version = String.from_str(str_mod.trim(strip_bom(String.as_str(raw_v))))
+                }
+            }
+            .None => {},
+        }
+
+        // Resolve consolefiles/<dlc>/ subfolder matching AssetManager.GetConsoleFilesSubfolder().
+        var has_msc = false
+        var has_watcher = false
+        var mod_layers = Vec.[ModLayer].new()
         for i in 0usize..Vec.len(mods) {
             let mname = str_mod.trim(String.as_str(mods[i]))
             if Slice.len(mname) == 0usize {
                 continue
             }
+            if str_mod.eq_ignore_ascii_case(mname, "moreslugcats") {
+                has_msc = true
+            } else if str_mod.eq_ignore_ascii_case(mname, "watcher") {
+                has_watcher = true
+            }
             let rel = fs_path.join("mods", mname)
-            match resolve_case_insensitive(String.as_str(sa_dir), String.as_str(rel)) {
-                .Some(mpath) => Vec.push(inout mod_roots, move mpath),
+            match resolve_case_insensitive(sa_str, String.as_str(rel)) {
+                .Some(mpath) => {
+                    if fs_ops.is_dir(String.as_str(mpath)) {
+                        let mp_str = String.as_str(mpath)
+                        var tiers = Vec.[String].new()
+                        // Highest-to-lowest priority within this mod: <game_version> -> newest -> root.
+                        if String.len(game_version) > 0usize {
+                            match resolve_case_insensitive(mp_str, String.as_str(game_version)) {
+                                .Some(vpath) => {
+                                    if fs_ops.is_dir(String.as_str(vpath)) {
+                                        Vec.push(inout tiers, move vpath)
+                                    }
+                                }
+                                .None => {},
+                            }
+                        }
+                        match resolve_case_insensitive(mp_str, "newest") {
+                            .Some(npath) => {
+                                if fs_ops.is_dir(String.as_str(npath)) {
+                                    Vec.push(inout tiers, move npath)
+                                }
+                            }
+                            .None => {},
+                        }
+                        Vec.push(inout tiers, String.from_str(mp_str))
+                        Vec.push(inout mod_layers, ModLayer.{ tiers: move tiers })
+                    }
+                }
                 .None => {},
             }
         }
+
+        var console_dir = String.new()
+        let dlc_sub = if has_msc and has_watcher {
+            "consolefiles/moreslugcatswatcher"
+        } else if has_watcher {
+            "consolefiles/watcher"
+        } else if has_msc {
+            "consolefiles/moreslugcats"
+        } else {
+            ""
+        }
+        if Slice.len(dlc_sub) > 0usize {
+            match resolve_case_insensitive(sa_str, dlc_sub) {
+                .Some(cpath) => {
+                    if fs_ops.is_dir(String.as_str(cpath)) {
+                        console_dir = move cpath
+                    }
+                }
+                .None => {},
+            }
+        }
+
+        var merged_dir = String.new()
+        match resolve_case_insensitive(sa_str, "mergedmods") {
+            .Some(mpath) => {
+                if fs_ops.is_dir(String.as_str(mpath)) {
+                    merged_dir = move mpath
+                }
+            }
+            .None => {},
+        }
+
         Self.{
             data_dir: move data_dir,
             streaming_dir: move sa_dir,
-            mod_roots: move mod_roots,
+            console_dir: move console_dir,
+            merged_dir: move merged_dir,
+            mod_layers: move mod_layers,
         }
     }
 
@@ -477,18 +1487,42 @@ impl LayeredVfs {
     }
 
     pub fn mod_count(in self: Self) -> usize {
-        Vec.len(self.mod_roots)
+        Vec.len(self.mod_layers)
     }
 
-    // Resolves the highest-priority concrete file path across base StreamingAssets and enabled mods.
+    // Resolves the highest-priority concrete file path in Rain World AssetManager order:
+    // mergedmods/ -> mods/<mod>/<version>/ -> mods/<mod>/newest/ -> mods/<mod>/ -> consolefiles/<dlc>/ -> StreamingAssets/.
     pub fn resolve_file(in self: Self, rel_path: Str) -> Option[String] needs Alloc {
-        var i = Vec.len(self.mod_roots)
+        if String.len(self.merged_dir) > 0usize {
+            match resolve_case_insensitive(String.as_str(self.merged_dir), rel_path) {
+                .Some(p) => {
+                    if fs_ops.is_file(String.as_str(p)) {
+                        return Option.[String].Some(move p)
+                    }
+                }
+                .None => {},
+            }
+        }
+        var i = Vec.len(self.mod_layers)
         loop {
             if i == 0usize {
                 break
             }
             i = i - 1usize
-            match resolve_case_insensitive(String.as_str(self.mod_roots[i]), rel_path) {
+            let tlen = Vec.len(self.mod_layers[i].tiers)
+            for ti in 0usize..tlen {
+                match resolve_case_insensitive(String.as_str(self.mod_layers[i].tiers[ti]), rel_path) {
+                    .Some(p) => {
+                        if fs_ops.is_file(String.as_str(p)) {
+                            return Option.[String].Some(move p)
+                        }
+                    }
+                    .None => {},
+                }
+            }
+        }
+        if String.len(self.console_dir) > 0usize {
+            match resolve_case_insensitive(String.as_str(self.console_dir), rel_path) {
                 .Some(p) => {
                     if fs_ops.is_file(String.as_str(p)) {
                         return Option.[String].Some(move p)
@@ -508,8 +1542,22 @@ impl LayeredVfs {
         Option.[String].None
     }
 
-    // Reads a text file with full layered replacement + mod modify/ directive merging.
+    // Reads a text file with full layered replacement + per-mod shadowed modify/ directive merging
+    // (ModManager.cs:4262-4306).
     pub fn read_merged_text(in self: Self, rel_path: Str) -> Option[String] needs Alloc {
+        // mergedmods/ holds pre-merged highest-priority files when present (AssetManager.ResolveFilePath).
+        if String.len(self.merged_dir) > 0usize {
+            match resolve_case_insensitive(String.as_str(self.merged_dir), rel_path) {
+                .Some(p) => {
+                    if fs_ops.is_file(String.as_str(p)) {
+                        let s = fs_ops.read_to_string(String.as_str(p)) catch |_| String.new()
+                        return Option.[String].Some(move s)
+                    }
+                }
+                .None => {},
+            }
+        }
+
         var content = String.new()
         var found = false
         match resolve_case_insensitive(String.as_str(self.streaming_dir), rel_path) {
@@ -522,11 +1570,8 @@ impl LayeredVfs {
             }
             .None => {},
         }
-        let mod_rel = fs_path.join("modify", rel_path)
-        for i in 0usize..Vec.len(self.mod_roots) {
-            let mroot = String.as_str(self.mod_roots[i])
-            // Direct override file in mod root replaces base.
-            match resolve_case_insensitive(mroot, rel_path) {
+        if String.len(self.console_dir) > 0usize {
+            match resolve_case_insensitive(String.as_str(self.console_dir), rel_path) {
                 .Some(p) => {
                     if fs_ops.is_file(String.as_str(p)) {
                         let s = fs_ops.read_to_string(String.as_str(p)) catch |_| String.new()
@@ -536,16 +1581,47 @@ impl LayeredVfs {
                 }
                 .None => {},
             }
-            // modify/<rel_path> patches current content.
-            match resolve_case_insensitive(mroot, String.as_str(mod_rel)) {
-                .Some(mp) => {
-                    if fs_ops.is_file(String.as_str(mp)) {
-                        let patch = fs_ops.read_to_string(String.as_str(mp)) catch |_| String.new()
-                        content = apply_modify_directives(String.as_str(content), String.as_str(patch))
-                        found = true
+        }
+        let mod_rel = fs_path.join("modify", rel_path)
+        for i in 0usize..Vec.len(self.mod_layers) {
+            // Within one mod, check versioned -> newest -> root and apply ONLY the highest-priority
+            // direct override or modify/ patch found for that mod (ModManager.cs:4274-4306).
+            let tlen = Vec.len(self.mod_layers[i].tiers)
+            for ti in 0usize..tlen {
+                let mroot = String.as_str(self.mod_layers[i].tiers[ti])
+                var matched_tier = false
+                match resolve_case_insensitive(mroot, rel_path) {
+                    .Some(p) => {
+                        if fs_ops.is_file(String.as_str(p)) {
+                            let s = fs_ops.read_to_string(String.as_str(p)) catch |_| String.new()
+                            content = move s
+                            found = true
+                            matched_tier = true
+                        }
                     }
+                    .None => {},
                 }
-                .None => {},
+                if matched_tier {
+                    break
+                }
+                match resolve_case_insensitive(mroot, String.as_str(mod_rel)) {
+                    .Some(mp) => {
+                        if fs_ops.is_file(String.as_str(mp)) {
+                            let patch = fs_ops.read_to_string(String.as_str(mp)) catch |_| String.new()
+                            content = apply_modify_directives_for_path(
+                                String.as_str(content),
+                                String.as_str(patch),
+                                rel_path,
+                            )
+                            found = true
+                            matched_tier = true
+                        }
+                    }
+                    .None => {},
+                }
+                if matched_tier {
+                    break
+                }
             }
         }
         if !found {
@@ -554,14 +1630,35 @@ impl LayeredVfs {
         Option.[String].Some(move content)
     }
 
-    // Lists all unique relative file paths under rel_dir across base + enabled mods (recursive).
+    // Lists all unique relative file paths under rel_dir across base, consolefiles, mods, and mergedmods (recursive).
     pub fn collect_files_recursive(in self: Self, rel_dir: Str, ext_filter: Str) -> Vec[String] needs Alloc {
         var seen = strmap.StrMap.[bool].new()
         var out = Vec.[String].new()
-        collect_dir_into(String.as_str(self.streaming_dir), rel_dir, ext_filter, 0usize, inout seen, inout out)
-        for i in 0usize..Vec.len(self.mod_roots) {
-            collect_dir_into(String.as_str(self.mod_roots[i]), rel_dir, ext_filter, 0usize, inout seen, inout out)
+        if String.len(self.merged_dir) > 0usize {
+            collect_dir_into(String.as_str(self.merged_dir), rel_dir, ext_filter, 0usize, inout seen, inout out)
         }
+        var i = Vec.len(self.mod_layers)
+        loop {
+            if i == 0usize {
+                break
+            }
+            i = i - 1usize
+            let tlen = Vec.len(self.mod_layers[i].tiers)
+            for ti in 0usize..tlen {
+                collect_dir_into(
+                    String.as_str(self.mod_layers[i].tiers[ti]),
+                    rel_dir,
+                    ext_filter,
+                    0usize,
+                    inout seen,
+                    inout out,
+                )
+            }
+        }
+        if String.len(self.console_dir) > 0usize {
+            collect_dir_into(String.as_str(self.console_dir), rel_dir, ext_filter, 0usize, inout seen, inout out)
+        }
+        collect_dir_into(String.as_str(self.streaming_dir), rel_dir, ext_filter, 0usize, inout seen, inout out)
         move out
     }
 }
@@ -633,17 +1730,106 @@ test "modify directives add find replace and world section merge" {
     assert(str_mod.contains(mw, "(Saint)SU_B11 : 8-Centiwing"))
     assert(!str_mod.contains(mw, "\nSU_B11 : 4-CicadaB"))
 
-    // Regression: [FIND]+[REPLACE] replaces only matched substring.
+    // [FIND]+[REPLACE] replaces matched substring.
     let sub_patched = apply_modify_directives("SU_A01 : OLD, SU_A03", "[FIND]OLD\n[REPLACE]NEW")
     assert(String.as_str(sub_patched) == "SU_A01 : NEW, SU_A03")
 
-    // Regression: unclosed [MERGE] section flushes cleanly at [ENDMERGE].
+    // Unclosed [MERGE] section flushes cleanly at [ENDMERGE].
     let unclosed = apply_modify_directives("ROOMS\nSU_A01 : SU_A02\nEND ROOMS", "[MERGE]\nROOMS\nSU_X : SU_Y\n[ENDMERGE]")
     assert(str_mod.contains(String.as_str(unclosed), "SU_X : SU_Y"))
+}
 
-    // Regression: [REPLACE_N] with huge N does not overflow cursor + del_count.
-    let huge_rep = apply_modify_directives("a\nb\nc", "[FINDLINE]b\n[REPLACE_18446744073709551615]x")
-    assert(String.as_str(huge_rep) == "a\nx")
+test "modify directives nth occurrence regex targetline add_n unescape and merge room settings" {
+    // [REPLACE_2] replaces ONLY the 2nd occurrence (NOT delete 2 lines!).
+    let base_cc = "ROOMS\nCC_A07 : CC_A08\nCC_A08 : CC_A07\nEND ROOMS\nCREATURES\nCC_A07 : 2-Pink\nCC_A08 : 1-Blue\nEND CREATURES"
+    let patch_cc = "[FINDLINESTART]CC_A07 :\n[REPLACE_2]"
+    let res_cc = apply_modify_directives(base_cc, patch_cc)
+    let rs = String.as_str(res_cc)
+    assert(str_mod.contains(rs, "CC_A07 : CC_A08"))
+    assert(str_mod.contains(rs, "CC_A08 : CC_A07"))
+    assert(!str_mod.contains(rs, "CC_A07 : 2-Pink"))
+    assert(str_mod.contains(rs, "CC_A08 : 1-Blue"))
+
+    // [ADDBEFORE_2] and [ADDAFTER_2] with \n unescaping.
+    let base_ab = "foo\nbar\nfoo\nbaz"
+    let res_ab = apply_modify_directives(base_ab, "[FINDLINE]foo\n[ADDBEFORE_2]pre\\n")
+    assert(String.as_str(res_ab) == "foo\nbar\npre\nfoo\nbaz")
+
+    let res_af = apply_modify_directives(base_ab, "[FINDLINE]foo\n[ADDAFTER_2]\\npost")
+    assert(String.as_str(res_af) == "foo\nbar\nfoo\npost\nbaz")
+
+    // [FINDREGEX], [FINDLINEREGEX], [FINDLINEEND], [TARGETLINE], and [ADD_N].
+    let res_rx = apply_modify_directives("val=123 and val=456", "[FINDREGEX]val=[0-9]+\n[REPLACE_2]val=999")
+    assert(String.as_str(res_rx) == "val=123 and val=999")
+
+    let res_lrx = apply_modify_directives("alpha\nbeta_42\ngamma", "[FINDLINEREGEX]^beta_[0-9]+$\n[REPLACE]beta_fixed")
+    assert(String.as_str(res_lrx) == "alpha\nbeta_fixed\ngamma")
+
+    let res_end = apply_modify_directives("SU_A01 : SHELTER\nSU_A02 : GATE", "[FINDLINEEND]GATE\n[ADDAFTER] : EXTRA")
+    assert(String.as_str(res_end) == "SU_A01 : SHELTER\nSU_A02 : GATE : EXTRA")
+
+    let res_tl = apply_modify_directives("line1\nline2\nline3", "[TARGETLINE]2\n[REPLACE]TWO")
+    assert(String.as_str(res_tl) == "line1\nTWO\nline3")
+
+    let res_addn = apply_modify_directives("a\nb\nc", "[ADD_1]inserted")
+    assert(String.as_str(res_addn) == "a\ninserted\nb\nc")
+
+    // MergeRoomSettings: list-union merge for Effects/PlacedObjects/AmbientSounds/Triggers!
+    let base_st = "Palette: 5\nEffects: Flies-0.2-10-10, \nPlacedObjects: Rock><10><20><, \n"
+    let patch_st = "[MERGE]\nPalette: 7\nEffects: Flies-0.2-10-10, Fog-0.5-20-20, \nPlacedObjects: Spear><30><40><, \nTriggers: Spot<tA>event<tB>MusicEvent, \n[ENDMERGE]"
+    let merged_st = apply_modify_directives_for_path(base_st, patch_st, "world/su-rooms/su_a01_settings.txt")
+    let ms = String.as_str(merged_st)
+    assert(str_mod.contains(ms, "Palette: 7"))
+    assert(!str_mod.contains(ms, "Palette: 5"))
+    assert(str_mod.contains(ms, "Flies-0.2-10-10"))
+    assert(str_mod.contains(ms, "Fog-0.5-20-20"))
+    assert(str_mod.contains(ms, "Rock><10><20><"))
+    assert(str_mod.contains(ms, "Spear><30><40><"))
+    assert(str_mod.contains(ms, "Triggers: Spot<tA>event<tB>MusicEvent"))
+}
+
+test "vfs overlay priority order mergedmods version newest mod consolefiles base" {
+    let base = "/tmp/stria_rw_vfs_prio_test"
+    let _ = fs_ops.remove_dir_all(base) catch |_| {}
+    let sa = fs_path.join(base, "StreamingAssets")
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "world"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "consolefiles/moreslugcats/world"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "mods/moreslugcats/world"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "mods/moreslugcats/newest/world"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "mods/moreslugcats/v1.11.8/world"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "mergedmods/world"))) catch |_| assert(false)
+
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "GameVersion.txt")), "v1.11.8\n") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/f_base.txt")), "base") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/f_console.txt")), "base") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "consolefiles/moreslugcats/world/f_console.txt")), "console") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/moreslugcats/world/f_mod.txt")), "mod") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/moreslugcats/world/f_newest.txt")), "mod") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/moreslugcats/newest/world/f_newest.txt")), "newest") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/moreslugcats/newest/world/f_ver.txt")), "newest") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/moreslugcats/v1.11.8/world/f_ver.txt")), "version") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/moreslugcats/v1.11.8/world/f_merged.txt")), "version") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mergedmods/world/f_merged.txt")), "merged") catch |_| assert(false)
+
+    var mods = Vec.[String].new()
+    Vec.push(inout mods, String.from_str("moreslugcats"))
+    let vfs = LayeredVfs.open(base, in mods) catch |_| {
+        assert(false)
+        return
+    }
+    let v0 = match LayeredVfs.read_merged_text(in vfs, "world/f_base.txt") { .Some(s) => move s, .None => String.new() }
+    let v1 = match LayeredVfs.read_merged_text(in vfs, "world/f_console.txt") { .Some(s) => move s, .None => String.new() }
+    let v2 = match LayeredVfs.read_merged_text(in vfs, "world/f_mod.txt") { .Some(s) => move s, .None => String.new() }
+    let v3 = match LayeredVfs.read_merged_text(in vfs, "world/f_newest.txt") { .Some(s) => move s, .None => String.new() }
+    let v4 = match LayeredVfs.read_merged_text(in vfs, "world/f_ver.txt") { .Some(s) => move s, .None => String.new() }
+    let v5 = match LayeredVfs.read_merged_text(in vfs, "world/f_merged.txt") { .Some(s) => move s, .None => String.new() }
+    assert(String.as_str(v0) == "base")
+    assert(String.as_str(v1) == "console")
+    assert(String.as_str(v2) == "mod")
+    assert(String.as_str(v3) == "newest")
+    assert(String.as_str(v4) == "version")
+    assert(String.as_str(v5) == "merged")
+    let _ = fs_ops.remove_dir_all(base) catch |_| {}
 }
 
 test "vfs path traversal rejection backslash normalization and symlink loop safety" {
@@ -682,4 +1868,60 @@ test "vfs path traversal rejection backslash normalization and symlink loop safe
     collect_dir_into(base, "sub", ".txt", 0usize, inout seen, inout found)
     assert(Vec.len(found) == 1usize)
     let _ = fs_ops.remove_dir_all(base) catch |_| {}
+}
+
+test "vfs review regressions per-mod shadowing single-item settings merge lazy greedy regex and word boundary" {
+    // 1. [FIND] + [REPLACE_2] enforces \b word boundaries (ModManager.cs:1951).
+    let wb_res = apply_modify_directives("foobar foo baz foo", "[FIND]foo\n[REPLACE_2]QUX")
+    assert(String.as_str(wb_res) == "foobar foo baz QUX")
+
+    // 2. Lazy quantifiers, greedy groups, (?:...) non-capturing groups, \D/\W/\S, and escaped char-class bounds.
+    let lazy_res = apply_modify_directives("<a><b>", "[FINDREGEX]<.*?>\n[REPLACE_1]<X>")
+    assert(String.as_str(lazy_res) == "<X><b>")
+    let greedy_grp = apply_modify_directives("ababab!", "[FINDREGEX](ab)+\n[REPLACE]Z")
+    assert(String.as_str(greedy_grp) == "Z!")
+    let lazy_grp = apply_modify_directives("abab!", "[FINDREGEX](?:ab)+?\n[REPLACE_1]Z")
+    assert(String.as_str(lazy_grp) == "Zab!")
+    let cls_res = apply_modify_directives("1a2]3", "[FINDREGEX][\\D]\n[REPLACE_1]X")
+    assert(String.as_str(cls_res) == "1X2]3")
+    let esc_rng = apply_modify_directives("]Z", "[FINDREGEX][A-\\]]\n[REPLACE_1]Y")
+    assert(String.as_str(esc_rng) == "YZ")
+
+    // 3. MergeRoomSettings preserves single-item multi-slider Effects and comma-bearing Rainbow PlacedObjects.
+    let base_single = "Effects: WaterLights-0.6,0.2,0.9-12-34\nPlacedObjects: Rainbow><10><20><-48~446~0,0,1,0\n"
+    let patch_single = "[MERGE]\nEffects: Fog-0.3-5-5\nPlacedObjects: Rock><1><2><\n[ENDMERGE]"
+    let merged_single = apply_modify_directives_for_path(base_single, patch_single, "world/su-rooms/su_a01_settings.txt")
+    let ms = String.as_str(merged_single)
+    assert(str_mod.contains(ms, "WaterLights-0.6,0.2,0.9-12-34, Fog-0.3-5-5"))
+    assert(str_mod.contains(ms, "Rainbow><10><20><-48~446~0,0,1,0, Rock><1><2><"))
+
+    // 4. Per-mod ModLayer shadowing: newest/modify shadows root/modify within one mod (ModManager.cs:4274-4306).
+    let root = "/tmp/stria_rw_vfs_shadow_test"
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
+    let sa = fs_path.join(root, "StreamingAssets")
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "world"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "mods/testmod/modify/world"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "mods/testmod/newest/modify/world"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "mods/testmod/v1.11.8/world"))) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "GameVersion.txt")), "v1.11.8\n") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/a.txt")), "base") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/b.txt")), "base") catch |_| assert(false)
+    // For a.txt, both root/modify and newest/modify exist. Only newest/modify must apply.
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/testmod/modify/world/a.txt")), "[ADD]from_root") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/testmod/newest/modify/world/a.txt")), "[ADD]from_newest") catch |_| assert(false)
+    // For b.txt: v1.11.8 direct override shadows newest/modify.
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/testmod/newest/modify/world/b.txt")), "[ADD]bad_patch") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/testmod/v1.11.8/world/b.txt")), "version_override") catch |_| assert(false)
+
+    var mods = Vec.[String].new()
+    Vec.push(inout mods, String.from_str("testmod"))
+    let vfs = LayeredVfs.open(root, in mods) catch |_| {
+        assert(false)
+        return
+    }
+    let a_got = match LayeredVfs.read_merged_text(in vfs, "world/a.txt") { .Some(s) => move s, .None => String.new() }
+    let b_got = match LayeredVfs.read_merged_text(in vfs, "world/b.txt") { .Some(s) => move s, .None => String.new() }
+    assert(String.as_str(a_got) == "base\nfrom_newest")
+    assert(String.as_str(b_got) == "version_override")
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
 }

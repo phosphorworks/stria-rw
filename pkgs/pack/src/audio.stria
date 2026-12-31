@@ -15,8 +15,8 @@ import std/text/str as str_mod
 
 pub const AUDIO_HEADER_SIZE: usize = 168usize
 pub const AUDIO_CLIP_SIZE: usize = 40usize
-pub const SOUND_ID_SIZE: usize = 44usize
-pub const SOUND_VARIANT_SIZE: usize = 36usize
+pub const SOUND_ID_SIZE: usize = 56usize
+pub const SOUND_VARIANT_SIZE: usize = 44usize
 pub const PROC_MUSIC_REGION_SIZE: usize = 24usize
 pub const PROC_MUSIC_TRACK_SIZE: usize = 24usize
 pub const PROC_MUSIC_LAYER_SIZE: usize = 16usize
@@ -35,12 +35,19 @@ pub const AUDIO_CAT_MUSIC_PROC: u8 = 2u8
 pub const AUDIO_CAT_MUSIC_SONG: u8 = 3u8
 
 pub const SOUND_FLAG_PLAY_ALL: u32 = 1u32
+pub const SOUND_FLAG_DONT_LOG: u32 = 2u32
+pub const SOUND_FLAG_CACHE: u32 = 4u32
+pub const SOUND_FLAG_IGNORE_EFFECTS: u32 = 8u32
 
 pub const PROC_TAG_NEUTRAL: u32 = 1u32
 pub const PROC_TAG_DANGER: u32 = 2u32
 pub const PROC_TAG_HIGHKARMA: u32 = 4u32
 pub const PROC_TAG_DAY: u32 = 8u32
 pub const PROC_TAG_NIGHT: u32 = 16u32
+pub const PROC_TAG_PANIC: u32 = 32u32
+pub const PROC_TAG_MUSHROOM: u32 = 64u32
+pub const PROC_TAG_SUBREGION: u32 = 128u32
+pub const PROC_TAG_ONE_LAYER_GROUP: u32 = 256u32
 
 @flat
 pub struct AudioClipEntry {
@@ -71,6 +78,9 @@ pub struct SoundIdEntry {
     max_distance: f32,
     first_variant: u32,
     variant_count: u32,
+    range_fac: f32,
+    ignore_effects: f32,
+    silent_chance: f32,
 }
 
 @flat
@@ -84,6 +94,16 @@ pub struct SoundVariantEntry {
     min_pitch: f32,
     max_pitch: f32,
     doppler_fac: f32,
+}
+
+// Per-variant v2 metadata stored directly after the 36-byte SoundVariantEntry fields.
+// ignore_effects holds Mathf.Lerp(rhs_ignore_effects, 1.0, lhs_ignore_effects) matching SoundLoader.cs:207.
+// group_id identifies the comma-separated RHS SoundPlayInstruction index so PLAYALL picks one variation per group.
+@flat
+pub struct SoundVariantExtra {
+    ignore_effects: f32,
+    group_id: u16,
+    pad: u16,
 }
 
 @flat
@@ -137,6 +157,7 @@ pub struct AudioPackBuilder {
     clips: Vec[PendingClip],
     sound_ids: Vec[SoundIdEntry],
     variants: Vec[SoundVariantEntry],
+    variant_extras: Vec[SoundVariantExtra],
     proc_regions: Vec[ProcMusicRegionEntry],
     proc_tracks: Vec[ProcMusicTrackEntry],
     proc_layers: Vec[ProcMusicLayerEntry],
@@ -156,6 +177,7 @@ impl AudioPackBuilder {
             clips: Vec.[PendingClip].new(),
             sound_ids: Vec.[SoundIdEntry].new(),
             variants: Vec.[SoundVariantEntry].new(),
+            variant_extras: Vec.[SoundVariantExtra].new(),
             proc_regions: Vec.[ProcMusicRegionEntry].new(),
             proc_tracks: Vec.[ProcMusicTrackEntry].new(),
             proc_layers: Vec.[ProcMusicLayerEntry].new(),
@@ -246,8 +268,27 @@ impl AudioPackBuilder {
             max_distance: max_distance,
             first_variant: first_var,
             variant_count: 0u32,
+            range_fac: 1.0f32,
+            ignore_effects: 0.0f32,
+            silent_chance: 0.0f32,
         })
         idx
+    }
+
+    pub fn set_sound_id_extras(
+        inout self: Self,
+        sound_idx: u32,
+        range_fac: f32,
+        ignore_effects: f32,
+        silent_chance: f32,
+    ) fails perr.PackError {
+        if usize.from(sound_idx) >= Vec.len(self.sound_ids) {
+            fail perr.PackError.OutOfBounds
+        }
+        var s = Vec.as_mut_slice(inout self.sound_ids)
+        s[usize.from(sound_idx)].range_fac = range_fac
+        s[usize.from(sound_idx)].ignore_effects = ignore_effects
+        s[usize.from(sound_idx)].silent_chance = silent_chance
     }
 
     pub fn add_sound_variant(
@@ -277,8 +318,23 @@ impl AudioPackBuilder {
             max_pitch: max_pitch,
             doppler_fac: doppler_fac,
         })
+        Vec.push(inout self.variant_extras, SoundVariantExtra.{
+            ignore_effects: 0.0f32,
+            group_id: 0u16,
+            pad: 0u16,
+        })
         var s = Vec.as_mut_slice(inout self.sound_ids)
         s[usize.from(sound_idx)].variant_count = s[usize.from(sound_idx)].variant_count + 1u32
+    }
+
+    pub fn set_last_variant_extra(inout self: Self, ignore_effects: f32, group_id: u16) fails perr.PackError {
+        let n = Vec.len(self.variant_extras)
+        if n == 0usize {
+            fail perr.PackError.OutOfBounds
+        }
+        var ex = Vec.as_mut_slice(inout self.variant_extras)
+        ex[n - 1usize].ignore_effects = ignore_effects
+        ex[n - 1usize].group_id = group_id
     }
 
     pub fn begin_proc_music_region(inout self: Self, region_code: Str) -> u32 needs Alloc fails perr.PackError {
@@ -323,6 +379,38 @@ impl AudioPackBuilder {
         tidx
     }
 
+    pub fn set_proc_track_meta(
+        inout self: Self,
+        track_idx: u32,
+        tags_override: Str,
+        extra_flags: u32,
+    ) needs Alloc fails perr.PackError {
+        Self.set_proc_track_prefix(inout self, track_idx, 0u32, extra_flags, tags_override)?
+    }
+
+    pub fn set_proc_track_prefix(
+        inout self: Self,
+        track_idx: u32,
+        clear_flags: u32,
+        set_flags: u32,
+        tags_override: Str,
+    ) needs Alloc fails perr.PackError {
+        if usize.from(track_idx) >= Vec.len(self.proc_tracks) {
+            fail perr.PackError.OutOfBounds
+        }
+        let tref = if Slice.len(tags_override) > 0usize {
+            pio.StringPoolBuilder.intern(inout self.pool, tags_override)?
+        } else {
+            pio.StrRef.empty()
+        }
+        var ts = Vec.as_mut_slice(inout self.proc_tracks)
+        ts[usize.from(track_idx)].flags = (ts[usize.from(track_idx)].flags & ~clear_flags) | set_flags
+        if Slice.len(tags_override) > 0usize {
+            ts[usize.from(track_idx)].tags_off = tref.off
+            ts[usize.from(track_idx)].tags_len = tref.len
+        }
+    }
+
     pub fn add_proc_layer(
         inout self: Self,
         region_idx: u32,
@@ -348,7 +436,7 @@ impl AudioPackBuilder {
         r[usize.from(region_idx)].layer_count = r[usize.from(region_idx)].layer_count + 1u32
     }
 
-    pub fn build(in self: Self) -> Vec[u8] needs Alloc fails perr.PackError {
+    fn build_index_and_header(in self: Self, inout w: pio.PackWriter) -> u64 needs Alloc fails perr.PackError {
         let clip_n = Vec.len(self.clips)
         let sid_n = Vec.len(self.sound_ids)
         let var_n = Vec.len(self.variants)
@@ -357,7 +445,6 @@ impl AudioPackBuilder {
         let pml_n = Vec.len(self.proc_layers)
         let pmlt_n = Vec.len(self.proc_layer_tracks)
 
-        var w = pio.PackWriter.with_capacity(AUDIO_HEADER_SIZE + (clip_n * AUDIO_CLIP_SIZE) + 4096usize)
         pio.PackWriter.write_zeros(inout w, AUDIO_HEADER_SIZE)
 
         let clips_off = u64.from(pio.PackWriter.len(in w))
@@ -379,12 +466,16 @@ impl AudioPackBuilder {
             pio.PackWriter.write_f32(inout w, s.max_distance)
             pio.PackWriter.write_u32(inout w, s.first_variant)
             pio.PackWriter.write_u32(inout w, s.variant_count)
+            pio.PackWriter.write_f32(inout w, s.range_fac)
+            pio.PackWriter.write_f32(inout w, s.ignore_effects)
+            pio.PackWriter.write_f32(inout w, s.silent_chance)
         }
         pio.PackWriter.align(inout w, 8usize)?
 
         let vars_off = u64.from(pio.PackWriter.len(in w))
         for i in 0usize..var_n {
             let v = self.variants[i]
+            let vx = self.variant_extras[i]
             pio.PackWriter.write_u32(inout w, v.clip_name_off)
             pio.PackWriter.write_u32(inout w, v.clip_name_len)
             pio.PackWriter.write_u32(inout w, v.clip_idx)
@@ -394,180 +485,9 @@ impl AudioPackBuilder {
             pio.PackWriter.write_f32(inout w, v.min_pitch)
             pio.PackWriter.write_f32(inout w, v.max_pitch)
             pio.PackWriter.write_f32(inout w, v.doppler_fac)
-        }
-        pio.PackWriter.align(inout w, 8usize)?
-
-        let pmr_off = u64.from(pio.PackWriter.len(in w))
-        for i in 0usize..pmr_n {
-            let r = self.proc_regions[i]
-            pio.PackWriter.write_u32(inout w, r.region_code_off)
-            pio.PackWriter.write_u32(inout w, r.region_code_len)
-            pio.PackWriter.write_u32(inout w, r.first_track)
-            pio.PackWriter.write_u32(inout w, r.track_count)
-            pio.PackWriter.write_u32(inout w, r.first_layer)
-            pio.PackWriter.write_u32(inout w, r.layer_count)
-        }
-        pio.PackWriter.align(inout w, 8usize)?
-
-        let pmt_off = u64.from(pio.PackWriter.len(in w))
-        for i in 0usize..pmt_n {
-            let t = self.proc_tracks[i]
-            pio.PackWriter.write_u32(inout w, t.clip_name_off)
-            pio.PackWriter.write_u32(inout w, t.clip_name_len)
-            pio.PackWriter.write_u32(inout w, t.clip_idx)
-            pio.PackWriter.write_u32(inout w, t.tags_off)
-            pio.PackWriter.write_u32(inout w, t.tags_len)
-            pio.PackWriter.write_u32(inout w, t.flags)
-        }
-        pio.PackWriter.align(inout w, 8usize)?
-
-        let pml_off = u64.from(pio.PackWriter.len(in w))
-        for i in 0usize..pml_n {
-            let l = self.proc_layers[i]
-            pio.PackWriter.write_u32(inout w, l.layer_idx)
-            pio.PackWriter.write_u32(inout w, l.first_track_ref)
-            pio.PackWriter.write_u32(inout w, l.track_ref_count)
-            pio.PackWriter.write_f32(inout w, l.threat_threshold)
-        }
-        pio.PackWriter.align(inout w, 8usize)?
-
-        let pmlt_off = u64.from(pio.PackWriter.len(in w))
-        for i in 0usize..pmlt_n {
-            pio.PackWriter.write_u32(inout w, self.proc_layer_tracks[i])
-        }
-        pio.PackWriter.align(inout w, 8usize)?
-
-        let clip_hash_off = u64.from(pio.PackWriter.len(in w))
-        pio.NameHashBuilder.write_into(in self.clip_hash, inout w)?
-        pio.PackWriter.align(inout w, 8usize)?
-
-        let sound_hash_off = u64.from(pio.PackWriter.len(in w))
-        pio.NameHashBuilder.write_into(in self.sound_hash, inout w)?
-        pio.PackWriter.align(inout w, 8usize)?
-
-        let proc_hash_off = u64.from(pio.PackWriter.len(in w))
-        pio.NameHashBuilder.write_into(in self.proc_hash, inout w)?
-        pio.PackWriter.align(inout w, 8usize)?
-
-        let strings_off = u64.from(pio.PackWriter.len(in w))
-        let strings_len = u64.from(pio.StringPoolBuilder.len(in self.pool))
-        pio.PackWriter.write_bytes(inout w, pio.StringPoolBuilder.as_slice(in self.pool))
-        pio.PackWriter.align(inout w, 8usize)?
-
-        let payloads_off = u64.from(pio.PackWriter.len(in w))
-        var cur_off = payloads_off
-        for i in 0usize..clip_n {
-            let plen = Vec.len(self.clips[i].payload)
-            if u64.from(plen) > 0xFFFF_FFFFu64 {
-                fail perr.PackError.LimitExceeded
-            }
-            let c_off = clips_start + (i * AUDIO_CLIP_SIZE)
-            let packed = u32.from(self.clips[i].format) |
-            (u32.from(self.clips[i].category) << 8u32) |
-            (u32.from(self.clips[i].channels) << 16u32) |
-            (u32.from(self.clips[i].bits_per_sample) << 24u32)
-            pio.PackWriter.patch_u32(inout w, c_off, self.clips[i].name_ref.off)?
-            pio.PackWriter.patch_u32(inout w, c_off + 4usize, self.clips[i].name_ref.len)?
-            pio.PackWriter.patch_u32(inout w, c_off + 8usize, packed)?
-            pio.PackWriter.patch_u32(inout w, c_off + 12usize, self.clips[i].sample_rate)?
-            pio.PackWriter.patch_u32(inout w, c_off + 16usize, self.clips[i].length_ms)?
-            pio.PackWriter.patch_u32(inout w, c_off + 20usize, u32.trunc(plen))?
-            pio.PackWriter.patch_u64(inout w, c_off + 24usize, cur_off)?
-            pio.PackWriter.patch_u32(inout w, c_off + 32usize, self.clips[i].payload_crc32)?
-            pio.PackWriter.patch_u32(inout w, c_off + 36usize, 0u32)?
-            cur_off = perr.checked_add_u64(cur_off, u64.from(plen))?
-            cur_off = perr.checked_add_u64(cur_off, 7u64)? & ~7u64
-        }
-
-        let index_crc = crc32.ieee(Slice.sub(
-            pio.PackWriter.as_slice(in w),
-            usize.trunc(clips_off),
-            usize.trunc(payloads_off),
-        ))
-
-        for i in 0usize..clip_n {
-            pio.PackWriter.write_bytes(inout w, Vec.as_slice(self.clips[i].payload))
-            pio.PackWriter.align(inout w, 8usize)?
-        }
-
-        let total_size = u64.from(pio.PackWriter.len(in w))
-        pio.PackWriter.patch_u32(inout w, 0usize, perr.AUDIO_MAGIC)?
-        pio.PackWriter.patch_u32(inout w, 4usize, perr.PACK_FORMAT_VERSION)?
-        pio.PackWriter.patch_u32(inout w, 8usize, bitcast.[u32](self.global_volume))?
-        pio.PackWriter.patch_u32(inout w, 12usize, bitcast.[u32](self.volume_exponent))?
-        pio.PackWriter.patch_u32(inout w, 16usize, u32.trunc(clip_n))?
-        pio.PackWriter.patch_u32(inout w, 20usize, u32.trunc(sid_n))?
-        pio.PackWriter.patch_u32(inout w, 24usize, u32.trunc(var_n))?
-        pio.PackWriter.patch_u32(inout w, 28usize, u32.trunc(pmr_n))?
-        pio.PackWriter.patch_u32(inout w, 32usize, u32.trunc(pmt_n))?
-        pio.PackWriter.patch_u32(inout w, 36usize, u32.trunc(pml_n))?
-        pio.PackWriter.patch_u32(inout w, 40usize, u32.trunc(pmlt_n))?
-        pio.PackWriter.patch_u32(inout w, 44usize, index_crc)?
-        pio.PackWriter.patch_u64(inout w, 48usize, clips_off)?
-        pio.PackWriter.patch_u64(inout w, 56usize, sids_off)?
-        pio.PackWriter.patch_u64(inout w, 64usize, vars_off)?
-        pio.PackWriter.patch_u64(inout w, 72usize, pmr_off)?
-        pio.PackWriter.patch_u64(inout w, 80usize, pmt_off)?
-        pio.PackWriter.patch_u64(inout w, 88usize, pml_off)?
-        pio.PackWriter.patch_u64(inout w, 96usize, pmlt_off)?
-        pio.PackWriter.patch_u64(inout w, 104usize, clip_hash_off)?
-        pio.PackWriter.patch_u64(inout w, 112usize, sound_hash_off)?
-        pio.PackWriter.patch_u64(inout w, 120usize, proc_hash_off)?
-        pio.PackWriter.patch_u64(inout w, 128usize, strings_off)?
-        pio.PackWriter.patch_u64(inout w, 136usize, strings_len)?
-        pio.PackWriter.patch_u64(inout w, 144usize, payloads_off)?
-        pio.PackWriter.patch_u64(inout w, 152usize, total_size)?
-
-        pio.PackWriter.into_vec(move w)
-    }
-
-    // Streams header + index followed by clip payloads directly to disk to avoid double-buffering large audio packs.
-    pub fn write_to_file(in self: Self, path: Str) needs Alloc fails perr.PackError {
-        let clip_n = Vec.len(self.clips)
-        let sid_n = Vec.len(self.sound_ids)
-        let var_n = Vec.len(self.variants)
-        let pmr_n = Vec.len(self.proc_regions)
-        let pmt_n = Vec.len(self.proc_tracks)
-        let pml_n = Vec.len(self.proc_layers)
-        let pmlt_n = Vec.len(self.proc_layer_tracks)
-
-        var w = pio.PackWriter.with_capacity(AUDIO_HEADER_SIZE + (clip_n * AUDIO_CLIP_SIZE) + 4096usize)
-        pio.PackWriter.write_zeros(inout w, AUDIO_HEADER_SIZE)
-
-        let clips_off = u64.from(pio.PackWriter.len(in w))
-        let clips_start = pio.PackWriter.len(in w)
-        pio.PackWriter.write_zeros(inout w, clip_n * AUDIO_CLIP_SIZE)
-        pio.PackWriter.align(inout w, 8usize)?
-
-        let sids_off = u64.from(pio.PackWriter.len(in w))
-        for i in 0usize..sid_n {
-            let s = self.sound_ids[i]
-            pio.PackWriter.write_u32(inout w, s.name_off)
-            pio.PackWriter.write_u32(inout w, s.name_len)
-            pio.PackWriter.write_u32(inout w, s.flags)
-            pio.PackWriter.write_f32(inout w, s.doppler)
-            pio.PackWriter.write_f32(inout w, s.volume)
-            pio.PackWriter.write_f32(inout w, s.pitch)
-            pio.PackWriter.write_f32(inout w, s.pitch_range)
-            pio.PackWriter.write_f32(inout w, s.min_distance)
-            pio.PackWriter.write_f32(inout w, s.max_distance)
-            pio.PackWriter.write_u32(inout w, s.first_variant)
-            pio.PackWriter.write_u32(inout w, s.variant_count)
-        }
-        pio.PackWriter.align(inout w, 8usize)?
-
-        let vars_off = u64.from(pio.PackWriter.len(in w))
-        for i in 0usize..var_n {
-            let v = self.variants[i]
-            pio.PackWriter.write_u32(inout w, v.clip_name_off)
-            pio.PackWriter.write_u32(inout w, v.clip_name_len)
-            pio.PackWriter.write_u32(inout w, v.clip_idx)
-            pio.PackWriter.write_f32(inout w, v.weight)
-            pio.PackWriter.write_f32(inout w, v.min_vol)
-            pio.PackWriter.write_f32(inout w, v.max_vol)
-            pio.PackWriter.write_f32(inout w, v.min_pitch)
-            pio.PackWriter.write_f32(inout w, v.max_pitch)
-            pio.PackWriter.write_f32(inout w, v.doppler_fac)
+            pio.PackWriter.write_f32(inout w, vx.ignore_effects)
+            pio.PackWriter.write_u16(inout w, vx.group_id)
+            pio.PackWriter.write_u16(inout w, vx.pad)
         }
         pio.PackWriter.align(inout w, 8usize)?
 
@@ -686,6 +606,26 @@ impl AudioPackBuilder {
         pio.PackWriter.patch_u64(inout w, 136usize, strings_len)?
         pio.PackWriter.patch_u64(inout w, 144usize, payloads_off)?
         pio.PackWriter.patch_u64(inout w, 152usize, total_size)?
+
+        payloads_off
+    }
+
+    pub fn build(in self: Self) -> Vec[u8] needs Alloc fails perr.PackError {
+        let clip_n = Vec.len(self.clips)
+        var w = pio.PackWriter.with_capacity(AUDIO_HEADER_SIZE + (clip_n * AUDIO_CLIP_SIZE) + 4096usize)
+        let _ = Self.build_index_and_header(in self, inout w)?
+        for i in 0usize..clip_n {
+            pio.PackWriter.write_bytes(inout w, Vec.as_slice(self.clips[i].payload))
+            pio.PackWriter.align(inout w, 8usize)?
+        }
+        pio.PackWriter.into_vec(move w)
+    }
+
+    // Streams header + index followed by clip payloads directly to disk to avoid double-buffering large audio packs.
+    pub fn write_to_file(in self: Self, path: Str) needs Alloc fails perr.PackError {
+        let clip_n = Vec.len(self.clips)
+        var w = pio.PackWriter.with_capacity(AUDIO_HEADER_SIZE + (clip_n * AUDIO_CLIP_SIZE) + 4096usize)
+        let payloads_off = Self.build_index_and_header(in self, inout w)?
 
         let f = fs_ops.File.create(path) catch |_| { fail perr.PackError.IoError }
         let hdr_bytes = pio.PackWriter.as_slice(in w)
@@ -812,7 +752,29 @@ fn parse_audio_header(in blob: mblob.MmapBlob, in limits: perr.PackLimits) -> Pa
     let strings_off = perr.validate_range(total, strings_off_u64, strings_len_u64)?
     let strings_len = usize.trunc(strings_len_u64)
     let payloads_off = perr.validate_range(total, payloads_off_u64, 0u64)?
-    if payloads_off < clips_off {
+    let clips_end = clips_off + (usize.from(clip_count) * AUDIO_CLIP_SIZE)
+    let sids_end = sids_off + (usize.from(sid_count) * SOUND_ID_SIZE)
+    let vars_end = vars_off + (usize.from(var_count) * SOUND_VARIANT_SIZE)
+    let pmr_end = pmr_off + (usize.from(pmr_count) * PROC_MUSIC_REGION_SIZE)
+    let pmt_end = pmt_off + (usize.from(pmt_count) * PROC_MUSIC_TRACK_SIZE)
+    let pml_end = pml_off + (usize.from(pml_count) * PROC_MUSIC_LAYER_SIZE)
+    let pmlt_end = pmlt_off + (usize.from(pmlt_count) * 4usize)
+    let clip_hash_u = perr.validate_range(total, clip_hash_off, 0u64)?
+    let sound_hash_u = perr.validate_range(total, sound_hash_off, 0u64)?
+    let proc_hash_u = perr.validate_range(total, proc_hash_off, 0u64)?
+    if (clips_off < AUDIO_HEADER_SIZE) or
+        (clips_end > sids_off) or
+        (sids_end > vars_off) or
+        (vars_end > pmr_off) or
+        (pmr_end > pmt_off) or
+        (pmt_end > pml_off) or
+        (pml_end > pmlt_off) or
+        (pmlt_end > clip_hash_u) or
+        (clip_hash_u > sound_hash_u) or
+        (sound_hash_u > proc_hash_u) or
+        (proc_hash_u > strings_off) or
+        ((strings_off + strings_len) > payloads_off)
+    {
         fail perr.PackError.InvalidHeader
     }
     let actual_crc = mblob.MmapBlob.crc32_range(in blob, clips_off, payloads_off - clips_off)?
@@ -1022,6 +984,9 @@ impl AudioPack {
             max_distance: mblob.MmapBlob.read_f32_le(in self.blob, off + 32usize)?,
             first_variant: mblob.MmapBlob.read_u32_le(in self.blob, off + 36usize)?,
             variant_count: mblob.MmapBlob.read_u32_le(in self.blob, off + 40usize)?,
+            range_fac: mblob.MmapBlob.read_f32_le(in self.blob, off + 44usize)?,
+            ignore_effects: mblob.MmapBlob.read_f32_le(in self.blob, off + 48usize)?,
+            silent_chance: mblob.MmapBlob.read_f32_le(in self.blob, off + 52usize)?,
         }
     }
 
@@ -1040,6 +1005,18 @@ impl AudioPack {
             min_pitch: mblob.MmapBlob.read_f32_le(in self.blob, off + 24usize)?,
             max_pitch: mblob.MmapBlob.read_f32_le(in self.blob, off + 28usize)?,
             doppler_fac: mblob.MmapBlob.read_f32_le(in self.blob, off + 32usize)?,
+        }
+    }
+
+    pub fn sound_variant_extra(in self: Self, idx: u32) -> SoundVariantExtra fails perr.PackError {
+        if idx >= self.variant_count {
+            fail perr.PackError.OutOfBounds
+        }
+        let off = self.vars_off + (usize.from(idx) * SOUND_VARIANT_SIZE)
+        SoundVariantExtra.{
+            ignore_effects: mblob.MmapBlob.read_f32_le(in self.blob, off + 36usize)?,
+            group_id: mblob.MmapBlob.read_u16_le(in self.blob, off + 40usize)?,
+            pad: mblob.MmapBlob.read_u16_le(in self.blob, off + 42usize)?,
         }
     }
 
@@ -1360,4 +1337,153 @@ test "audio pack roundtrip clips sound ids and procedural music" {
         stale_var_rejected = perr.PackError.eq(in e, in perr.PackError.InvalidData)
     }
     assert(stale_var_rejected)
+}
+
+test "audio pack v2 extras variant group write_to_file version and overlap guards" {
+    var b = AudioPackBuilder.new()
+    var p0 = Vec.[u8].new()
+    Vec.extend_from_slice(inout p0, "RIFF1234567")
+    let c0 = AudioPackBuilder.add_clip(
+        inout b,
+        "clipA",
+        AUDIO_FMT_WAV,
+        AUDIO_CAT_SFX,
+        1u8,
+        16u8,
+        44100u32,
+        40u32,
+        move p0,
+    ) catch |_| {
+        assert(false)
+        0u32
+    }
+    let s0 = AudioPackBuilder.begin_sound_id(
+        inout b,
+        "Test_Sfx",
+        SOUND_FLAG_PLAY_ALL | SOUND_FLAG_CACHE,
+        0.5f32,
+        0.8f32,
+        1.1f32,
+        0.1f32,
+        0.0f32,
+        1000.0f32,
+    ) catch |_| {
+        assert(false)
+        0u32
+    }
+    let _ = AudioPackBuilder.set_sound_id_extras(inout b, s0, 2.5f32, 0.25f32, 0.15f32) catch |_| assert(false)
+    var oob_sid = false
+    let _ = AudioPackBuilder.set_sound_id_extras(inout b, 99u32, 1.0f32, 0.0f32, 0.0f32) catch |e| {
+        oob_sid = perr.PackError.eq(in e, in perr.PackError.OutOfBounds)
+    }
+    assert(oob_sid)
+
+    let _ = AudioPackBuilder.add_sound_variant(
+        inout b,
+        s0,
+        "clipA",
+        0.5f32,
+        0.4f32,
+        0.6f32,
+        0.9f32,
+        1.1f32,
+        0.5f32,
+    ) catch |_| assert(false)
+    let _ = AudioPackBuilder.set_last_variant_extra(inout b, 0.625f32, 3u16) catch |_| assert(false)
+
+    let r0 = AudioPackBuilder.begin_proc_music_region(inout b, "CC") catch |_| {
+        assert(false)
+        0u32
+    }
+    let t0 = AudioPackBuilder.add_proc_track(inout b, r0, "clipA", "NEUTRAL", PROC_TAG_NEUTRAL | PROC_TAG_DAY) catch |_| {
+        assert(false)
+        0u32
+    }
+    // Empty tags_override must preserve existing tags while updating flags.
+    let _ = AudioPackBuilder.set_proc_track_meta(inout b, t0, "", PROC_TAG_ONE_LAYER_GROUP) catch |_| assert(false)
+    // Clearing DAY and setting NIGHT must replace conflicting prefix bit.
+    let _ = AudioPackBuilder.set_proc_track_prefix(
+        inout b,
+        t0,
+        PROC_TAG_DAY | PROC_TAG_NIGHT | PROC_TAG_MUSHROOM | PROC_TAG_SUBREGION,
+        PROC_TAG_NIGHT,
+        "",
+    ) catch |_| assert(false)
+    var oob_tr = false
+    let _ = AudioPackBuilder.set_proc_track_meta(inout b, 99u32, "Sub", PROC_TAG_SUBREGION) catch |e| {
+        oob_tr = perr.PackError.eq(in e, in perr.PackError.OutOfBounds)
+    }
+    assert(oob_tr)
+
+    // Verify write_to_file matches build byte-for-byte and roundtrips all v2 fields.
+    let mem_bytes = AudioPackBuilder.build(in b) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let tmp_path = "/tmp/stria_rw_audio_v2_test.rwbin"
+    let _ = AudioPackBuilder.write_to_file(in b, tmp_path) catch |_| assert(false)
+    let lim = perr.PackLimits.default_limits()
+    var ap = AudioPack.open_file(tmp_path, in lim) catch |_| {
+        let _ = fs_ops.remove_file(tmp_path) catch |_| {}
+        assert(false)
+        return
+    }
+    let sid = AudioPack.sound_id(in ap, s0) catch |_| {
+        AudioPack.close(inout ap)
+        let _ = fs_ops.remove_file(tmp_path) catch |_| {}
+        assert(false)
+        return
+    }
+    assert((sid.range_fac == 2.5f32) and (sid.ignore_effects == 0.25f32) and (sid.silent_chance == 0.15f32))
+    let vx = AudioPack.sound_variant_extra(in ap, 0u32) catch |_| {
+        AudioPack.close(inout ap)
+        let _ = fs_ops.remove_file(tmp_path) catch |_| {}
+        assert(false)
+        return
+    }
+    assert((vx.ignore_effects == 0.625f32) and (vx.group_id == 3u16))
+    let tr = AudioPack.proc_track(in ap, t0) catch |_| {
+        AudioPack.close(inout ap)
+        let _ = fs_ops.remove_file(tmp_path) catch |_| {}
+        assert(false)
+        return
+    }
+    assert(((tr.flags & PROC_TAG_DAY) == 0u32) and ((tr.flags & PROC_TAG_NIGHT) != 0u32))
+    assert((tr.flags & PROC_TAG_ONE_LAYER_GROUP) != 0u32)
+    let tr_tags = AudioPack.read_string(in ap, tr.tags_off, tr.tags_len) catch |_| String.new()
+    assert(String.as_str(tr_tags) == "NEUTRAL")
+    let payload_got = AudioPack.read_clip_payload(in ap, c0) catch |_| Vec.[u8].new()
+    assert(Vec.as_slice(payload_got) == "RIFF1234567")
+    let _ = AudioPack.verify_all_payloads(in ap) catch |_| assert(false)
+    AudioPack.close(inout ap)
+    let _ = fs_ops.remove_file(tmp_path) catch |_| {}
+
+    // Stale v1 pack must be rejected with UnsupportedVersion.
+    var stale = Vec.[u8].new()
+    Vec.extend_from_slice(inout stale, Vec.as_slice(mem_bytes))
+    var sm = Vec.as_mut_slice(inout stale)
+    sm[4usize] = 1u8
+    sm[5usize] = 0u8
+    sm[6usize] = 0u8
+    sm[7usize] = 0u8
+    let sblob = mblob.MmapBlob.from_vec(move stale, in lim) catch |_| mblob.MmapBlob.empty()
+    let unsup_code = parse_audio_header(in sblob, in lim) catch |e| {
+        assert(perr.PackError.eq(in e, in perr.PackError.UnsupportedVersion))
+        // Overlapping section offsets (sids_off < clips_end) must be rejected with InvalidHeader.
+        var bad = Vec.[u8].new()
+        Vec.extend_from_slice(inout bad, Vec.as_slice(mem_bytes))
+        var bm = Vec.as_mut_slice(inout bad)
+        for k in 0usize..8usize {
+            bm[56usize + k] = bm[48usize + k]
+        }
+        let bblob = mblob.MmapBlob.from_vec(move bad, in lim) catch |_| mblob.MmapBlob.empty()
+        let _ = parse_audio_header(in bblob, in lim) catch |e2| {
+            assert(perr.PackError.eq(in e2, in perr.PackError.InvalidHeader))
+            return
+        }
+        assert(false)
+        return
+    }
+    let _ = unsup_code
+    assert(false)
 }

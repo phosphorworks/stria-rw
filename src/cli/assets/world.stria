@@ -13,6 +13,7 @@ import pack/world as pw
 import std/collections/str_map as strmap
 import std/fs/ops as fs_ops
 import std/fs/path as fs_path
+import std/math/scalar as math
 import std/strconv as strconv
 import std/text/parse as tparse
 import std/text/str as str_mod
@@ -139,10 +140,81 @@ struct CondLinkDecl {
     new_target: String,
 }
 
+struct CondRoomDecl {
+    kind: u8,
+    slugcat_mask: u64,
+    room_name: String,
+    alt_name: String,
+}
+
 struct ParsedWorldFile {
     rooms: Vec[WorldRoomDecl],
     spawns: Vec[WorldSpawnDecl],
     cond_links: Vec[CondLinkDecl],
+    cond_rooms: Vec[CondRoomDecl],
+}
+
+// Splits s by ASCII separator byte only when outside {...} braces.
+fn split_outside_braces(s: Str, sep: u8) -> Vec[str_mod.StrSpan] needs Alloc {
+    var out = Vec.[str_mod.StrSpan].new()
+    let n = Slice.len(s)
+    var start: usize = 0usize
+    var depth: i32 = 0i32
+    for i in 0usize..n {
+        let ch = s[i]
+        if ch == 123u8 {
+            depth = depth + 1i32
+        } else if (ch == 125u8) and (depth > 0i32) {
+            depth = depth - 1i32
+        } else if (ch == sep) and (depth == 0i32) {
+            Vec.push(inout out, str_mod.StrSpan.{ start: start, end: i })
+            start = i + 1usize
+        }
+    }
+    Vec.push(inout out, str_mod.StrSpan.{ start: start, end: n })
+    move out
+}
+
+fn is_all_ascii_digits(s: Str) -> bool {
+    let t = str_mod.trim(s)
+    let n = Slice.len(t)
+    if n == 0usize {
+        return false
+    }
+    for i in 0usize..n {
+        if (t[i] < 48u8) or (t[i] > 57u8) {
+            return false
+        }
+    }
+    true
+}
+
+// Resolves a CONDITIONAL LINKS old_target against a room's base target list (WorldLoader.cs:1429-1449):
+// Numeric old_target (1-based) counts ONLY "DISCONNECTED" slots. Named old_target matches target name.
+fn resolve_cond_link_exit_slot(in targets: Vec[String], old_target: Str) -> Option[u32] {
+    let ot = str_mod.trim(old_target)
+    if is_all_ascii_digits(ot) {
+        let want = parse_u32_or(ot, 0u32)
+        if want == 0u32 {
+            return Option.[u32].None
+        }
+        var disc_seen: u32 = 0u32
+        for j in 0usize..Vec.len(targets) {
+            if str_mod.eq_ignore_ascii_case(String.as_str(targets[j]), "DISCONNECTED") {
+                disc_seen = disc_seen + 1u32
+                if disc_seen == want {
+                    return Option.[u32].Some(u32.trunc(j))
+                }
+            }
+        }
+        return Option.[u32].None
+    }
+    for j in 0usize..Vec.len(targets) {
+        if str_mod.eq_ignore_ascii_case(String.as_str(targets[j]), ot) {
+            return Option.[u32].Some(u32.trunc(j))
+        }
+    }
+    Option.[u32].None
 }
 
 fn parse_creature_spec(
@@ -231,15 +303,22 @@ fn parse_lineage_line(
     group_id: u32,
     inout out: Vec[WorldSpawnDecl],
 ) needs Alloc {
-    // Format: "LINEAGE : <ROOM> : <DEN> : <Type>-<chance>, <Type>-{flags}-<chance>, ..."
-    let parts = str_mod.split(line, ":")
+    // Format: "LINEAGE : <ROOM> : <DEN> : <Type>-<chance>, <Type>-{flags}-<chance>, ... [: NIGHT]"
+    let parts = split_outside_braces(line, 58u8)
     if Vec.len(parts) < 4usize {
         return
     }
     let room_name = str_mod.trim(str_mod.span_slice(line, parts[1usize]))
     let den_idx = parse_i32_or(str_mod.span_slice(line, parts[2usize]), 0i32)
-    let chain = Slice.sub(line, parts[3usize].start, Slice.len(line))
-    let steps = str_mod.split(chain, ",")
+    let chain = str_mod.trim(str_mod.span_slice(line, parts[3usize]))
+    var is_night = false
+    if Vec.len(parts) >= 5usize {
+        let extra_tag = str_mod.trim(str_mod.span_slice(line, parts[4usize]))
+        if str_mod.eq_ignore_ascii_case(extra_tag, "NIGHT") or str_mod.contains(extra_tag, "NIGHT") {
+            is_night = true
+        }
+    }
+    let steps = split_outside_braces(chain, 44u8)
     var step_idx: u32 = 0u32
     for i in 0usize..Vec.len(steps) {
         let item = str_mod.trim(str_mod.span_slice(chain, steps[i]))
@@ -266,7 +345,19 @@ fn parse_lineage_line(
             }
             .None => {},
         }
-        let cs = String.as_str(clean)
+        if is_night {
+            if String.len(flags) > 0usize {
+                String.push_str(inout flags, ",")
+            }
+            String.push_str(inout flags, "Night")
+        }
+        var cs = str_mod.trim(String.as_str(clean))
+        loop {
+            if !str_mod.ends_with(cs, "-") {
+                break
+            }
+            cs = str_mod.trim(Slice.sub(cs, 0usize, Slice.len(cs) - 1usize))
+        }
         var ctype = cs
         var chance: f32 = 0.0f32
         match str_mod.rfind(cs, "-") {
@@ -279,8 +370,11 @@ fn parse_lineage_line(
         // Strip trailing '-' left after removing {flags}.
         let ct_clean = str_mod.trim(ctype)
         var final_type = ct_clean
-        if str_mod.ends_with(final_type, "-") {
-            final_type = Slice.sub(final_type, 0usize, Slice.len(final_type) - 1usize)
+        loop {
+            if !str_mod.ends_with(final_type, "-") {
+                break
+            }
+            final_type = str_mod.trim(Slice.sub(final_type, 0usize, Slice.len(final_type) - 1usize))
         }
         Vec.push(inout out, WorldSpawnDecl.{
             room_name: String.from_str(room_name),
@@ -303,6 +397,8 @@ pub fn parse_world_file(text: Str) -> ParsedWorldFile needs Alloc {
     var rooms = Vec.[WorldRoomDecl].new()
     var spawns = Vec.[WorldSpawnDecl].new()
     var cond_links = Vec.[CondLinkDecl].new()
+    var cond_rooms = Vec.[CondRoomDecl].new()
+    var excl_map = strmap.StrMap.[usize].new()
     var room_map = strmap.StrMap.[usize].new()
 
     let clean = vfs_mod.strip_bom(text)
@@ -370,6 +466,8 @@ pub fn parse_world_file(text: Str) -> ParsedWorldFile needs Alloc {
                     rflags = rflags | pw.ROOM_FLAG_IS_GATE
                 } else if str_mod.eq_ignore_ascii_case(tag, "SHELTER") {
                     rflags = rflags | pw.ROOM_FLAG_IS_SHELTER
+                } else if str_mod.eq_ignore_ascii_case(tag, "ANCIENTSHELTER") {
+                    rflags = rflags | pw.ROOM_FLAG_IS_SHELTER | pw.ROOM_FLAG_IS_ANCIENT_SHELTER
                 } else if str_mod.eq_ignore_ascii_case(tag, "SWARMROOM") {
                     rflags = rflags | pw.ROOM_FLAG_IS_SWARM
                 } else if str_mod.eq_ignore_ascii_case(tag, "SCAVOUTPOST") {
@@ -423,7 +521,7 @@ pub fn parse_world_file(text: Str) -> ParsedWorldFile needs Alloc {
                 }
                 let rname = str_mod.trim(Slice.sub(body, 0usize, colon))
                 let rhs = Slice.sub(body, colon + 1usize, Slice.len(body))
-                let items = str_mod.split(rhs, ",")
+                let items = split_outside_braces(rhs, 44u8)
                 for k in 0usize..Vec.len(items) {
                     parse_creature_spec(
                         str_mod.span_slice(rhs, items[k]),
@@ -436,17 +534,57 @@ pub fn parse_world_file(text: Str) -> ParsedWorldFile needs Alloc {
             }
         } else if sec == 3u8 {
             let parts = str_mod.split(line, ":")
-            if Vec.len(parts) >= 4usize {
+            if Vec.len(parts) >= 3usize {
                 let sc = str_mod.trim(str_mod.span_slice(line, parts[0usize]))
-                let rname = str_mod.trim(str_mod.span_slice(line, parts[1usize]))
-                let old_t = str_mod.trim(str_mod.span_slice(line, parts[2usize]))
-                let new_t = str_mod.trim(str_mod.span_slice(line, parts[3usize]))
-                Vec.push(inout cond_links, CondLinkDecl.{
-                    slugcat_mask: parse_slugcat_filter_mask(sc),
-                    room_name: String.from_str(rname),
-                    old_target: String.from_str(old_t),
-                    new_target: String.from_str(new_t),
-                })
+                let op = str_mod.trim(str_mod.span_slice(line, parts[1usize]))
+                let sc_mask = parse_slugcat_filter_mask(sc)
+                if str_mod.eq_ignore_ascii_case(op, "EXCLUSIVEROOM") {
+                    let rname = str_mod.trim(str_mod.span_slice(line, parts[2usize]))
+                    let rlow = str_mod.to_ascii_lower(rname)
+                    // Union multiple EXCLUSIVEROOM declarations for the same room (WorldLoader.cs:458-496).
+                    match strmap.StrMap.get(in excl_map, String.as_str(rlow)) {
+                        .Some(idx) => {
+                            var cm = Vec.as_mut_slice(inout cond_rooms)
+                            cm[idx].slugcat_mask = cm[idx].slugcat_mask | sc_mask
+                        }
+                        .None => {
+                            let idx = Vec.len(cond_rooms)
+                            let _ = strmap.StrMap.insert(inout excl_map, String.as_str(rlow), idx)
+                            Vec.push(inout cond_rooms, CondRoomDecl.{
+                                kind: pw.COND_ROOM_EXCLUSIVE,
+                                slugcat_mask: sc_mask,
+                                room_name: String.from_str(rname),
+                                alt_name: String.new(),
+                            })
+                        }
+                    }
+                } else if str_mod.eq_ignore_ascii_case(op, "HIDEROOM") {
+                    let rname = str_mod.trim(str_mod.span_slice(line, parts[2usize]))
+                    Vec.push(inout cond_rooms, CondRoomDecl.{
+                        kind: pw.COND_ROOM_HIDE,
+                        slugcat_mask: sc_mask,
+                        room_name: String.from_str(rname),
+                        alt_name: String.new(),
+                    })
+                } else if str_mod.eq_ignore_ascii_case(op, "REPLACEROOM") and (Vec.len(parts) >= 4usize) {
+                    let rname = str_mod.trim(str_mod.span_slice(line, parts[2usize]))
+                    let alt = str_mod.trim(str_mod.span_slice(line, parts[3usize]))
+                    Vec.push(inout cond_rooms, CondRoomDecl.{
+                        kind: pw.COND_ROOM_REPLACE,
+                        slugcat_mask: sc_mask,
+                        room_name: String.from_str(rname),
+                        alt_name: String.from_str(alt),
+                    })
+                } else if Vec.len(parts) >= 4usize {
+                    let old_t = str_mod.trim(str_mod.span_slice(line, parts[2usize]))
+                    let new_t = str_mod.trim(str_mod.span_slice(line, parts[3usize]))
+                    Vec.push(inout cond_links, CondLinkDecl.{
+                        slugcat_mask: sc_mask,
+                        room_name: String.from_str(op),
+                        old_target: String.from_str(old_t),
+                        new_target: String.from_str(new_t),
+                    })
+                }
             }
         }
     }
@@ -454,6 +592,7 @@ pub fn parse_world_file(text: Str) -> ParsedWorldFile needs Alloc {
         rooms: move rooms,
         spawns: move spawns,
         cond_links: move cond_links,
+        cond_rooms: move cond_rooms,
     }
 }
 
@@ -465,19 +604,12 @@ struct ParsedRoomGeom {
     border_solid: bool,
     cameras: Vec[pw.CameraPos],
     tiles: Vec[pw.TileCell],
-    // Raw shortcut auxiliary map per tile: bit0=dot(3), bit1=roomExit(4), bit2=creatureHole(5), bit3=npcTrans(11), bit4=regTrans(12).
-    sc_aux: Vec[u8],
+    // Scalar Room.Tile.shortCut code per tile (0..5, matching Room.cs:5445-5459).
+    sc_code: Vec[u8],
 }
-
-const SC_AUX_DOT: u8 = 1u8
-const SC_AUX_ROOM_EXIT: u8 = 2u8
-const SC_AUX_CREATURE_HOLE: u8 = 4u8
-const SC_AUX_NPC_TRANS: u8 = 8u8
-const SC_AUX_REG_TRANS: u8 = 16u8
 
 const MAX_ROOM_TILES: usize = 524288usize
 const MAX_SHORTCUTS_PER_ROOM: u32 = 1024u32
-const MAX_SHORTCUT_BFS_VISITS: usize = 4096usize
 
 fn tile_idx(x: u32, y: u32, h: u32) -> usize {
     usize.from((x * h) + y)
@@ -592,13 +724,13 @@ pub fn parse_room_geometry(text: Str) -> ParsedRoomGeom needs Alloc fails cerr.C
 
     let grid_str = vfs_mod.strip_cr(str_mod.span_slice(clean, lines[grid_line_idx]))
     var tiles = Vec.[pw.TileCell].new()
-    var sc_aux = Vec.[u8].new()
+    var sc_code = Vec.[u8].new()
     Vec.resize(inout tiles, tile_count, pw.TileCell.air())
-    Vec.resize(inout sc_aux, tile_count, 0u8)
+    Vec.resize(inout sc_code, tile_count, 0u8)
 
     // Fast single-pass scan of pipe-delimited cells without allocating a huge Vec[StrSpan].
     var tmut = Vec.as_mut_slice(inout tiles)
-    var amut = Vec.as_mut_slice(inout sc_aux)
+    var amut = Vec.as_mut_slice(inout sc_code)
     let gbytes = grid_str
     let glen = Slice.len(gbytes)
     var pos: usize = 0usize
@@ -620,7 +752,7 @@ pub fn parse_room_geometry(text: Str) -> ParsedRoomGeom needs Alloc fails cerr.C
             var first_tok = true
             var terrain: u8 = pw.TERRAIN_AIR
             var flags: u8 = 0u8
-            var aux: u8 = 0u8
+            var sc: u8 = pw.SHORTCUT_NONE
             loop {
                 if cpos >= end {
                     break
@@ -655,11 +787,13 @@ pub fn parse_room_geometry(text: Str) -> ParsedRoomGeom needs Alloc fails cerr.C
                         } else if val == 2u32 {
                             flags = flags | pw.TILE_FLAG_HORIZONTAL_BEAM
                         } else if val == 3u32 {
-                            aux = aux | SC_AUX_DOT
+                            if sc < pw.SHORTCUT_NORMAL {
+                                sc = pw.SHORTCUT_NORMAL
+                            }
                         } else if val == 4u32 {
-                            aux = aux | SC_AUX_ROOM_EXIT
+                            sc = pw.SHORTCUT_ROOM_EXIT
                         } else if val == 5u32 {
-                            aux = aux | SC_AUX_CREATURE_HOLE
+                            sc = pw.SHORTCUT_CREATURE_HOLE
                         } else if val == 6u32 {
                             flags = flags | pw.TILE_FLAG_WALL_BEHIND
                         } else if val == 7u32 {
@@ -667,20 +801,20 @@ pub fn parse_room_geometry(text: Str) -> ParsedRoomGeom needs Alloc fails cerr.C
                         } else if val == 8u32 {
                             flags = flags | pw.TILE_FLAG_WATERFALL
                         } else if val == 9u32 {
-                            flags = flags | pw.TILE_FLAG_GARBAGE_HOLE
+                            sc = pw.SHORTCUT_NPC_TRANSPORT
                         } else if val == 10u32 {
-                            flags = flags | pw.TILE_FLAG_WORM_GRASS
+                            flags = flags | pw.TILE_FLAG_GARBAGE_HOLE
                         } else if val == 11u32 {
-                            aux = aux | SC_AUX_NPC_TRANS
+                            flags = flags | pw.TILE_FLAG_WORM_GRASS
                         } else if val == 12u32 {
-                            aux = aux | SC_AUX_REG_TRANS
+                            sc = pw.SHORTCUT_REGION_TRANSPORT
                         }
                     }
                 }
                 cpos = cend + 1usize
             }
             // Mark water flag if room has water and tile is at or below water_level.
-            // Note: Rain World room files store y=0 at top, y=H-1 at bottom; water_level counts from bottom!
+            // Rain World room files store y=0 at top and y=H-1 at bottom. Water level counts from bottom.
             let y_top = cell_idx % usize.from(height)
             let y_from_bottom = i32.trunc(usize.from(height) - 1usize - y_top)
             if (water_level >= 0i32) and (y_from_bottom <= water_level) {
@@ -692,7 +826,7 @@ pub fn parse_room_geometry(text: Str) -> ParsedRoomGeom needs Alloc fails cerr.C
                 shortcut_type: pw.SHORTCUT_NONE,
                 slope_dir: pw.SLOPE_NONE,
             }
-            amut[cell_idx] = aux
+            amut[cell_idx] = sc
         }
         cell_idx = cell_idx + 1usize
         pos = end + 1usize
@@ -735,11 +869,197 @@ pub fn parse_room_geometry(text: Str) -> ParsedRoomGeom needs Alloc fails cerr.C
         border_solid: border_solid,
         cameras: move cameras,
         tiles: move tiles,
-        sc_aux: move sc_aux,
+        sc_code: move sc_code,
     }
 }
 
-// Traces all shortcuts from TERRAIN_SHORTCUT_ENTRANCE via BFS, classifies shortcut types, and extracts AbstractNodes.
+fn valid_border_tile(in geom: ParsedRoomGeom, x: u32, y: u32, node_kind: u8) -> bool {
+    let idx = tile_idx(x, y, geom.height)
+    let cell = geom.tiles[idx]
+    if cell.terrain == pw.TERRAIN_SOLID {
+        return false
+    }
+    if node_kind == pw.NODE_SIDE_EXIT {
+        if (x > 0u32) and (x < (geom.width - 1u32)) {
+            return false
+        }
+        if (cell.flags & pw.TILE_FLAG_WATER) != 0u8 {
+            return false
+        }
+        return true
+    }
+    if node_kind == pw.NODE_SKY_EXIT {
+        // Note: y=0 in pack coords is the top row (RW y = Height - 1).
+        return y == 0u32
+    }
+    if node_kind == pw.NODE_SEA_EXIT {
+        return (geom.water_level >= 0i32) and ((cell.flags & pw.TILE_FLAG_WATER) != 0u8)
+    }
+    false
+}
+
+// Walks the room perimeter matching ShortcutMapper.MapRoomBorders() (ShortcutMapper.cs:130-269)
+// and emits NODE_SIDE_EXIT, NODE_SKY_EXIT, and NODE_SEA_EXIT border exit nodes.
+fn map_room_borders(
+    in geom: ParsedRoomGeom,
+    room_flags: u32,
+    inout wb: pw.WorldPackBuilder,
+) needs Alloc {
+    if ((room_flags & (pw.ROOM_FLAG_IS_SHELTER | pw.ROOM_FLAG_IS_GATE)) != 0u32) or
+        (geom.width < 2u32) or
+        (geom.height < 2u32)
+    {
+        return
+    }
+    let w = i32.trunc(geom.width)
+    let h = i32.trunc(geom.height)
+    let border_kinds: [u8; 3] = [pw.NODE_SIDE_EXIT, pw.NODE_SKY_EXIT, pw.NODE_SEA_EXIT]
+
+    // Build clockwise perimeter coordinate list starting from RW (0,0) = pack (0, h-1), walking up
+    // the left edge, across the top edge, down the right edge, and left along the bottom edge.
+    var perim_x = Vec.[u32].with_capacity(usize.from((geom.width + geom.height) * 2u32))
+    var perim_y = Vec.[u32].with_capacity(usize.from((geom.width + geom.height) * 2u32))
+    var px: i32 = 0i32
+    var py: i32 = h - 1i32
+    var dx: i32 = 0i32
+    var dy: i32 = -1i32
+    let perim_steps = (2i32 * (w - 1i32)) + (2i32 * (h - 1i32))
+    for _ in 0i32..perim_steps {
+        px = px + dx
+        py = py + dy
+        Vec.push(inout perim_x, u32.trunc(px))
+        Vec.push(inout perim_y, u32.trunc(py))
+        if (dy == -1i32) and (py == 0i32) {
+            dx = 1i32
+            dy = 0i32
+        } else if (dx == 1i32) and (px == (w - 1i32)) {
+            dx = 0i32
+            dy = 1i32
+        } else if (dy == 1i32) and (py == (h - 1i32)) {
+            dx = -1i32
+            dy = 0i32
+        } else if (dx == -1i32) and (px == 0i32) {
+            dx = 0i32
+            dy = -1i32
+        }
+    }
+    let plen = Vec.len(perim_x)
+    if plen == 0usize {
+        return
+    }
+
+    for ki in 0usize..3usize {
+        let kind = border_kinds[ki]
+        if (kind == pw.NODE_SEA_EXIT) and (geom.water_level < 0i32) {
+            break
+        }
+        // Find a non-valid tile to start from so wrap-around runs stay contiguous.
+        var start_idx: usize = plen
+        for i in 0usize..plen {
+            if !valid_border_tile(in geom, perim_x[i], perim_y[i], kind) {
+                start_idx = i
+                break
+            }
+        }
+        if start_idx == plen {
+            // Entire perimeter is valid for this kind -> single node covering all tiles.
+            let mid = plen / 2usize
+            Vec.push(inout wb.nodes, pw.AbstractNode.{
+                node_type: kind,
+                pad0: 0u8,
+                pad1: 0u16,
+                tile_x: i32.trunc(perim_x[mid]),
+                tile_y: i32.trunc(perim_y[mid]),
+                entrance_width: i32.trunc(plen),
+                connection_idx: -1i32,
+            })
+            continue
+        }
+
+        var run_x = Vec.[u32].new()
+        var run_y = Vec.[u32].new()
+        for step in 0usize..plen {
+            let idx = (start_idx + step) % plen
+            let bx = perim_x[idx]
+            let by = perim_y[idx]
+            if valid_border_tile(in geom, bx, by, kind) {
+                Vec.push(inout run_x, bx)
+                Vec.push(inout run_y, by)
+            } else if Vec.len(run_x) > 0usize {
+                let rlen = Vec.len(run_x)
+                let mid = rlen / 2usize
+                Vec.push(inout wb.nodes, pw.AbstractNode.{
+                    node_type: kind,
+                    pad0: 0u8,
+                    pad1: 0u16,
+                    tile_x: i32.trunc(run_x[mid]),
+                    tile_y: i32.trunc(run_y[mid]),
+                    entrance_width: i32.trunc(rlen),
+                    connection_idx: -1i32,
+                })
+                Vec.clear(inout run_x)
+                Vec.clear(inout run_y)
+            }
+        }
+        if Vec.len(run_x) > 0usize {
+            let rlen = Vec.len(run_x)
+            let mid = rlen / 2usize
+            Vec.push(inout wb.nodes, pw.AbstractNode.{
+                node_type: kind,
+                pad0: 0u8,
+                pad1: 0u16,
+                tile_x: i32.trunc(run_x[mid]),
+                tile_y: i32.trunc(run_y[mid]),
+                entrance_width: i32.trunc(rlen),
+                connection_idx: -1i32,
+            })
+        }
+    }
+}
+
+fn is_shortcut_tile(in geom: ParsedRoomGeom, x: i32, y: i32) -> bool {
+    if (x < 0i32) or (y < 0i32) or (x >= i32.trunc(geom.width)) or (y >= i32.trunc(geom.height)) {
+        return false
+    }
+    let idx = tile_idx(u32.trunc(x), u32.trunc(y), geom.height)
+    (geom.sc_code[idx] != 0u8) or (geom.tiles[idx].terrain == pw.TERRAIN_SHORTCUT_ENTRANCE)
+}
+
+// 1:1 port of ShortcutHandler.NextShortcutPosition (ShortcutHandler.cs:340-363):
+// continues straight through '+' crossings before checking Custom.fourDirections (mapped to y-down pack coords).
+fn next_shortcut_position(
+    pos_x: i32,
+    pos_y: i32,
+    last_x: i32,
+    last_y: i32,
+    in geom: ParsedRoomGeom,
+) -> (i32, i32) {
+    let dir_x = pos_x - last_x
+    let dir_y = pos_y - last_y
+    if ((dir_x != 0i32) or (dir_y != 0i32)) and is_shortcut_tile(in geom, pos_x + dir_x, pos_y + dir_y) {
+        return (pos_x + dir_x, pos_y + dir_y)
+    }
+    // Custom.fourDirections in RW (left, down, right, up) mapped to pack y-down coords: (-1,0), (0,1), (1,0), (0,-1).
+    let fdx: [i32; 4] = [-1i32, 0i32, 1i32, 0i32]
+    let fdy: [i32; 4] = [0i32, 1i32, 0i32, -1i32]
+    var nx = pos_x
+    var ny = pos_y
+    for d in 0usize..4usize {
+        if ((fdx[d] != -dir_x) or (fdy[d] != -dir_y)) and is_shortcut_tile(in geom, pos_x + fdx[d], pos_y + fdy[d]) {
+            nx = pos_x + fdx[d]
+            ny = pos_y + fdy[d]
+            break
+        }
+    }
+    if (nx == last_x) and (ny == last_y) {
+        nx = pos_x - dir_x
+        ny = pos_y - dir_y
+    }
+    (nx, ny)
+}
+
+// Traces all shortcuts from TERRAIN_SHORTCUT_ENTRANCE via exact ShortcutMapper.MapShortcut (ShortcutMapper.cs:76-119),
+// classifies shortcut types, and extracts AbstractNodes in exact ShortcutMapper order (ShortcutMapper.cs:27-55 + MapRoomBorders).
 pub fn trace_shortcuts_and_nodes(
     inout geom: ParsedRoomGeom,
     room_flags: u32,
@@ -748,23 +1068,68 @@ pub fn trace_shortcuts_and_nodes(
     let w = geom.width
     let h = geom.height
     let n = usize.from(w) * usize.from(h)
-    var visited = Vec.[u32].new()
-    Vec.resize(inout visited, n, 0u32)
-    var parent = Vec.[i32].new()
-    Vec.resize(inout parent, n, -1i32)
-    var bfs_q = Vec.[u32].new()
-    var visit_gen: u32 = 0u32
+    var dest_to_node = Vec.[i32].new()
+    Vec.resize(inout dest_to_node, n, -1i32)
 
+    // Pass 1: Build unified nodesIndex scanning row-major top-to-bottom (pack y=0..H-1 == RW y=H-1..0, x=0..W-1)
+    // over destination tiles: all RoomExit (shortCut==2) first, then CreatureHole/Den (shortCut==3),
+    // then RegionTransportation (shortCut==5).
     var exit_conn: i32 = 0i32
     var den_conn: i32 = 0i32
-    var traced_shortcuts: u32 = 0u32
+    var dmut = Vec.as_mut_slice(inout dest_to_node)
+    for round in 0u32..3u32 {
+        let want_code = if round == 0u32 {
+            pw.SHORTCUT_ROOM_EXIT
+        } else if round == 1u32 {
+            pw.SHORTCUT_CREATURE_HOLE
+        } else {
+            pw.SHORTCUT_REGION_TRANSPORT
+        }
+        let ntype = if round == 0u32 {
+            pw.NODE_EXIT
+        } else if round == 1u32 {
+            pw.NODE_DEN
+        } else {
+            pw.NODE_REGION_TRANSPORT
+        }
+        for y in 0u32..h {
+            for x in 0u32..w {
+                let idx = tile_idx(x, y, h)
+                if geom.sc_code[idx] == want_code {
+                    let gnode_idx = i32.trunc(Vec.len(wb.nodes))
+                    let conn = if round == 0u32 {
+                        let c = exit_conn
+                        exit_conn = exit_conn + 1i32
+                        c
+                    } else if round == 1u32 {
+                        let c = den_conn
+                        den_conn = den_conn + 1i32
+                        c
+                    } else {
+                        -1i32
+                    }
+                    Vec.push(inout wb.nodes, pw.AbstractNode.{
+                        node_type: ntype,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                        tile_x: i32.trunc(x),
+                        tile_y: i32.trunc(y),
+                        entrance_width: 1i32,
+                        connection_idx: conn,
+                    })
+                    dmut[idx] = gnode_idx
+                }
+            }
+        }
+    }
 
-    // Pass 1: Trace every shortcut entrance tile (bounded against malicious inputs).
-    for x in 0u32..w {
+    // Pass 2: Trace every shortcut entrance tile row-major top-to-bottom (matching ShortcutMapper.Update + MapShortcut).
+    var traced_shortcuts: u32 = 0u32
+    for y in 0u32..h {
         if traced_shortcuts >= MAX_SHORTCUTS_PER_ROOM {
             break
         }
-        for y in 0u32..h {
+        for x in 0u32..w {
             if traced_shortcuts >= MAX_SHORTCUTS_PER_ROOM {
                 break
             }
@@ -773,175 +1138,93 @@ pub fn trace_shortcuts_and_nodes(
                 continue
             }
             traced_shortcuts = traced_shortcuts + 1u32
-            visit_gen = visit_gen + 1u32
-            Vec.clear(inout bfs_q)
-            var vis = Vec.as_mut_slice(inout visited)
-            var prev_tile = Vec.as_mut_slice(inout parent)
-            vis[start_idx] = visit_gen
-            prev_tile[start_idx] = -1i32
-            Vec.push(inout bfs_q, u32.trunc(start_idx))
 
+            var cur_x = i32.trunc(x)
+            var cur_y = i32.trunc(y)
+            var last_x = cur_x
+            var last_y = cur_y
+            let path_first = u32.trunc(Vec.len(wb.shortcut_coords))
+            Vec.push(inout wb.shortcut_coords, pw.TileCoord.{
+                x: i16.trunc(cur_x),
+                y: i16.trunc(cur_y),
+            })
+            var path_len: u32 = 1u32
             var found_dest: i32 = -1i32
             var found_type: u8 = pw.SHORTCUT_DEAD_END
-            var head: usize = 0usize
+            var steps: u32 = 0u32
 
             loop {
-                if (head >= Vec.len(bfs_q)) or (head >= MAX_SHORTCUT_BFS_VISITS) {
+                if steps > 1000u32 {
                     break
                 }
-                let cur_u = bfs_q[head]
-                head = head + 1usize
-                let cur = usize.from(cur_u)
-                let cx = i32.trunc(cur_u / h)
-                let cy = i32.trunc(cur_u % h)
-
-                if cur != start_idx {
-                    let aux = geom.sc_aux[cur]
-                    if (aux & SC_AUX_ROOM_EXIT) != 0u8 {
-                        found_dest = i32.trunc(cur)
-                        found_type = pw.SHORTCUT_ROOM_EXIT
-                        break
-                    }
-                    if (aux & SC_AUX_CREATURE_HOLE) != 0u8 {
-                        found_dest = i32.trunc(cur)
-                        found_type = pw.SHORTCUT_CREATURE_HOLE
-                        break
-                    }
-                    if (aux & SC_AUX_NPC_TRANS) != 0u8 {
-                        found_dest = i32.trunc(cur)
-                        found_type = pw.SHORTCUT_NPC_TRANSPORT
-                        break
-                    }
-                    if (aux & SC_AUX_REG_TRANS) != 0u8 {
-                        found_dest = i32.trunc(cur)
-                        found_type = pw.SHORTCUT_REGION_TRANSPORT
-                        break
-                    }
-                    if geom.tiles[cur].terrain == pw.TERRAIN_SHORTCUT_ENTRANCE {
-                        found_dest = i32.trunc(cur)
-                        found_type = pw.SHORTCUT_NORMAL
-                        break
-                    }
+                steps = steps + 1u32
+                let prev_x = cur_x
+                let prev_y = cur_y
+                let (nx, ny) = next_shortcut_position(cur_x, cur_y, last_x, last_y, in geom)
+                cur_x = nx
+                cur_y = ny
+                Vec.push(inout wb.shortcut_coords, pw.TileCoord.{
+                    x: i16.trunc(cur_x),
+                    y: i16.trunc(cur_y),
+                })
+                path_len = path_len + 1u32
+                if (cur_x == prev_x) and (cur_y == prev_y) {
+                    found_type = pw.SHORTCUT_DEAD_END
+                    break
                 }
-
-                // Expand 4-neighbors that are shortcut dots, endpoints, or entrances.
-                let dx_arr: [i32; 4] = [1i32, -1i32, 0i32, 0i32]
-                let dy_arr: [i32; 4] = [0i32, 0i32, 1i32, -1i32]
-                for d in 0usize..4usize {
-                    let nx = cx + dx_arr[d]
-                    let ny = cy + dy_arr[d]
-                    if (nx < 0i32) or (ny < 0i32) or (nx >= i32.trunc(w)) or (ny >= i32.trunc(h)) {
-                        continue
-                    }
-                    let nidx = tile_idx(u32.trunc(nx), u32.trunc(ny), h)
-                    if vis[nidx] == visit_gen {
-                        continue
-                    }
-                    let naux = geom.sc_aux[nidx]
-                    let is_ent = geom.tiles[nidx].terrain == pw.TERRAIN_SHORTCUT_ENTRANCE
-                    if (naux != 0u8) or is_ent {
-                        vis[nidx] = visit_gen
-                        prev_tile[nidx] = i32.trunc(cur)
-                        Vec.push(inout bfs_q, u32.trunc(nidx))
-                    }
+                last_x = prev_x
+                last_y = prev_y
+                let cur_idx = tile_idx(u32.trunc(cur_x), u32.trunc(cur_y), h)
+                if geom.tiles[cur_idx].terrain == pw.TERRAIN_SHORTCUT_ENTRANCE {
+                    found_dest = i32.trunc(cur_idx)
+                    found_type = pw.SHORTCUT_NORMAL
+                    break
+                }
+                let sc = geom.sc_code[cur_idx]
+                if sc == pw.SHORTCUT_ROOM_EXIT {
+                    found_dest = i32.trunc(cur_idx)
+                    found_type = pw.SHORTCUT_ROOM_EXIT
+                    break
+                }
+                if sc == pw.SHORTCUT_CREATURE_HOLE {
+                    found_dest = i32.trunc(cur_idx)
+                    found_type = pw.SHORTCUT_CREATURE_HOLE
+                    break
+                }
+                if sc == pw.SHORTCUT_NPC_TRANSPORT {
+                    found_dest = i32.trunc(cur_idx)
+                    found_type = pw.SHORTCUT_NPC_TRANSPORT
+                    break
+                }
+                if sc == pw.SHORTCUT_REGION_TRANSPORT {
+                    found_dest = i32.trunc(cur_idx)
+                    found_type = pw.SHORTCUT_REGION_TRANSPORT
+                    break
                 }
             }
 
             var tm = Vec.as_mut_slice(inout geom.tiles)
             tm[start_idx].shortcut_type = found_type
 
-            var dest_x = i32.trunc(x)
-            var dest_y = i32.trunc(y)
-            let path_first = u32.trunc(Vec.len(wb.shortcut_coords))
-            var path_len: u32 = 0u32
-            if found_dest >= 0i32 {
-                let d_u = u32.trunc(found_dest)
-                dest_x = i32.trunc(d_u / h)
-                dest_y = i32.trunc(d_u % h)
-                // Reconstruct path from dest back to start, then push in forward order.
-                var rev = Vec.[pw.TileCoord].new()
-                var trace = found_dest
-                var guard: u32 = 0u32
-                loop {
-                    if (trace < 0i32) or (guard > 65535u32) {
-                        break
-                    }
-                    let tu = u32.trunc(trace)
-                    Vec.push(inout rev, pw.TileCoord.{
-                        x: i16.trunc(tu / h),
-                        y: i16.trunc(tu % h),
-                    })
-                    if usize.from(tu) == start_idx {
-                        break
-                    }
-                    trace = parent[usize.from(tu)]
-                    guard = guard + 1u32
-                }
-                var rlen = Vec.len(rev)
-                loop {
-                    if rlen == 0usize {
-                        break
-                    }
-                    rlen = rlen - 1usize
-                    Vec.push(inout wb.shortcut_coords, rev[rlen])
-                    path_len = path_len + 1u32
-                }
-            }
-
             var node_idx: i32 = -1i32
-            if found_type == pw.SHORTCUT_ROOM_EXIT {
-                node_idx = i32.trunc(Vec.len(wb.nodes))
-                Vec.push(inout wb.nodes, pw.AbstractNode.{
-                    node_type: pw.NODE_EXIT,
-                    pad0: 0u8,
-                    pad1: 0u16,
-                    tile_x: i32.trunc(x),
-                    tile_y: i32.trunc(y),
-                    entrance_width: 1i32,
-                    connection_idx: exit_conn,
-                })
-                exit_conn = exit_conn + 1i32
-            } else if found_type == pw.SHORTCUT_CREATURE_HOLE {
-                node_idx = i32.trunc(Vec.len(wb.nodes))
-                Vec.push(inout wb.nodes, pw.AbstractNode.{
-                    node_type: pw.NODE_DEN,
-                    pad0: 0u8,
-                    pad1: 0u16,
-                    tile_x: i32.trunc(x),
-                    tile_y: i32.trunc(y),
-                    entrance_width: 1i32,
-                    connection_idx: den_conn,
-                })
-                den_conn = den_conn + 1i32
-            } else if found_type == pw.SHORTCUT_REGION_TRANSPORT {
-                node_idx = i32.trunc(Vec.len(wb.nodes))
-                Vec.push(inout wb.nodes, pw.AbstractNode.{
-                    node_type: pw.NODE_REGION_TRANSPORT,
-                    pad0: 0u8,
-                    pad1: 0u16,
-                    tile_x: i32.trunc(x),
-                    tile_y: i32.trunc(y),
-                    entrance_width: 1i32,
-                    connection_idx: -1i32,
-                })
-            } else if found_type == pw.SHORTCUT_NPC_TRANSPORT {
-                node_idx = i32.trunc(Vec.len(wb.nodes))
-                Vec.push(inout wb.nodes, pw.AbstractNode.{
-                    node_type: pw.NODE_NPC_TRANSPORT,
-                    pad0: 0u8,
-                    pad1: 0u16,
-                    tile_x: i32.trunc(x),
-                    tile_y: i32.trunc(y),
-                    entrance_width: 1i32,
-                    connection_idx: -1i32,
-                })
+            if (found_dest >= 0i32) and
+                ((found_type == pw.SHORTCUT_ROOM_EXIT) or
+                    (found_type == pw.SHORTCUT_CREATURE_HOLE) or
+                    (found_type == pw.SHORTCUT_REGION_TRANSPORT))
+            {
+                node_idx = dest_to_node[usize.from(found_dest)]
+                if node_idx >= 0i32 {
+                    var nmut = Vec.as_mut_slice(inout wb.nodes)
+                    nmut[usize.from(node_idx)].tile_x = i32.trunc(x)
+                    nmut[usize.from(node_idx)].tile_y = i32.trunc(y)
+                }
             }
 
             Vec.push(inout wb.shortcuts, pw.ShortcutPath.{
                 start_x: i32.trunc(x),
                 start_y: i32.trunc(y),
-                dest_x: dest_x,
-                dest_y: dest_y,
+                dest_x: cur_x,
+                dest_y: cur_y,
                 shortcut_type: found_type,
                 pad0: 0u8,
                 pad1: 0u16,
@@ -952,7 +1235,10 @@ pub fn trace_shortcuts_and_nodes(
         }
     }
 
-    // Pass 2: Extract tile-based AbstractNodes (BatHive, GarbageHoles) and room-tag nodes.
+    // Pass 3: Border exit nodes (SideExit, SkyExit, SeaExit) matching ShortcutMapper.MapRoomBorders().
+    map_room_borders(in geom, room_flags, inout wb)
+
+    // Pass 4: Extract tile-based AbstractNodes (BatHive, GarbageHoles) and room-tag nodes.
     var has_hive = false
     var hive_x: i32 = 0i32
     var hive_y: i32 = 0i32
@@ -1148,63 +1434,394 @@ pub fn compute_terrain_prox_and_aimap(
     }
 }
 
-// Extracts the Template: <name> reference from a settings file, or None when absent or NONE.
-fn extract_template_name(text: Str) -> Option[String] needs Alloc {
+const TPL_REF_ABSENT: u8 = 0u8
+const TPL_REF_NONE: u8 = 1u8
+const TPL_REF_NAMED: u8 = 2u8
+
+struct TemplateRef {
+    kind: u8,
+    name: String,
+}
+
+// Normalizes a Rain World Template: value like "SU_SettingsTemplate_Inside" -> "inside"
+// RoomSettings.cs:1079 splits on "_" and takes index 2 lowercase. Plain names like "Base" map to "base".
+pub fn normalize_template_key(raw: Str) -> String needs Alloc {
+    let low = str_mod.to_ascii_lower(str_mod.trim(raw))
+    let ls = String.as_str(low)
+    let parts = str_mod.split(ls, "_")
+    if Vec.len(parts) >= 3usize {
+        let p1 = str_mod.span_slice(ls, parts[1usize])
+        if p1 == "settingstemplate" {
+            return String.from_str(Slice.sub(ls, parts[2usize].start, Slice.len(ls)))
+        }
+        return String.from_str(str_mod.span_slice(ls, parts[2usize]))
+    }
+    move low
+}
+
+// Extracts the Template: <name> reference from a settings file, distinguishing absent vs NONE vs named.
+fn extract_template_ref(text: Str) -> TemplateRef needs Alloc {
     let clean = vfs_mod.strip_bom(text)
     let lines = str_mod.split_lines(clean)
     for i in 0usize..Vec.len(lines) {
         let line = str_mod.trim(vfs_mod.strip_cr(str_mod.span_slice(clean, lines[i])))
         if str_mod.starts_with(line, "Template:") {
             let tname = str_mod.trim(Slice.sub(line, 9usize, Slice.len(line)))
-            if !str_mod.eq_ignore_ascii_case(tname, "NONE") and (Slice.len(tname) > 0usize) {
-                return Option.[String].Some(str_mod.to_ascii_lower(tname))
+            if str_mod.eq_ignore_ascii_case(tname, "NONE") or (Slice.len(tname) == 0usize) {
+                return TemplateRef.{ kind: TPL_REF_NONE, name: String.new() }
             }
-            return Option.[String].None
+            return TemplateRef.{ kind: TPL_REF_NAMED, name: normalize_template_key(tname) }
         }
     }
-    Option.[String].None
+    TemplateRef.{ kind: TPL_REF_ABSENT, name: String.new() }
 }
 
-// Parses a Rain World room settings or settings template file into a RoomSettingsEntry + optional children.
+// Parsed child records kept in-memory for template inheritance before emission into each child room.
+struct ParsedEffectRec {
+    type_name: String,
+    amount: f32,
+    panel_x: f32,
+    panel_y: f32,
+    extra: String,
+}
+
+struct ParsedAmbientRec {
+    kind: u8,
+    sample: String,
+    x: f32,
+    y: f32,
+    volume: f32,
+    pitch: f32,
+    extra: String,
+}
+
+struct CompiledTemplate {
+    settings_idx: u32,
+    effects: Vec[ParsedEffectRec],
+    ambients: Vec[ParsedAmbientRec],
+}
+
+fn parse_trigger_kind(s: Str) -> u8 {
+    if str_mod.eq_ignore_ascii_case(s, "Spot") { return pw.TRIGGER_SPOT }
+    if str_mod.eq_ignore_ascii_case(s, "SeeCreature") { return pw.TRIGGER_SEE_CREATURE }
+    if str_mod.eq_ignore_ascii_case(s, "PreRegionBump") { return pw.TRIGGER_PRE_REGION_BUMP }
+    if str_mod.eq_ignore_ascii_case(s, "RegionBump") { return pw.TRIGGER_REGION_BUMP }
+    pw.TRIGGER_OTHER
+}
+
+fn parse_stop_music_type(s: Str) -> u32 {
+    let t = str_mod.trim(s)
+    if (t == "1") or str_mod.eq_ignore_ascii_case(t, "SpecificSong") { return pw.STOP_MUSIC_SPECIFIC_SONG }
+    if (t == "2") or str_mod.eq_ignore_ascii_case(t, "AllButSpecific") { return pw.STOP_MUSIC_ALL_BUT_SPECIFIC }
+    pw.STOP_MUSIC_ALL_SONGS
+}
+
+// Parses a single EventTrigger / SpotTrigger token from a room's Triggers: line (EventTrigger.cs, SpotTrigger.cs).
+fn parse_single_trigger(
+    raw_item: Str,
+    room_idx: u32,
+    inout wb: pw.WorldPackBuilder,
+) needs Alloc fails perr.PackError {
+    let it = str_mod.trim(raw_item)
+    if Slice.len(it) == 0usize {
+        return
+    }
+    let clean_it = if str_mod.ends_with(it, ",") {
+        str_mod.trim(Slice.sub(it, 0usize, Slice.len(it) - 1usize))
+    } else {
+        it
+    }
+    if Slice.len(clean_it) == 0usize {
+        return
+    }
+    let fields = str_mod.split(clean_it, "<tA>")
+    if Vec.len(fields) == 0usize {
+        return
+    }
+    let trig_type_str = str_mod.trim(str_mod.span_slice(clean_it, fields[0usize]))
+    if Slice.len(trig_type_str) == 0usize {
+        return
+    }
+    let trig_kind = parse_trigger_kind(trig_type_str)
+
+    var event_kind: u8 = pw.EVENT_NONE
+    var event_type_str = String.new()
+    var song_name = String.new()
+    var raw_params = String.new()
+    var flags: u16 = 0u16
+    var pos_x: f32 = 0.0f32
+    var pos_y: f32 = 0.0f32
+    var rad: f32 = 50.0f32
+    var fire_chance: f32 = 1.0f32
+    var from_cycle: i32 = 0i32
+    var event_from_cycle: i32 = -1i32
+    var to_cycle: i32 = -1i32
+    var delay: i32 = 0i32
+    var entrance: i32 = -1i32
+    var karma: i32 = 0i32
+    var vol: f32 = 0.3f32
+    var prio: f32 = 0.5f32
+    var max_threat: f32 = 1.0f32
+    var fade_time: f32 = 0.0f32
+    var rooms_range: i32 = -1i32
+    var cycles_rest: i32 = 5i32
+    var stop_mode: u32 = pw.STOP_MUSIC_ALL_SONGS
+    var sc_mask: u64 = ALL_SLUGCATS_MASK
+
+    for fi in 1usize..Vec.len(fields) {
+        let fstr = str_mod.span_slice(clean_it, fields[fi])
+        let kv = str_mod.split(fstr, "<tB>")
+        if Vec.len(kv) < 2usize {
+            continue
+        }
+        let fk = str_mod.trim(str_mod.span_slice(fstr, kv[0usize]))
+        let fv = str_mod.span_slice(fstr, kv[1usize])
+
+        if fk == "event" {
+            if !str_mod.eq_ignore_ascii_case(str_mod.trim(fv), "NONE") and (Slice.len(fv) > 0usize) {
+                raw_params = String.from_str(fv)
+                let eparts = str_mod.split(fv, "<eA>")
+                if Vec.len(eparts) > 0usize {
+                    let et = str_mod.trim(str_mod.span_slice(fv, eparts[0usize]))
+                    event_type_str = String.from_str(et)
+                    if et == "MusicEvent" {
+                        event_kind = pw.EVENT_MUSIC
+                    } else if et == "StopMusicEvent" {
+                        event_kind = pw.EVENT_STOP_MUSIC
+                        prio = 1.0f32
+                        fade_time = 200.0f32
+                    } else if et == "ShowProjectedImageEvent" {
+                        event_kind = pw.EVENT_SHOW_PROJECTED_IMAGE
+                    } else {
+                        event_kind = pw.EVENT_OTHER
+                    }
+                    for ei in 1usize..Vec.len(eparts) {
+                        let estr = str_mod.span_slice(fv, eparts[ei])
+                        let ekv = str_mod.split(estr, "<eB>")
+                        if Vec.len(ekv) < 2usize {
+                            continue
+                        }
+                        let ek = str_mod.trim(str_mod.span_slice(estr, ekv[0usize]))
+                        let ev = str_mod.span_slice(estr, ekv[1usize])
+                        if ek == "songName" {
+                            song_name = String.from_str(str_mod.trim(ev))
+                        } else if ek == "vol" {
+                            vol = parse_f32_or(ev, vol)
+                        } else if ek == "prio" {
+                            prio = parse_f32_or(ev, prio)
+                        } else if ek == "mxThrt" {
+                            max_threat = parse_f32_or(ev, max_threat)
+                        } else if ek == "loop" {
+                            if str_mod.trim(ev) == "1" { flags = flags | pw.EVENT_FLAG_LOOP }
+                        } else if ek == "rooms" {
+                            rooms_range = parse_i32_or(ev, rooms_range)
+                        } else if ek == "rest" {
+                            cycles_rest = parse_i32_or(ev, cycles_rest)
+                        } else if (ek == "fadeIn") or (ek == "fadeOut") {
+                            fade_time = parse_f32_or(ev, fade_time)
+                        } else if ek == "oneSongPerCycle" {
+                            if str_mod.trim(ev) == "1" { flags = flags | pw.EVENT_FLAG_ONE_SONG_PER_CYCLE }
+                        } else if ek == "stopAtDeath" {
+                            if str_mod.trim(ev) == "1" { flags = flags | pw.EVENT_FLAG_STOP_AT_DEATH }
+                        } else if ek == "stopAtGate" {
+                            if str_mod.trim(ev) == "1" { flags = flags | pw.EVENT_FLAG_STOP_AT_GATE }
+                        } else if ek == "type" {
+                            stop_mode = parse_stop_music_type(ev)
+                        } else if ek == "afterEncounter" {
+                            if str_mod.trim(ev) == "1" { flags = flags | pw.EVENT_FLAG_AFTER_ENCOUNTER }
+                        } else if ek == "onlyWhenShowingDirection" {
+                            if str_mod.trim(ev) == "1" { flags = flags | pw.EVENT_FLAG_ONLY_SHOWING_DIR }
+                        } else if ek == "fromCycle" {
+                            event_from_cycle = parse_i32_or(ev, event_from_cycle)
+                        }
+                    }
+                }
+            }
+        } else if fk == "multiUse" {
+            if str_mod.trim(fv) == "1" {
+                flags = flags | pw.TRIGGER_FLAG_MULTI_USE
+            }
+        } else if fk == "toCycle" {
+            to_cycle = parse_i32_or(fv, to_cycle)
+        } else if fk == "fromCycle" {
+            from_cycle = parse_i32_or(fv, from_cycle)
+        } else if fk == "delay" {
+            delay = parse_i32_or(fv, delay)
+        } else if fk == "fireChance" {
+            fire_chance = parse_f32_or(fv, fire_chance)
+        } else if fk == "entrance" {
+            entrance = parse_i32_or(fv, entrance)
+        } else if fk == "karma" {
+            karma = parse_i32_or(fv, karma)
+        } else if fk == "pos" {
+            pos_x = parse_f32_or(fv, pos_x)
+            if Vec.len(kv) >= 3usize {
+                pos_y = parse_f32_or(str_mod.span_slice(fstr, kv[2usize]), pos_y)
+            }
+        } else if fk == "handlePos" {
+            let hx = parse_f32_or(fv, 0.0f32)
+            let hy = if Vec.len(kv) >= 3usize {
+                parse_f32_or(str_mod.span_slice(fstr, kv[2usize]), 0.0f32)
+            } else {
+                0.0f32
+            }
+            rad = math.sqrt_f32((hx * hx) + (hy * hy))
+        } else if fk == "slugcats" {
+            // EventTrigger.cs:150-177 and BackwardsCompatibilityRemix.cs:368-392:
+            // legacy digit strings ("1110") are 1-bit inclusion flags (White/Yellow/Red/Night + Inv with White).
+            // Modern values are pipe-separated EXCLUDED slugcat names.
+            let ex_str = str_mod.trim(fv)
+            let ex_len = Slice.len(ex_str)
+            if ex_len > 0usize {
+                var all_digits = true
+                for di in 0usize..ex_len {
+                    let ch = ex_str[di]
+                    if (ch < 48u8) or (ch > 57u8) {
+                        all_digits = false
+                        break
+                    }
+                }
+                if all_digits {
+                    sc_mask = 0u64
+                    if (ex_len > 0usize) and (ex_str[0usize] == 49u8) {
+                        sc_mask = sc_mask | slugcat_bit("White") | slugcat_bit("Inv")
+                    }
+                    if (ex_len > 1usize) and (ex_str[1usize] == 49u8) {
+                        sc_mask = sc_mask | slugcat_bit("Yellow")
+                    }
+                    if (ex_len > 2usize) and (ex_str[2usize] == 49u8) {
+                        sc_mask = sc_mask | slugcat_bit("Red")
+                    }
+                    if (ex_len > 3usize) and (ex_str[3usize] == 49u8) {
+                        sc_mask = sc_mask | slugcat_bit("Night")
+                    }
+                } else {
+                    let ex_parts = str_mod.split(ex_str, "|")
+                    for si in 0usize..Vec.len(ex_parts) {
+                        let sname = str_mod.trim(str_mod.span_slice(ex_str, ex_parts[si]))
+                        if Slice.len(sname) > 0usize {
+                            sc_mask = sc_mask & (ALL_SLUGCATS_MASK ^ slugcat_bit(sname))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let final_from_cycle = if (event_kind == pw.EVENT_SHOW_PROJECTED_IMAGE) and
+        (event_from_cycle >= 0i32) and
+        (event_from_cycle > from_cycle)
+    {
+        event_from_cycle
+    } else {
+        from_cycle
+    }
+
+    let tt_ref = pw.WorldPackBuilder.intern(inout wb, trig_type_str)?
+    let et_ref = pw.WorldPackBuilder.intern(inout wb, String.as_str(event_type_str))?
+    let sn_ref = pw.WorldPackBuilder.intern(inout wb, String.as_str(song_name))?
+    let rp_ref = pw.WorldPackBuilder.intern(inout wb, String.as_str(raw_params))?
+    Vec.push(inout wb.triggers, pw.RoomTriggerEntry.{
+        room_idx: room_idx,
+        trigger_type: trig_kind,
+        event_type: event_kind,
+        flags: flags,
+        trigger_type_name_off: tt_ref.off,
+        trigger_type_name_len: tt_ref.len,
+        event_type_name_off: et_ref.off,
+        event_type_name_len: et_ref.len,
+        song_name_off: sn_ref.off,
+        song_name_len: sn_ref.len,
+        raw_params_off: rp_ref.off,
+        raw_params_len: rp_ref.len,
+        pos_x: pos_x,
+        pos_y: pos_y,
+        radius: rad,
+        fire_chance: fire_chance,
+        active_from_cycle: final_from_cycle,
+        active_to_cycle: to_cycle,
+        delay: delay,
+        entrance: entrance,
+        karma: karma,
+        volume: vol,
+        prio: prio,
+        max_threat: max_threat,
+        fade_time: fade_time,
+        rooms_range: rooms_range,
+        cycles_rest: cycles_rest,
+        stop_music_type: stop_mode,
+        slugcat_mask: sc_mask,
+    })
+}
+
+fn push_effect_unique(inout dst: Vec[ParsedEffectRec], move rec: ParsedEffectRec) needs Alloc {
+    for i in 0usize..Vec.len(dst) {
+        if str_mod.eq_ignore_ascii_case(String.as_str(dst[i].type_name), String.as_str(rec.type_name)) {
+            var dm = Vec.as_mut_slice(inout dst)
+            dm[i] = move rec
+            return
+        }
+    }
+    Vec.push(inout dst, move rec)
+}
+
+// Parses a Rain World room settings or settings template file into a RoomSettingsEntry + child lists.
 fn parse_settings_into(
     text: Str,
     base: pw.RoomSettingsEntry,
-    in tpl_map: strmap.StrMap[u32],
-    emit_children: bool,
+    in tpl_map: strmap.StrMap[usize],
+    in templates: Vec[CompiledTemplate],
+    default_tpl_idx: i32,
+    is_template: bool,
+    room_idx: u32,
     inout wb: pw.WorldPackBuilder,
-    inout effects_first: u32,
-    inout effects_count: u32,
+    inout parsed_effects: Vec[ParsedEffectRec],
+    inout parsed_ambients: Vec[ParsedAmbientRec],
     inout objs_first: u32,
     inout objs_count: u32,
-    inout amb_first: u32,
-    inout amb_count: u32,
 ) -> pw.RoomSettingsEntry needs Alloc fails perr.PackError {
     var st = base
     let clean = vfs_mod.strip_bom(text)
     let lines = str_mod.split_lines(clean)
 
-    // First pass: check Template inheritance line before applying overrides.
-    match extract_template_name(clean) {
-        .Some(low) => {
-            match strmap.StrMap.get(in tpl_map, String.as_str(low)) {
-                .Some(tidx) => {
-                    if usize.from(tidx) < Vec.len(wb.settings) {
-                        st = wb.settings[usize.from(tidx)]
-                        st.template_idx = tidx
+    // Determine inherited parent template (RoomSettings.cs:1066-1084):
+    // - Template: NONE -> DefaultRoomSettings.ancestor (base)
+    // - Template: <name> -> named template (normalized key)
+    // - Absent Template: line -> auto-inherit templates[0] when not a template itself!
+    var chosen_tpl: i32 = -1i32
+    if !is_template {
+        let tref = extract_template_ref(clean)
+        if tref.kind == TPL_REF_NONE {
+            chosen_tpl = -1i32
+        } else if tref.kind == TPL_REF_NAMED {
+            if str_mod.eq_ignore_ascii_case(String.as_str(tref.name), "first") {
+                chosen_tpl = default_tpl_idx
+            } else {
+                match strmap.StrMap.get(in tpl_map, String.as_str(tref.name)) {
+                    .Some(tidx) => {
+                        chosen_tpl = i32.trunc(tidx)
+                    }
+                    .None => {
+                        chosen_tpl = -1i32
                     }
                 }
-                .None => {},
+            }
+        } else {
+            chosen_tpl = default_tpl_idx
+        }
+        if (chosen_tpl >= 0i32) and (usize.from(chosen_tpl) < Vec.len(templates)) {
+            let sidx = templates[usize.from(chosen_tpl)].settings_idx
+            if usize.from(sidx) < Vec.len(wb.settings) {
+                st = wb.settings[usize.from(sidx)]
+                st.template_idx = sidx
             }
         }
-        .None => {},
     }
 
-    effects_first = u32.trunc(Vec.len(wb.effects))
-    effects_count = 0u32
     objs_first = u32.trunc(Vec.len(wb.placed_objects))
     objs_count = 0u32
-    amb_first = u32.trunc(Vec.len(wb.ambient_sounds))
-    amb_count = 0u32
+    var own_effects = Vec.[ParsedEffectRec].new()
+    var own_ambients = Vec.[ParsedAmbientRec].new()
 
     for i in 0usize..Vec.len(lines) {
         let line = str_mod.trim(vfs_mod.strip_cr(str_mod.span_slice(clean, lines[i])))
@@ -1241,7 +1858,15 @@ fn parse_settings_into(
         } else if key == "CeilingDrips" {
             st.ceiling_drips = parse_f32_or(val, st.ceiling_drips)
         } else if key == "WetTerrain" {
-            st.wet_terrain = parse_f32_or(val, st.wet_terrain)
+            if str_mod.eq_ignore_ascii_case(val, "OFF") or str_mod.eq_ignore_ascii_case(val, "FALSE") {
+                st.wet_terrain = 0.0f32
+            } else if str_mod.eq_ignore_ascii_case(val, "ON") or str_mod.eq_ignore_ascii_case(val, "TRUE") {
+                st.wet_terrain = 1.0f32
+            } else {
+                st.wet_terrain = parse_f32_or(val, st.wet_terrain)
+            }
+        } else if key == "WaterReflectionAlpha" {
+            st.water_reflection_alpha = parse_f32_or(val, st.water_reflection_alpha)
         } else if key == "Clouds" {
             st.clouds = parse_f32_or(val, st.clouds)
         } else if key == "Grime" {
@@ -1260,40 +1885,53 @@ fn parse_settings_into(
             st.random_item_density = parse_f32_or(val, st.random_item_density)
         } else if key == "RandomItemSpearChance" {
             st.random_item_spear_chance = parse_f32_or(val, st.random_item_spear_chance)
-        } else if (key == "Effects") and emit_children {
-            // Format: "Flies-0.13-20-20, ..."
-            let items = str_mod.split(val, ",")
+        } else if key == "Effects" {
+            // Format: "Flies-0.13-20-20, MultiSlider-0.5,0.8,0.2-10-30, "
+            // Split on ", " so multi-slider commas "a,b,c" stay intact!
+            let items = str_mod.split(val, ", ")
             for k in 0usize..Vec.len(items) {
-                let it = str_mod.trim(str_mod.span_slice(val, items[k]))
+                var it = str_mod.trim(str_mod.span_slice(val, items[k]))
+                if str_mod.ends_with(it, ",") {
+                    it = str_mod.trim(Slice.sub(it, 0usize, Slice.len(it) - 1usize))
+                }
                 if Slice.len(it) == 0usize {
                     continue
                 }
                 let ep = str_mod.split(it, "-")
                 if Vec.len(ep) >= 2usize {
                     let ename = str_mod.trim(str_mod.span_slice(it, ep[0usize]))
-                    let amt = parse_f32_or(str_mod.span_slice(it, ep[1usize]), 0.0f32)
+                    let amt_raw = str_mod.trim(str_mod.span_slice(it, ep[1usize]))
+                    var amt_first = amt_raw
+                    var extra_amts = ""
+                    match str_mod.find(amt_raw, ",") {
+                        .Some(cpos) => {
+                            amt_first = Slice.sub(amt_raw, 0usize, cpos)
+                            if (cpos + 1usize) < Slice.len(amt_raw) {
+                                extra_amts = Slice.sub(amt_raw, cpos + 1usize, Slice.len(amt_raw))
+                            }
+                        }
+                        .None => {},
+                    }
+                    let amt = parse_f32_or(amt_first, 0.0f32)
                     let px = if Vec.len(ep) >= 3usize { parse_f32_or(str_mod.span_slice(it, ep[2usize]), 0.0f32) } else { 0.0f32 }
                     let py = if Vec.len(ep) >= 4usize { parse_f32_or(str_mod.span_slice(it, ep[3usize]), 0.0f32) } else { 0.0f32 }
-                    let eref = pw.WorldPackBuilder.intern(inout wb, ename)?
-                    Vec.push(inout wb.effects, pw.RoomEffectEntry.{
-                        type_name_off: eref.off,
-                        type_name_len: eref.len,
+                    push_effect_unique(inout own_effects, ParsedEffectRec.{
+                        type_name: String.from_str(ename),
                         amount: amt,
                         panel_x: px,
                         panel_y: py,
+                        extra: String.from_str(extra_amts),
                     })
-                    effects_count = effects_count + 1u32
                 }
             }
-        } else if (key == "PlacedObjects") and emit_children {
-            // Format: "Type><x><y><params, Type2><x><y><params, "
+        } else if (key == "PlacedObjects") and !is_template {
+            // Format: "Type><x><y><params..., Type2><x><y><params..., "
             let items = str_mod.split(val, ", ")
             for k in 0usize..Vec.len(items) {
                 let it = str_mod.trim(str_mod.span_slice(val, items[k]))
                 if Slice.len(it) == 0usize {
                     continue
                 }
-                // Strip trailing comma if present.
                 let clean_it = if str_mod.ends_with(it, ",") {
                     str_mod.trim(Slice.sub(it, 0usize, Slice.len(it) - 1usize))
                 } else {
@@ -1304,8 +1942,9 @@ fn parse_settings_into(
                     let pname = str_mod.trim(str_mod.span_slice(clean_it, parts[0usize]))
                     let px = parse_f32_or(str_mod.span_slice(clean_it, parts[1usize]), 0.0f32)
                     let py = parse_f32_or(str_mod.span_slice(clean_it, parts[2usize]), 0.0f32)
+                    // Preserve full tail including any additional "><" separators!
                     let params = if Vec.len(parts) >= 4usize {
-                        str_mod.span_slice(clean_it, parts[3usize])
+                        Slice.sub(clean_it, parts[3usize].start, Slice.len(clean_it))
                     } else {
                         ""
                     }
@@ -1322,18 +1961,26 @@ fn parse_settings_into(
                     objs_count = objs_count + 1u32
                 }
             }
-        } else if (key == "AmbientSounds") and emit_children {
-            // Format: "OMNI><AM_ENV-Outside.ogg><765.4><477.0><0.5><0.82, "
-            let items = str_mod.split(val, ",")
+        } else if key == "AmbientSounds" {
+            // Format (RoomSettings.cs:1422, 1568-1595, DirectionalSound.cs, SpotSound.cs):
+            //   OMNI><sample><panX><panY><vol><pitch
+            //   DIR><sample><panX><panY><vol><pitch><dirDeg><dopplerFac...
+            //   SPOT><sample><panX><panY><vol><pitch><posX><posY><radHX><radHY><dopplerFac><taper...
+            let items = str_mod.split(val, ", ")
             for k in 0usize..Vec.len(items) {
-                let it = str_mod.trim(str_mod.span_slice(val, items[k]))
+                var it = str_mod.trim(str_mod.span_slice(val, items[k]))
+                if str_mod.ends_with(it, ",") {
+                    it = str_mod.trim(Slice.sub(it, 0usize, Slice.len(it) - 1usize))
+                }
                 if Slice.len(it) == 0usize {
                     continue
                 }
                 let parts = str_mod.split(it, "><")
                 if Vec.len(parts) >= 2usize {
                     let kstr = str_mod.trim(str_mod.span_slice(it, parts[0usize]))
-                    let kind = if str_mod.eq_ignore_ascii_case(kstr, "DIRECTIONAL") {
+                    let kind = if str_mod.eq_ignore_ascii_case(kstr, "DIR") or
+                        str_mod.eq_ignore_ascii_case(kstr, "DIRECTIONAL")
+                    {
                         pw.AMBIENT_DIRECTIONAL
                     } else if str_mod.eq_ignore_ascii_case(kstr, "SPOT") {
                         pw.AMBIENT_SPOT
@@ -1341,35 +1988,283 @@ fn parse_settings_into(
                         pw.AMBIENT_OMNI
                     }
                     let sample = str_mod.trim(str_mod.span_slice(it, parts[1usize]))
-                    let ax = if Vec.len(parts) >= 3usize { parse_f32_or(str_mod.span_slice(it, parts[2usize]), 0.0f32) } else { 0.0f32 }
-                    let ay = if Vec.len(parts) >= 4usize { parse_f32_or(str_mod.span_slice(it, parts[3usize]), 0.0f32) } else { 0.0f32 }
-                    let avol = if Vec.len(parts) >= 5usize { parse_f32_or(str_mod.span_slice(it, parts[4usize]), 1.0f32) } else { 1.0f32 }
+                    var ax = if Vec.len(parts) >= 3usize { parse_f32_or(str_mod.span_slice(it, parts[2usize]), 0.0f32) } else { 0.0f32 }
+                    var ay = if Vec.len(parts) >= 4usize { parse_f32_or(str_mod.span_slice(it, parts[3usize]), 0.0f32) } else { 0.0f32 }
+                    let avol = if Vec.len(parts) >= 5usize { parse_f32_or(str_mod.span_slice(it, parts[4usize]), 0.5f32) } else { 0.5f32 }
                     let apitch = if Vec.len(parts) >= 6usize { parse_f32_or(str_mod.span_slice(it, parts[5usize]), 1.0f32) } else { 1.0f32 }
-                    let sref = pw.WorldPackBuilder.intern(inout wb, sample)?
-                    let eref = if Vec.len(parts) >= 7usize {
-                        pw.WorldPackBuilder.intern(inout wb, str_mod.span_slice(it, parts[6usize]))?
-                    } else {
-                        pio.StrRef.empty()
+                    if (kind == pw.AMBIENT_SPOT) and (Vec.len(parts) >= 8usize) {
+                        ax = parse_f32_or(str_mod.span_slice(it, parts[6usize]), ax)
+                        ay = parse_f32_or(str_mod.span_slice(it, parts[7usize]), ay)
                     }
-                    Vec.push(inout wb.ambient_sounds, pw.AmbientSoundEntry.{
+                    let extra_str = if Vec.len(parts) >= 7usize {
+                        Slice.sub(it, parts[6usize].start, Slice.len(it))
+                    } else {
+                        ""
+                    }
+                    // Preserve all own ambient entries (including multiple SPOT sounds sharing one sample).
+                    Vec.push(inout own_ambients, ParsedAmbientRec.{
                         kind: kind,
-                        pad0: 0u8,
-                        pad1: 0u16,
-                        sample_off: sref.off,
-                        sample_len: sref.len,
+                        sample: String.from_str(sample),
                         x: ax,
                         y: ay,
                         volume: avol,
                         pitch: apitch,
-                        extra_off: eref.off,
-                        extra_len: eref.len,
+                        extra: String.from_str(extra_str),
                     })
-                    amb_count = amb_count + 1u32
                 }
+            }
+        } else if (key == "Triggers") and !is_template {
+            let items = str_mod.split(val, ", ")
+            for k in 0usize..Vec.len(items) {
+                parse_single_trigger(str_mod.span_slice(val, items[k]), room_idx, inout wb)?
+            }
+        }
+    }
+
+    // Merge own effects/ambients with inherited parent template effects/ambients
+    // (RoomSettings.InheritEffects & InheritAmbientSounds: child overrides parent by type / (kind, sample)).
+    for ei in 0usize..Vec.len(own_effects) {
+        push_effect_unique(inout parsed_effects, ParsedEffectRec.{
+            type_name: String.from_str(String.as_str(own_effects[ei].type_name)),
+            amount: own_effects[ei].amount,
+            panel_x: own_effects[ei].panel_x,
+            panel_y: own_effects[ei].panel_y,
+            extra: String.from_str(String.as_str(own_effects[ei].extra)),
+        })
+    }
+    for ai in 0usize..Vec.len(own_ambients) {
+        Vec.push(inout parsed_ambients, ParsedAmbientRec.{
+            kind: own_ambients[ai].kind,
+            sample: String.from_str(String.as_str(own_ambients[ai].sample)),
+            x: own_ambients[ai].x,
+            y: own_ambients[ai].y,
+            volume: own_ambients[ai].volume,
+            pitch: own_ambients[ai].pitch,
+            extra: String.from_str(String.as_str(own_ambients[ai].extra)),
+        })
+    }
+    if (!is_template) and (chosen_tpl >= 0i32) and (usize.from(chosen_tpl) < Vec.len(templates)) {
+        let ct = usize.from(chosen_tpl)
+        for pei in 0usize..Vec.len(templates[ct].effects) {
+            var overridden = false
+            for ci in 0usize..Vec.len(parsed_effects) {
+                if str_mod.eq_ignore_ascii_case(
+                    String.as_str(parsed_effects[ci].type_name),
+                    String.as_str(templates[ct].effects[pei].type_name),
+                ) {
+                    overridden = true
+                    break
+                }
+            }
+            if !overridden {
+                Vec.push(inout parsed_effects, ParsedEffectRec.{
+                    type_name: String.from_str(String.as_str(templates[ct].effects[pei].type_name)),
+                    amount: templates[ct].effects[pei].amount,
+                    panel_x: templates[ct].effects[pei].panel_x,
+                    panel_y: templates[ct].effects[pei].panel_y,
+                    extra: String.from_str(String.as_str(templates[ct].effects[pei].extra)),
+                })
+            }
+        }
+        for pai in 0usize..Vec.len(templates[ct].ambients) {
+            var overridden = false
+            for ci in 0usize..Vec.len(parsed_ambients) {
+                if (parsed_ambients[ci].kind == templates[ct].ambients[pai].kind) and
+                    str_mod.eq_ignore_ascii_case(
+                    String.as_str(parsed_ambients[ci].sample),
+                    String.as_str(templates[ct].ambients[pai].sample),
+                )
+                {
+                    overridden = true
+                    break
+                }
+            }
+            if !overridden {
+                Vec.push(inout parsed_ambients, ParsedAmbientRec.{
+                    kind: templates[ct].ambients[pai].kind,
+                    sample: String.from_str(String.as_str(templates[ct].ambients[pai].sample)),
+                    x: templates[ct].ambients[pai].x,
+                    y: templates[ct].ambients[pai].y,
+                    volume: templates[ct].ambients[pai].volume,
+                    pitch: templates[ct].ambients[pai].pitch,
+                    extra: String.from_str(String.as_str(templates[ct].ambients[pai].extra)),
+                })
             }
         }
     }
     st
+}
+
+fn emit_room_effects_and_ambients(
+    in effects: Vec[ParsedEffectRec],
+    in ambients: Vec[ParsedAmbientRec],
+    inout wb: pw.WorldPackBuilder,
+    inout ef_f: u32,
+    inout ef_c: u32,
+    inout am_f: u32,
+    inout am_c: u32,
+) needs Alloc fails perr.PackError {
+    ef_f = u32.trunc(Vec.len(wb.effects))
+    ef_c = 0u32
+    for i in 0usize..Vec.len(effects) {
+        let eref = pw.WorldPackBuilder.intern(inout wb, String.as_str(effects[i].type_name))?
+        let xref = if String.len(effects[i].extra) > 0usize {
+            pw.WorldPackBuilder.intern(inout wb, String.as_str(effects[i].extra))?
+        } else {
+            pio.StrRef.empty()
+        }
+        Vec.push(inout wb.effects, pw.RoomEffectEntry.{
+            type_name_off: eref.off,
+            type_name_len: eref.len,
+            amount: effects[i].amount,
+            panel_x: effects[i].panel_x,
+            panel_y: effects[i].panel_y,
+            extra_off: xref.off,
+            extra_len: xref.len,
+        })
+        ef_c = ef_c + 1u32
+    }
+
+    am_f = u32.trunc(Vec.len(wb.ambient_sounds))
+    am_c = 0u32
+    for i in 0usize..Vec.len(ambients) {
+        let sref = pw.WorldPackBuilder.intern(inout wb, String.as_str(ambients[i].sample))?
+        let xref = if String.len(ambients[i].extra) > 0usize {
+            pw.WorldPackBuilder.intern(inout wb, String.as_str(ambients[i].extra))?
+        } else {
+            pio.StrRef.empty()
+        }
+        Vec.push(inout wb.ambient_sounds, pw.AmbientSoundEntry.{
+            kind: ambients[i].kind,
+            pad0: 0u8,
+            pad1: 0u16,
+            sample_off: sref.off,
+            sample_len: sref.len,
+            x: ambients[i].x,
+            y: ambients[i].y,
+            volume: ambients[i].volume,
+            pitch: ambients[i].pitch,
+            extra_off: xref.off,
+            extra_len: xref.len,
+        })
+        am_c = am_c + 1u32
+    }
+}
+
+// ---- map_<reg>.txt parser (World.cs:864-935, MapPage.cs:1289) ----
+
+struct ParsedMapRoom {
+    map_x: f32,
+    map_y: f32,
+    dev_x: f32,
+    dev_y: f32,
+    layer: i32,
+    subregion_name: String,
+}
+
+struct ParsedMapConn {
+    room_a: String,
+    room_b: String,
+    pos_a_x: i32,
+    pos_a_y: i32,
+    pos_b_x: i32,
+    pos_b_y: i32,
+    dir_a: i32,
+    dir_b: i32,
+}
+
+struct ParsedMapFile {
+    rooms: Vec[ParsedMapRoom],
+    room_lookup: strmap.StrMap[usize],
+    connections: Vec[ParsedMapConn],
+}
+
+pub fn parse_map_file(text: Str) -> ParsedMapFile needs Alloc {
+    var rooms = Vec.[ParsedMapRoom].new()
+    var room_lookup = strmap.StrMap.[usize].new()
+    var connections = Vec.[ParsedMapConn].new()
+
+    let clean = vfs_mod.strip_bom(text)
+    let lines = str_mod.split_lines(clean)
+    for i in 0usize..Vec.len(lines) {
+        let line = str_mod.trim(vfs_mod.strip_cr(str_mod.span_slice(clean, lines[i])))
+        if (Slice.len(line) == 0usize) or str_mod.starts_with(line, "//") {
+            continue
+        }
+        let colon = match str_mod.find(line, ":") {
+            .Some(c) => c,
+            .None => { continue }
+        }
+        let key = str_mod.trim(Slice.sub(line, 0usize, colon))
+        let val = str_mod.trim(Slice.sub(line, colon + 1usize, Slice.len(line)))
+        if (Slice.len(key) == 0usize) or (Slice.len(val) == 0usize) {
+            continue
+        }
+        if key == "Connection" {
+            let parts = str_mod.split(val, ",")
+            if Vec.len(parts) >= 8usize {
+                let ra = str_mod.trim(str_mod.span_slice(val, parts[0usize]))
+                let rb = str_mod.trim(str_mod.span_slice(val, parts[1usize]))
+                if (Slice.len(ra) > 0usize) and (Slice.len(rb) > 0usize) {
+                    Vec.push(inout connections, ParsedMapConn.{
+                        room_a: String.from_str(ra),
+                        room_b: String.from_str(rb),
+                        pos_a_x: parse_i32_or(str_mod.span_slice(val, parts[2usize]), 0i32),
+                        pos_a_y: parse_i32_or(str_mod.span_slice(val, parts[3usize]), 0i32),
+                        pos_b_x: parse_i32_or(str_mod.span_slice(val, parts[4usize]), 0i32),
+                        pos_b_y: parse_i32_or(str_mod.span_slice(val, parts[5usize]), 0i32),
+                        dir_a: parse_i32_or(str_mod.span_slice(val, parts[6usize]), 0i32),
+                        dir_b: parse_i32_or(str_mod.span_slice(val, parts[7usize]), 0i32),
+                    })
+                }
+            }
+            continue
+        }
+        if (key == "Def_Mat") or
+            (key == "SpawnMigrationStream") or
+            (key == "SpawnMigrationStreamMidpoint")
+        {
+            continue
+        }
+        let parts = str_mod.split(val, "><")
+        if Vec.len(parts) >= 2usize {
+            let mx = parse_f32_or(str_mod.span_slice(val, parts[0usize]), 0.0f32)
+            let my = parse_f32_or(str_mod.span_slice(val, parts[1usize]), 0.0f32)
+            let dx = if Vec.len(parts) >= 3usize { parse_f32_or(str_mod.span_slice(val, parts[2usize]), mx) } else { mx }
+            let dy = if Vec.len(parts) >= 4usize { parse_f32_or(str_mod.span_slice(val, parts[3usize]), my) } else { my }
+            let layer = if Vec.len(parts) >= 5usize { parse_i32_or(str_mod.span_slice(val, parts[4usize]), 0i32) } else { 0i32 }
+            let subreg = if Vec.len(parts) >= 6usize {
+                str_mod.trim(str_mod.span_slice(val, parts[5usize]))
+            } else {
+                ""
+            }
+            let rlow = str_mod.to_ascii_lower(key)
+            let rec = ParsedMapRoom.{
+                map_x: mx,
+                map_y: my,
+                dev_x: dx,
+                dev_y: dy,
+                layer: layer,
+                subregion_name: String.from_str(subreg),
+            }
+            match strmap.StrMap.get(in room_lookup, String.as_str(rlow)) {
+                .Some(existing) => {
+                    var rm = Vec.as_mut_slice(inout rooms)
+                    rm[existing] = move rec
+                }
+                .None => {
+                    let idx = Vec.len(rooms)
+                    let _ = strmap.StrMap.insert(inout room_lookup, String.as_str(rlow), idx)
+                    Vec.push(inout rooms, move rec)
+                }
+            }
+        }
+    }
+    ParsedMapFile.{
+        rooms: move rooms,
+        room_lookup: move room_lookup,
+        connections: move connections,
+    }
 }
 
 // Parses world/gates/locks.txt into WorldPackBuilder.gates.
@@ -1497,18 +2392,46 @@ fn compile_dialogues(in vfs: vfs_mod.LayeredVfs, inout wb: pw.WorldPackBuilder) 
     }
 }
 
-fn find_room_geom_file(in vfs: vfs_mod.LayeredVfs, reg_lower: Str, room_name: Str) -> Option[String] needs Alloc {
-    // 1. world/<reg>-rooms/<room>.txt
-    var rel1 = String.from_str("world/")
-    String.push_str(inout rel1, reg_lower)
-    String.push_str(inout rel1, "-rooms/")
-    String.push_str(inout rel1, room_name)
-    String.push_str(inout rel1, ".txt")
-    match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel1)) {
-        .Some(p) => { return Option.[String].Some(move p) }
+fn room_prefix_lower(room_name: Str) -> String needs Alloc {
+    match str_mod.find(room_name, "_") {
+        .Some(pos) => {
+            if pos > 0usize {
+                return str_mod.to_ascii_lower(Slice.sub(room_name, 0usize, pos))
+            }
+        }
         .None => {},
     }
-    // 2. world/gates/<room>.txt
+    String.new()
+}
+
+fn find_room_geom_file(in vfs: vfs_mod.LayeredVfs, reg_lower: Str, room_name: Str) -> Option[String] needs Alloc {
+    // 1. world/<room_prefix>-rooms/<room>.txt first (WorldLoader.cs:1938-1988).
+    let prefix = room_prefix_lower(room_name)
+    let ps = String.as_str(prefix)
+    if (Slice.len(ps) > 0usize) and (ps != "gate") and (ps != "offscreenden") {
+        var rel0 = String.from_str("world/")
+        String.push_str(inout rel0, ps)
+        String.push_str(inout rel0, "-rooms/")
+        String.push_str(inout rel0, room_name)
+        String.push_str(inout rel0, ".txt")
+        match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel0)) {
+            .Some(p) => { return Option.[String].Some(move p) }
+            .None => {},
+        }
+    }
+    // 2. world/<reg>-rooms/<room>.txt fallback when region differs from room prefix.
+    if reg_lower != ps {
+        var rel1 = String.from_str("world/")
+        String.push_str(inout rel1, reg_lower)
+        String.push_str(inout rel1, "-rooms/")
+        String.push_str(inout rel1, room_name)
+        String.push_str(inout rel1, ".txt")
+        match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel1)) {
+            .Some(p) => { return Option.[String].Some(move p) }
+            .None => {},
+        }
+    }
+    // 3. world/gates/<room>.txt
     var rel2 = String.from_str("world/gates/")
     String.push_str(inout rel2, room_name)
     String.push_str(inout rel2, ".txt")
@@ -1516,26 +2439,53 @@ fn find_room_geom_file(in vfs: vfs_mod.LayeredVfs, reg_lower: Str, room_name: St
         .Some(p) => { return Option.[String].Some(move p) }
         .None => {},
     }
-    // 3. world/gate shelters/<room>.txt
-    var rel3 = String.from_str("world/gate shelters/")
+    // 4. world/gates/gate_shelters/<room>.txt (WorldLoader.cs:1958)
+    var rel3 = String.from_str("world/gates/gate_shelters/")
     String.push_str(inout rel3, room_name)
     String.push_str(inout rel3, ".txt")
     match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel3)) {
         .Some(p) => { return Option.[String].Some(move p) }
         .None => {},
     }
-    Option.[String].None
+    // 5. levels/<room>.txt
+    var rel4 = String.from_str("levels/")
+    String.push_str(inout rel4, room_name)
+    String.push_str(inout rel4, ".txt")
+    match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel4)) {
+        .Some(p) => { return Option.[String].Some(move p) }
+        .None => {},
+    }
+    // 6. levels/challenges/<room>.txt
+    var rel5 = String.from_str("levels/challenges/")
+    String.push_str(inout rel5, room_name)
+    String.push_str(inout rel5, ".txt")
+    vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel5))
 }
 
 fn find_room_settings_file(in vfs: vfs_mod.LayeredVfs, reg_lower: Str, room_name: Str) -> Option[String] needs Alloc {
-    var rel1 = String.from_str("world/")
-    String.push_str(inout rel1, reg_lower)
-    String.push_str(inout rel1, "-rooms/")
-    String.push_str(inout rel1, room_name)
-    String.push_str(inout rel1, "_settings.txt")
-    match vfs_mod.LayeredVfs.read_merged_text(in vfs, String.as_str(rel1)) {
-        .Some(t) => { return Option.[String].Some(move t) }
-        .None => {},
+    let prefix = room_prefix_lower(room_name)
+    let ps = String.as_str(prefix)
+    if (Slice.len(ps) > 0usize) and (ps != "gate") and (ps != "offscreenden") {
+        var rel0 = String.from_str("world/")
+        String.push_str(inout rel0, ps)
+        String.push_str(inout rel0, "-rooms/")
+        String.push_str(inout rel0, room_name)
+        String.push_str(inout rel0, "_settings.txt")
+        match vfs_mod.LayeredVfs.read_merged_text(in vfs, String.as_str(rel0)) {
+            .Some(t) => { return Option.[String].Some(move t) }
+            .None => {},
+        }
+    }
+    if reg_lower != ps {
+        var rel1 = String.from_str("world/")
+        String.push_str(inout rel1, reg_lower)
+        String.push_str(inout rel1, "-rooms/")
+        String.push_str(inout rel1, room_name)
+        String.push_str(inout rel1, "_settings.txt")
+        match vfs_mod.LayeredVfs.read_merged_text(in vfs, String.as_str(rel1)) {
+            .Some(t) => { return Option.[String].Some(move t) }
+            .None => {},
+        }
     }
     var rel2 = String.from_str("world/gates/")
     String.push_str(inout rel2, room_name)
@@ -1544,10 +2494,24 @@ fn find_room_settings_file(in vfs: vfs_mod.LayeredVfs, reg_lower: Str, room_name
         .Some(t) => { return Option.[String].Some(move t) }
         .None => {},
     }
-    var rel3 = String.from_str("world/gate shelters/")
+    var rel3 = String.from_str("world/gates/gate_shelters/")
     String.push_str(inout rel3, room_name)
     String.push_str(inout rel3, "_settings.txt")
-    vfs_mod.LayeredVfs.read_merged_text(in vfs, String.as_str(rel3))
+    match vfs_mod.LayeredVfs.read_merged_text(in vfs, String.as_str(rel3)) {
+        .Some(t) => { return Option.[String].Some(move t) }
+        .None => {},
+    }
+    var rel4 = String.from_str("levels/")
+    String.push_str(inout rel4, room_name)
+    String.push_str(inout rel4, "_settings.txt")
+    match vfs_mod.LayeredVfs.read_merged_text(in vfs, String.as_str(rel4)) {
+        .Some(t) => { return Option.[String].Some(move t) }
+        .None => {},
+    }
+    var rel5 = String.from_str("levels/challenges/")
+    String.push_str(inout rel5, room_name)
+    String.push_str(inout rel5, "_settings.txt")
+    vfs_mod.LayeredVfs.read_merged_text(in vfs, String.as_str(rel5))
 }
 
 fn region_filter_allows(in region_filter: Vec[String], code: Str) -> bool {
@@ -1669,11 +2633,13 @@ pub fn compile_world(
             .None => {},
         }
 
-        // Load region setting templates with multi-hop Template: inheritance and cycle protection.
+        // Load region setting templates with multi-hop Template: inheritance, children enabled, and cycle protection.
         let first_template = u32.trunc(Vec.len(wb.settings))
         var template_count: u32 = 0u32
-        var tpl_map = strmap.StrMap.[u32].new()
-        let empty_tpl_map = strmap.StrMap.[u32].new()
+        var tpl_map = strmap.StrMap.[usize].new()
+        let empty_tpl_map = strmap.StrMap.[usize].new()
+        let empty_tpls = Vec.[CompiledTemplate].new()
+        var compiled_tpls = Vec.[CompiledTemplate].new()
         var tpl_raw_names = Vec.[String].new()
         var tpl_raw_texts = Vec.[String].new()
         var tpl_name_to_raw = strmap.StrMap.[usize].new()
@@ -1713,26 +2679,24 @@ pub fn compile_world(
                 vmut[cur_idx] = true
                 Vec.push(inout chain, cur_idx)
                 depth = depth + 1usize
-                match extract_template_name(String.as_str(tpl_raw_texts[cur_idx])) {
-                    .Some(parent_low) => {
-                        match strmap.StrMap.get(in tpl_name_to_raw, String.as_str(parent_low)) {
-                            .Some(pidx) => {
-                                cur_idx = pidx
-                            }
-                            .None => { break }
+                let tref = extract_template_ref(String.as_str(tpl_raw_texts[cur_idx]))
+                if tref.kind == TPL_REF_NAMED {
+                    match strmap.StrMap.get(in tpl_name_to_raw, String.as_str(tref.name)) {
+                        .Some(pidx) => {
+                            cur_idx = pidx
                         }
+                        .None => { break }
                     }
-                    .None => { break }
+                } else {
+                    break
                 }
             }
             var st = pw.RoomSettingsEntry.default_entry()
             st.palette = default_palette
-            var ef_f: u32 = 0u32
-            var ef_c: u32 = 0u32
+            var tpl_effects = Vec.[ParsedEffectRec].new()
+            var tpl_ambients = Vec.[ParsedAmbientRec].new()
             var ob_f: u32 = 0u32
             var ob_c: u32 = 0u32
-            var am_f: u32 = 0u32
-            var am_c: u32 = 0u32
             var ci = Vec.len(chain)
             loop {
                 if ci == 0usize {
@@ -1744,14 +2708,15 @@ pub fn compile_world(
                     String.as_str(tpl_raw_texts[apply_idx]),
                     st,
                     in empty_tpl_map,
-                    false,
+                    in empty_tpls,
+                    -1i32,
+                    true,
+                    perr.INVALID_INDEX,
                     inout wb,
-                    inout ef_f,
-                    inout ef_c,
+                    inout tpl_effects,
+                    inout tpl_ambients,
                     inout ob_f,
                     inout ob_c,
-                    inout am_f,
-                    inout am_c,
                 ) catch |_| { fail cerr.CompilerError.PackError }
             }
             let tname = String.as_str(tpl_raw_names[ti])
@@ -1761,8 +2726,53 @@ pub fn compile_world(
             st.name_len = nref.len
             let sidx = u32.trunc(Vec.len(wb.settings))
             Vec.push(inout wb.settings, st)
-            let _ = strmap.StrMap.insert(inout tpl_map, String.as_str(tlow), sidx)
+            let cidx = Vec.len(compiled_tpls)
+            Vec.push(inout compiled_tpls, CompiledTemplate.{
+                settings_idx: sidx,
+                effects: move tpl_effects,
+                ambients: move tpl_ambients,
+            })
+            let _ = strmap.StrMap.insert(inout tpl_map, String.as_str(tlow), cidx)
             template_count = template_count + 1u32
+        }
+        let default_tpl_idx: i32 = if Vec.len(compiled_tpls) > 0usize { 0i32 } else { -1i32 }
+
+        // Read world/<reg>/map_<reg>.txt (mapPos, layer, per-room subregionName, Connection: paths).
+        var mpath = String.from_str("world/")
+        String.push_str(inout mpath, String.as_str(reg_lower))
+        String.push_str(inout mpath, "/map_")
+        String.push_str(inout mpath, String.as_str(reg_lower))
+        String.push_str(inout mpath, ".txt")
+        let parsed_map = match vfs_mod.LayeredVfs.read_merged_text(in vfs, String.as_str(mpath)) {
+            .Some(mt) => parse_map_file(String.as_str(mt)),
+            .None => ParsedMapFile.{
+                rooms: Vec.[ParsedMapRoom].new(),
+                room_lookup: strmap.StrMap.[usize].new(),
+                connections: Vec.[ParsedMapConn].new(),
+            },
+        }
+        for mci in 0usize..Vec.len(parsed_map.connections) {
+            let ra_ref = pw.WorldPackBuilder.intern(inout wb, String.as_str(parsed_map.connections[mci].room_a)) catch |_| {
+                fail cerr.CompilerError.PackError
+            }
+            let rb_ref = pw.WorldPackBuilder.intern(inout wb, String.as_str(parsed_map.connections[mci].room_b)) catch |_| {
+                fail cerr.CompilerError.PackError
+            }
+            Vec.push(inout wb.map_connections, pw.MapConnectionEntry.{
+                region_idx: next_reg_idx,
+                room_a_idx: perr.INVALID_INDEX,
+                room_b_idx: perr.INVALID_INDEX,
+                room_a_name_off: ra_ref.off,
+                room_a_name_len: ra_ref.len,
+                room_b_name_off: rb_ref.off,
+                room_b_name_len: rb_ref.len,
+                pos_a_x: parsed_map.connections[mci].pos_a_x,
+                pos_a_y: parsed_map.connections[mci].pos_a_y,
+                pos_b_x: parsed_map.connections[mci].pos_b_x,
+                pos_b_y: parsed_map.connections[mci].pos_b_y,
+                dir_a: parsed_map.connections[mci].dir_a,
+                dir_b: parsed_map.connections[mci].dir_b,
+            })
         }
 
         // Read world_<reg>.txt
@@ -1777,6 +2787,7 @@ pub fn compile_world(
                 rooms: Vec.[WorldRoomDecl].new(),
                 spawns: Vec.[WorldSpawnDecl].new(),
                 cond_links: Vec.[CondLinkDecl].new(),
+                cond_rooms: Vec.[CondRoomDecl].new(),
             },
         }
 
@@ -1794,6 +2805,8 @@ pub fn compile_world(
                 .Some(existing_idx) => {
                     let ex_first = wb.rooms[usize.from(existing_idx)].exit_first
                     let ex_count = wb.rooms[usize.from(existing_idx)].exit_count
+                    let ex_node_first = wb.rooms[usize.from(existing_idx)].node_first
+                    let ex_node_count = wb.rooms[usize.from(existing_idx)].node_count
                     var rmut = Vec.as_mut_slice(inout wb.rooms)
                     rmut[usize.from(existing_idx)].flags = rmut[usize.from(existing_idx)].flags | parsed_world.rooms[rmi].flags
                     for ei in 0usize..Vec.len(parsed_world.rooms[rmi].targets) {
@@ -1823,10 +2836,16 @@ pub fn compile_world(
                             }
                             var cond_mask = ALL_SLUGCATS_MASK
                             for cli in 0usize..Vec.len(parsed_world.cond_links) {
-                                if str_mod.eq_ignore_ascii_case(String.as_str(parsed_world.cond_links[cli].room_name), rname) and
-                                    str_mod.eq_ignore_ascii_case(String.as_str(parsed_world.cond_links[cli].old_target), tname)
-                                {
-                                    cond_mask = cond_mask & (ALL_SLUGCATS_MASK ^ parsed_world.cond_links[cli].slugcat_mask)
+                                if str_mod.eq_ignore_ascii_case(String.as_str(parsed_world.cond_links[cli].room_name), rname) {
+                                    let old_t = String.as_str(parsed_world.cond_links[cli].old_target)
+                                    match resolve_cond_link_exit_slot(in parsed_world.rooms[rmi].targets, old_t) {
+                                        .Some(slot_ei) => {
+                                            if slot_ei == u32.trunc(ei) {
+                                                cond_mask = cond_mask & (ALL_SLUGCATS_MASK ^ parsed_world.cond_links[cli].slugcat_mask)
+                                            }
+                                        }
+                                        .None => {},
+                                    }
                                 }
                             }
                             var em = Vec.as_mut_slice(inout wb.exits)
@@ -1835,6 +2854,93 @@ pub fn compile_world(
                             em[dst_slot].conditional_slugcat_mask = cond_mask
                             var etm = Vec.as_mut_slice(inout exit_target_names)
                             etm[dst_slot] = String.from_str(tname)
+                        }
+                    }
+
+                    // Emit second-region CONDITIONAL LINKS replacement exits for merged gate rooms (WorldLoader.cs:1427-1465).
+                    var extra_exits = Vec.[pw.RoomExit].new()
+                    var extra_names = Vec.[String].new()
+                    for cli in 0usize..Vec.len(parsed_world.cond_links) {
+                        if !str_mod.eq_ignore_ascii_case(String.as_str(parsed_world.cond_links[cli].room_name), rname) {
+                            continue
+                        }
+                        let new_t = String.as_str(parsed_world.cond_links[cli].new_target)
+                        if (Slice.len(new_t) == 0usize) or str_mod.eq_ignore_ascii_case(new_t, "DISCONNECTED") {
+                            continue
+                        }
+                        let old_t = String.as_str(parsed_world.cond_links[cli].old_target)
+                        let matched_ei = match resolve_cond_link_exit_slot(in parsed_world.rooms[rmi].targets, old_t) {
+                            .Some(s) => s,
+                            .None => { continue }
+                        }
+                        var ex_x: i32 = -1i32
+                        var ex_y: i32 = -1i32
+                        for ni in 0u32..ex_node_count {
+                            let nd = wb.nodes[usize.from(ex_node_first + ni)]
+                            if (nd.node_type == pw.NODE_EXIT) and (nd.connection_idx == i32.trunc(matched_ei)) {
+                                ex_x = nd.tile_x
+                                ex_y = nd.tile_y
+                                break
+                            }
+                        }
+                        let tref = pw.WorldPackBuilder.intern(inout wb, new_t) catch |_| {
+                            fail cerr.CompilerError.PackError
+                        }
+                        Vec.push(inout extra_exits, pw.RoomExit.{
+                            room_idx: existing_idx,
+                            exit_idx: matched_ei,
+                            target_room_idx: perr.INVALID_INDEX,
+                            target_exit_idx: perr.INVALID_INDEX,
+                            tile_x: ex_x,
+                            tile_y: ex_y,
+                            target_name_off: tref.off,
+                            target_name_len: tref.len,
+                            conditional_slugcat_mask: parsed_world.cond_links[cli].slugcat_mask,
+                        })
+                        Vec.push(inout extra_names, String.from_str(new_t))
+                    }
+                    if Vec.len(extra_exits) > 0usize {
+                        let new_first = u32.trunc(Vec.len(wb.exits))
+                        for k in 0u32..ex_count {
+                            let old_slot = usize.from(ex_first + k)
+                            let copied_ex = wb.exits[old_slot]
+                            let copied_name = String.from_str(String.as_str(exit_target_names[old_slot]))
+                            Vec.push(inout wb.exits, copied_ex)
+                            Vec.push(inout exit_target_names, move copied_name)
+                            var em = Vec.as_mut_slice(inout wb.exits)
+                            em[old_slot].room_idx = perr.INVALID_INDEX
+                            var etm = Vec.as_mut_slice(inout exit_target_names)
+                            etm[old_slot] = String.from_str("DISCONNECTED")
+                        }
+                        for ei2 in 0usize..Vec.len(extra_exits) {
+                            Vec.push(inout wb.exits, extra_exits[ei2])
+                            Vec.push(inout exit_target_names, String.from_str(String.as_str(extra_names[ei2])))
+                        }
+                        var rm2 = Vec.as_mut_slice(inout wb.rooms)
+                        rm2[usize.from(existing_idx)].exit_first = new_first
+                        rm2[usize.from(existing_idx)].exit_count = ex_count + u32.trunc(Vec.len(extra_exits))
+                    }
+
+                    // Emit second-region conditional room visibility / replacement rules for merged gate rooms.
+                    for cri in 0usize..Vec.len(parsed_world.cond_rooms) {
+                        if str_mod.eq_ignore_ascii_case(String.as_str(parsed_world.cond_rooms[cri].room_name), rname) {
+                            let alt_s = String.as_str(parsed_world.cond_rooms[cri].alt_name)
+                            let aref = if Slice.len(alt_s) > 0usize {
+                                pw.WorldPackBuilder.intern(inout wb, alt_s) catch |_| {
+                                    fail cerr.CompilerError.PackError
+                                }
+                            } else {
+                                pio.StrRef.empty()
+                            }
+                            Vec.push(inout wb.cond_rooms, pw.CondRoomEntry.{
+                                room_idx: existing_idx,
+                                kind: parsed_world.cond_rooms[cri].kind,
+                                pad0: 0u8,
+                                pad1: 0u16,
+                                slugcat_mask: parsed_world.cond_rooms[cri].slugcat_mask,
+                                alt_name_off: aref.off,
+                                alt_name_len: aref.len,
+                            })
                         }
                     }
                     continue
@@ -1850,7 +2956,7 @@ pub fn compile_world(
                 border_solid: true,
                 cameras: Vec.[pw.CameraPos].new(),
                 tiles: Vec.[pw.TileCell].new(),
-                sc_aux: Vec.[u8].new(),
+                sc_code: Vec.[u8].new(),
             }
             match find_room_geom_file(in vfs, String.as_str(reg_lower), rname) {
                 .Some(gpath) => {
@@ -1896,7 +3002,8 @@ pub fn compile_world(
                 Vec.push(inout wb.tiles, geom.tiles[ti])
             }
 
-            // Room settings + effects + placed objects + ambient sounds.
+            // Room settings + effects + placed objects + ambient sounds + triggers.
+            let cur_room_idx = u32.trunc(Vec.len(wb.rooms))
             var ef_f = u32.trunc(Vec.len(wb.effects))
             var ef_c: u32 = 0u32
             var ob_f = u32.trunc(Vec.len(wb.placed_objects))
@@ -1905,6 +3012,8 @@ pub fn compile_world(
             var am_c: u32 = 0u32
             var settings_idx = perr.INVALID_INDEX
             var settings_tpl_idx = perr.INVALID_INDEX
+            var room_effects = Vec.[ParsedEffectRec].new()
+            var room_ambients = Vec.[ParsedAmbientRec].new()
             match find_room_settings_file(in vfs, String.as_str(reg_lower), rname) {
                 .Some(stxt) => {
                     var base_st = pw.RoomSettingsEntry.default_entry()
@@ -1913,14 +3022,15 @@ pub fn compile_world(
                         String.as_str(stxt),
                         base_st,
                         in tpl_map,
-                        true,
+                        in compiled_tpls,
+                        default_tpl_idx,
+                        false,
+                        cur_room_idx,
                         inout wb,
-                        inout ef_f,
-                        inout ef_c,
+                        inout room_effects,
+                        inout room_ambients,
                         inout ob_f,
                         inout ob_c,
-                        inout am_f,
-                        inout am_c,
                     ) catch |_| { fail cerr.CompilerError.PackError }
                     let snref = pw.WorldPackBuilder.intern(inout wb, rname) catch |_| { fail cerr.CompilerError.PackError }
                     st.name_off = snref.off
@@ -1929,11 +3039,55 @@ pub fn compile_world(
                     settings_idx = u32.trunc(Vec.len(wb.settings))
                     Vec.push(inout wb.settings, st)
                 }
-                .None => {},
+                .None => {
+                    // Auto-inherit templates[0] even when a room has no *_settings.txt file (RoomSettings.cs:1066).
+                    if default_tpl_idx >= 0i32 {
+                        let dt = usize.from(default_tpl_idx)
+                        let dt_sidx = compiled_tpls[dt].settings_idx
+                        var st = wb.settings[usize.from(dt_sidx)]
+                        let snref = pw.WorldPackBuilder.intern(inout wb, rname) catch |_| {
+                            fail cerr.CompilerError.PackError
+                        }
+                        st.name_off = snref.off
+                        st.name_len = snref.len
+                        st.template_idx = dt_sidx
+                        settings_tpl_idx = dt_sidx
+                        settings_idx = u32.trunc(Vec.len(wb.settings))
+                        Vec.push(inout wb.settings, st)
+                        for pei in 0usize..Vec.len(compiled_tpls[dt].effects) {
+                            Vec.push(inout room_effects, ParsedEffectRec.{
+                                type_name: String.from_str(String.as_str(compiled_tpls[dt].effects[pei].type_name)),
+                                amount: compiled_tpls[dt].effects[pei].amount,
+                                panel_x: compiled_tpls[dt].effects[pei].panel_x,
+                                panel_y: compiled_tpls[dt].effects[pei].panel_y,
+                                extra: String.from_str(String.as_str(compiled_tpls[dt].effects[pei].extra)),
+                            })
+                        }
+                        for pai in 0usize..Vec.len(compiled_tpls[dt].ambients) {
+                            Vec.push(inout room_ambients, ParsedAmbientRec.{
+                                kind: compiled_tpls[dt].ambients[pai].kind,
+                                sample: String.from_str(String.as_str(compiled_tpls[dt].ambients[pai].sample)),
+                                x: compiled_tpls[dt].ambients[pai].x,
+                                y: compiled_tpls[dt].ambients[pai].y,
+                                volume: compiled_tpls[dt].ambients[pai].volume,
+                                pitch: compiled_tpls[dt].ambients[pai].pitch,
+                                extra: String.from_str(String.as_str(compiled_tpls[dt].ambients[pai].extra)),
+                            })
+                        }
+                    }
+                }
             }
+            emit_room_effects_and_ambients(
+                in room_effects,
+                in room_ambients,
+                inout wb,
+                inout ef_f,
+                inout ef_c,
+                inout am_f,
+                inout am_c,
+            ) catch |_| { fail cerr.CompilerError.PackError }
 
             // Collect exits for this room (matching world_<reg>.txt targets to room's Exit nodes).
-            let cur_room_idx = u32.trunc(Vec.len(wb.rooms))
             let exit_first = u32.trunc(Vec.len(wb.exits))
             var exit_count = u32.trunc(Vec.len(parsed_world.rooms[rmi].targets))
             for ei in 0usize..Vec.len(parsed_world.rooms[rmi].targets) {
@@ -1950,14 +3104,18 @@ pub fn compile_world(
                         break
                     }
                 }
-                // Check conditional links modifying this exit (clear slugcat bits without XOR toggling).
+                // Check conditional links modifying this exit (numeric old_target counts DISCONNECTED slots!).
                 var cond_mask = ALL_SLUGCATS_MASK
                 for cli in 0usize..Vec.len(parsed_world.cond_links) {
                     if str_mod.eq_ignore_ascii_case(String.as_str(parsed_world.cond_links[cli].room_name), rname) {
                         let old_t = String.as_str(parsed_world.cond_links[cli].old_target)
-                        let idx_match = parse_u32_or(old_t, 0u32) == u32.trunc(ei + 1usize)
-                        if str_mod.eq_ignore_ascii_case(old_t, tname) or idx_match {
-                            cond_mask = cond_mask & (ALL_SLUGCATS_MASK ^ parsed_world.cond_links[cli].slugcat_mask)
+                        match resolve_cond_link_exit_slot(in parsed_world.rooms[rmi].targets, old_t) {
+                            .Some(slot_ei) => {
+                                if slot_ei == u32.trunc(ei) {
+                                    cond_mask = cond_mask & (ALL_SLUGCATS_MASK ^ parsed_world.cond_links[cli].slugcat_mask)
+                                }
+                            }
+                            .None => {},
                         }
                     }
                 }
@@ -1985,19 +3143,9 @@ pub fn compile_world(
                     continue
                 }
                 let old_t = String.as_str(parsed_world.cond_links[cli].old_target)
-                var matched_ei: u32 = exit_count
-                let base_targets_len = Vec.len(parsed_world.rooms[rmi].targets)
-                for j in 0usize..base_targets_len {
-                    if str_mod.eq_ignore_ascii_case(String.as_str(parsed_world.rooms[rmi].targets[j]), old_t) {
-                        matched_ei = u32.trunc(j)
-                        break
-                    }
-                }
-                if matched_ei == exit_count {
-                    let parsed_idx = parse_u32_or(old_t, 0u32)
-                    if (parsed_idx >= 1u32) and (usize.from(parsed_idx - 1u32) < base_targets_len) {
-                        matched_ei = parsed_idx - 1u32
-                    }
+                let matched_ei = match resolve_cond_link_exit_slot(in parsed_world.rooms[rmi].targets, old_t) {
+                    .Some(s) => s,
+                    .None => { continue }
                 }
                 var ex_x: i32 = -1i32
                 var ex_y: i32 = -1i32
@@ -2023,6 +3171,78 @@ pub fn compile_world(
                 })
                 Vec.push(inout exit_target_names, String.from_str(new_t))
                 exit_count = exit_count + 1u32
+            }
+
+            // Emit conditional room visibility / replacement rules (EXCLUSIVEROOM / HIDEROOM / REPLACEROOM).
+            for cri in 0usize..Vec.len(parsed_world.cond_rooms) {
+                if str_mod.eq_ignore_ascii_case(String.as_str(parsed_world.cond_rooms[cri].room_name), rname) {
+                    let alt_s = String.as_str(parsed_world.cond_rooms[cri].alt_name)
+                    let aref = if Slice.len(alt_s) > 0usize {
+                        pw.WorldPackBuilder.intern(inout wb, alt_s) catch |_| { fail cerr.CompilerError.PackError }
+                    } else {
+                        pio.StrRef.empty()
+                    }
+                    Vec.push(inout wb.cond_rooms, pw.CondRoomEntry.{
+                        room_idx: cur_room_idx,
+                        kind: parsed_world.cond_rooms[cri].kind,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                        slugcat_mask: parsed_world.cond_rooms[cri].slugcat_mask,
+                        alt_name_off: aref.off,
+                        alt_name_len: aref.len,
+                    })
+                }
+            }
+
+            // Apply map_<reg>.txt placement & per-room subregion_idx resolution.
+            var room_subreg_idx = if subreg_count > 0u32 { first_subreg } else { perr.INVALID_INDEX }
+            match strmap.StrMap.get(in parsed_map.room_lookup, String.as_str(rlow)) {
+                .Some(map_i) => {
+                    let sr_str = String.as_str(parsed_map.rooms[map_i].subregion_name)
+                    let sr_ref = if Slice.len(sr_str) > 0usize {
+                        pw.WorldPackBuilder.intern(inout wb, sr_str) catch |_| { fail cerr.CompilerError.PackError }
+                    } else {
+                        pio.StrRef.empty()
+                    }
+                    if Slice.len(sr_str) > 0usize {
+                        // Resolve against region subregions (or append new SubregionEntry if map defines one).
+                        let pool_slice = pio.StringPoolBuilder.as_slice(in wb.pool)
+                        var matched_sr = perr.INVALID_INDEX
+                        for sri in 0u32..subreg_count {
+                            let se = wb.subregions[usize.from(first_subreg + sri)]
+                            let sname = Slice.sub(
+                                pool_slice,
+                                usize.from(se.name_off),
+                                usize.from(se.name_off) + usize.from(se.name_len),
+                            )
+                            if str_mod.eq_ignore_ascii_case(sname, sr_str) {
+                                matched_sr = first_subreg + sri
+                                break
+                            }
+                        }
+                        if matched_sr == perr.INVALID_INDEX {
+                            matched_sr = u32.trunc(Vec.len(wb.subregions))
+                            Vec.push(inout wb.subregions, pw.SubregionEntry.{
+                                name_off: sr_ref.off,
+                                name_len: sr_ref.len,
+                                region_idx: next_reg_idx,
+                            })
+                            subreg_count = subreg_count + 1u32
+                        }
+                        room_subreg_idx = matched_sr
+                    }
+                    Vec.push(inout wb.map_rooms, pw.RoomMapEntry.{
+                        room_idx: cur_room_idx,
+                        map_x: parsed_map.rooms[map_i].map_x,
+                        map_y: parsed_map.rooms[map_i].map_y,
+                        dev_x: parsed_map.rooms[map_i].dev_x,
+                        dev_y: parsed_map.rooms[map_i].dev_y,
+                        layer: parsed_map.rooms[map_i].layer,
+                        subregion_name_off: sr_ref.off,
+                        subregion_name_len: sr_ref.len,
+                    })
+                }
+                .None => {},
             }
 
             // Collect spawns belonging to this room.
@@ -2074,7 +3294,7 @@ pub fn compile_world(
                 name_off: 0u32,
                 name_len: 0u32,
                 region_idx: next_reg_idx,
-                subregion_idx: if subreg_count > 0u32 { first_subreg } else { perr.INVALID_INDEX },
+                subregion_idx: room_subreg_idx,
                 width: geom.width,
                 height: geom.height,
                 water_level: geom.water_level,
@@ -2246,7 +3466,7 @@ pub fn compile_world(
         }
     }
 
-    // Resolve GateEntry.room_idx.
+    // Resolve GateEntry.room_idx and MapConnectionEntry room_a_idx / room_b_idx.
     var gmut = Vec.as_mut_slice(inout wb.gates)
     let str_slice = pio.StringPoolBuilder.as_slice(in wb.pool)
     for gi in 0usize..Vec.len(wb.gates) {
@@ -2261,14 +3481,33 @@ pub fn compile_world(
             .None => {},
         }
     }
+    let mclen = Vec.len(wb.map_connections)
+    for mci in 0usize..mclen {
+        let a_off = usize.from(wb.map_connections[mci].room_a_name_off)
+        let a_len = usize.from(wb.map_connections[mci].room_a_name_len)
+        let b_off = usize.from(wb.map_connections[mci].room_b_name_off)
+        let b_len = usize.from(wb.map_connections[mci].room_b_name_len)
+        let pool_s = pio.StringPoolBuilder.as_slice(in wb.pool)
+        let alow = str_mod.to_ascii_lower(Slice.sub(pool_s, a_off, a_off + a_len))
+        let blow = str_mod.to_ascii_lower(Slice.sub(pool_s, b_off, b_off + b_len))
+        var mcmut = Vec.as_mut_slice(inout wb.map_connections)
+        match strmap.StrMap.get(in room_name_to_idx, String.as_str(alow)) {
+            .Some(ridx) => { mcmut[mci].room_a_idx = ridx }
+            .None => {},
+        }
+        match strmap.StrMap.get(in room_name_to_idx, String.as_str(blow)) {
+            .Some(ridx) => { mcmut[mci].room_b_idx = ridx }
+            .None => {},
+        }
+    }
 
     move compiled_rooms
 }
 
 test "room geometry parser shortcut bfs terrain proximity and aimap" {
-    // Synthetic 5x4 room: solid border, slope, vertical pole, shortcut entrance -> dot -> room exit.
+    // Synthetic 5x4 room: solid border, slope, vertical pole, shortcut entrance -> dot -> room exit (1,4 on solid wall).
     // Column-major order: 5 columns x 4 rows = 20 cells.
-    let room_txt = "SYN_A01\n5*4|-1|0\n0*0|0|0\n-100,-20|400,-20\nBorder: Solid\n\n\n\n\n\n\n1|1|1|1|1|0,1|0|1|1|0|4|1|1|0,3|0,3|1|1|1|0,4|1|"
+    let room_txt = "SYN_A01\n5*4|-1|0\n0*0|0|0\n-100,-20|400,-20\nBorder: Solid\n\n\n\n\n\n\n1|1|1|1|1|0,1|0|1|1|0|4|1|1|0,3|0,3|1|1|1|1,4|1|"
     var geom = parse_room_geometry(room_txt) catch |_| {
         assert(false)
         return
@@ -2340,7 +3579,7 @@ test "parse_room_geometry rejects oversized tile counts and respects passable bo
             border_solid: true,
             cameras: Vec.[pw.CameraPos].new(),
             tiles: Vec.[pw.TileCell].new(),
-            sc_aux: Vec.[u8].new(),
+            sc_code: Vec.[u8].new(),
         }
     }
     assert(!bad_ok)
@@ -2547,7 +3786,7 @@ test "compile_world merges gate rooms conditional links parallel exits templates
     }
     assert((cond_ex.target_room_idx == su_a03_idx) and (cond_ex.conditional_slugcat_mask == saint_bit))
 
-    // 4. Template omitting Palette preserves region Palette: 12, and template Effects aren't orphaned.
+    // 4. Template omitting Palette preserves region Palette: 12, and rooms inherit template Effects!
     let su1_st = pw.WorldPack.settings(in wp, su1_rm.settings_idx) catch |_| {
         pw.WorldPack.close(inout wp)
         let _ = fs_ops.remove_dir_all(root) catch |_| {}
@@ -2555,7 +3794,15 @@ test "compile_world merges gate rooms conditional links parallel exits templates
         return
     }
     assert(su1_st.palette == 12i32)
-    assert(pw.WorldPack.section_count(in wp, pw.SEC_EFFECTS) == 0u32)
+    assert(su1_rm.effect_count == 1u32)
+    let inh_ef = pw.WorldPack.effect(in wp, su1_rm.effect_first) catch |_| {
+        pw.WorldPack.close(inout wp)
+        let _ = fs_ops.remove_dir_all(root) catch |_| {}
+        assert(false)
+        return
+    }
+    let inh_ef_name = pw.WorldPack.read_string(in wp, inh_ef.type_name_off, inh_ef.type_name_len) catch |_| String.new()
+    assert(String.as_str(inh_ef_name) == "Flies")
 
     // 5. Dialogue under uppercase TEXT_eng/sub/1.txt keeps relative subpath "sub/1".
     let dlg_idx = match pw.WorldPack.find_dialogue(in wp, "eng", "sub/1") {
@@ -2597,8 +3844,8 @@ test "compute_terrain_prox seeds suspended floor and slope tiles at distance zer
             Vec.push(inout tiles, c)
         }
     }
-    var sc_aux = Vec.[u8].new()
-    Vec.resize(inout sc_aux, 100usize, 0u8)
+    var sc_code = Vec.[u8].new()
+    Vec.resize(inout sc_code, 100usize, 0u8)
     let geom = ParsedRoomGeom.{
         width: 10u32,
         height: 10u32,
@@ -2607,10 +3854,527 @@ test "compute_terrain_prox seeds suspended floor and slope tiles at distance zer
         border_solid: false,
         cameras: Vec.[pw.CameraPos].new(),
         tiles: move tiles,
-        sc_aux: move sc_aux,
+        sc_code: move sc_code,
     }
     compute_terrain_prox_and_aimap(in geom, inout wb)
     assert(wb.terrain_prox[tile_idx(5u32, 2u32, 10u32)] == 0u8)
     assert(wb.terrain_prox[tile_idx(5u32, 1u32, 10u32)] == 1u8)
     assert(wb.terrain_prox[tile_idx(3u32, 2u32, 10u32)] == 0u8)
+}
+
+test "tile aux codes 9 10 11 12 and shortcutmapper unified node ordering with border exits" {
+    // Verify aux 9=NPC_TRANS, 10=GARBAGE_HOLE, 11=WORM_GRASS, 12=REG_TRANS and scalar sc_code precedence (Room.cs:5434-5476).
+    let aux_room = "SYN_AUX\n4*2|-1|0\n0*0|0|0\n0,0\nBorder: Solid\n\n\n\n\n\n\n1,9|1,10|1,11|1,12|1,4,3|1,3,5|1|1|\n"
+    let ageom = parse_room_geometry(aux_room) catch |_| {
+        assert(false)
+        return
+    }
+    assert(ageom.sc_code[tile_idx(0u32, 0u32, 2u32)] == pw.SHORTCUT_NPC_TRANSPORT)
+    assert((ageom.tiles[tile_idx(0u32, 0u32, 2u32)].flags & pw.TILE_FLAG_GARBAGE_HOLE) == 0u8)
+    assert((ageom.tiles[tile_idx(0u32, 1u32, 2u32)].flags & pw.TILE_FLAG_GARBAGE_HOLE) != 0u8)
+    assert((ageom.tiles[tile_idx(1u32, 0u32, 2u32)].flags & pw.TILE_FLAG_WORM_GRASS) != 0u8)
+    assert(ageom.sc_code[tile_idx(1u32, 1u32, 2u32)] == pw.SHORTCUT_REGION_TRANSPORT)
+    // Scalar Room.Tile.shortCut: 3 does not overwrite 4, while 5 overwrites 3.
+    assert(ageom.sc_code[tile_idx(2u32, 0u32, 2u32)] == pw.SHORTCUT_ROOM_EXIT)
+    assert(ageom.sc_code[tile_idx(2u32, 1u32, 2u32)] == pw.SHORTCUT_CREATURE_HOLE)
+
+    // Verify ShortcutMapper row-major top-to-bottom unified nodesIndex:
+    // Exits (shortCut==2) at (3,1) [top] and (1,3) [bottom], Den (shortCut==3) at (1,1) [top], RegTrans (shortCut==5) at (3,3) [bottom].
+    // Column-major scan would wrongly put Den(1,1) and Exit(1,3) before Exit(3,1)!
+    // Row-major top-to-bottom MUST produce: node[0]=Exit(3,1), node[1]=Exit(1,3), node[2]=Den(1,1), node[3]=RegTrans(3,3).
+    // Also place open sky at (2,0), open side at (0,2), and water at bottom row y=4 (water_level=0) with open sea at (4,4).
+    var tiles = Vec.[pw.TileCell].new()
+    var sc_code = Vec.[u8].new()
+    let w: u32 = 5u32
+    let h: u32 = 5u32
+    for x in 0u32..w {
+        for y in 0u32..h {
+            var c = pw.TileCell.{ terrain: pw.TERRAIN_SOLID, flags: 0u8, shortcut_type: 0u8, slope_dir: 0u8 }
+            var sc: u8 = pw.SHORTCUT_NONE
+            // Open border tiles: top sky (2,0), left side (0,2), right sea (4,4) with water.
+            if (x == 2u32) and (y == 0u32) {
+                c.terrain = pw.TERRAIN_AIR
+            } else if (x == 0u32) and (y == 2u32) {
+                c.terrain = pw.TERRAIN_AIR
+            } else if (x == 4u32) and (y == 4u32) {
+                c.terrain = pw.TERRAIN_AIR
+                c.flags = pw.TILE_FLAG_WATER
+            }
+            if (x == 3u32) and (y == 1u32) { sc = pw.SHORTCUT_ROOM_EXIT }
+            if (x == 1u32) and (y == 3u32) { sc = pw.SHORTCUT_ROOM_EXIT }
+            if (x == 1u32) and (y == 1u32) { sc = pw.SHORTCUT_CREATURE_HOLE }
+            if (x == 3u32) and (y == 3u32) { sc = pw.SHORTCUT_REGION_TRANSPORT }
+            Vec.push(inout tiles, c)
+            Vec.push(inout sc_code, sc)
+        }
+    }
+    var geom = ParsedRoomGeom.{
+        width: w,
+        height: h,
+        water_level: 0i32,
+        default_water: 0i32,
+        border_solid: true,
+        cameras: Vec.[pw.CameraPos].new(),
+        tiles: move tiles,
+        sc_code: move sc_code,
+    }
+    var wb = pw.WorldPackBuilder.new()
+    trace_shortcuts_and_nodes(inout geom, 0u32, inout wb)
+    assert(Vec.len(wb.nodes) == 7usize)
+    assert((wb.nodes[0usize].node_type == pw.NODE_EXIT) and (wb.nodes[0usize].tile_x == 3i32) and (wb.nodes[0usize].tile_y == 1i32) and (wb.nodes[0usize].connection_idx == 0i32))
+    assert((wb.nodes[1usize].node_type == pw.NODE_EXIT) and (wb.nodes[1usize].tile_x == 1i32) and (wb.nodes[1usize].tile_y == 3i32) and (wb.nodes[1usize].connection_idx == 1i32))
+    assert((wb.nodes[2usize].node_type == pw.NODE_DEN) and (wb.nodes[2usize].tile_x == 1i32) and (wb.nodes[2usize].tile_y == 1i32))
+    assert((wb.nodes[3usize].node_type == pw.NODE_REGION_TRANSPORT) and (wb.nodes[3usize].tile_x == 3i32) and (wb.nodes[3usize].tile_y == 3i32))
+    assert((wb.nodes[4usize].node_type == pw.NODE_SIDE_EXIT) and (wb.nodes[4usize].tile_x == 0i32) and (wb.nodes[4usize].tile_y == 2i32))
+    assert((wb.nodes[5usize].node_type == pw.NODE_SKY_EXIT) and (wb.nodes[5usize].tile_x == 2i32) and (wb.nodes[5usize].tile_y == 0i32))
+    assert((wb.nodes[6usize].node_type == pw.NODE_SEA_EXIT) and (wb.nodes[6usize].tile_x == 4i32) and (wb.nodes[6usize].tile_y == 4i32))
+
+    // Verify ShortcutHandler.NextShortcutPosition goes straight through a '+' crossing!
+    // Horizontal tunnel y=2: entrance(0,2) -> dot(1,2) -> cross(2,2) -> dot(3,2) -> roomExit(4,2)
+    // Vertical tunnel x=2: entrance(2,0) -> dot(2,1) -> cross(2,2) -> dot(2,3) -> creatureHole(2,4)
+    var ctiles = Vec.[pw.TileCell].new()
+    var ccode = Vec.[u8].new()
+    for x in 0u32..5u32 {
+        for y in 0u32..5u32 {
+            var c = pw.TileCell.{ terrain: pw.TERRAIN_SOLID, flags: 0u8, shortcut_type: 0u8, slope_dir: 0u8 }
+            var sc: u8 = pw.SHORTCUT_NONE
+            if ((x == 0u32) and (y == 2u32)) or ((x == 2u32) and (y == 0u32)) {
+                c.terrain = pw.TERRAIN_SHORTCUT_ENTRANCE
+                sc = pw.SHORTCUT_NORMAL
+            } else if (x == 4u32) and (y == 2u32) {
+                sc = pw.SHORTCUT_ROOM_EXIT
+            } else if (x == 2u32) and (y == 4u32) {
+                sc = pw.SHORTCUT_CREATURE_HOLE
+            } else if (y == 2u32) or (x == 2u32) {
+                sc = pw.SHORTCUT_NORMAL
+            }
+            Vec.push(inout ctiles, c)
+            Vec.push(inout ccode, sc)
+        }
+    }
+    var cgeom = ParsedRoomGeom.{
+        width: 5u32,
+        height: 5u32,
+        water_level: -1i32,
+        default_water: 0i32,
+        border_solid: true,
+        cameras: Vec.[pw.CameraPos].new(),
+        tiles: move ctiles,
+        sc_code: move ccode,
+    }
+    var cwb = pw.WorldPackBuilder.new()
+    trace_shortcuts_and_nodes(inout cgeom, 0u32, inout cwb)
+    assert(Vec.len(cwb.shortcuts) == 2usize)
+    // Row-major top-to-bottom traces entrance (2,0) first straight down to Den (2,4).
+    // Entrance (0,2) traces second straight right to Exit (4,2).
+    assert((cwb.shortcuts[0usize].start_x == 2i32) and (cwb.shortcuts[0usize].dest_x == 2i32) and (cwb.shortcuts[0usize].dest_y == 4i32))
+    assert(cwb.shortcuts[0usize].shortcut_type == pw.SHORTCUT_CREATURE_HOLE)
+    assert((cwb.shortcuts[1usize].start_x == 0i32) and (cwb.shortcuts[1usize].dest_x == 4i32) and (cwb.shortcuts[1usize].dest_y == 2i32))
+    assert(cwb.shortcuts[1usize].shortcut_type == pw.SHORTCUT_ROOM_EXIT)
+}
+
+test "room settings templates defaults dir spot multislider placedobjects triggers map and cond links" {
+    // Verify DefaultRoomSettings.ancestor defaults.
+    let def = pw.RoomSettingsEntry.default_entry()
+    assert((def.palette == 0i32) and (def.effect_color_a == 0i32) and (def.effect_color_b == 0i32))
+    assert((def.rain_intensity == 1.0f32) and (def.rumble_intensity == 1.0f32))
+    assert((def.grime == 0.5f32) and (def.bkg_drone_volume == 0.3f32) and (def.bkg_drone_no_threat == 1.0f32))
+    assert((def.random_item_density == 0.5f32) and (def.random_item_spear_chance == 0.2f32))
+    assert((def.water_reflection_alpha == 1.0f32) and (def.wet_terrain == 1.0f32))
+
+    // Verify template key normalization ("SU_SettingsTemplate_Inside" -> "inside").
+    let nk = normalize_template_key("SU_SettingsTemplate_Inside")
+    assert(String.as_str(nk) == "inside")
+
+    let root = "/tmp/rwassets-test-p1-world-full"
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
+    let _ = fs_ops.mkdir_all("/tmp/rwassets-test-p1-world-full/StreamingAssets/world/su") catch |_| assert(false)
+    let _ = fs_ops.mkdir_all("/tmp/rwassets-test-p1-world-full/StreamingAssets/world/su-rooms") catch |_| assert(false)
+    let _ = fs_ops.mkdir_all("/tmp/rwassets-test-p1-world-full/StreamingAssets/world/gates/gate_shelters") catch |_| assert(false)
+
+    let _ = fs_ops.write_file("/tmp/rwassets-test-p1-world-full/StreamingAssets/world/regions.txt", "SU\n") catch |_| assert(false)
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-p1-world-full/StreamingAssets/world/su/properties.txt",
+        "Palette: 0\nSubregion: Outskirts\nSubregion: Deep Caves\nRoom Setting Templates: Outside, Inside\n",
+    ) catch |_| assert(false)
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-p1-world-full/StreamingAssets/world/su/su_settingstemplate_outside.txt",
+        "Palette: 3\nGrime: 0.75\nEffects: Flies-0.2-10-10, \nAmbientSounds: OMNI><AM_ENV-Wind.ogg><10><20><0.4><0.9, \n",
+    ) catch |_| assert(false)
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-p1-world-full/StreamingAssets/world/su/su_settingstemplate_inside.txt",
+        "Palette: 9\nEffects: Fog-0.5-15-15, \nAmbientSounds: DIR><AM_IND-Hum.ogg><50><60><0.6><1.1><-90><0.4, \n",
+    ) catch |_| assert(false)
+    // Room 1: uses real RW template name "SU_SettingsTemplate_Inside", multi-slider Effect, multi->< PlacedObject,
+    // DIR + SPOT AmbientSounds, WetTerrain: OFF, and Triggers: (MusicEvent + StopMusicEvent + ShowProjectedImageEvent)!
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-p1-world-full/StreamingAssets/world/su-rooms/su_a01_settings.txt",
+        "Template: SU_SettingsTemplate_Inside\nWetTerrain: OFF\nWaterReflectionAlpha: 0.4\nEffects: WaterLights-0.6,0.2,0.9-12-34, \nPlacedObjects: CustomObj><100><200><alpha><beta><gamma, \nAmbientSounds: DIR><AM_DIR.ogg><1><2><0.5><1.0><45><0.3, SPOT><AM_SPOT.ogg><10><20><0.7><0.95><555><666><-40><-30><0.2><0.15, \nTriggers: Spot<tA>event<tB>MusicEvent<eA>songName<eB>NA_01 - Proxima<eA>vol<eB>0.4<eA>prio<eB>0.8<eA>loop<eB>1<tA>multiUse<tB>1<tA>pos<tB>300<tB>400<tA>handlePos<tB>30<tB>40<tA>slugcats<tB>Saint, Spot<tA>event<tB>StopMusicEvent<eA>songName<eB>NA_01<eA>type<eB>SpecificSong<eA>fadeOut<eB>120<tA>pos<tB>10<tB>20<tA>handlePos<tB>0<tB>10, Spot<tA>event<tB>ShowProjectedImageEvent<eA>afterEncounter<eB>1<eA>onlyWhenShowingDirection<eB>1<tA>pos<tB>5<tB>6<tA>handlePos<tB>10<tB>0, \n",
+    ) catch |_| assert(false)
+    // Room 2: NO *_settings.txt at all -> MUST auto-inherit templates[0] ("Outside": palette 3 + Flies + Wind)!
+    // Room 3: Template: NONE -> MUST fall back to DefaultRoomSettings.ancestor (palette 0, rain_intensity 1.0, no template effects)!
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-p1-world-full/StreamingAssets/world/su-rooms/su_a03_settings.txt",
+        "Template: NONE\n",
+    ) catch |_| assert(false)
+    // Gate shelter located under world/gates/gate_shelters/!
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-p1-world-full/StreamingAssets/world/gates/gate_shelters/su_s99.txt",
+        "SU_S99\n2*2|-1|0\n0*0|0|0\n0,0\nBorder: Solid\n\n\n\n\n\n\n1|1|1|1|\n",
+    ) catch |_| assert(false)
+    // World file with EXCLUSIVEROOM, HIDEROOM, REPLACEROOM, numeric DISCONNECTED conditional link, ANCIENTSHELTER,
+    // comma inside creature {flags}, and LINEAGE : NIGHT!
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-p1-world-full/StreamingAssets/world/su/world_su.txt",
+        "CONDITIONAL LINKS\nSaint : EXCLUSIVEROOM : SU_A02\nRivulet : EXCLUSIVEROOM : SU_A02\nArtificer : HIDEROOM : SU_A03\nSaint : REPLACEROOM : SU_A01 : SU_A01_ALT\nSaint : SU_A01 : 1 : SU_A03\nEND CONDITIONAL LINKS\nROOMS\nSU_A01 : SU_A02, DISCONNECTED, SU_S99\nSU_A02 : SU_A01\nSU_A03 : SU_A01\nSU_S99 : SU_A01 : ANCIENTSHELTER\nEND ROOMS\nCREATURES\nSU_A01 : 2-Scavenger-{PreCycle,Seed:2837}, 3-Pink-2\nLINEAGE : SU_A01 : 4 : Green-{Mean:0.5,PreCycle}-0.3, Red-0 : NIGHT\nEND CREATURES\n",
+    ) catch |_| assert(false)
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-p1-world-full/StreamingAssets/world/su/map_su.txt",
+        "SU_A01: 120.5><-45.25><100><-50><1><Deep Caves\nSU_A02: 200><10><200><10><0><Outskirts\nConnection: SU_A01,SU_A02,10,12,4,8,0,2\n",
+    ) catch |_| assert(false)
+
+    let empty_mods = Vec.[String].new()
+    let vfs = vfs_mod.LayeredVfs.open(root, in empty_mods) catch |_| {
+        let _ = fs_ops.remove_dir_all(root) catch |_| {}
+        assert(false)
+        return
+    }
+    let no_filter = Vec.[String].new()
+    var wb = pw.WorldPackBuilder.new()
+    let _ = compile_world(in vfs, in no_filter, inout wb) catch |_| {
+        let _ = fs_ops.remove_dir_all(root) catch |_| {}
+        assert(false)
+        return
+    }
+    let bytes = pw.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new()
+    let lim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move bytes, in lim) catch |_| mblob.MmapBlob.empty()
+    var wp = pw.WorldPack.open_blob(move blob, in lim) catch |_| {
+        let _ = fs_ops.remove_dir_all(root) catch |_| {}
+        assert(false)
+        return
+    }
+
+    let r1_idx = match pw.WorldPack.find_room(in wp, "SU_A01") {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let r2_idx = match pw.WorldPack.find_room(in wp, "SU_A02") {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let r3_idx = match pw.WorldPack.find_room(in wp, "SU_A03") {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+    let s99_idx = match pw.WorldPack.find_room(in wp, "SU_S99") {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            0u32
+        }
+    }
+
+    let r1 = pw.WorldPack.room(in wp, r1_idx) catch |_| {
+        assert(false)
+        return
+    }
+    let r2 = pw.WorldPack.room(in wp, r2_idx) catch |_| {
+        assert(false)
+        return
+    }
+    let r3 = pw.WorldPack.room(in wp, r3_idx) catch |_| {
+        assert(false)
+        return
+    }
+    let s99 = pw.WorldPack.room(in wp, s99_idx) catch |_| {
+        assert(false)
+        return
+    }
+
+    // Template SU_SettingsTemplate_Inside resolved (palette 9) + WetTerrain: OFF -> 0.0 + WaterReflectionAlpha 0.4.
+    let st1 = pw.WorldPack.settings(in wp, r1.settings_idx) catch |_| {
+        assert(false)
+        return
+    }
+    assert((st1.palette == 9i32) and (st1.wet_terrain == 0.0f32))
+    assert((st1.water_reflection_alpha > 0.39f32) and (st1.water_reflection_alpha < 0.41f32))
+
+    // Room 1 has WaterLights (multi-slider 0.6 + extra "0.2,0.9") AND inherited Fog from Inside template!
+    assert(r1.effect_count == 2u32)
+    let e0 = pw.WorldPack.effect(in wp, r1.effect_first) catch |_| {
+        assert(false)
+        return
+    }
+    assert((e0.amount > 0.59f32) and (e0.amount < 0.61f32))
+    let e0_ex = pw.WorldPack.read_string(in wp, e0.extra_off, e0.extra_len) catch |_| String.new()
+    assert(String.as_str(e0_ex) == "0.2,0.9")
+
+    // PlacedObject preserves full tail "alpha><beta><gamma"!
+    assert(r1.placed_obj_count == 1u32)
+    let po0 = pw.WorldPack.placed_object(in wp, r1.placed_obj_first) catch |_| {
+        assert(false)
+        return
+    }
+    let po0_p = pw.WorldPack.read_string(in wp, po0.params_off, po0.params_len) catch |_| String.new()
+    assert(String.as_str(po0_p) == "alpha><beta><gamma")
+
+    // AmbientSounds: DIR recognized + SPOT world pos (555, 666) + full extra + inherited DIR from Inside!
+    assert(r1.ambient_sound_count == 3u32)
+    let a0 = pw.WorldPack.ambient_sound(in wp, r1.ambient_sound_first) catch |_| {
+        assert(false)
+        return
+    }
+    let a1 = pw.WorldPack.ambient_sound(in wp, r1.ambient_sound_first + 1u32) catch |_| {
+        assert(false)
+        return
+    }
+    assert(a0.kind == pw.AMBIENT_DIRECTIONAL)
+    let a0_ex = pw.WorldPack.read_string(in wp, a0.extra_off, a0.extra_len) catch |_| String.new()
+    assert(String.as_str(a0_ex) == "45><0.3")
+    assert((a1.kind == pw.AMBIENT_SPOT) and (a1.x == 555.0f32) and (a1.y == 666.0f32))
+    let a1_ex = pw.WorldPack.read_string(in wp, a1.extra_off, a1.extra_len) catch |_| String.new()
+    assert(String.as_str(a1_ex) == "555><666><-40><-30><0.2><0.15")
+
+    // Room 2 (no *_settings.txt) auto-inherited templates[0] ("Outside": palette 3, grime 0.75, Flies, Wind)!
+    let st2 = pw.WorldPack.settings(in wp, r2.settings_idx) catch |_| {
+        assert(false)
+        return
+    }
+    assert((st2.palette == 3i32) and (st2.grime == 0.75f32) and (r2.effect_count == 1u32) and (r2.ambient_sound_count == 1u32))
+
+    // Room 3 (Template: NONE) fell back to DefaultRoomSettings.ancestor (palette 0, 0 inherited effects)!
+    let st3 = pw.WorldPack.settings(in wp, r3.settings_idx) catch |_| {
+        assert(false)
+        return
+    }
+    assert((st3.palette == 0i32) and (st3.rain_intensity == 1.0f32) and (r3.effect_count == 0u32))
+
+    // Triggers: MusicEvent, StopMusicEvent, ShowProjectedImageEvent parsed into SEC_TRIGGERS!
+    assert(pw.WorldPack.section_count(in wp, pw.SEC_TRIGGERS) == 3u32)
+    let t0 = pw.WorldPack.trigger(in wp, 0u32) catch |_| {
+        assert(false)
+        return
+    }
+    let t0_song = pw.WorldPack.read_string(in wp, t0.song_name_off, t0.song_name_len) catch |_| String.new()
+    assert((t0.trigger_type == pw.TRIGGER_SPOT) and (t0.event_type == pw.EVENT_MUSIC))
+    assert(String.as_str(t0_song) == "NA_01 - Proxima")
+    assert((t0.pos_x == 300.0f32) and (t0.pos_y == 400.0f32) and (t0.radius > 49.9f32) and (t0.radius < 50.1f32))
+    assert((t0.slugcat_mask & slugcat_bit("Saint")) == 0u64)
+    let t1 = pw.WorldPack.trigger(in wp, 1u32) catch |_| {
+        assert(false)
+        return
+    }
+    assert((t1.event_type == pw.EVENT_STOP_MUSIC) and (t1.stop_music_type == pw.STOP_MUSIC_SPECIFIC_SONG))
+    let t2 = pw.WorldPack.trigger(in wp, 2u32) catch |_| {
+        assert(false)
+        return
+    }
+    assert((t2.event_type == pw.EVENT_SHOW_PROJECTED_IMAGE) and ((t2.flags & pw.EVENT_FLAG_AFTER_ENCOUNTER) != 0u16))
+
+    // CONDITIONAL LINKS numeric "1" matched DISCONNECTED slot (exit_idx=1, NOT exit_idx=0!)
+    assert(r1.exit_count == 4u32)
+    let base_ex0 = pw.WorldPack.exit(in wp, r1.exit_first) catch |_| {
+        assert(false)
+        return
+    }
+    let base_ex1 = pw.WorldPack.exit(in wp, r1.exit_first + 1u32) catch |_| {
+        assert(false)
+        return
+    }
+    let cond_ex = pw.WorldPack.exit(in wp, r1.exit_first + 3u32) catch |_| {
+        assert(false)
+        return
+    }
+    let saint_b = slugcat_bit("Saint")
+    assert((base_ex0.conditional_slugcat_mask & saint_b) != 0u64)
+    assert((base_ex1.conditional_slugcat_mask & saint_b) == 0u64)
+    assert((cond_ex.exit_idx == 1u32) and (cond_ex.target_room_idx == r3_idx))
+
+    // EXCLUSIVEROOM union (Saint | Rivulet), HIDEROOM (Artificer), REPLACEROOM (SU_A01_ALT) stored in SEC_COND_ROOMS!
+    assert(pw.WorldPack.section_count(in wp, pw.SEC_COND_ROOMS) == 3u32)
+
+    // Gate shelter SU_S99 loaded from world/gates/gate_shelters/ AND recognized as ANCIENTSHELTER!
+    assert((s99.width == 2u32) and (s99.height == 2u32))
+    assert(((s99.flags & pw.ROOM_FLAG_IS_SHELTER) != 0u32) and ((s99.flags & pw.ROOM_FLAG_IS_ANCIENT_SHELTER) != 0u32))
+
+    // Spawns: comma inside {PreCycle,Seed:2837} preserved + LINEAGE : NIGHT flagged!
+    assert(r1.spawn_count == 4u32)
+    let sp0 = pw.WorldPack.spawn(in wp, r1.spawn_first) catch |_| {
+        assert(false)
+        return
+    }
+    let sp0_f = pw.WorldPack.read_string(in wp, sp0.flags_off, sp0.flags_len) catch |_| String.new()
+    assert(String.as_str(sp0_f) == "PreCycle,Seed:2837")
+    let sp2 = pw.WorldPack.spawn(in wp, r1.spawn_first + 2u32) catch |_| {
+        assert(false)
+        return
+    }
+    let sp2_f = pw.WorldPack.read_string(in wp, sp2.flags_off, sp2.flags_len) catch |_| String.new()
+    assert(String.as_str(sp2_f) == "Mean:0.5,PreCycle,Night")
+
+    // map_su.txt: mapPos, layer, per-room subregion_idx (Deep Caves = 1, Outskirts = 0), and Connection:!
+    assert(r1.subregion_idx == 1u32)
+    assert(r2.subregion_idx == 0u32)
+    let r1_map_opt = pw.WorldPack.find_room_map(in wp, r1_idx) catch |_| {
+        assert(false)
+        Option.[pw.RoomMapEntry].None
+    }
+    match r1_map_opt {
+        .Some(mr) => {
+            assert((mr.map_x == 120.5f32) and (mr.map_y == -45.25f32) and (mr.layer == 1i32))
+        }
+        .None => assert(false),
+    }
+    assert(pw.WorldPack.section_count(in wp, pw.SEC_MAP_CONNECTIONS) == 1u32)
+    let mc0 = pw.WorldPack.map_connection(in wp, 0u32) catch |_| {
+        assert(false)
+        return
+    }
+    assert((mc0.room_a_idx == r1_idx) and (mc0.room_b_idx == r2_idx) and (mc0.pos_a_x == 10i32) and (mc0.dir_b == 2i32))
+
+    pw.WorldPack.close(inout wp)
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
+}
+
+test "world review regressions ambient spot dedup cross-prefix lookup template fallback lineage triggers and gate cond links" {
+    let root = "/tmp/rwassets-test-r1-regressions"
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
+    let _ = fs_ops.mkdir_all("/tmp/rwassets-test-r1-regressions/StreamingAssets/world/rm") catch |_| assert(false)
+    let _ = fs_ops.mkdir_all("/tmp/rwassets-test-r1-regressions/StreamingAssets/world/rm-rooms") catch |_| assert(false)
+    let _ = fs_ops.mkdir_all("/tmp/rwassets-test-r1-regressions/StreamingAssets/world/ss-rooms") catch |_| assert(false)
+    let _ = fs_ops.mkdir_all("/tmp/rwassets-test-r1-regressions/StreamingAssets/world/hi") catch |_| assert(false)
+    let _ = fs_ops.mkdir_all("/tmp/rwassets-test-r1-regressions/StreamingAssets/world/gates") catch |_| assert(false)
+
+    let _ = fs_ops.write_file("/tmp/rwassets-test-r1-regressions/StreamingAssets/world/regions.txt", "RM\nHI\n") catch |_| assert(false)
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-r1-regressions/StreamingAssets/world/rm/properties.txt",
+        "Palette: 0\nRoom Setting Templates: Core\n",
+    ) catch |_| assert(false)
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-r1-regressions/StreamingAssets/world/rm/rm_settingstemplate_core.txt",
+        "Palette: 14\nEffects: Fog-0.3-10-10, \nAmbientSounds: SPOT><AM_TPL.ogg><1><2><0.5><1.0><100><200><-10><-10><0><0.1, \n",
+    ) catch |_| assert(false)
+    // Cross-prefix room SS_A01 lives in world/ss-rooms/, referenced by world_rm.txt!
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-r1-regressions/StreamingAssets/world/ss-rooms/ss_a01.txt",
+        "SS_A01\n3*3|-1|0\n0*0|0|0\n0,0\nBorder: Solid\n\n\n\n\n\n\n1|1|1|1|0|1|1|1|1|\n",
+    ) catch |_| assert(false)
+    // SS_A01 uses Template: first, has TWO SPOT sounds with the SAME sample at different coordinates,
+    // plus a trigger with legacy digit slugcats "1110" and ShowProjectedImageEvent.fromCycle=7 followed by trigger fromCycle=0.
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-r1-regressions/StreamingAssets/world/ss-rooms/ss_a01_settings.txt",
+        "Template: first\nAmbientSounds: SPOT><AM_HUM.ogg><1><2><0.4><1.0><111><222><-10><-10><0><0.1, SPOT><AM_HUM.ogg><3><4><0.5><1.0><333><444><-10><-10><0><0.1, \nTriggers: Spot<tA>event<tB>ShowProjectedImageEvent<eA>afterEncounter<eB>1<eA>fromCycle<eB>7<tA>fromCycle<tB>0<tA>slugcats<tB>1110<tA>pos<tB>10<tB>20<tA>handlePos<tB>10<tB>0, \n",
+    ) catch |_| assert(false)
+    // RM_B01 references an unknown template -> must fall back to DefaultRoomSettings.ancestor (palette 0, 0 effects).
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-r1-regressions/StreamingAssets/world/rm-rooms/rm_b01_settings.txt",
+        "Template: DoesNotExist\n",
+    ) catch |_| assert(false)
+    // world_rm.txt: includes Type-chance-{flags} lineage and unmatched CONDITIONAL LINKS old_target (must be skipped).
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-r1-regressions/StreamingAssets/world/rm/world_rm.txt",
+        "CONDITIONAL LINKS\nSaint : RM_B01 : NO_SUCH_TARGET : SS_A01\nEND CONDITIONAL LINKS\nROOMS\nSS_A01 : RM_B01\nRM_B01 : SS_A01, GATE_RM_HI\nGATE_RM_HI : RM_B01, DISCONNECTED : GATE\nEND ROOMS\nCREATURES\nLINEAGE : SS_A01 : 2 : Green-0.4-{PreCycle,Mean:0.5}, Red-0\nEND CREATURES\n",
+    ) catch |_| assert(false)
+    // world_hi.txt merges GATE_RM_HI and adds second-region CONDITIONAL LINKS replacement exit + HIDEROOM.
+    let _ = fs_ops.write_file(
+        "/tmp/rwassets-test-r1-regressions/StreamingAssets/world/hi/world_hi.txt",
+        "CONDITIONAL LINKS\nSaint : GATE_RM_HI : HI_A01 : HI_A02\nArtificer : HIDEROOM : GATE_RM_HI\nEND CONDITIONAL LINKS\nROOMS\nGATE_RM_HI : DISCONNECTED, HI_A01 : GATE\nHI_A01 : GATE_RM_HI\nHI_A02 : GATE_RM_HI\nEND ROOMS\n",
+    ) catch |_| assert(false)
+
+    let empty_mods = Vec.[String].new()
+    let vfs = vfs_mod.LayeredVfs.open(root, in empty_mods) catch |_| {
+        assert(false)
+        return
+    }
+    let no_filter = Vec.[String].new()
+    var wb = pw.WorldPackBuilder.new()
+    let _ = compile_world(in vfs, in no_filter, inout wb) catch |_| {
+        assert(false)
+        return
+    }
+    let bytes = pw.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new()
+    let lim = perr.PackLimits.default_limits()
+    var wp = pw.WorldPack.open_blob(
+        mblob.MmapBlob.from_vec(move bytes, in lim) catch |_| mblob.MmapBlob.empty(),
+        in lim,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    let ss_idx = match pw.WorldPack.find_room(in wp, "SS_A01") { .Some(v) => v, .None => 0u32 }
+    let rmb_idx = match pw.WorldPack.find_room(in wp, "RM_B01") { .Some(v) => v, .None => 0u32 }
+    let gate_idx = match pw.WorldPack.find_room(in wp, "GATE_RM_HI") { .Some(v) => v, .None => 0u32 }
+    let hi2_idx = match pw.WorldPack.find_room(in wp, "HI_A02") { .Some(v) => v, .None => 0u32 }
+
+    let ss_rm = pw.WorldPack.room(in wp, ss_idx) catch |_| { assert(false)
+        return }
+    let rmb_rm = pw.WorldPack.room(in wp, rmb_idx) catch |_| { assert(false)
+        return }
+    let gate_rm = pw.WorldPack.room(in wp, gate_idx) catch |_| { assert(false)
+        return }
+
+    // 1. Cross-prefix room SS_A01 loaded geometry (3x3) and Template: first (palette 14).
+    assert((ss_rm.width == 3u32) and (ss_rm.height == 3u32))
+    let ss_st = pw.WorldPack.settings(in wp, ss_rm.settings_idx) catch |_| { assert(false)
+        return }
+    assert(ss_st.palette == 14i32)
+
+    // 2. Both same-sample SPOT sounds preserved + template SPOT sound inherited = 3 ambient sounds.
+    assert(ss_rm.ambient_sound_count == 3u32)
+    let am0 = pw.WorldPack.ambient_sound(in wp, ss_rm.ambient_sound_first) catch |_| { assert(false)
+        return }
+    let am1 = pw.WorldPack.ambient_sound(in wp, ss_rm.ambient_sound_first + 1u32) catch |_| { assert(false)
+        return }
+    let am2 = pw.WorldPack.ambient_sound(in wp, ss_rm.ambient_sound_first + 2u32) catch |_| { assert(false)
+        return }
+    assert((am0.x == 111.0f32) and (am1.x == 333.0f32) and (am2.kind == pw.AMBIENT_SPOT) and (am2.x == 100.0f32))
+
+    // 3. Unknown Template: DoesNotExist fell back to DefaultRoomSettings.ancestor (palette 0, 0 inherited effects).
+    let rmb_st = pw.WorldPack.settings(in wp, rmb_rm.settings_idx) catch |_| { assert(false)
+        return }
+    assert((rmb_st.palette == 0i32) and (rmb_rm.effect_count == 0u32))
+
+    // 4. Unmatched CONDITIONAL LINKS old_target ("NO_SUCH_TARGET") did NOT emit a phantom exit on RM_B01.
+    assert(rmb_rm.exit_count == 2u32)
+
+    // 5. Type-chance-{flags} lineage parsed cleanly (creature_type="Green", chance=0.4, flags="PreCycle,Mean:0.5").
+    assert(ss_rm.spawn_count == 2u32)
+    let sp0 = pw.WorldPack.spawn(in wp, ss_rm.spawn_first) catch |_| { assert(false)
+        return }
+    let sp0_ct = pw.WorldPack.read_string(in wp, sp0.creature_type_off, sp0.creature_type_len) catch |_| String.new()
+    let sp0_fl = pw.WorldPack.read_string(in wp, sp0.flags_off, sp0.flags_len) catch |_| String.new()
+    assert((String.as_str(sp0_ct) == "Green") and (sp0.lineage_chance > 0.39f32) and (sp0.lineage_chance < 0.41f32))
+    assert(String.as_str(sp0_fl) == "PreCycle,Mean:0.5")
+
+    // 6. Trigger legacy digit-string slugcats "1110" + ShowProjectedImageEvent.fromCycle=7 preserved over trigger fromCycle=0.
+    assert(pw.WorldPack.section_count(in wp, pw.SEC_TRIGGERS) == 1u32)
+    let tr0 = pw.WorldPack.trigger(in wp, 0u32) catch |_| { assert(false)
+        return }
+    assert(tr0.active_from_cycle == 7i32)
+    let expected_mask = slugcat_bit("White") | slugcat_bit("Inv") | slugcat_bit("Yellow") | slugcat_bit("Red")
+    assert(tr0.slugcat_mask == expected_mask)
+
+    // 7. Merged inter-region GATE_RM_HI received second-region conditional replacement exit (-> HI_A02) and HIDEROOM.
+    assert(gate_rm.exit_count == 3u32)
+    let gex2 = pw.WorldPack.exit(in wp, gate_rm.exit_first + 2u32) catch |_| { assert(false)
+        return }
+    assert((gex2.target_room_idx == hi2_idx) and (gex2.conditional_slugcat_mask == slugcat_bit("Saint")))
+    assert(pw.WorldPack.section_count(in wp, pw.SEC_COND_ROOMS) == 1u32)
+    let cr0 = pw.WorldPack.cond_room(in wp, 0u32) catch |_| { assert(false)
+        return }
+    assert((cr0.room_idx == gate_idx) and (cr0.kind == pw.COND_ROOM_HIDE) and (cr0.slugcat_mask == slugcat_bit("Artificer")))
+
+    pw.WorldPack.close(inout wp)
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
 }
