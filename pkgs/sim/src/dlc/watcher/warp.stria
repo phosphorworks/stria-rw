@@ -1,0 +1,254 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The Watcher DLC Warp Points: room-native and dynamic player-created dimensional rifts
+// that charge on proximity, open deterministically, and transfer Watcher across rooms/regions.
+
+module dlc/watcher/warp
+
+import math/custom as rwc
+import std/math as math
+import world/cmd as rcmd
+
+pub const WARP_DEFAULT_RADIUS: f32 = 42.0f32
+pub const WARP_TRIGGER_RADIUS: f32 = 96.0f32
+pub const WARP_ENTER_RADIUS: f32 = 28.0f32
+pub const WARP_CHARGE_RATE: f32 = 0.04f32
+pub const WARP_DECAY_RATE: f32 = 0.02f32
+
+@flat
+pub struct WarpPointState {
+    enabled: bool,
+    is_dynamic: bool,
+    open: bool,
+    opened_reported: bool,
+    pos_x: f32,
+    pos_y: f32,
+    charge: f32,
+    radius: f32,
+    target_room_idx: u32,
+    target_tile_x: i32,
+    target_tile_y: i32,
+    cooldown: u16,
+    pulse_phase: u16,
+}
+
+impl WarpPointState {
+    @no_drop_alloc
+    pub fn none() -> Self {
+        Self.{
+            enabled: false,
+            is_dynamic: false,
+            open: false,
+            opened_reported: false,
+            pos_x: 0.0f32,
+            pos_y: 0.0f32,
+            charge: 0.0f32,
+            radius: WARP_DEFAULT_RADIUS,
+            target_room_idx: 0xFFFF_FFFFu32,
+            target_tile_x: 4i32,
+            target_tile_y: 4i32,
+            cooldown: 0u16,
+            pulse_phase: 0u16,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn new(pos_x: f32, pos_y: f32, target_room_idx: u32, target_tile_x: i32, target_tile_y: i32) -> Self {
+        let sx = if math.is_finite_f32(pos_x) { pos_x } else { 120.0f32 }
+        let sy = if math.is_finite_f32(pos_y) { pos_y } else { 80.0f32 }
+        Self.{
+            enabled: true,
+            is_dynamic: false,
+            open: false,
+            opened_reported: false,
+            pos_x: sx,
+            pos_y: sy,
+            charge: 0.0f32,
+            radius: WARP_DEFAULT_RADIUS,
+            target_room_idx: target_room_idx,
+            target_tile_x: target_tile_x,
+            target_tile_y: target_tile_y,
+            cooldown: 0u16,
+            pulse_phase: 0u16,
+        }
+    }
+
+    // Opens a dynamic player-created Warp Point at (pos_x, pos_y) linked to target_room_idx!
+    // Preserves an already-open WarpPoint and emits WATCHER_EVENT_WARP_OPENED at most once.
+    pub fn activate_dynamic(
+        inout self: Self,
+        room_idx: u32,
+        pos_x: f32,
+        pos_y: f32,
+        target_room_idx: u32,
+        target_tile_x: i32,
+        target_tile_y: i32,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        if self.enabled and self.open {
+            return
+        }
+        let sx = if math.is_finite_f32(pos_x) { pos_x } else { 120.0f32 }
+        let sy = if math.is_finite_f32(pos_y) { pos_y } else { 80.0f32 }
+        let already_reported = self.opened_reported
+        self.enabled = true
+        self.is_dynamic = true
+        self.open = true
+        self.opened_reported = true
+        self.pos_x = sx
+        self.pos_y = sy
+        self.charge = 1.0f32
+        self.radius = WARP_DEFAULT_RADIUS
+        self.target_room_idx = target_room_idx
+        self.target_tile_x = target_tile_x
+        self.target_tile_y = target_tile_y
+        self.cooldown = 12u16
+        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+            room_idx: room_idx,
+            sound_kind: rcmd.SOUND_HINT_WATCHER_WARP_OPEN,
+            pad0: 0u16,
+            pos_x: sx,
+            pos_y: sy,
+            volume: 0.95f32,
+        }))
+        if !already_reported {
+            Vec.push(inout out_cmds, rcmd.RoomCmd.WatcherProgress(rcmd.WatcherProgressCmd.{
+                event_kind: rcmd.WATCHER_EVENT_WARP_OPENED,
+                pad0: 0u8,
+                pad1: 0u16,
+                value: target_room_idx,
+            }))
+        }
+    }
+
+    // Steps Warp Point proximity charging, rift opening, and deterministic player transit!
+    pub fn step(
+        inout self: Self,
+        room_idx: u32,
+        player_present: bool,
+        player_id: u32,
+        player_pos: rwc.Vec2,
+        player_camo_or_ripple: bool,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if !self.enabled {
+            return false
+        }
+        self.pulse_phase = self.pulse_phase +% 1u16
+        if self.cooldown > 0u16 {
+            self.cooldown = self.cooldown - 1u16
+        }
+        if !math.is_finite_f32(self.pos_x) or !math.is_finite_f32(self.pos_y) {
+            return false
+        }
+        let safe_p = player_present and math.is_finite_f32(player_pos.x) and math.is_finite_f32(player_pos.y)
+        let wpos = rwc.Vec2.new(self.pos_x, self.pos_y)
+        let cur_c = if math.is_finite_f32(self.charge) { math.clamp_f32(self.charge, 0.0f32, 1.0f32) } else { 0.0f32 }
+
+        if safe_p and rwc.dist_less(wpos, player_pos, WARP_TRIGGER_RADIUS) {
+            let rate = if player_camo_or_ripple { WARP_CHARGE_RATE * 1.5f32 } else { WARP_CHARGE_RATE }
+            self.charge = math.min_f32(1.0f32, cur_c + rate)
+            if (self.charge >= 1.0f32) and (!self.open) {
+                self.open = true
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_WATCHER_WARP_OPEN,
+                    pad0: 0u16,
+                    pos_x: self.pos_x,
+                    pos_y: self.pos_y,
+                    volume: 0.95f32,
+                }))
+                if !self.opened_reported {
+                    self.opened_reported = true
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.WatcherProgress(rcmd.WatcherProgressCmd.{
+                        event_kind: rcmd.WATCHER_EVENT_WARP_OPENED,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                        value: self.target_room_idx,
+                    }))
+                }
+            }
+        } else if !self.open {
+            self.charge = math.max_f32(0.0f32, cur_c - WARP_DECAY_RATE)
+        }
+
+        if self.open and (self.cooldown == 0u16) and (self.target_room_idx != 0xFFFF_FFFFu32) and safe_p and rwc.dist_less(wpos, player_pos, WARP_ENTER_RADIUS) {
+            self.cooldown = 45u16
+            Vec.push(inout out_cmds, rcmd.RoomCmd.TransferPlayerToRoom(rcmd.TransferPlayerCmd.{
+                player_id: player_id,
+                from_room: room_idx,
+                to_room: self.target_room_idx,
+                dest_exit_idx: 0u32,
+                dest_tile_x: self.target_tile_x,
+                dest_tile_y: self.target_tile_y,
+            }))
+            return true
+        }
+        false
+    }
+
+    // Writes nothing when disabled so vanilla and MSC room hashes stay bit-identical!
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        if !self.enabled {
+            return
+        }
+        rwc.StateHasher.write_u8(inout h, 0x57u8)
+        rwc.StateHasher.write_bool(inout h, self.is_dynamic)
+        rwc.StateHasher.write_bool(inout h, self.open)
+        rwc.StateHasher.write_bool(inout h, self.opened_reported)
+        rwc.StateHasher.write_f32(inout h, self.pos_x)
+        rwc.StateHasher.write_f32(inout h, self.pos_y)
+        rwc.StateHasher.write_f32(inout h, self.charge)
+        rwc.StateHasher.write_f32(inout h, self.radius)
+        rwc.StateHasher.write_u32(inout h, self.target_room_idx)
+        rwc.StateHasher.write_i32(inout h, self.target_tile_x)
+        rwc.StateHasher.write_i32(inout h, self.target_tile_y)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.cooldown))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.pulse_phase))
+    }
+}
+
+test "watcher warp point charge open transit dynamic creation and disabled hash isolation" {
+    // 1. Disabled WarpPointState writes zero bytes to StateHasher.
+    var h0 = rwc.StateHasher.new()
+    let b0 = rwc.StateHasher.finish(in h0)
+    let none_w = WarpPointState.none()
+    WarpPointState.hash_into(in none_w, inout h0)
+    assert(rwc.StateHasher.finish(in h0) == b0)
+
+    // 2. Native WarpPoint charges on proximity, opens, reports WATCHER_EVENT_WARP_OPENED, and transfers player!
+    var wp = WarpPointState.new(150.0f32, 60.0f32, 3u32, 6i32, 4i32)
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    var transferred = false
+    for _ in 0u32..35u32 {
+        if WarpPointState.step(inout wp, 0u32, true, 0u32, rwc.Vec2.new(155.0f32, 60.0f32), false, inout cmds) {
+            transferred = true
+            break
+        }
+    }
+    assert(wp.open and wp.opened_reported and transferred)
+    var saw_open_snd = false
+    var saw_warp_prog = false
+    var saw_xfer = false
+    for i in 0usize..Vec.len(cmds) {
+        match cmds[i] {
+            .EmitSoundHint(s) => { if s.sound_kind == rcmd.SOUND_HINT_WATCHER_WARP_OPEN { saw_open_snd = true } }
+            .WatcherProgress(w) => { if (w.event_kind == rcmd.WATCHER_EVENT_WARP_OPENED) and (w.value == 3u32) { saw_warp_prog = true } }
+            .TransferPlayerToRoom(t) => { if (t.from_room == 0u32) and (t.to_room == 3u32) { saw_xfer = true } }
+            _ => {},
+        }
+    }
+    assert(saw_open_snd and saw_warp_prog and saw_xfer)
+
+    // 3. Dynamic WarpPoint opens immediately, guards non-finite coordinates, and stays idempotent on repeat calls!
+    var dwp = WarpPointState.none()
+    let z = 0.0f32
+    let nan_f = z / z
+    Vec.clear(inout cmds)
+    WarpPointState.activate_dynamic(inout dwp, 1u32, nan_f, 90.0f32, 2u32, 5i32, 3i32, inout cmds)
+    assert(dwp.enabled and dwp.is_dynamic and dwp.open and math.is_finite_f32(dwp.pos_x))
+    let first_cmd_cnt = Vec.len(cmds)
+    WarpPointState.activate_dynamic(inout dwp, 1u32, 200.0f32, 100.0f32, 4u32, 6i32, 4i32, inout cmds)
+    assert((Vec.len(cmds) == first_cmd_cnt) and (dwp.target_room_idx == 2u32))
+}
