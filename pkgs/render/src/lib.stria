@@ -56,6 +56,7 @@ import sim/world/environment as rw_env
 import sim/world/cmd as rw_rcmd
 import stage/stage as stg_mod
 import std/mem as mem
+import stria2d/atlas/types as s2atl
 import stria2d/core/math as m2
 import stria2d/core/types as s2t
 
@@ -109,6 +110,7 @@ pub type VulkanStageRenderer = gpu_mod.VulkanStageRenderer
 // Camera & Creature graphics re-exports.
 pub type RoomCamera = cam_mod.RoomCamera
 pub type DrawCtx = cr_helpers.DrawCtx
+pub type RoomPalette = cr_helpers.RoomPalette
 
 // HUD re-exports.
 pub type FoodMeter = hud_mod.FoodMeter
@@ -395,7 +397,7 @@ fn count_non_black_pixels(rgba: view [u8]) -> usize {
 
 // ---- End-to-End Real-Vulkan Offscreen GPU Integration Tests ----
 
-test "vulkan stage renderer compiles all 19 shaders Sampler2DArray fade vkCmdCopyImage grab and deterministic readback" {
+test "vulkan stage renderer compiles all 28 shaders Sampler2DArray fade vkCmdCopyImage grab and deterministic readback" {
     let cfg = papp.PlatformConfig.headless("rw_render_gpu_test", 320, 180)
     var plat = papp.Platform.create_headless(in cfg) catch |e| {
         match e {
@@ -523,10 +525,10 @@ test "vulkan stage renderer compiles all 19 shaders Sampler2DArray fade vkCmdCop
     let sc_hash = framebuffer_hash_fnv1a64(Vec.as_slice(sc_px))
     assert(sc_hash == h_pal1)
 
-    // Verify Finding #5: BackgroundShortcuts (layer 1) is visible on top of LevelColor (layer 0 Shadows)!
+    // Verify Midground (layer 3) renders over Background LevelColor (layer 2) where terrain is air/background!
     Stage.begin_frame(inout stage)
     RoomCamera.draw_world(inout cam, in world, in sc, inout stage)
-    Stage.add_rect(inout stage, ContainerLayer.BackgroundShortcuts, ShaderId.Basic, 40.0f32, 40.0f32, 80.0f32, 60.0f32, Color4.rgba(1.0f32, 0.0f32, 1.0f32, 1.0f32))
+    Stage.add_rect(inout stage, ContainerLayer.Midground, ShaderId.Basic, 400.0f32, 120.0f32, 140.0f32, 100.0f32, Color4.rgba(1.0f32, 0.0f32, 1.0f32, 1.0f32))
     Stage.compile_batches(inout stage)
     VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u0) catch |_| {
         assert(false)
@@ -543,7 +545,7 @@ test "vulkan stage renderer compiles all 19 shaders Sampler2DArray fade vkCmdCop
     assert(magenta_hits > 50usize)
 
     // Verify BasicMultiply premultiplied alpha blend:
-    // Mid-grey (0.6 -> ~153) + BasicMultiply white@0.5 stays neutral (~153, not overexposed ~222);
+    // Mid-grey (0.6 -> ~153) + BasicMultiply white@0.5 stays neutral (~153, not overexposed ~222).
     // Mid-grey (0.6 -> ~153) + BasicMultiply black@0.5 darkens to ~76.
     Stage.begin_frame(inout stage)
     Stage.add_rect(inout stage, ContainerLayer.Background, ShaderId.Basic, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.rgba(0.6f32, 0.6f32, 0.6f32, 1.0f32))
@@ -1005,6 +1007,7 @@ test "r1 regressions vessel hiding carried items dead states and nan guards" {
         time_sec: 1.0f32,
         darkness: 0.0f32,
         has_mark_of_communication: false,
+        palette: RoomPalette.default_palette(),
     }
     var stage = Stage.new()
 
@@ -1406,6 +1409,7 @@ test "msc render regressions vessel hiding slugpup carried item coat rgb dead st
         time_sec: 1.0f32,
         darkness: 0.0f32,
         has_mark_of_communication: false,
+        palette: RoomPalette.default_palette(),
     }
     var stage = Stage.new()
 
@@ -1540,4 +1544,373 @@ test "msc render regressions vessel hiding slugpup carried item coat rgb dead st
     cr_msc.draw_msc_creatures(in ctx, in world.rooms[0usize], inout stage)
     Stage.compile_batches(inout stage)
     assert(Stage.vertex_count(in stage) == 0usize)
+}
+
+test "phase2 fidelity gpu readback palette 2-layer foreground occlusion futile sprites scene lighten and rain mask" {
+    let cfg = papp.PlatformConfig.headless("rw_p2_fidelity_gpu_test", 160, 90)
+    var plat = papp.Platform.create_headless(in cfg) catch |e| {
+        match e {
+            .InitFailed | .Unsupported | .ResourceNotFound => {
+                io.println("SKIP: Vulkan GPU unavailable on host")
+                return
+            }
+            _ => {
+                assert(false)
+                return
+            }
+        }
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var renderer = VulkanStageRenderer.create(in plat.gpu, 160u32, 90u32, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer VulkanStageRenderer.destroy(inout renderer, in plat.gpu)
+
+    // 1. Custom 32x16 palette verifying 2-layer row mapping & point-filtered pal_tex (zero row bleed!):
+    // Row 0 col 0 = sky (40, 80, 140), row 0 col 1 = fog (40, 80, 140), row 0 col 9 = 1-fogAmount = 255 (fogAmount=0)
+    // Row 4 = layer 0 sunlit (220, 40, 40)   [red]
+    // Row 3 = layer 1 sunlit (40, 220, 40)   [green]
+    // Row 2 = layer 2 sunlit (40, 40, 220)   [blue]
+    // Row 7 = layer 0 shaded (160, 120, 30)  [amber]
+    var pal = Vec.[u8].with_capacity(32usize * 16usize * 4usize)
+    for py in 0u32..16u32 {
+        for px in 0u32..32u32 {
+            var r: u8 = 10u8
+            var g: u8 = 10u8
+            var b: u8 = 10u8
+            if py == 0u32 {
+                if (px == 0u32) or (px == 1u32) {
+                    r = 40u8
+                    g = 80u8
+                    b = 140u8
+                } else if (px == 9u32) or (px == 30u32) {
+                    r = 255u8
+                    g = 255u8
+                    b = 255u8
+                }
+            } else if py == 4u32 {
+                r = 220u8
+                g = 40u8
+                b = 40u8
+            } else if py == 3u32 {
+                r = 40u8
+                g = 220u8
+                b = 40u8
+            } else if py == 2u32 {
+                r = 40u8
+                g = 40u8
+                b = 220u8
+            } else if py == 7u32 {
+                r = 160u8
+                g = 120u8
+                b = 30u8
+            }
+            Vec.push(inout pal, r)
+            Vec.push(inout pal, g)
+            Vec.push(inout pal, b)
+            Vec.push(inout pal, 255u8)
+        }
+    }
+    VulkanStageRenderer.upload_palette_pair(inout renderer, in plat.gpu, Vec.as_slice(pal), Vec.as_slice(pal)) catch |_| {
+        assert(false)
+        return
+    }
+
+    // Build 4-band level_tex (64x36):
+    // Band 0 (x 0..15):  r=91  -> layer 0 sunlit (depth 0, foreground!) -> palette row 4 (220, 40, 40)
+    // Band 1 (x 16..31): r=131 -> layer 1 sunlit (depth 10, background!) -> palette row 3 (40, 220, 40)
+    // Band 2 (x 32..47): r=171 -> layer 2 sunlit (depth 20, background!) -> palette row 2 (40, 40, 220)
+    // Band 3 (x 48..63): top half (255,255,255) white sky -> row 0 col 0 (40, 80, 140).
+    //                    bottom half r=1 layer 0 shaded (depth 0) -> row 7 (160, 120, 30)
+    var lvl = Vec.[u8].with_capacity(64usize * 36usize * 4usize)
+    for ly in 0u32..36u32 {
+        for lx in 0u32..64u32 {
+            if lx < 16u32 {
+                Vec.push(inout lvl, 91u8)
+                Vec.push(inout lvl, 0u8)
+                Vec.push(inout lvl, 0u8)
+                Vec.push(inout lvl, 255u8)
+            } else if lx < 32u32 {
+                Vec.push(inout lvl, 131u8)
+                Vec.push(inout lvl, 0u8)
+                Vec.push(inout lvl, 0u8)
+                Vec.push(inout lvl, 255u8)
+            } else if lx < 48u32 {
+                Vec.push(inout lvl, 171u8)
+                Vec.push(inout lvl, 0u8)
+                Vec.push(inout lvl, 0u8)
+                Vec.push(inout lvl, 255u8)
+            } else if ly < 18u32 {
+                Vec.push(inout lvl, 255u8)
+                Vec.push(inout lvl, 255u8)
+                Vec.push(inout lvl, 255u8)
+                Vec.push(inout lvl, 255u8)
+            } else {
+                Vec.push(inout lvl, 1u8)
+                Vec.push(inout lvl, 0u8)
+                Vec.push(inout lvl, 0u8)
+                Vec.push(inout lvl, 255u8)
+            }
+        }
+    }
+    VulkanStageRenderer.upload_level_texture(inout renderer, in plat.gpu, 64u32, 36u32, Vec.as_slice(lvl)) catch |_| {
+        assert(false)
+        return
+    }
+
+    var stage = Stage.new()
+    var u = RoomUniformData.default_canonical()
+    u.fog_amount = 0.0f32
+    u.darkness = 0.0f32
+    u.palette_fade = 0.0f32
+    u.light_level = 1.0f32
+
+    // Pass 1: LevelColor alone verifies exact 2-layer row mapping & zero row bleed (sunlit + shaded + sky)!
+    Stage.begin_frame(inout stage)
+    Stage.add_rect(inout stage, ContainerLayer.Background, ShaderId.LevelColor, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.white())
+    Stage.compile_batches(inout stage)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u) catch |_| {
+        assert(false)
+        return
+    }
+    let pal_px = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    let b0 = ((22usize * 160usize) + 20usize) * 4usize
+    let b1 = ((22usize * 160usize) + 60usize) * 4usize
+    let b2 = ((22usize * 160usize) + 100usize) * 4usize
+    let b3 = ((22usize * 160usize) + 140usize) * 4usize
+    let b3_shad = ((68usize * 160usize) + 140usize) * 4usize
+    // Exact palette colors (tolerance +-6 for UNORM rounding):
+    assert((pal_px[b0] >= 215u8) and (pal_px[b0 + 1usize] <= 46u8) and (pal_px[b0 + 2usize] <= 46u8))
+    assert((pal_px[b1] <= 46u8) and (pal_px[b1 + 1usize] >= 215u8) and (pal_px[b1 + 2usize] <= 46u8))
+    assert((pal_px[b2] <= 46u8) and (pal_px[b2 + 1usize] <= 46u8) and (pal_px[b2 + 2usize] >= 215u8))
+    assert((pal_px[b3] >= 35u8) and (pal_px[b3] <= 46u8) and (pal_px[b3 + 1usize] >= 74u8) and (pal_px[b3 + 2usize] >= 134u8))
+    assert((pal_px[b3_shad] >= 154u8) and (pal_px[b3_shad + 1usize] >= 114u8) and (pal_px[b3_shad + 2usize] <= 36u8))
+
+    // Pass 2: LevelColorForeground occludes Midground magenta on depths 0..4 (Band 0 depth 0),
+    // while leaving Midground magenta visible on depth >= 5 (Band 1 depth 10 & depth 5 test below) and sky!
+    Stage.begin_frame(inout stage)
+    Stage.add_rect(inout stage, ContainerLayer.Background, ShaderId.LevelColor, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.white())
+    Stage.add_rect(inout stage, ContainerLayer.Midground, ShaderId.Basic, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.rgba(1.0f32, 0.0f32, 1.0f32, 1.0f32))
+    Stage.add_rect(inout stage, ContainerLayer.Foreground, ShaderId.LevelColorForeground, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.white())
+    Stage.compile_batches(inout stage)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u) catch |_| {
+        assert(false)
+        return
+    }
+    let occ_px = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    // Band 0 (depth 0): foreground wall occludes magenta -> stays red (220, 40, 40)!
+    assert((occ_px[b0] >= 215u8) and (occ_px[b0 + 1usize] <= 46u8) and (occ_px[b0 + 2usize] <= 46u8))
+    // Band 1 (depth 10) & Band 3 (sky): magenta shines through (~255, 0, 255)!
+    assert((occ_px[b1] >= 245u8) and (occ_px[b1 + 1usize] <= 10u8) and (occ_px[b1 + 2usize] >= 245u8))
+    assert((occ_px[b3] >= 245u8) and (occ_px[b3 + 1usize] <= 10u8) and (occ_px[b3 + 2usize] >= 245u8))
+
+    // Pass 2b: Verify exact play-plane cutoff (depth 4 occludes, depth 5 does NOT occlude)!
+    var lvl_d45 = Vec.[u8].with_capacity(64usize * 36usize * 4usize)
+    for _ in 0u32..36u32 {
+        for lx in 0u32..64u32 {
+            // r=95 gives depth 4 sunlit (occludes). r=96 gives depth 5 sunlit (play plane, must not occlude).
+            let rv: u8 = if lx < 32u32 { 95u8 } else { 96u8 }
+            Vec.push(inout lvl_d45, rv)
+            Vec.push(inout lvl_d45, 0u8)
+            Vec.push(inout lvl_d45, 0u8)
+            Vec.push(inout lvl_d45, 255u8)
+        }
+    }
+    VulkanStageRenderer.upload_level_texture(inout renderer, in plat.gpu, 64u32, 36u32, Vec.as_slice(lvl_d45)) catch |_| {
+        assert(false)
+        return
+    }
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u) catch |_| {
+        assert(false)
+        return
+    }
+    let d45_px = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    let left_d4 = ((45usize * 160usize) + 40usize) * 4usize
+    let right_d5 = ((45usize * 160usize) + 120usize) * 4usize
+    // Depth 4 is occluded to red (220, 40, 40). Depth 5 stays unoccluded magenta (255, 0, 255).
+    assert((d45_px[left_d4] >= 215u8) and (d45_px[left_d4 + 2usize] <= 46u8))
+    assert((d45_px[right_d5] >= 245u8) and (d45_px[right_d5 + 1usize] <= 10u8) and (d45_px[right_d5 + 2usize] >= 245u8))
+
+    // Pass 2c: Verify FlatLight additive blend is NOT double-premultiplied (alpha=0.5 over black -> ~127, not ~64)!
+    Stage.begin_frame(inout stage)
+    Stage.add_rect(inout stage, ContainerLayer.Background, ShaderId.Basic, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    Stage.add_rect_params(inout stage, ContainerLayer.ForegroundLights, ShaderId.FlatLight, TEX_WHITE, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.rgba(1.0f32, 0.5f32, 0.0f32, 0.5f32), [2.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.compile_batches(inout stage)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u) catch |_| {
+        assert(false)
+        return
+    }
+    let fl_px = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    let fl_c = ((45usize * 160usize) + 80usize) * 4usize
+    assert((fl_px[fl_c] >= 115u8) and (fl_px[fl_c] <= 140u8))
+    assert((fl_px[fl_c + 1usize] >= 55u8) and (fl_px[fl_c + 1usize] <= 75u8))
+
+    // Pass 3: Futile atlas sprite rendering via Stage.add_bound_atlas_sprite_xform!
+    var cyan_px = Vec.[u8].with_capacity(8usize * 8usize * 4usize)
+    for _ in 0usize..64usize {
+        Vec.push(inout cyan_px, 20u8)
+        Vec.push(inout cyan_px, 230u8)
+        Vec.push(inout cyan_px, 240u8)
+        Vec.push(inout cyan_px, 255u8)
+    }
+    let cyan_tid = VulkanStageRenderer.upload_atlas_page(inout renderer, in plat.gpu, 8u32, 8u32, Vec.as_slice(cyan_px)) catch |_| {
+        assert(false)
+        return
+    }
+    var aidx = AtlasIndex.empty()
+    let th = s2t.TextureHandle.{ index: cyan_tid, generation: 1u32 }
+    AtlasIndex.insert_region(inout aidx, "HeadA0", s2atl.SpriteRegion.full_texture(th, 8.0f32, 8.0f32))
+    Stage.set_atlas(inout stage, move aidx)
+    Stage.begin_frame(inout stage)
+    let ok_sp = Stage.add_bound_atlas_sprite_xform(inout stage, "HeadA0", ContainerLayer.Midground, ShaderId.Basic, 683.0f32, 384.0f32, 12.5f32, 12.5f32, 0.0f32, 0.5f32, 0.5f32, Color4.white())
+    assert(ok_sp)
+    Stage.compile_batches(inout stage)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u) catch |_| {
+        assert(false)
+        return
+    }
+    let sp_px = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    let center_o = ((45usize * 160usize) + 80usize) * 4usize
+    assert((sp_px[center_o] <= 30u8) and (sp_px[center_o + 1usize] >= 220u8) and (sp_px[center_o + 2usize] >= 230u8))
+
+    // Pass 4: SceneLighten uses exact Rain World SceneLighten.shader screen blend (1 - (1-dst)*(1-src*a), NEVER additive blowout!)
+    // on double-height depth-packed texture (params.w = 1.0)!
+    var depth_img = Vec.[u8].with_capacity(8usize * 16usize * 4usize)
+    for dy in 0u32..16u32 {
+        for _ in 0u32..8u32 {
+            if dy < 8u32 {
+                // Top half RGB color: (180, 90, 40, 255)
+                Vec.push(inout depth_img, 180u8)
+                Vec.push(inout depth_img, 90u8)
+                Vec.push(inout depth_img, 40u8)
+                Vec.push(inout depth_img, 255u8)
+            } else {
+                // Bottom half depth map: 128
+                Vec.push(inout depth_img, 128u8)
+                Vec.push(inout depth_img, 128u8)
+                Vec.push(inout depth_img, 128u8)
+                Vec.push(inout depth_img, 255u8)
+            }
+        }
+    }
+    let depth_tid = VulkanStageRenderer.upload_atlas_page(inout renderer, in plat.gpu, 8u32, 16u32, Vec.as_slice(depth_img)) catch |_| {
+        assert(false)
+        return
+    }
+    Stage.begin_frame(inout stage)
+    // Base dst = (120, 160, 100)
+    Stage.add_rect(inout stage, ContainerLayer.Background, ShaderId.Basic, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.rgba(120.0f32 / 255.0f32, 160.0f32 / 255.0f32, 100.0f32 / 255.0f32, 1.0f32))
+    // SceneLighten with src = (180, 90, 40), depth=2.5, focus=2.5, is_depth_packed=1.0 -> screen(dst, src) = (215, 193, 124) (strictly < additive 255, 250, 140)!
+    Stage.add_rect_params(inout stage, ContainerLayer.Midground, ShaderId.SceneLighten, depth_tid, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.white(), [2.5f32, 2.5f32, 0.0f32, 1.0f32])
+    Stage.compile_batches(inout stage)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u) catch |_| {
+        assert(false)
+        return
+    }
+    let lt_px = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    assert((lt_px[center_o] >= 205u8) and (lt_px[center_o] <= 225u8))
+    assert((lt_px[center_o + 1usize] >= 183u8) and (lt_px[center_o + 1usize] <= 203u8))
+    assert((lt_px[center_o + 2usize] >= 114u8) and (lt_px[center_o + 2usize] <= 134u8))
+
+    // Pass 5: DeathRain masked by shelterTex (left half exposed R=255 has rain, right half sheltered R=0 stays untouched)!
+    var shelter_px = Vec.[u8].with_capacity(16usize * 8usize * 4usize)
+    for _ in 0u32..8u32 {
+        for sx in 0u32..16u32 {
+            let v: u8 = if sx < 8u32 { 255u8 } else { 0u8 }
+            Vec.push(inout shelter_px, v)
+            Vec.push(inout shelter_px, v)
+            Vec.push(inout shelter_px, v)
+            Vec.push(inout shelter_px, 255u8)
+        }
+    }
+    let sh_tid = VulkanStageRenderer.upload_atlas_page_filtered(inout renderer, in plat.gpu, 16u32, 8u32, Vec.as_slice(shelter_px), true) catch |_| {
+        assert(false)
+        return
+    }
+    var u_rain = RoomUniformData.default_canonical()
+    u_rain.rain_time = 2.0f32
+    u_rain.light_level = 1.0f32
+    Stage.begin_frame(inout stage)
+    Stage.add_rect(inout stage, ContainerLayer.Background, ShaderId.Basic, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.rgba(10.0f32 / 255.0f32, 10.0f32 / 255.0f32, 10.0f32 / 255.0f32, 1.0f32))
+    Stage.add_rect_params(inout stage, ContainerLayer.ForegroundLights, ShaderId.DeathRain, sh_tid, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.rgba(1.0f32, 1.0f32, 1.0f32, 0.9f32), [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.compile_batches(inout stage)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u_rain) catch |_| {
+        assert(false)
+        return
+    }
+    let rn_px = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    var left_lit: usize = 0usize
+    var right_lit: usize = 0usize
+    for ry in 4usize..86usize {
+        for rx in 4usize..76usize {
+            let o = ((ry * 160usize) + rx) * 4usize
+            if rn_px[o] > 20u8 { left_lit = left_lit + 1usize }
+        }
+        for rx in 84usize..156usize {
+            let o = ((ry * 160usize) + rx) * 4usize
+            if rn_px[o] > 20u8 { right_lit = right_lit + 1usize }
+        }
+    }
+    assert((left_lit > 20usize) and (right_lit == 0usize))
+
+    // 6. Verify HUD auto-fade, force_visible, Oracle DialogBox wiring, and RegionMap connected layout!
+    var sc = build_synthetic_demo_scenario() catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc)
+    var world = rw_game.SimWorld.load_region(in sc, 0u32, rw_player.SlugcatClass.Survivor, 1200i32)
+    var hud = HudState.new(rw_player.SlugcatClass.Survivor)
+    HudState.sync_scenario(inout hud, in world, in sc)
+    // Auto-fade out after 260 ticks of quiet exploration when force_visible is false!
+    for _ in 0u32..260u32 {
+        HudState.update(inout hud, in world, false, 1u32)
+    }
+    assert((hud.food.alpha < 0.05f32) and (hud.karma.alpha < 0.05f32))
+    // Setting force_visible brings HUD back to full opacity!
+    HudState.set_force_visible(inout hud, true)
+    for _ in 0u32..20u32 {
+        HudState.update(inout hud, in world, false, 1u32)
+    }
+    assert((hud.food.alpha > 0.95f32) and (hud.karma.alpha > 0.95f32))
+    // Oracle dialogue automatically triggers DialogBox!
+    world.rooms[0usize].sl_oracle = rw_ora.SLOracleState.new(400.0f32, 260.0f32, 320.0f32, 480.0f32, 5u8, false)
+    rw_ora.OracleDialogueQueue.push(inout world.rooms[0usize].sl_oracle.dialogue, rw_ora.OracleDialogueKind.Greeting, 0u16, 120u16)
+    HudState.update(inout hud, in world, false, 1u32)
+    assert(DialogBox.is_active(in hud.dialog))
+
+    // 7. Verify 0 steady-state heap allocations for cached RegionMap.draw via TestingAllocator!
+    RegionMap.set_visible(inout hud.map, true)
+    hud.map.alpha = 1.0f32
+    var ta_map_s = mem.TestingAllocator.with_capacity(8388608usize, 8192usize)
+    var ta_map_l = mem.TestingAllocator.with_capacity(8388608usize, 8192usize)
+    var v_map_s: usize = 0usize
+    var v_map_l: usize = 0usize
+    with Alloc = ta_map_s {
+        var ms = Stage.new()
+        for _ in 0u32..2u32 {
+            Stage.begin_frame(inout ms)
+            RegionMap.draw(in hud.map, in world, in sc, inout ms)
+            Stage.compile_batches(inout ms)
+        }
+        v_map_s = Stage.vertex_count(in ms)
+    }
+    with Alloc = ta_map_l {
+        var ms = Stage.new()
+        for _ in 0u32..6u32 {
+            Stage.begin_frame(inout ms)
+            RegionMap.draw(in hud.map, in world, in sc, inout ms)
+            Stage.compile_batches(inout ms)
+        }
+        v_map_l = Stage.vertex_count(in ms)
+    }
+    assert((v_map_s > 100usize) and (v_map_l == v_map_s))
+    let st_map_s = mem.TestingAllocator.stats(in ta_map_s)
+    let st_map_l = mem.TestingAllocator.stats(in ta_map_l)
+    assert(st_map_l.alloc_count == st_map_s.alloc_count)
+    assert((st_map_l.live_allocs == 0usize) and (st_map_l.live_bytes == 0usize))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_map_s) catch |_| assert(false))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_map_l) catch |_| assert(false))
 }
