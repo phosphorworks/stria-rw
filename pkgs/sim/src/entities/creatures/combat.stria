@@ -48,6 +48,279 @@ import story/effects as effects_mod
 import world/cmd as rcmd
 import world/environment as env_mod
 
+// Shared room-darkness attenuation helper (lights, LanternMice outside vessels, FlashBang).
+pub fn effective_darkness_at(
+    target_pos: rwc.Vec2,
+    room_darkness: f32,
+    carrying_light: bool,
+    in items: items_mod.ItemStore,
+    in chunks: pchunks.BodyChunkTable,
+    in store: cstore.CreatureStore,
+    in tier2: cpools.Tier2Pools,
+    in smoke: effects_mod.SmokePool,
+    in shortcuts: env_mod.ShortcutHandler,
+    msc_enabled: bool,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+) -> f32 {
+    if !math.is_finite_f32(room_darkness) or !(room_darkness > 0.01f32) {
+        return 0.0f32
+    }
+    var dark = math.clamp_f32(room_darkness, 0.0f32, 1.0f32)
+    if carrying_light {
+        dark = math.max_f32(0.0f32, dark - 0.60f32)
+    }
+    if smoke.active_count > 0u8 {
+        for si in 0usize..effects_mod.MAX_SMOKE_ENTRIES {
+            let se = smoke.entries[si]
+            if se.active and (effects_mod.smoke_kind_to_u8(se.kind) == effects_mod.smoke_kind_to_u8(effects_mod.SmokeKind.FlashBang)) and (se.intensity > 0.1f32) {
+                dark = math.max_f32(0.0f32, dark - se.intensity)
+            }
+        }
+    }
+    if !(dark > 0.01f32) {
+        return 0.0f32
+    }
+    for ii in 0usize..Vec.len(items.alive) {
+        if !items.alive[ii] { continue }
+        let is_lit = msc_items.item_provides_light(items.kind[ii], msc_enabled) or match items.kind[ii] {
+            .NeuronFly | .GreenNeuron => true,
+            _ => false,
+        }
+        if !is_lit { continue }
+        let ici = usize.from(items.chunk_idx[ii])
+        if (ici < Vec.len(chunks.alive)) and chunks.alive[ici] {
+            let lp = rwc.Vec2.new(chunks.pos_x[ici], chunks.pos_y[ici])
+            let d = rwc.dist(target_pos, lp)
+            if (d < 170.0f32) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, lp, target_pos) {
+                let att = (1.0f32 - (d / 170.0f32)) * 0.72f32
+                dark = math.max_f32(0.0f32, dark - att)
+                if !(dark > 0.01f32) { return 0.0f32 }
+            }
+        }
+    }
+    let cn = Vec.len(store.alive)
+    for mi in 0usize..cn {
+        if (!store.alive[mi]) or store.slots[mi].in_den or store.slots[mi].health_state.dead or store.slots[mi].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[mi].creature_id) {
+            continue
+        }
+        if sw.creature_kind_to_u8(store.slots[mi].kind) != sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse) {
+            continue
+        }
+        let mhc = usize.from(store.slots[mi].chunk_indices[0usize])
+        if (mhc < Vec.len(chunks.alive)) and chunks.alive[mhc] {
+            var glow_r: f32 = 155.0f32
+            if (store.slots[mi].tier2_idx != cslot.INVALID_CREATURE) and (usize.from(store.slots[mi].tier2_idx) < Vec.len(tier2.lantern_mice.states)) {
+                glow_r = tier2.lantern_mice.states[usize.from(store.slots[mi].tier2_idx)].glow_radius
+            }
+            let mp = rwc.Vec2.new(chunks.pos_x[mhc], chunks.pos_y[mhc])
+            let d = rwc.dist(target_pos, mp)
+            if (d < glow_r) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, mp, target_pos) {
+                let att = (1.0f32 - (d / glow_r)) * 0.65f32
+                dark = math.max_f32(0.0f32, dark - att)
+                if !(dark > 0.01f32) { return 0.0f32 }
+            }
+        }
+    }
+    dark
+}
+
+// Shared oriented visibility helper honoring darkness, lights, Hazer ink, crouch, and Watcher stealth.
+pub fn observe_player_visibility(
+    observer_pos: rwc.Vec2,
+    observer_facing: i8,
+    water_y: f32,
+    room_darkness: f32,
+    in tpl: sw.CreatureTemplate,
+    in pl: player_mod.Player,
+    in items: items_mod.ItemStore,
+    in chunks: pchunks.BodyChunkTable,
+    in store: cstore.CreatureStore,
+    in tier2: cpools.Tier2Pools,
+    in smoke: effects_mod.SmokePool,
+    in shortcuts: env_mod.ShortcutHandler,
+    msc_enabled: bool,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+) -> (bool, rwc.Vec2, f32) {
+    if (!pl.alive) or pl.dead or pl.pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pl.player_id) {
+        return (false, rwc.Vec2.zero(), 0.0f32)
+    }
+    let pbi = usize.from(pl.body_chunk)
+    if (pbi >= Vec.len(chunks.alive)) or (!chunks.alive[pbi]) {
+        return (false, rwc.Vec2.zero(), 0.0f32)
+    }
+    let p_pos = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+    if hazer_mod.HazerPool.line_occluded_by_ink(in tier2.hazers, observer_pos, p_pos) {
+        return (true, p_pos, 0.0f32)
+    }
+    let crouching = player_mod.body_mode_to_u8(pl.body_mode) == player_mod.body_mode_to_u8(player_mod.BodyModeIndex.Crawl)
+    let p_dark = effective_darkness_at(
+        p_pos,
+        room_darkness,
+        pl.carrying_light_source,
+        in items,
+        in chunks,
+        in store,
+        in tier2,
+        in smoke,
+        in shortcuts,
+        msc_enabled,
+        in scenario,
+        in rm,
+    )
+    var vis = trackers_mod.CreatureLooker.compute_visibility_oriented(
+        in scenario,
+        in rm,
+        water_y,
+        in tpl,
+        observer_pos,
+        observer_facing,
+        p_pos,
+        crouching,
+        p_dark,
+    )
+    if (player_mod.slugcat_class_to_u8(pl.slugcat_class) == 8u8) and crouching and (vis > 0.0f32) {
+        vis = vis * 0.35f32
+    }
+    (true, p_pos, vis)
+}
+
+// Finds the best visible or recently tracked co-op player without X-ray leaks.
+pub fn find_best_visible_or_tracked_player(
+    in tracker: trackers_mod.Tracker,
+    max_rep_age: u32,
+    max_dist: f32,
+    min_vis: f32,
+    observer_pos: rwc.Vec2,
+    observer_facing: i8,
+    water_y: f32,
+    room_darkness: f32,
+    in tpl: sw.CreatureTemplate,
+    in players: player_mod.PlayerStore,
+    in items: items_mod.ItemStore,
+    in chunks: pchunks.BodyChunkTable,
+    in store: cstore.CreatureStore,
+    in tier2: cpools.Tier2Pools,
+    in smoke: effects_mod.SmokePool,
+    in shortcuts: env_mod.ShortcutHandler,
+    msc_enabled: bool,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+) -> (bool, u32, usize, rwc.Vec2, bool) {
+    let max_d2 = max_dist * max_dist
+    var found = false
+    var best_pid: u32 = 0u32
+    var best_pi: usize = Vec.len(players.players)
+    var best_pos = rwc.Vec2.zero()
+    var best_direct = false
+    var best_d2: f32 = max_d2 + 1.0f32
+
+    for pi in 0usize..Vec.len(players.players) {
+        let pid = players.players[pi].player_id
+        let (ok_p, p_pos, vis) = observe_player_visibility(
+            observer_pos,
+            observer_facing,
+            water_y,
+            room_darkness,
+            in tpl,
+            in players.players[pi],
+            in items,
+            in chunks,
+            in store,
+            in tier2,
+            in smoke,
+            in shortcuts,
+            msc_enabled,
+            in scenario,
+            in rm,
+        )
+        if !ok_p {
+            continue
+        }
+        if vis > min_vis {
+            let d2 = rwc.dist_sq(observer_pos, p_pos)
+            if (d2 <= max_d2) and ((!best_direct) or (d2 < best_d2)) {
+                found = true
+                best_pid = pid
+                best_pi = pi
+                best_pos = p_pos
+                best_direct = true
+                best_d2 = d2
+            }
+        } else if (!best_direct) and (max_rep_age > 0u32) {
+            let (rep_ok, rep_pos, rep_age) = trackers_mod.Tracker.find_player_rep(in tracker, pid)
+            if rep_ok and (rep_age <= max_rep_age) {
+                let d2 = rwc.dist_sq(observer_pos, rep_pos)
+                if (d2 <= max_d2) and (d2 < best_d2) {
+                    found = true
+                    best_pid = pid
+                    best_pi = pi
+                    best_pos = rep_pos
+                    best_direct = false
+                    best_d2 = d2
+                }
+            }
+        }
+    }
+    (found, best_pid, best_pi, best_pos, best_direct)
+}
+
+// Verifies a predator strike against a live player's actual chunk position and unobstructed terrain line.
+pub fn can_strike_live_player(
+    attacker_pos: rwc.Vec2,
+    hit_radius: f32,
+    target_pid: u32,
+    in players: player_mod.PlayerStore,
+    in shortcuts: env_mod.ShortcutHandler,
+    in chunks: pchunks.BodyChunkTable,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+) -> (bool, usize) {
+    for pi in 0usize..Vec.len(players.players) {
+        let pid = players.players[pi].player_id
+        if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (pid == target_pid) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid)) {
+            let pbi = usize.from(players.players[pi].body_chunk)
+            if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                let live_pos = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+                if rwc.dist_less(attacker_pos, live_pos, hit_radius) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, attacker_pos, live_pos) {
+                    return (true, pi)
+                }
+            }
+            break
+        }
+    }
+    (false, Vec.len(players.players))
+}
+
+// Verifies a predator strike against a live creature's actual chunk position and unobstructed terrain line.
+pub fn can_strike_live_creature(
+    attacker_pos: rwc.Vec2,
+    hit_radius: f32,
+    target_cid: u32,
+    in store: cstore.CreatureStore,
+    in shortcuts: env_mod.ShortcutHandler,
+    in chunks: pchunks.BodyChunkTable,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+) -> (bool, usize) {
+    match cstore.CreatureStore.find_slot_by_id(in store, target_cid) {
+        .Some(ti) => {
+            if (!store.slots[ti].health_state.dead) and (!store.slots[ti].in_den) and (!store.slots[ti].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, target_cid)) {
+                let thc = usize.from(store.slots[ti].chunk_indices[0usize])
+                if (thc < Vec.len(chunks.alive)) and chunks.alive[thc] {
+                    let live_pos = rwc.Vec2.new(chunks.pos_x[thc], chunks.pos_y[thc])
+                    if rwc.dist_less(attacker_pos, live_pos, hit_radius) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, attacker_pos, live_pos) {
+                        return (true, ti)
+                    }
+                }
+            }
+        }
+        .None => {},
+    }
+    (false, Vec.len(store.alive))
+}
+
 // Room-level player and scavenger toll snapshot shared between Phase 2 and Phase 3.
 @flat
 pub struct RoomPlayerSnapshot {
@@ -1249,6 +1522,8 @@ pub fn step_projectiles_social_and_swarms(
     room_idx: u32,
     tick: u32,
     slugcat_class: u8,
+    water_y: f32,
+    room_darkness: f32,
     in mods: mods_mod.EnabledMods,
     in communities: sw.CreatureCommunities,
     in smoke: effects_mod.SmokePool,
@@ -1636,11 +1911,18 @@ pub fn step_projectiles_social_and_swarms(
     var scav_count: u8 = 0u8
     var scav_leader_id = cslot.INVALID_CREATURE
     var scav_leader_dom: f32 = -1.0f32
+    var squad_target_present = false
+    var squad_target_pid: u32 = 0u32
+    var squad_target_pos = rwc.Vec2.zero()
+    let scav_tpl = sw.StaticWorld.template(sw.CreatureKind.Scavenger)
     for sci in 0usize..n {
         if (!store.alive[sci]) or store.slots[sci].in_den or store.slots[sci].health_state.dead or store.slots[sci].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[sci].creature_id) {
             continue
         }
-        if sw.creature_kind_to_u8(store.slots[sci].kind) == sw.creature_kind_to_u8(sw.CreatureKind.Scavenger) {
+        let skind_u = sw.creature_kind_to_u8(store.slots[sci].kind)
+        let is_scav_member = (skind_u == sw.creature_kind_to_u8(sw.CreatureKind.Scavenger)) or
+            (skind_u == sw.creature_kind_to_u8(sw.CreatureKind.ScavengerElite))
+        if skind_u == sw.creature_kind_to_u8(sw.CreatureKind.Scavenger) {
             if scav_count < 255u8 { scav_count = scav_count + 1u8 }
             let dom = store.slots[sci].personality.dominance
             let scid = store.slots[sci].creature_id
@@ -1649,16 +1931,48 @@ pub fn step_projectiles_social_and_swarms(
                 scav_leader_id = scid
             }
         }
+        if is_scav_member and (!squad_target_present) {
+            let shc_q = usize.from(store.slots[sci].chunk_indices[0usize])
+            if (shc_q < Vec.len(chunks.alive)) and chunks.alive[shc_q] {
+                let spos_q = rwc.Vec2.new(chunks.pos_x[shc_q], chunks.pos_y[shc_q])
+                let (s_ok, s_pid, _, s_pos, _) = find_best_visible_or_tracked_player(
+                    in store.slots[sci].ai_tracker,
+                    60u32,
+                    scav_tpl.visual_radius,
+                    0.12f32,
+                    spos_q,
+                    store.slots[sci].facing,
+                    water_y,
+                    room_darkness,
+                    in scav_tpl,
+                    in players,
+                    in items,
+                    in chunks,
+                    in store,
+                    in tier2,
+                    in smoke,
+                    in shortcuts,
+                    mods.msc,
+                    in scenario,
+                    in rm,
+                )
+                if s_ok {
+                    squad_target_present = true
+                    squad_target_pid = s_pid
+                    squad_target_pos = s_pos
+                }
+            }
+        }
     }
     scav_squad.ScavengerSquad.update_coordination(
         inout squad,
         scav_comm_rep,
         scav_count,
         scav_leader_id,
-        active_p_present,
-        active_p_id,
-        active_p_pos.x,
-        active_p_pos.y,
+        squad_target_present,
+        squad_target_pid,
+        squad_target_pos.x,
+        squad_target_pos.y,
     )
     // Assign Scavenger roles (TollGuard / SquadLeader / SquadGuard) and pick up player-dropped valuable gifts/toll payments!
     for sci in 0usize..n {

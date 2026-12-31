@@ -10,6 +10,7 @@ import ai/trackers as trackers_mod
 import ai/world as sw
 import dlc/mods as mods_mod
 import dlc/msc/creatures as msc_cr
+import dlc/msc/items as msc_items
 import entities/creatures/combat as ccombat
 import entities/creatures/msc as cmsc
 import entities/creatures/pools as cpools
@@ -312,6 +313,8 @@ pub fn step_full_with_env(
         room_idx,
         tick,
         slugcat_class,
+        water_y,
+        room_darkness,
         in mods,
         in communities,
         in smoke,
@@ -855,8 +858,9 @@ pub fn step_full_with_env(
 
         // 3b. Sensory vision pass (every 4 ticks staggered by slot index for speed & determinism!).
         let is_black_lizard = sw.creature_kind_to_u8(store.slots[i].kind) == sw.creature_kind_to_u8(sw.CreatureKind.BlackLizard)
+        let is_rot = sw.creature_kind_is_rot(store.slots[i].kind)
         if ((tick +% u32.trunc(i)) & 3u32) == 0u32 {
-            // Observe players in this room.
+            // Observe players in this room (blind Rot has visual_radius == 0 and never uses visual targeting!).
             for pi in 0usize..Vec.len(players.players) {
                 if !players.players[pi].alive or players.players[pi].dead or players.players[pi].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, players.players[pi].player_id) {
                     continue
@@ -867,27 +871,41 @@ pub fn step_full_with_env(
                 }
                 let p_pos = rwc.Vec2.new(chunks.pos_x[p_bi], chunks.pos_y[p_bi])
                 let crouching = player_mod.body_mode_to_u8(players.players[pi].body_mode) == player_mod.body_mode_to_u8(player_mod.BodyModeIndex.Crawl)
-                let p_dark = if players.players[pi].carrying_light_source {
-                    math.max_f32(0.0f32, room_darkness - 0.55f32)
-                } else {
-                    room_darkness
-                }
-                var vis = if hazer_mod.HazerPool.line_occluded_by_ink(in tier2.hazers, head_pos, p_pos) {
+                let p_dark = ccombat.effective_darkness_at(
+                    p_pos,
+                    room_darkness,
+                    players.players[pi].carrying_light_source,
+                    in items,
+                    in chunks,
+                    in store,
+                    in tier2,
+                    in smoke,
+                    in shortcuts,
+                    mods.msc,
+                    in scenario,
+                    in rm,
+                )
+                var vis = if is_rot or hazer_mod.HazerPool.line_occluded_by_ink(in tier2.hazers, head_pos, p_pos) {
                     0.0f32
                 } else {
-                    trackers_mod.CreatureLooker.compute_visibility(
+                    trackers_mod.CreatureLooker.compute_visibility_oriented(
                         in scenario,
                         in rm,
                         water_y,
                         in tpl,
                         head_pos,
+                        store.slots[i].facing,
                         p_pos,
                         crouching,
                         p_dark,
                     )
                 }
-                // BlackLizard whisker proximity tactile sensing even with visual_radius == 0!
-                if is_black_lizard and rwc.dist_less(head_pos, p_pos, 52.0f32) {
+                // Watcher stealth attenuation when crouching in shadows.
+                if (player_mod.slugcat_class_to_u8(players.players[pi].slugcat_class) == 8u8) and crouching and (vis > 0.0f32) {
+                    vis = vis * 0.35f32
+                }
+                // BlackLizard whisker proximity tactile sensing requires LOS (never through solid walls!).
+                if is_black_lizard and rwc.dist_less(head_pos, p_pos, 52.0f32) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head_pos, p_pos) {
                     vis = math.max_f32(vis, 0.85f32)
                 }
                 var rel = sw.StaticWorld.relationship(store.slots[i].kind, sw.CreatureKind.Slugcat)
@@ -904,11 +922,14 @@ pub fn step_full_with_env(
                 } else if tpl.tameable and ((pers_like >= 0.5f32) or (total_like > 0.55f32)) {
                     rel = sw.CreatureRelationship.new(sw.RelationshipType.Pack, math.max_f32(pers_like, total_like))
                 }
-                // VultureMask / KingVultureMask carried by Slugcat makes Lizards fear & flee (wired into LizardState)!
+                // VultureMask / KingVultureMask fear parity (LizardAI.cs:1441-1448): Black and Red ignore masks, Green fears King only.
                 if sw.creature_kind_is_lizard(store.slots[i].kind) and (vis > 0.12f32) {
                     let mask_lvl = player_mod.player_mask_fear_level(in players.players[pi], in items)
-                    let is_red = sw.creature_kind_to_u8(store.slots[i].kind) == sw.creature_kind_to_u8(sw.CreatureKind.RedLizard)
-                    if (mask_lvl == 2u8) or ((mask_lvl == 1u8) and (!is_red)) {
+                    let cur_l_u8 = sw.creature_kind_to_u8(store.slots[i].kind)
+                    let is_red = cur_l_u8 == sw.creature_kind_to_u8(sw.CreatureKind.RedLizard)
+                    let is_green = cur_l_u8 == sw.creature_kind_to_u8(sw.CreatureKind.GreenLizard)
+                    let fears_mask = (!is_black_lizard) and (!is_red) and ((mask_lvl == 2u8) or ((mask_lvl == 1u8) and (!is_green)))
+                    if fears_mask {
                         let fear_amt = if mask_lvl == 2u8 { 1.0f32 } else { 0.9f32 }
                         rel = sw.CreatureRelationship.new(sw.RelationshipType.Afraid, fear_amt)
                         let lti_m = store.slots[i].tier1_idx
@@ -938,18 +959,33 @@ pub fn step_full_with_env(
                     continue
                 }
                 let o_pos = rwc.Vec2.new(chunks.pos_x[o_head], chunks.pos_y[o_head])
-                var vis = if hazer_mod.HazerPool.line_occluded_by_ink(in tier2.hazers, head_pos, o_pos) {
+                let o_dark = ccombat.effective_darkness_at(
+                    o_pos,
+                    room_darkness,
+                    sw.creature_kind_to_u8(store.slots[j].kind) == sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse),
+                    in items,
+                    in chunks,
+                    in store,
+                    in tier2,
+                    in smoke,
+                    in shortcuts,
+                    mods.msc,
+                    in scenario,
+                    in rm,
+                )
+                var vis = if is_rot or hazer_mod.HazerPool.line_occluded_by_ink(in tier2.hazers, head_pos, o_pos) {
                     0.0f32
                 } else {
-                    trackers_mod.CreatureLooker.compute_visibility(
+                    trackers_mod.CreatureLooker.compute_visibility_oriented(
                         in scenario,
                         in rm,
                         water_y,
                         in tpl,
                         head_pos,
+                        store.slots[i].facing,
                         o_pos,
                         false,
-                        room_darkness,
+                        o_dark,
                     )
                 }
                 if (sw.creature_kind_to_u8(store.slots[j].kind) == sw.creature_kind_to_u8(sw.CreatureKind.WhiteLizard)) and (store.slots[j].tier1_idx != cslot.INVALID_CREATURE) {
@@ -958,7 +994,7 @@ pub fn step_full_with_env(
                         vis = vis * lizard_mod.LizardState.effective_visibility_mult(in lizards.states[wti])
                     }
                 }
-                if is_black_lizard and rwc.dist_less(head_pos, o_pos, 52.0f32) {
+                if is_black_lizard and rwc.dist_less(head_pos, o_pos, 52.0f32) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head_pos, o_pos) {
                     vis = math.max_f32(vis, 0.85f32)
                 }
                 let other_cid = store.slots[j].creature_id
@@ -1348,8 +1384,14 @@ pub fn step_full_with_env(
                 chunks.vel_y[head_u] = rwc.lerp(chunks.vel_y[head_u], (fy * spd * 0.75f32) + 0.9f32, 0.35f32)
             } else if step.move_kind == aimap_mod.MOVE_KIND_JUMP {
                 chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd * 1.15f32, 0.35f32)
-                if chunks.contact_y[head_u] == -1i8 {
-                    chunks.vel_y[head_u] = 6.5f32
+                let can_launch = (chunks.contact_y[head_u] == -1i8) or (chunks.contact_x[head_u] != 0i8) or tpl.can_climb_poles
+                if can_launch and (chunks.vel_y[head_u] < 3.5f32) {
+                    chunks.vel_y[head_u] = if step.dy > 0i8 { 7.4f32 } else { 6.5f32 }
+                }
+            } else if step.move_kind == aimap_mod.MOVE_KIND_DROP {
+                chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd, 0.30f32)
+                if step.dy < 0i8 {
+                    chunks.vel_y[head_u] = math.min_f32(chunks.vel_y[head_u], -1.2f32)
                 }
             } else {
                 chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd, 0.28f32)
@@ -1372,18 +1414,24 @@ pub fn step_full_with_env(
         let is_fleeing = cslot.behavior_state_to_u8(next_beh) == cslot.behavior_state_to_u8(cslot.CreatureBehaviorState.Flee)
         let is_following_friend = cslot.behavior_state_to_u8(next_beh) == cslot.behavior_state_to_u8(cslot.CreatureBehaviorState.FollowFriend)
 
-        // Resolve hunted prey chunk & mass when prey_tracker has a target (respecting vessel/den/transfer immunity!).
+        // Resolve hunted prey chunk & last-known position (only update from live chunk when actively seen in Tracker, never X-ray through walls!).
         var prey_chunk = pchunks.INVALID_CHUNK
         var prey_pos_live = rwc.Vec2.new(store.slots[i].prey_tracker.prey_x, store.slots[i].prey_tracker.prey_y)
         var prey_mass: f32 = 0.7f32
         if store.slots[i].prey_tracker.has_prey {
+            let prey_seen_age = trackers_mod.Tracker.find_entry_ticks_since_seen(
+                in store.slots[i].ai_tracker,
+                store.slots[i].prey_tracker.prey_id,
+                store.slots[i].prey_tracker.prey_is_player,
+            )
+            let has_fresh_los = prey_seen_age <= 3u32
             if store.slots[i].prey_tracker.prey_is_player {
                 for pi in 0usize..Vec.len(players.players) {
                     let p_id_chk = players.players[pi].player_id
                     if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (p_id_chk == store.slots[i].prey_tracker.prey_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, p_id_chk)) {
                         prey_chunk = players.players[pi].body_chunk
                         let pbi = usize.from(prey_chunk)
-                        if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                        if has_fresh_los and (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
                             prey_pos_live = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
                         }
                         prey_mass = sw.StaticWorld.template(sw.CreatureKind.Slugcat).body_mass
@@ -1396,7 +1444,7 @@ pub fn step_full_with_env(
                         if (!store.slots[pti].health_state.dead) and (!store.slots[pti].in_den) and (!store.slots[pti].pending_transfer) and (store.slots[pti].held_by_player_id == cslot.INVALID_CREATURE) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[pti].creature_id)) and (!cpools.is_vulture_offscreen(in store.slots[pti], in tier3)) {
                             prey_chunk = store.slots[pti].chunk_indices[0usize]
                             let phu = usize.from(prey_chunk)
-                            if (phu < Vec.len(chunks.alive)) and chunks.alive[phu] {
+                            if has_fresh_los and (phu < Vec.len(chunks.alive)) and chunks.alive[phu] {
                                 prey_pos_live = rwc.Vec2.new(chunks.pos_x[phu], chunks.pos_y[phu])
                             }
                             prey_mass = sw.StaticWorld.template(store.slots[pti].kind).body_mass
@@ -1415,6 +1463,8 @@ pub fn step_full_with_env(
                 room_idx,
                 tick,
                 water_y,
+                room_darkness,
+                mods.msc,
                 cid,
                 cur_kind,
                 cur_kid,
@@ -1432,6 +1482,7 @@ pub fn step_full_with_env(
                 prey_chunk,
                 prey_mass,
                 prey_pos_live,
+                in smoke,
                 in shortcuts,
                 inout chunks,
                 inout items,
@@ -1458,6 +1509,7 @@ pub fn step_full_with_env(
                 room_idx,
                 tick,
                 water_y,
+                room_darkness,
                 mods.msc,
                 cid,
                 cur_kid,
@@ -1495,9 +1547,12 @@ pub fn step_full_with_env(
                 n,
                 room_idx,
                 tick,
+                slugcat_mask,
                 slugcat_class,
                 has_mark,
                 water_y,
+                room_darkness,
+                mods.msc,
                 cid,
                 cur_kind,
                 cur_kid,
@@ -1536,6 +1591,9 @@ pub fn step_full_with_env(
                 i,
                 n,
                 room_idx,
+                water_y,
+                room_darkness,
+                mods.msc,
                 cid,
                 cur_kind,
                 cur_mi,
@@ -1546,6 +1604,7 @@ pub fn step_full_with_env(
                 prey_chunk,
                 prey_pos_live,
                 in pctx,
+                in smoke,
                 in shortcuts,
                 inout chunks,
                 inout items,
@@ -1587,8 +1646,9 @@ pub fn step_full_with_env(
                     if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (players.players[pi].danger_grasp_creature_id == player_mod.INVALID_HELD_CREATURE) and (players.players[pi].player_id == store.slots[i].prey_tracker.prey_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, players.players[pi].player_id)) {
                         let p_bi = usize.from(players.players[pi].body_chunk)
                         if (p_bi < Vec.len(chunks.alive)) and chunks.alive[p_bi] {
-                            let d = rwc.dist(head_pos, rwc.Vec2.new(chunks.pos_x[p_bi], chunks.pos_y[p_bi]))
-                            if d <= bite_reach {
+                            let live_p_pos = rwc.Vec2.new(chunks.pos_x[p_bi], chunks.pos_y[p_bi])
+                            let d = rwc.dist(head_pos, live_p_pos)
+                            if (d <= bite_reach) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head_pos, live_p_pos) {
                                 store.slots[i].bite_cooldown = 35u16
                                 store.slots[i].grasp_target_type = cslot.GraspTargetType.Player
                                 store.slots[i].grasp_target_id = players.players[pi].player_id
@@ -1643,8 +1703,9 @@ pub fn step_full_with_env(
                         if (ti != i) and (!store.slots[ti].in_den) and (!store.slots[ti].health_state.dead) and (!store.slots[ti].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[ti].creature_id)) {
                             let t_hc = usize.from(store.slots[ti].chunk_indices[0usize])
                             if (t_hc < Vec.len(chunks.alive)) and chunks.alive[t_hc] {
-                                let d = rwc.dist(head_pos, rwc.Vec2.new(chunks.pos_x[t_hc], chunks.pos_y[t_hc]))
-                                if d <= bite_reach {
+                                let live_c_pos = rwc.Vec2.new(chunks.pos_x[t_hc], chunks.pos_y[t_hc])
+                                let d = rwc.dist(head_pos, live_c_pos)
+                                if (d <= bite_reach) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head_pos, live_c_pos) {
                                     store.slots[i].bite_cooldown = 35u16
                                     store.slots[i].grasp_target_type = cslot.GraspTargetType.Creature
                                     store.slots[i].grasp_target_id = store.slots[ti].creature_id
