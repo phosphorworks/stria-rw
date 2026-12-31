@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Pure-Stria Vulkan SPIR-V 1.5 graphics shaders covering all 19 Rain World shader families,
-// Sampler2DArray palette crossfade, _LevelTex depth/sunlight/effect decoding, and _GrabTexture passes.
+// Pure-Stria Vulkan SPIR-V 1.5 graphics shaders covering all 28 Rain World shader pipelines,
+// Sampler2DArray palette crossfade, _LevelTex depth/sunlight/effect decoding, MenuDepthIllustration DOF shaders, and _GrabTexture passes.
 
 module shaders/pipeline
 
@@ -206,10 +206,42 @@ fn sample_palette(pal_arr: Sampler2DArray, u: f32, v: f32, fade: f32) -> f32x3 {
     gpu.mix(ca.rgb, cb.rgb, f)
 }
 
-// Decodes Rain World _LevelTex R channel into normalized depth in [0, 1] (1.0 = sky/open air).
-fn decode_level_depth(r_norm: f32) -> f32 {
-    let red = gpu.floor((r_norm * 255.0f32) + 0.5f32)
-    if (red <= 0.5f32) or (red >= 254.5f32) {
+// Samples Rain World's 32x16 palette blending lit row (0..7) with its dark counterpart (row + 8) by room darkness.
+fn sample_palette_dark(pal_arr: Sampler2DArray, u: f32, row_0_to_7: f32, fade: f32, darkness: f32) -> f32x3 {
+    let v_lit = (row_0_to_7 + 0.5f32) / 16.0f32
+    let lit = sample_palette(pal_arr, u, v_lit, fade)
+    if darkness <= 0.001f32 {
+        return lit
+    }
+    let v_dark = (row_0_to_7 + 8.5f32) / 16.0f32
+    let dark = sample_palette(pal_arr, u, v_dark, fade)
+    gpu.mix(lit, dark, gpu.clamp(darkness, 0.0f32, 1.0f32))
+}
+
+// Remaps viewport screen UV to 1400x800 overscan _LevelTex UV (matching LightSource/WaterSurface/DeepWater.shader).
+fn level_uv_from_scr(scr_pos: f32x2, screen_size: f32x4, cam_rect: f32x4) -> f32x2 {
+    let u = if cam_rect.z > (screen_size.x + 0.5f32) {
+        let ov_x = 0.5f32 * (cam_rect.z - screen_size.x)
+        gpu.clamp(((scr_pos.x * screen_size.x) + ov_x) / cam_rect.z, 0.0004f32, 0.9996f32)
+    } else {
+        scr_pos.x
+    }
+    let v = if cam_rect.w > (screen_size.y + 0.5f32) {
+        let ov_y = 0.5f32 * (cam_rect.w - screen_size.y)
+        gpu.clamp(((scr_pos.y * screen_size.y) + ov_y) / cam_rect.w, 0.0004f32, 0.9996f32)
+    } else {
+        scr_pos.y
+    }
+    f32x2.new(u, v)
+}
+
+// Decodes Rain World _LevelTex RGBA into normalized depth in [0, 1] (1.0 = sky/open air).
+fn decode_level_depth(lvl: f32x4) -> f32 {
+    if (lvl.r >= 0.996f32) and (lvl.g >= 0.996f32) and (lvl.b >= 0.996f32) {
+        return 1.0f32
+    }
+    let red = gpu.floor((lvl.r * 255.0f32) + 0.5f32)
+    if red <= 0.5f32 {
         return 1.0f32
     }
     let r_adj = if red > 90.0f32 { red - 90.0f32 } else { red }
@@ -217,6 +249,112 @@ fn decode_level_depth(r_norm: f32) -> f32 {
     let layer = gpu.floor(idx / 30.0f32)
     let d = idx - (layer * 30.0f32)
     gpu.clamp(d / 29.0f32, 0.0f32, 1.0f32)
+}
+
+// Evaluates Rain World LevelColor shading for a non-sky terrain pixel at (uv, lvl).
+fn shade_level_terrain(
+    uv: f32x2,
+    lvl: f32x4,
+    red: f32,
+    env0: f32x4,
+    env1: f32x4,
+    env2: f32x4,
+    level_tex: Sampler2D,
+    pal_tex: Sampler2DArray,
+    noise_tex: Sampler2D,
+) -> f32x3 {
+    let fade = env1.z
+    let darkness = gpu.clamp(env0.z, 0.0f32, 1.0f32)
+    let fog_amt = gpu.clamp(env0.w, 0.0f32, 2.0f32)
+    let light_lvl = gpu.clamp(env0.y, 0.0f32, 1.0f32)
+    let fog_pal = sample_palette_dark(pal_tex, 1.5f32 / 32.0f32, 0.0f32, fade, darkness)
+
+    var green = gpu.floor((lvl.g * 255.0f32) + 0.5f32)
+    var not_floor_dark = 1.0f32
+    if green >= 15.5f32 {
+        not_floor_dark = 0.0f32
+        green = green - 16.0f32
+    }
+    var effect_col = green
+    if green >= 7.5f32 {
+        effect_col = 100.0f32
+        green = green - 8.0f32
+    }
+
+    let is_sunlit = red > 90.5f32
+    let r_adj = if is_sunlit { red - 90.0f32 } else { red }
+    let idx = gpu.clamp(r_adj - 1.0f32, 0.0f32, 89.0f32)
+    let layer = gpu.clamp(gpu.floor(idx / 30.0f32), 0.0f32, 2.0f32)
+    let depth_i = idx - (layer * 30.0f32)
+
+    // Rain World 32x16 palette terrain rows are INVERTED (2 - layer):
+    // layer 0 -> PNG row 4 (sunlit) / 7 (shaded) / 12 (dark sunlit) / 15 (dark shaded)
+    // layer 1 -> PNG row 3 / 6 / 11 / 14
+    // layer 2 -> PNG row 2 / 5 / 10 / 13
+    let inv_layer = 2.0f32 - layer
+    let row_sun = 2.0f32 + inv_layer
+    let row_shad = 5.0f32 + inv_layer
+    let u_depth = ((depth_i * not_floor_dark) + 0.5f32) / 32.0f32
+
+    let col_sun = sample_palette_dark(pal_tex, u_depth, row_sun, fade, darkness)
+    let col_shad = sample_palette_dark(pal_tex, u_depth, row_shad, fade, darkness)
+
+    // Shadow factor: 0 = sunlit, 1 = shaded (modulated by cloud noise when sunlit).
+    var shadow = 1.0f32
+    if is_sunlit {
+        let rt = env0.x
+        let cs = env1.w
+        let n_uv = f32x2.new(
+            gpu.fract((uv.x * 0.5f32) + (rt * 0.1f32 * cs) - (0.003f32 * depth_i)),
+            gpu.fract((1.0f32 - (uv.y * 0.5f32)) + (rt * 0.2f32 * cs) - (0.003f32 * depth_i)),
+        )
+        let n_sh = Sampler2D.sample(noise_tex, n_uv).r
+        let wave_sh = 0.5f32 + (gpu.sin(gpu.fract(n_sh + (rt * 0.1f32 * cs) - uv.y) * 6.2831853f32) * 0.5f32)
+        shadow = gpu.clamp(((wave_sh - 0.5f32) * 6.0f32) + 0.5f32 - (light_lvl * 4.0f32), 0.0f32, 1.0f32)
+    }
+    var rgb = gpu.mix(col_sun, col_shad, shadow)
+
+    // Rainbow grime strip (PNG row 1, dark row 9) applied where green >= 4.
+    let grime_amt = gpu.clamp(env2.x, 0.0f32, 1.0f32)
+    if (green >= 3.5f32) and (grime_amt > 0.005f32) {
+        let g_uv = f32x2.new(gpu.fract(uv.x * 2.0f32), gpu.fract(uv.y * 2.0f32))
+        let gn = Sampler2D.sample(noise_tex, g_uv).r
+        let rbcol = (gpu.sin((env0.x + (gn * 4.0f32) + (depth_i / 12.0f32)) * 6.2831853f32) * 0.5f32) + 0.5f32
+        let grime_col = sample_palette_dark(pal_tex, (5.5f32 + (rbcol * 25.0f32)) / 32.0f32, 1.0f32, fade, darkness)
+        rgb = gpu.mix(rgb, grime_col, 0.2f32 * grime_amt)
+    }
+
+    // Colored props (effect_col == 100): sample prop decal palette from top row (y = 0) of level_tex.
+    if effect_col > 50.0f32 {
+        let b_idx = gpu.floor((lvl.b * 255.0f32) + 0.5f32)
+        let decal_u = gpu.clamp((255.5f32 - b_idx) / 1400.0f32, 0.0004f32, 0.9996f32)
+        var decal_col = Sampler2D.sample(level_tex, f32x2.new(decal_u, 0.5f32 / 800.0f32)).rgb
+        if layer > 1.5f32 {
+            decal_col = gpu.mix(decal_col, f32x3.new(1.0f32, 1.0f32, 1.0f32), 0.2f32 - (shadow * 0.1f32))
+        }
+        decal_col = gpu.mix(decal_col, fog_pal, gpu.clamp(depth_i / 60.0f32, 0.0f32, 1.0f32))
+        let blend_t = gpu.mix(0.9f32, 0.3f32 + (0.4f32 * shadow), gpu.clamp((depth_i - 3.5f32) * 0.3f32, 0.0f32, 1.0f32))
+        rgb = gpu.mix(gpu.mix(rgb, decal_col, 0.7f32), rgb * decal_col * 1.5f32, blend_t)
+    } else if (green > 0.5f32) and (green < 2.5f32) and (lvl.b > 0.004f32) {
+        // Effect Color A (green == 1 -> PNG rows 2..3 lit, 10..11 dark, cols 30..31)
+        // Effect Color B (green == 2 -> PNG rows 4..5 lit, 12..13 dark, cols 30..31)
+        let eff_row_near = if green < 1.5f32 { 2.0f32 } else { 4.0f32 }
+        let eff_row_far = eff_row_near + 1.0f32
+        let eff_near_sun = sample_palette_dark(pal_tex, 30.5f32 / 32.0f32, eff_row_near, fade, darkness)
+        let eff_near_shad = sample_palette_dark(pal_tex, 31.5f32 / 32.0f32, eff_row_near, fade, darkness)
+        let eff_far_sun = sample_palette_dark(pal_tex, 30.5f32 / 32.0f32, eff_row_far, fade, darkness)
+        let eff_far_shad = sample_palette_dark(pal_tex, 31.5f32 / 32.0f32, eff_row_far, fade, darkness)
+        let eff_near = gpu.mix(eff_near_sun, eff_near_shad, shadow)
+        let eff_far = gpu.mix(eff_far_sun, eff_far_shad, shadow)
+        let eff_col = gpu.mix(eff_near, eff_far, gpu.clamp(depth_i / 30.0f32, 0.0f32, 1.0f32))
+        let eff_mix = if green < 1.5f32 { gpu.clamp(env2.y, 0.0f32, 1.0f32) } else { gpu.clamp(env2.z, 0.0f32, 1.0f32) }
+        rgb = gpu.mix(rgb, eff_col, gpu.clamp(lvl.b * eff_mix, 0.0f32, 1.0f32))
+    }
+
+    // Linear Rain World depth fog: depth_i * fog_amt / 30.0, halved on foreground notFloorDark pixels.
+    let floor_fac = if depth_i < 10.0f32 { gpu.mix(not_floor_dark, 1.0f32, 0.5f32) } else { 1.0f32 }
+    let depth_fog = gpu.clamp((depth_i * floor_fac * fog_amt) / 30.0f32, 0.0f32, 1.0f32)
+    gpu.mix(rgb, fog_pal, depth_fog)
 }
 
 // ---- 1. Basic & BasicAdditive ----
@@ -260,7 +398,7 @@ pub fn frag_basic_multiply(
     f32x4.new(out_col.r * out_col.a, out_col.g * out_col.a, out_col.b * out_col.a, out_col.a)
 }
 
-// ---- 2. LevelColor (Rain World authentic palette + depth + sunlight + effect A/B + fog + darkness) ----
+// ---- 2. LevelColor (Rain World authentic palette + depth + sunlight + 2x2 effect A/B + linear fog + darkness) ----
 
 @fragment
 pub fn frag_level_color(
@@ -276,73 +414,46 @@ pub fn frag_level_color(
     let lvl = Sampler2D.sample(level_tex, uv)
     let fade = ubo.env1.z
     let darkness = gpu.clamp(ubo.env0.z, 0.0f32, 1.0f32)
-    let fog_amt = gpu.clamp(ubo.env0.w, 0.0f32, 1.0f32)
-    let light_lvl = gpu.clamp(ubo.env0.y, 0.0f32, 1.0f32)
-
     let red = gpu.floor((lvl.r * 255.0f32) + 0.5f32)
-    let sky_pal = sample_palette(pal_tex, 0.5f32 / 32.0f32, 0.5f32 / 16.0f32, fade)
-    let fog_pal = sample_palette(pal_tex, 1.5f32 / 32.0f32, 0.5f32 / 16.0f32, fade)
+    let is_sky = ((lvl.r >= 0.996f32) and (lvl.g >= 0.996f32) and (lvl.b >= 0.996f32)) or (red <= 0.5f32)
 
-    // Sky pixels (R == 0 or R == 255): render palette sky modulated by darkness and vertical sky gradient.
-    if (red <= 0.5f32) or (red >= 254.5f32) {
-        let grad = gpu.clamp(uv.y * 0.25f32, 0.0f32, 0.25f32)
-        let sky_mix = gpu.mix(sky_pal, fog_pal, grad)
-        let sky_dark = sky_mix * (1.0f32 - (darkness * 0.85f32))
-        return f32x4.new(sky_dark.x * color.r, sky_dark.y * color.g, sky_dark.z * color.b, 1.0f32)
+    if is_sky {
+        let sky_pal = sample_palette_dark(pal_tex, 0.5f32 / 32.0f32, 0.0f32, fade, darkness)
+        return f32x4.new(sky_pal.x * color.r, sky_pal.y * color.g, sky_pal.z * color.b, 1.0f32)
     }
 
-    let is_sunlit = red > 90.5f32
-    let r_adj = if is_sunlit { red - 90.0f32 } else { red }
+    let rgb = shade_level_terrain(uv, lvl, red, ubo.env0, ubo.env1, ubo.env2, level_tex, pal_tex, noise_tex)
+    f32x4.new(rgb.x * color.r, rgb.y * color.g, rgb.z * color.b, color.a)
+}
+
+// ---- 2b. LevelColorForeground (opaque depths 0..4 pass drawn on ContainerLayer.Foreground over Midground/Items) ----
+
+@fragment
+pub fn frag_level_color_fg(
+    @location(0) uv: f32x2,
+    @location(1) _scr_pos: f32x2,
+    @location(2) color: f32x4,
+    @location(3) _params: f32x4,
+    @binding(set = 0, binding = 0) in ubo: Uniform[RoomShaderUniforms],
+    @binding(set = 0, binding = 2) in level_tex: Sampler2D,
+    @binding(set = 0, binding = 3) in pal_tex: Sampler2DArray,
+    @binding(set = 0, binding = 4) in noise_tex: Sampler2D,
+) -> f32x4 {
+    let lvl = Sampler2D.sample(level_tex, uv)
+    let red = gpu.floor((lvl.r * 255.0f32) + 0.5f32)
+    let is_sky = ((lvl.r >= 0.996f32) and (lvl.g >= 0.996f32) and (lvl.b >= 0.996f32)) or (red <= 0.5f32)
+    if is_sky {
+        gpu.discard()
+    }
+    let r_adj = if red > 90.5f32 { red - 90.0f32 } else { red }
     let idx = gpu.clamp(r_adj - 1.0f32, 0.0f32, 89.0f32)
     let layer = gpu.clamp(gpu.floor(idx / 30.0f32), 0.0f32, 2.0f32)
     let depth_i = idx - (layer * 30.0f32)
-    let depth_norm = gpu.clamp(depth_i / 29.0f32, 0.0f32, 1.0f32)
-    let u_depth = (depth_i + 0.5f32) / 32.0f32
-
-    // Palette rows (Rain World 32x16 layout): 2..4 sunlit, 5..7 shaded, 10..12 dark-sunlit, 13 dark-shaded.
-    let v_sun = (2.5f32 + layer) / 16.0f32
-    let v_shad = (5.5f32 + layer) / 16.0f32
-    let col_shad = sample_palette(pal_tex, u_depth, v_shad, fade)
-    let col_sun = sample_palette(pal_tex, u_depth, v_sun, fade)
-
-    let green = gpu.floor((lvl.g * 255.0f32) + 0.5f32)
-    let sun_fac = if is_sunlit { light_lvl } else if green >= 3.5f32 { light_lvl * 0.25f32 } else { 0.0f32 }
-    var rgb = gpu.mix(col_shad, col_sun, sun_fac)
-
-    // Blend darkened palette rows when darkness > 0 (rows 10..12 dark-sunlit, row 13 dark-shaded; 14..15 reserved for Effect A/B).
-    if darkness > 0.001f32 {
-        let v_dsun = (10.5f32 + layer) / 16.0f32
-        let v_dshad = 13.5f32 / 16.0f32
-        let d_shad = sample_palette(pal_tex, u_depth, v_dshad, fade)
-        let d_sun = sample_palette(pal_tex, u_depth, v_dsun, fade)
-        let d_col = gpu.mix(d_shad, d_sun, sun_fac)
-        rgb = gpu.mix(rgb, d_col, darkness)
+    if depth_i >= 4.5f32 {
+        gpu.discard()
     }
-
-    // Rain World Effect Color A (G == 1) & Effect Color B (G == 2) with B-channel intensity ramp.
-    let eff_val = gpu.clamp(lvl.b, 0.0f32, 1.0f32)
-    if (green > 0.5f32) and (green < 1.5f32) and (eff_val > 0.005f32) {
-        let ea = sample_palette(pal_tex, u_depth, 14.5f32 / 16.0f32, fade)
-        rgb = gpu.mix(rgb, ea, eff_val * gpu.clamp(ubo.env2.y, 0.0f32, 1.0f32))
-    } else if (green >= 1.5f32) and (green < 2.5f32) and (eff_val > 0.005f32) {
-        let eb = sample_palette(pal_tex, u_depth, 15.5f32 / 16.0f32, fade)
-        rgb = gpu.mix(rgb, eb, eff_val * gpu.clamp(ubo.env2.z, 0.0f32, 1.0f32))
-    }
-
-    // Subtle organic grime modulation from _NoiseTex.
-    let grime_amt = gpu.clamp(ubo.env2.x, 0.0f32, 1.0f32)
-    if grime_amt > 0.01f32 {
-        let n_uv = f32x2.new(gpu.fract(uv.x * 7.0f32), gpu.fract(uv.y * 4.0f32))
-        let n_val = Sampler2D.sample(noise_tex, n_uv).r
-        let g_mul = 1.0f32 - (grime_amt * 0.14f32 * (1.0f32 - n_val))
-        rgb = rgb * f32x3.new(g_mul, g_mul, g_mul)
-    }
-
-    // Atmospheric depth fog increasing across the 30 depth layers.
-    let depth_fog = gpu.clamp((depth_norm * depth_norm) * fog_amt, 0.0f32, 0.85f32)
-    rgb = gpu.mix(rgb, fog_pal, depth_fog)
-
-    f32x4.new(rgb.x * color.r, rgb.y * color.g, rgb.z * color.b, color.a)
+    let rgb = shade_level_terrain(uv, lvl, red, ubo.env0, ubo.env1, ubo.env2, level_tex, pal_tex, noise_tex)
+    f32x4.new(rgb.x * color.r, rgb.y * color.g, rgb.z * color.b, 1.0f32)
 }
 
 // ---- 3. Background (sky-clipped parallax layer with fog and darkness) ----
@@ -358,8 +469,8 @@ pub fn frag_background(
     @binding(set = 0, binding = 2) in level_tex: Sampler2D,
     @binding(set = 0, binding = 3) in pal_tex: Sampler2DArray,
 ) -> f32x4 {
-    let lvl = Sampler2D.sample(level_tex, scr_pos)
-    let lvl_depth = decode_level_depth(lvl.r)
+    let lvl = Sampler2D.sample(level_tex, level_uv_from_scr(scr_pos, ubo.screen_size, ubo.cam_rect))
+    let lvl_depth = decode_level_depth(lvl)
     let min_depth = params.x
     if lvl_depth < min_depth {
         gpu.discard()
@@ -369,15 +480,16 @@ pub fn frag_background(
     if alpha <= 0.005f32 {
         gpu.discard()
     }
-    let fog_pal = sample_palette(pal_tex, 1.5f32 / 32.0f32, 0.5f32 / 16.0f32, ubo.env1.z)
+    let darkness = gpu.clamp(ubo.env0.z, 0.0f32, 1.0f32)
+    let fog_pal = sample_palette_dark(pal_tex, 1.5f32 / 32.0f32, 0.0f32, ubo.env1.z, darkness)
     let fog_t = gpu.clamp(ubo.env0.w + (params.y * 0.5f32), 0.0f32, 0.9f32)
     var rgb = gpu.mix(tex.rgb * color.rgb, fog_pal, fog_t)
-    let dark_mul = 1.0f32 - (gpu.clamp(ubo.env0.z, 0.0f32, 1.0f32) * 0.8f32)
+    let dark_mul = 1.0f32 - (darkness * 0.8f32)
     rgb = rgb * f32x3.new(dark_mul, dark_mul, dark_mul)
     f32x4.new(rgb.x, rgb.y, rgb.z, alpha)
 }
 
-// ---- 4. DeepWater (animated caustics + _GrabTexture refraction + _LevelTex depth clip + palette tint) ----
+// ---- 4. DeepWater (animated caustics + _GrabTexture refraction + authentic palette cols 4..5 deep & 6..7 surface) ----
 
 @fragment
 pub fn frag_deep_water(
@@ -392,6 +504,7 @@ pub fn frag_deep_water(
     @binding(set = 0, binding = 5) in grab_tex: Sampler2D,
 ) -> f32x4 {
     let t = ubo.extra.x
+    let darkness = gpu.clamp(ubo.env0.z, 0.0f32, 1.0f32)
     let n_uv1 = f32x2.new(gpu.fract((scr_pos.x * 4.0f32) + (t * 0.14f32)), gpu.fract((scr_pos.y * 3.0f32) - (t * 0.09f32)))
     let n_uv2 = f32x2.new(gpu.fract((scr_pos.x * 6.5f32) - (t * 0.11f32)), gpu.fract((scr_pos.y * 5.0f32) + (t * 0.07f32)))
     let n1 = Sampler2D.sample(noise_tex, n_uv1).r
@@ -401,26 +514,25 @@ pub fn frag_deep_water(
     let grab_uv = f32x2.new(gpu.clamp(scr_pos.x + refract_x, 0.001f32, 0.999f32), gpu.clamp(scr_pos.y + refract_y, 0.001f32, 0.999f32))
     let grab_col = Sampler2D.sample(grab_tex, grab_uv)
 
-    let lvl = Sampler2D.sample(level_tex, scr_pos)
-    let depth_norm = decode_level_depth(lvl.r)
-    let pal_deep = sample_palette(pal_tex, 6.5f32 / 32.0f32, 0.5f32 / 16.0f32, ubo.env1.z)
-    let pal_surf = sample_palette(pal_tex, 4.5f32 / 32.0f32, 0.5f32 / 16.0f32, ubo.env1.z)
-    let deep_tint = gpu.mix(pal_deep, ubo.water_deep_color.rgb, 0.5f32)
-    let surf_tint = gpu.mix(pal_surf, ubo.water_surface_color.rgb, 0.5f32)
+    let lvl = Sampler2D.sample(level_tex, level_uv_from_scr(scr_pos, ubo.screen_size, ubo.cam_rect))
+    let depth_norm = decode_level_depth(lvl)
+    // Authentic Rain World palette row 0: cols 4..5 = deep water, cols 6..7 = surface water, col 8 = shine.
+    let pal_deep1 = sample_palette_dark(pal_tex, 4.5f32 / 32.0f32, 0.0f32, ubo.env1.z, darkness)
+    let pal_deep2 = sample_palette_dark(pal_tex, 5.5f32 / 32.0f32, 0.0f32, ubo.env1.z, darkness)
+    let pal_shine = sample_palette_dark(pal_tex, 8.5f32 / 32.0f32, 0.0f32, ubo.env1.z, darkness)
 
     let depth_grad = gpu.clamp(uv.y, 0.0f32, 1.0f32)
-    let water_base = gpu.mix(surf_tint, deep_tint, gpu.smoothstep(0.0f32, 0.85f32, depth_grad))
+    let water_base = gpu.mix(pal_deep1, pal_deep2, gpu.smoothstep(0.0f32, 0.9f32, depth_grad))
     let caustic_band = gpu.smoothstep(0.58f32, 0.92f32, (n1 * 0.55f32) + (n2 * 0.45f32))
-    let caustic_strength = caustic_band * (1.0f32 - (depth_grad * 0.7f32)) * (0.35f32 + (depth_norm * 0.45f32))
+    let caustic_strength = caustic_band * (1.0f32 - (depth_grad * 0.72f32)) * (0.25f32 + (depth_norm * 0.35f32))
     let tint_mix = gpu.clamp(0.45f32 + (depth_grad * 0.4f32) + (params.x * 0.15f32), 0.25f32, 0.9f32)
     var rgb = gpu.mix(grab_col.rgb, water_base, tint_mix)
-    rgb = rgb + (surf_tint * f32x3.new(caustic_strength, caustic_strength, caustic_strength))
-    let dark_mul = 1.0f32 - (gpu.clamp(ubo.env0.z, 0.0f32, 1.0f32) * 0.65f32)
-    rgb = gpu.clamp(rgb * f32x3.new(dark_mul, dark_mul, dark_mul), 0.0f32, 1.0f32)
+    rgb = rgb + (pal_shine * f32x3.new(caustic_strength, caustic_strength, caustic_strength))
+    rgb = gpu.clamp(rgb, 0.0f32, 1.0f32)
     f32x4.new(rgb.x * color.r, rgb.y * color.g, rgb.z * color.b, color.a)
 }
 
-// ---- 5. WaterSurface (wave crest + inverted _GrabTexture reflection + depth highlight) ----
+// ---- 5. WaterSurface (perspective surface band + mirror reflection around _waterLevel + cols 6..7 surface & col 8 shine) ----
 
 @fragment
 pub fn frag_water_surface(
@@ -435,21 +547,28 @@ pub fn frag_water_surface(
     @binding(set = 0, binding = 5) in grab_tex: Sampler2D,
 ) -> f32x4 {
     let t = ubo.extra.x
-    let n_uv = f32x2.new(gpu.fract((uv.x * 8.0f32) + (t * 0.35f32)), gpu.fract((uv.y * 2.0f32) - (t * 0.2f32)))
+    let darkness = gpu.clamp(ubo.env0.z, 0.0f32, 1.0f32)
+    let n_uv = f32x2.new(gpu.fract((uv.x * 8.0f32) + (t * 0.35f32)), gpu.fract((uv.y * 2.5f32) - (t * 0.22f32)))
     let wave_n = Sampler2D.sample(noise_tex, n_uv).r
-    let refl_y = gpu.clamp(scr_pos.y - (uv.y * 0.06f32) - ((wave_n - 0.5f32) * 0.015f32), 0.001f32, 0.999f32)
-    let refl_x = gpu.clamp(scr_pos.x + ((wave_n - 0.5f32) * 0.008f32), 0.001f32, 0.999f32)
+    // Mirror reflection across normalized water surface Y (ubo.env1.x when set, else top of quad).
+    let surf_y = if ubo.env1.x > 0.01f32 { ubo.env1.x } else { scr_pos.y - (uv.y * 0.04f32) }
+    let dist_below = gpu.max(scr_pos.y - surf_y, uv.y * 0.04f32)
+    let refl_y = gpu.clamp(surf_y - (dist_below * 1.45f32) - ((wave_n - 0.5f32) * 0.014f32), 0.001f32, 0.999f32)
+    let refl_x = gpu.clamp(scr_pos.x + ((wave_n - 0.5f32) * 0.010f32), 0.001f32, 0.999f32)
     let refl = Sampler2D.sample(grab_tex, f32x2.new(refl_x, refl_y))
 
-    let lvl = Sampler2D.sample(level_tex, scr_pos)
-    let depth_norm = decode_level_depth(lvl.r)
-    let pal_surf = sample_palette(pal_tex, 4.5f32 / 32.0f32, 0.5f32 / 16.0f32, ubo.env1.z)
-    let crest_col = gpu.mix(pal_surf, ubo.water_surface_color.rgb, 0.55f32)
-    let foam = gpu.smoothstep(0.65f32, 0.95f32, 1.0f32 - uv.y) * (0.65f32 + (wave_n * 0.35f32))
-    var rgb = gpu.mix(refl.rgb, crest_col, gpu.clamp(0.45f32 + (foam * 0.45f32), 0.0f32, 1.0f32))
-    let spec = foam * (0.25f32 + (depth_norm * 0.35f32))
-    rgb = gpu.clamp(rgb + f32x3.new(spec, spec, spec), 0.0f32, 1.0f32)
-    let edge_alpha = (1.0f32 - gpu.smoothstep(0.15f32, 1.0f32, uv.y)) * color.a
+    let lvl = Sampler2D.sample(level_tex, level_uv_from_scr(scr_pos, ubo.screen_size, ubo.cam_rect))
+    let depth_norm = decode_level_depth(lvl)
+    let pal_surf1 = sample_palette_dark(pal_tex, 6.5f32 / 32.0f32, 0.0f32, ubo.env1.z, darkness)
+    let pal_surf2 = sample_palette_dark(pal_tex, 7.5f32 / 32.0f32, 0.0f32, ubo.env1.z, darkness)
+    let pal_shine = sample_palette_dark(pal_tex, 8.5f32 / 32.0f32, 0.0f32, ubo.env1.z, darkness)
+    let surf_col = gpu.mix(pal_surf1, pal_surf2, gpu.clamp(uv.y, 0.0f32, 1.0f32))
+
+    let foam = gpu.smoothstep(0.68f32, 0.97f32, 1.0f32 - uv.y) * (0.65f32 + (wave_n * 0.35f32))
+    var rgb = gpu.mix(refl.rgb, surf_col, gpu.clamp(0.42f32 + (uv.y * 0.25f32) + (foam * 0.35f32), 0.0f32, 1.0f32))
+    let spec = foam * (0.35f32 + (depth_norm * 0.35f32))
+    rgb = gpu.clamp(rgb + (pal_shine * f32x3.new(spec, spec, spec)), 0.0f32, 1.0f32)
+    let edge_alpha = (1.0f32 - gpu.smoothstep(0.22f32, 1.0f32, uv.y)) * color.a
     f32x4.new(rgb.x * color.r, rgb.y * color.g, rgb.z * color.b, edge_alpha)
 }
 
@@ -472,22 +591,19 @@ pub fn frag_colored_sprite(
     if alpha <= 0.01f32 {
         gpu.discard()
     }
-    let lvl = Sampler2D.sample(level_tex, scr_pos)
-    let lvl_depth = decode_level_depth(lvl.r)
-    // params.x = sprite depth in [0,1], params.y = palette layer (0..2), params.z > 0.5 enables terrain depth clip.
+    let lvl = Sampler2D.sample(level_tex, level_uv_from_scr(scr_pos, ubo.screen_size, ubo.cam_rect))
+    let lvl_depth = decode_level_depth(lvl)
     if (params.z > 0.5f32) and (lvl_depth < params.x) {
         gpu.discard()
     }
+    let darkness = gpu.clamp(ubo.env0.z, 0.0f32, 1.0f32)
     let u_d = gpu.clamp(params.x, 0.0f32, 1.0f32) * (29.0f32 / 32.0f32)
-    let v_row = (2.5f32 + gpu.clamp(params.y, 0.0f32, 2.0f32)) / 16.0f32
-    let pal_c = sample_palette(pal_tex, u_d + (0.5f32 / 32.0f32), v_row, ubo.env1.z)
-    let fog_c = sample_palette(pal_tex, 1.5f32 / 32.0f32, 0.5f32 / 16.0f32, ubo.env1.z)
+    let inv_layer = 2.0f32 - gpu.clamp(params.y, 0.0f32, 2.0f32)
+    let pal_c = sample_palette_dark(pal_tex, u_d + (0.5f32 / 32.0f32), 2.0f32 + inv_layer, ubo.env1.z, darkness)
+    let fog_c = sample_palette_dark(pal_tex, 1.5f32 / 32.0f32, 0.0f32, ubo.env1.z, darkness)
     var rgb = gpu.mix(tex.rgb * color.rgb, pal_c * color.rgb, gpu.clamp(params.w, 0.0f32, 1.0f32))
     let fog_t = gpu.clamp(params.x * ubo.env0.w, 0.0f32, 0.75f32)
     rgb = gpu.mix(rgb, fog_c, fog_t)
-    let dark_mul = 1.0f32 - (gpu.clamp(ubo.env0.z, 0.0f32, 1.0f32) * 0.6f32)
-    rgb = rgb * f32x3.new(dark_mul, dark_mul, dark_mul)
-    // Touch grab_tex subtly when params.w < -0.5 (ColoredSprite2 screen-blend variant).
     if params.w < -0.5f32 {
         let g = Sampler2D.sample(grab_tex, scr_pos)
         rgb = gpu.mix(rgb, rgb + (g.rgb * 0.35f32), 0.5f32)
@@ -495,7 +611,7 @@ pub fn frag_colored_sprite(
     f32x4.new(gpu.clamp(rgb.x, 0.0f32, 1.0f32), gpu.clamp(rgb.y, 0.0f32, 1.0f32), gpu.clamp(rgb.z, 0.0f32, 1.0f32), alpha)
 }
 
-// ---- 7. LightSource (radial additive glow + _LevelTex shadow check + _NoiseTex shimmer) ----
+// ---- 7. LightSource (depth-lit foreground terrain glow, dimmed on deep background/sky) ----
 
 @fragment
 pub fn frag_light_source(
@@ -513,17 +629,46 @@ pub fn frag_light_source(
     if dist >= 1.0f32 {
         gpu.discard()
     }
-    let falloff = gpu.pow(gpu.clamp(1.0f32 - dist, 0.0f32, 1.0f32), 1.85f32)
-    let lvl = Sampler2D.sample(level_tex, scr_pos)
-    let depth_norm = decode_level_depth(lvl.r)
-    let shadow_mul = 0.45f32 + (depth_norm * 0.55f32)
+    let falloff = gpu.pow(gpu.clamp(1.0f32 - dist, 0.0f32, 1.0f32), 2.1f32)
+    let lvl = Sampler2D.sample(level_tex, level_uv_from_scr(scr_pos, ubo.screen_size, ubo.cam_rect))
+    let is_sky = ((lvl.r >= 0.996f32) and (lvl.g >= 0.996f32) and (lvl.b >= 0.996f32)) or (lvl.r <= 0.002f32)
+    let depth_norm = decode_level_depth(lvl)
+    // Authentic Rain World polarity: foreground terrain (depth 0) catches full light, falling off into deep wall & sky!
+    let flat_boost = gpu.clamp(params.y, 0.0f32, 1.0f32)
+    let terrain_mul = if is_sky {
+        gpu.mix(0.08f32, 1.0f32, flat_boost)
+    } else {
+        gpu.mix(1.0f32 - (depth_norm * 0.72f32), 1.0f32, flat_boost)
+    }
     let t = ubo.extra.x
     let n_uv = f32x2.new(gpu.fract((uv.x * 2.0f32) + (t * 0.12f32)), gpu.fract((uv.y * 2.0f32) - (t * 0.08f32)))
-    let shimmer = 0.88f32 + (Sampler2D.sample(noise_tex, n_uv).r * 0.24f32)
+    let shimmer = 0.92f32 + (Sampler2D.sample(noise_tex, n_uv).r * 0.16f32)
     let grab = Sampler2D.sample(grab_tex, scr_pos)
-    let intensity = falloff * shadow_mul * shimmer * color.a * (0.85f32 + (params.x * 0.3f32))
-    let lit = (color.rgb * f32x3.new(intensity, intensity, intensity)) + (grab.rgb * f32x3.new(intensity * 0.15f32, intensity * 0.15f32, intensity * 0.15f32))
-    f32x4.new(gpu.clamp(lit.x, 0.0f32, 1.0f32), gpu.clamp(lit.y, 0.0f32, 1.0f32), gpu.clamp(lit.z, 0.0f32, 1.0f32), gpu.clamp(intensity, 0.0f32, 1.0f32))
+    let intensity = gpu.clamp(falloff * terrain_mul * shimmer * color.a * (0.85f32 + (params.x * 0.3f32)), 0.0f32, 1.0f32)
+    // Additive pipeline blends dst + src.rgb * src.a, so return un-premultiplied RGB with alpha = intensity.
+    let lit = gpu.clamp(color.rgb + (grab.rgb * f32x3.new(0.18f32, 0.18f32, 0.18f32)), 0.0f32, 1.0f32)
+    f32x4.new(lit.x, lit.y, lit.z, intensity)
+}
+
+// ---- 7b. FlatLight (unoccluded smooth radial glow without _GrabTexture copy) ----
+
+@fragment
+pub fn frag_flat_light(
+    @location(0) uv: f32x2,
+    @location(1) _scr_pos: f32x2,
+    @location(2) color: f32x4,
+    @location(3) params: f32x4,
+) -> f32x4 {
+    let d_vec = (uv - f32x2.new(0.5f32, 0.5f32)) * 2.0f32
+    let d2 = gpu.dot(d_vec, d_vec)
+    if d2 >= 1.0f32 {
+        gpu.discard()
+    }
+    let exp_p = if params.x > 0.2f32 { params.x } else { 2.8f32 }
+    let falloff = gpu.pow(gpu.clamp(1.0f32 - d2, 0.0f32, 1.0f32), exp_p)
+    let intensity = gpu.clamp(falloff * color.a, 0.0f32, 1.0f32)
+    // FlatLight.shader:104: additive blend uses SRC_ALPHA, ONE so emit un-premultiplied RGB.
+    f32x4.new(color.r, color.g, color.b, intensity)
 }
 
 // ---- 8. Smoke, Spores, Steam (organic noise-displaced particles differentiated by params.w) ----
@@ -552,7 +697,7 @@ pub fn frag_smoke_spores_steam(
         gpu.discard()
     }
     let pal_fog = sample_palette(pal_tex, 1.5f32 / 32.0f32, 0.5f32 / 16.0f32, ubo.env1.z)
-    let pal_eff = sample_palette(pal_tex, 15.5f32 / 32.0f32, 14.5f32 / 16.0f32, ubo.env1.z)
+    let pal_eff = sample_palette(pal_tex, 30.5f32 / 32.0f32, 2.5f32 / 16.0f32, ubo.env1.z)
     let base_rgb = if mode > 1.5f32 {
         // Steam: bright wispy mist
         gpu.mix(pal_fog, f32x3.new(0.95f32, 0.97f32, 1.0f32), 0.55f32)
@@ -649,14 +794,15 @@ pub fn frag_water_fall(
         gpu.clamp(scr_pos.y + (n_val * 0.01f32), 0.001f32, 0.999f32),
     )
     let grab = Sampler2D.sample(grab_tex, refr_uv)
-    let surf = sample_palette(pal_tex, 4.5f32 / 32.0f32, 0.5f32 / 16.0f32, ubo.env1.z)
+    let surf = sample_palette_dark(pal_tex, 6.5f32 / 32.0f32, 0.0f32, ubo.env1.z, gpu.clamp(ubo.env0.z, 0.0f32, 1.0f32))
+    let shine = sample_palette_dark(pal_tex, 8.5f32 / 32.0f32, 0.0f32, ubo.env1.z, gpu.clamp(ubo.env0.z, 0.0f32, 1.0f32))
     let edge_fade = gpu.smoothstep(0.0f32, 0.15f32, uv.x) * (1.0f32 - gpu.smoothstep(0.85f32, 1.0f32, uv.x))
-    let foam = gpu.smoothstep(0.45f32, 0.9f32, n_val)
-    let rgb = gpu.mix(grab.rgb, surf + f32x3.new(0.25f32, 0.25f32, 0.25f32), foam * 0.6f32)
+    let foam = gpu.smoothstep(0.42f32, 0.9f32, n_val)
+    let rgb = gpu.mix(grab.rgb, gpu.mix(surf, shine, foam * 0.55f32), foam * 0.65f32)
     f32x4.new(gpu.clamp(rgb.x * color.r, 0.0f32, 1.0f32), gpu.clamp(rgb.y * color.g, 0.0f32, 1.0f32), gpu.clamp(rgb.z * color.b, 0.0f32, 1.0f32), edge_fade * color.a)
 }
 
-// ---- 12. DeathRain (high-speed diagonal/vertical rain streaks with _NoiseTex) ----
+// ---- 12. DeathRain (high-speed diagonal/vertical rain streaks masked by main_tex shelterTex ceiling mask) ----
 
 @fragment
 pub fn frag_death_rain(
@@ -665,16 +811,22 @@ pub fn frag_death_rain(
     @location(2) color: f32x4,
     @location(3) params: f32x4,
     @binding(set = 0, binding = 0) in ubo: Uniform[RoomShaderUniforms],
+    @binding(set = 0, binding = 1) in main_tex: Sampler2D,
     @binding(set = 0, binding = 4) in noise_tex: Sampler2D,
 ) -> f32x4 {
+    // main_tex carries shelterTex (R = 1.0 exposed sky column, R = 0.0 sheltered beneath solid ceiling).
+    let mask_val = Sampler2D.sample(main_tex, uv).r
+    if mask_val < 0.5f32 {
+        gpu.discard()
+    }
     let rt = ubo.env0.x
     let slant = params.x * 0.15f32
-    let u_s = gpu.fract(((uv.x + (uv.y * slant)) * 24.0f32))
+    let u_s = gpu.fract((uv.x + (uv.y * slant)) * 24.0f32)
     let v_s = gpu.fract((uv.y * 2.5f32) - (rt * 3.8f32))
     let n1 = Sampler2D.sample(noise_tex, f32x2.new(u_s, v_s)).r
-    let n2 = Sampler2D.sample(noise_tex, f32x2.new(gpu.fract(u_s * 1.7f32 + 0.31f32), gpu.fract(v_s * 1.4f32 - 0.17f32))).r
+    let n2 = Sampler2D.sample(noise_tex, f32x2.new(gpu.fract((u_s * 1.7f32) + 0.31f32), gpu.fract((v_s * 1.4f32) - 0.17f32))).r
     let streak = gpu.smoothstep(0.62f32, 0.96f32, (n1 * 0.65f32) + (n2 * 0.35f32))
-    let alpha = streak * color.a
+    let alpha = streak * color.a * mask_val
     if alpha <= 0.01f32 {
         gpu.discard()
     }
@@ -689,11 +841,12 @@ pub fn frag_custom_depth(
     @location(1) scr_pos: f32x2,
     @location(2) color: f32x4,
     @location(3) params: f32x4,
+    @binding(set = 0, binding = 0) in ubo: Uniform[RoomShaderUniforms],
     @binding(set = 0, binding = 1) in main_tex: Sampler2D,
     @binding(set = 0, binding = 2) in level_tex: Sampler2D,
 ) -> f32x4 {
-    let lvl = Sampler2D.sample(level_tex, scr_pos)
-    let lvl_depth = decode_level_depth(lvl.r)
+    let lvl = Sampler2D.sample(level_tex, level_uv_from_scr(scr_pos, ubo.screen_size, ubo.cam_rect))
+    let lvl_depth = decode_level_depth(lvl)
     if lvl_depth < params.x {
         gpu.discard()
     }
@@ -730,8 +883,198 @@ pub fn frag_bloom(
     let lum = gpu.dot(blur, f32x3.new(0.299f32, 0.587f32, 0.114f32))
     let thresh = if params.x > 0.01f32 { params.x } else { 0.55f32 }
     let bright = gpu.smoothstep(thresh, thresh + 0.35f32, lum)
-    let gain = bright * color.a * 0.45f32
-    f32x4.new(blur.x * color.r * gain, blur.y * color.g * gain, blur.z * color.b * gain, gain)
+    let gain = gpu.clamp(bright * color.a * 0.45f32, 0.0f32, 1.0f32)
+    // Additive pipeline uses SRC_ALPHA, ONE so emit un-premultiplied RGB.
+    f32x4.new(blur.x * color.r, blur.y * color.g, blur.z * color.b, gain)
+}
+
+// ---- 15. MenuDepthIllustration Shaders (bottom-half depth map sampling + DOF blur + authentic blend modes) ----
+
+// Samples a MenuDepthIllustration texture (params.w > 0.5: top half color [0, 0.5], bottom half red depth [0.5, 1.0])
+// with per-pixel depth parallax and multi-tap DOF blur strictly clamped away from the mid-texture seam.
+fn sample_scene_depth_dof(
+    main_tex: Sampler2D,
+    uv: f32x2,
+    params: f32x4,
+    extra: f32x4,
+) -> f32x4 {
+    if params.w < 0.5f32 {
+        return Sampler2D.sample(main_tex, uv)
+    }
+    let depth_uv = f32x2.new(gpu.clamp(uv.x, 0.001f32, 0.999f32), gpu.clamp(0.5f32 + (uv.y * 0.5f32), 0.502f32, 0.999f32))
+    let dp = 1.0f32 - Sampler2D.sample(main_tex, depth_uv).r
+    let cam_x = 0.5f32 + (extra.y * 0.5f32)
+    let cam_y = 0.5f32 + (extra.z * 0.5f32)
+    let gx = gpu.clamp(uv.x - ((cam_x - uv.x) * dp * 0.025f32), 0.001f32, 0.999f32)
+    let gy = gpu.clamp((uv.y * 0.5f32) - ((cam_y - uv.y) * dp * 0.0125f32), 0.001f32, 0.498f32)
+    let base_col = Sampler2D.sample(main_tex, f32x2.new(gx, gy))
+
+    let sprite_depth = params.x
+    let focus_depth = params.y
+    let blur_range = gpu.max(params.z, 0.0f32)
+    let blur_amt = gpu.clamp(gpu.abs((sprite_depth + (dp * 2.0f32)) - focus_depth) * blur_range, 0.0f32, 1.0f32) * 0.0032f32
+    if blur_amt <= 0.00015f32 {
+        return base_col
+    }
+    let bx = blur_amt
+    let by = blur_amt * 0.5f32
+    let c1 = Sampler2D.sample(main_tex, f32x2.new(gpu.clamp(gx + bx, 0.001f32, 0.999f32), gy))
+    let c2 = Sampler2D.sample(main_tex, f32x2.new(gpu.clamp(gx - bx, 0.001f32, 0.999f32), gy))
+    let c3 = Sampler2D.sample(main_tex, f32x2.new(gx, gpu.clamp(gy + by, 0.001f32, 0.498f32)))
+    let c4 = Sampler2D.sample(main_tex, f32x2.new(gx, gpu.clamp(gy - by, 0.001f32, 0.498f32)))
+    let c5 = Sampler2D.sample(main_tex, f32x2.new(gpu.clamp(gx + (bx * 0.72f32), 0.001f32, 0.999f32), gpu.clamp(gy + (by * 0.72f32), 0.001f32, 0.498f32)))
+    let c6 = Sampler2D.sample(main_tex, f32x2.new(gpu.clamp(gx - (bx * 0.72f32), 0.001f32, 0.999f32), gpu.clamp(gy - (by * 0.72f32), 0.001f32, 0.498f32)))
+    let c7 = Sampler2D.sample(main_tex, f32x2.new(gpu.clamp(gx + (bx * 0.72f32), 0.001f32, 0.999f32), gpu.clamp(gy - (by * 0.72f32), 0.001f32, 0.498f32)))
+    let c8 = Sampler2D.sample(main_tex, f32x2.new(gpu.clamp(gx - (bx * 0.72f32), 0.001f32, 0.999f32), gpu.clamp(gy + (by * 0.72f32), 0.001f32, 0.498f32)))
+    let sum = (base_col * 0.24f32) + ((c1 + c2 + c3 + c4) * 0.11f32) + ((c5 + c6 + c7 + c8) * 0.08f32)
+    f32x4.new(sum.r, sum.g, sum.b, sum.a)
+}
+
+fn overlay_chan(g: f32, c: f32) -> f32 {
+    if g < 0.5f32 { 2.0f32 * g * c } else { 1.0f32 - (2.0f32 * (1.0f32 - g) * (1.0f32 - c)) }
+}
+
+fn soft_light_chan(g: f32, c: f32) -> f32 {
+    let a = gpu.clamp(g, 0.0f32, 1.0f32)
+    if c < 0.5f32 {
+        (2.0f32 * a * c) + ((a * a) * (1.0f32 - (2.0f32 * c)))
+    } else {
+        (2.0f32 * a * (1.0f32 - c)) + (gpu.sqrt(a) * ((2.0f32 * c) - 1.0f32))
+    }
+}
+
+@fragment
+pub fn frag_scene_blur(
+    @location(0) uv: f32x2,
+    @location(1) _scr_pos: f32x2,
+    @location(2) color: f32x4,
+    @location(3) params: f32x4,
+    @binding(set = 0, binding = 0) in ubo: Uniform[RoomShaderUniforms],
+    @binding(set = 0, binding = 1) in main_tex: Sampler2D,
+) -> f32x4 {
+    let tex = sample_scene_depth_dof(main_tex, uv, params, ubo.extra)
+    let out_col = tex * color
+    if out_col.a <= 0.004f32 {
+        gpu.discard()
+    }
+    out_col
+}
+
+@fragment
+pub fn frag_scene_lighten(
+    @location(0) uv: f32x2,
+    @location(1) scr_pos: f32x2,
+    @location(2) color: f32x4,
+    @location(3) params: f32x4,
+    @binding(set = 0, binding = 0) in ubo: Uniform[RoomShaderUniforms],
+    @binding(set = 0, binding = 1) in main_tex: Sampler2D,
+    @binding(set = 0, binding = 5) in grab_tex: Sampler2D,
+) -> f32x4 {
+    let tex = sample_scene_depth_dof(main_tex, uv, params, ubo.extra)
+    if (tex.a * color.a) <= 0.004f32 {
+        gpu.discard()
+    }
+    let grab = Sampler2D.sample(grab_tex, scr_pos).rgb
+    let src = tex.rgb * color.rgb
+    // Exact Rain World SceneLighten.shader:114 screen blend (1 - (1 - grab) * (1 - src * tex.a), color.a).
+    let inv_grab = f32x3.new(1.0f32, 1.0f32, 1.0f32) - grab
+    let inv_src = f32x3.new(1.0f32, 1.0f32, 1.0f32) - (src * f32x3.new(tex.a, tex.a, tex.a))
+    let blended = f32x3.new(1.0f32, 1.0f32, 1.0f32) - (inv_grab * inv_src)
+    f32x4.new(gpu.clamp(blended.x, 0.0f32, 1.0f32), gpu.clamp(blended.y, 0.0f32, 1.0f32), gpu.clamp(blended.z, 0.0f32, 1.0f32), color.a)
+}
+
+@fragment
+pub fn frag_scene_overlay(
+    @location(0) uv: f32x2,
+    @location(1) scr_pos: f32x2,
+    @location(2) color: f32x4,
+    @location(3) params: f32x4,
+    @binding(set = 0, binding = 0) in ubo: Uniform[RoomShaderUniforms],
+    @binding(set = 0, binding = 1) in main_tex: Sampler2D,
+    @binding(set = 0, binding = 5) in grab_tex: Sampler2D,
+) -> f32x4 {
+    let tex = sample_scene_depth_dof(main_tex, uv, params, ubo.extra)
+    let alpha = tex.a * color.a
+    if alpha <= 0.004f32 {
+        gpu.discard()
+    }
+    let grab = Sampler2D.sample(grab_tex, scr_pos).rgb
+    let src = tex.rgb * color.rgb
+    let out_r = overlay_chan(grab.x, src.x)
+    let out_g = overlay_chan(grab.y, src.y)
+    let out_b = overlay_chan(grab.z, src.z)
+    f32x4.new(gpu.clamp(out_r, 0.0f32, 1.0f32), gpu.clamp(out_g, 0.0f32, 1.0f32), gpu.clamp(out_b, 0.0f32, 1.0f32), alpha)
+}
+
+@fragment
+pub fn frag_scene_soft_light(
+    @location(0) uv: f32x2,
+    @location(1) scr_pos: f32x2,
+    @location(2) color: f32x4,
+    @location(3) params: f32x4,
+    @binding(set = 0, binding = 0) in ubo: Uniform[RoomShaderUniforms],
+    @binding(set = 0, binding = 1) in main_tex: Sampler2D,
+    @binding(set = 0, binding = 5) in grab_tex: Sampler2D,
+) -> f32x4 {
+    let tex = sample_scene_depth_dof(main_tex, uv, params, ubo.extra)
+    let alpha = tex.a * color.a
+    if alpha <= 0.004f32 {
+        gpu.discard()
+    }
+    let grab = Sampler2D.sample(grab_tex, scr_pos).rgb
+    let src = tex.rgb * color.rgb
+    let out_r = soft_light_chan(grab.x, src.x)
+    let out_g = soft_light_chan(grab.y, src.y)
+    let out_b = soft_light_chan(grab.z, src.z)
+    f32x4.new(gpu.clamp(out_r, 0.0f32, 1.0f32), gpu.clamp(out_g, 0.0f32, 1.0f32), gpu.clamp(out_b, 0.0f32, 1.0f32), alpha)
+}
+
+@fragment
+pub fn frag_scene_multiply(
+    @location(0) uv: f32x2,
+    @location(1) scr_pos: f32x2,
+    @location(2) color: f32x4,
+    @location(3) params: f32x4,
+    @binding(set = 0, binding = 0) in ubo: Uniform[RoomShaderUniforms],
+    @binding(set = 0, binding = 1) in main_tex: Sampler2D,
+    @binding(set = 0, binding = 5) in grab_tex: Sampler2D,
+) -> f32x4 {
+    let tex = sample_scene_depth_dof(main_tex, uv, params, ubo.extra)
+    let alpha = tex.a * color.a
+    if alpha <= 0.004f32 {
+        gpu.discard()
+    }
+    let grab = Sampler2D.sample(grab_tex, scr_pos).rgb
+    let src = tex.rgb * color.rgb
+    let out_rgb = grab * src
+    f32x4.new(out_rgb.x, out_rgb.y, out_rgb.z, alpha)
+}
+
+@fragment
+pub fn frag_scene_rain(
+    @location(0) uv: f32x2,
+    @location(1) scr_pos: f32x2,
+    @location(2) color: f32x4,
+    @location(3) _params: f32x4,
+    @binding(set = 0, binding = 1) in main_tex: Sampler2D,
+    @binding(set = 0, binding = 5) in grab_tex: Sampler2D,
+) -> f32x4 {
+    // Exact SceneRain.shader:104-112: single-height mask refracts _GrabTexture radially away from center.
+    let tex = Sampler2D.sample(main_tex, uv)
+    let h = tex.a
+    if h <= 0.004f32 {
+        gpu.discard()
+    }
+    let origin_y = gpu.mix(0.5f32, 5.0f32, color.r)
+    let rel = f32x2.new(uv.x - 0.5f32, uv.y - origin_y)
+    let rel_len = gpu.length(rel)
+    let dir = if rel_len > 0.0001f32 { rel / f32x2.new(rel_len, rel_len) } else { f32x2.new(0.0f32, -1.0f32) }
+    let refr_uv = f32x2.new(
+        gpu.clamp(scr_pos.x - (dir.x * h * 0.15f32), 0.001f32, 0.999f32),
+        gpu.clamp(scr_pos.y - (dir.y * h * 0.15f32), 0.001f32, 0.999f32),
+    )
+    let grab = Sampler2D.sample(grab_tex, refr_uv)
+    f32x4.new(grab.r, grab.g, grab.b, color.a)
 }
 
 // ---- SPIR-V word stream accessors ----
@@ -746,6 +1089,7 @@ pub fn fragment_spirv(id: ct.ShaderId) -> view [u32] {
         .BasicAdditive => Shader.spirv(frag_basic),
         .BasicMultiply => Shader.spirv(frag_basic_multiply),
         .LevelColor => Shader.spirv(frag_level_color),
+        .LevelColorForeground => Shader.spirv(frag_level_color_fg),
         .Background => Shader.spirv(frag_background),
         .DeepWater => Shader.spirv(frag_deep_water),
         .WaterSurface => Shader.spirv(frag_water_surface),
@@ -753,6 +1097,7 @@ pub fn fragment_spirv(id: ct.ShaderId) -> view [u32] {
         .ColoredSprite2 => Shader.spirv(frag_colored_sprite),
         .ColoredSprite3 => Shader.spirv(frag_colored_sprite),
         .LightSource => Shader.spirv(frag_light_source),
+        .FlatLight => Shader.spirv(frag_flat_light),
         .Smoke => Shader.spirv(frag_smoke_spores_steam),
         .Spores => Shader.spirv(frag_smoke_spores_steam),
         .Steam => Shader.spirv(frag_smoke_spores_steam),
@@ -762,10 +1107,16 @@ pub fn fragment_spirv(id: ct.ShaderId) -> view [u32] {
         .DeathRain => Shader.spirv(frag_death_rain),
         .CustomDepth => Shader.spirv(frag_custom_depth),
         .Bloom => Shader.spirv(frag_bloom),
+        .SceneBlur => Shader.spirv(frag_scene_blur),
+        .SceneLighten => Shader.spirv(frag_scene_lighten),
+        .SceneOverlay => Shader.spirv(frag_scene_overlay),
+        .SceneSoftLight => Shader.spirv(frag_scene_soft_light),
+        .SceneMultiply => Shader.spirv(frag_scene_multiply),
+        .SceneRain => Shader.spirv(frag_scene_rain),
     }
 }
 
-test "all 19 rain world shaders emit valid spirv 1.5 word streams" {
+test "all 28 rain world shaders emit valid spirv 1.5 word streams" {
     let vs = vertex_spirv()
     assert(Slice.len(vs) > 16usize)
     assert(vs[0usize] == SPIRV_MAGIC)
