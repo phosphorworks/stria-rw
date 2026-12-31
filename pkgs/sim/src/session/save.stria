@@ -6,6 +6,7 @@
 module session/save
 
 import ai/world as sw
+import dlc/mods as mods_mod
 import math/custom as rwc
 import std/env as env
 import std/fs/ops as fs_ops
@@ -22,8 +23,10 @@ import world/cmd as rcmd
 pub const SAVE_MAGIC: u32 = 0x5653_5752u32 // "RWSV" LE
 pub const SAVE_VERSION_V1: u32 = 1u32
 pub const SAVE_VERSION_V2: u32 = 2u32
-pub const SAVE_VERSION: u32 = 3u32
+pub const SAVE_VERSION_V3: u32 = 3u32
+pub const SAVE_VERSION: u32 = 4u32
 pub const SAVE_HEADER_SIZE: usize = 20usize
+pub const GOURMAND_FOOD_QUEST_FULL_MASK: u32 = 0x003F_FFFFu32 // 22 items (bits 0..21)
 
 pub const MAX_SAVE_BYTES: usize = 8388608usize
 pub const MAX_STRING_LEN: usize = 1024usize
@@ -220,6 +223,14 @@ pub struct SaveState {
     scavenger_tolls_paid: Vec[u32],
     hunter_cycles_remaining: i32,
     campaign_completed: rcmd.CampaignEnding,
+    // SaveState v4 Downpour / DLC progression fields:
+    enabled_mods: mods_mod.EnabledMods,
+    gourmand_food_quest_mask: u32,
+    slugpups_unlocked: bool,
+    moon_heart_restored: bool,
+    spearmaster_broadcast_sent: bool,
+    chieftain_defeated: bool,
+    saint_attuned: bool,
 }
 
 fn check_vec_count(
@@ -258,6 +269,11 @@ fn validate_save_path(path: Str) fails SaveError {
 
 impl SaveState {
     pub fn new(slugcat_class: u8, den_room: Str) -> Self needs Alloc {
+        let vanilla = mods_mod.EnabledMods.vanilla()
+        Self.new_with_mods(slugcat_class, den_room, in vanilla)
+    }
+
+    pub fn new_with_mods(slugcat_class: u8, den_room: Str, in mods: mods_mod.EnabledMods) -> Self needs Alloc {
         let hunter_cycles = if slugcat_class == 2u8 { HUNTER_DEFAULT_CYCLES } else { 0i32 }
         Self.{
             cycle_number: 0u32,
@@ -282,6 +298,23 @@ impl SaveState {
             scavenger_tolls_paid: Vec.[u32].new(),
             hunter_cycles_remaining: hunter_cycles,
             campaign_completed: rcmd.CampaignEnding.None,
+            enabled_mods: mods,
+            gourmand_food_quest_mask: 0u32,
+            slugpups_unlocked: false,
+            moon_heart_restored: false,
+            spearmaster_broadcast_sent: false,
+            chieftain_defeated: false,
+            saint_attuned: false,
+        }
+    }
+
+    pub fn record_gourmand_food_bit(inout self: Self, bit_idx: u8) {
+        if bit_idx >= 22u8 {
+            return
+        }
+        self.gourmand_food_quest_mask = (self.gourmand_food_quest_mask | (1u32 << u32.from(bit_idx))) & GOURMAND_FOOD_QUEST_FULL_MASK
+        if self.gourmand_food_quest_mask == GOURMAND_FOOD_QUEST_FULL_MASK {
+            self.slugpups_unlocked = true
         }
     }
 
@@ -467,7 +500,7 @@ impl SaveState {
         if (self.karma < 0i32) or (self.karma > 9i32) or (self.karma_cap < 4i32) or (self.karma_cap > 9i32) or (self.karma > self.karma_cap) {
             fail SaveError.InvalidData
         }
-        if (self.slugcat_class > 2u8) or (self.food < 0i32) or (self.food > 64i32) {
+        if (self.slugcat_class > 8u8) or (self.food < 0i32) or (self.food > 64i32) {
             fail SaveError.InvalidData
         }
         if !math.is_finite_f32(self.flower_pos_x) or !math.is_finite_f32(self.flower_pos_y) {
@@ -549,6 +582,12 @@ impl SaveState {
                     fail SaveError.InvalidData
                 }
             }
+        }
+        if rcmd.campaign_ending_to_u8(self.campaign_completed) > 7u8 {
+            fail SaveError.InvalidData
+        }
+        if (self.gourmand_food_quest_mask & (~GOURMAND_FOOD_QUEST_FULL_MASK)) != 0u32 {
+            fail SaveError.InvalidData
         }
     }
 
@@ -658,6 +697,16 @@ impl SaveState {
             push_u32(inout out, self.scavenger_tolls_paid[i])
         }
 
+        // Version 4 trailing DLC / Downpour progression section (fixed 12 bytes):
+        Vec.push(inout out, mods_mod.EnabledMods.to_mask(in self.enabled_mods))
+        Vec.push(inout out, if self.slugpups_unlocked { 1u8 } else { 0u8 })
+        Vec.push(inout out, if self.moon_heart_restored { 1u8 } else { 0u8 })
+        Vec.push(inout out, if self.spearmaster_broadcast_sent { 1u8 } else { 0u8 })
+        Vec.push(inout out, if self.chieftain_defeated { 1u8 } else { 0u8 })
+        Vec.push(inout out, if self.saint_attuned { 1u8 } else { 0u8 })
+        push_u16(inout out, 0u16)
+        push_u32(inout out, self.gourmand_food_quest_mask)
+
         let total = Vec.len(out)
         let body_crc = crc32.ieee(Slice.sub(Vec.as_slice(out), SAVE_HEADER_SIZE, total))
         patch_u32(inout out, 0usize, SAVE_MAGIC)
@@ -691,7 +740,7 @@ impl SaveState {
             fail SaveError.InvalidMagic
         }
         let ver = read_u32(data, inout cur)?
-        if (ver != SAVE_VERSION_V1) and (ver != SAVE_VERSION_V2) and (ver != SAVE_VERSION) {
+        if (ver != SAVE_VERSION_V1) and (ver != SAVE_VERSION_V2) and (ver != SAVE_VERSION_V3) and (ver != SAVE_VERSION) {
             fail SaveError.UnsupportedVersion
         }
         let declared_len = read_u32(data, inout cur)?
@@ -716,7 +765,8 @@ impl SaveState {
             fail SaveError.InvalidData
         }
         let slug_cls = read_u8(data, inout cur)?
-        if slug_cls > 2u8 {
+        let max_cls: u8 = if ver >= SAVE_VERSION { 8u8 } else { 2u8 }
+        if slug_cls > max_cls {
             fail SaveError.InvalidData
         }
         let _pad = read_u16(data, inout cur)?
@@ -847,7 +897,15 @@ impl SaveState {
         var read_pearls = Vec.[u16].new()
         var tolls_paid = Vec.[u32].new()
 
-        if ver >= SAVE_VERSION {
+        var enabled_mods = mods_mod.EnabledMods.vanilla()
+        var gourmand_food_quest_mask: u32 = 0u32
+        var slugpups_unlocked = false
+        var moon_heart_restored = false
+        var spearmaster_broadcast_sent = false
+        var chieftain_defeated = false
+        var saint_attuned = false
+
+        if ver >= SAVE_VERSION_V3 {
             let mark_b = read_u8(data, inout cur)?
             if mark_b > 1u8 { fail SaveError.InvalidData }
             has_mark = mark_b != 0u8
@@ -857,7 +915,8 @@ impl SaveState {
             if rev_b > 1u8 { fail SaveError.InvalidData }
             revived_hunter = rev_b != 0u8
             let end_b = read_u8(data, inout cur)?
-            if end_b > 2u8 { fail SaveError.InvalidData }
+            let max_end: u8 = if ver >= SAVE_VERSION { 7u8 } else { 2u8 }
+            if end_b > max_end { fail SaveError.InvalidData }
             ending = rcmd.campaign_ending_from_u8(end_b)
             hunter_cycles = read_i32(data, inout cur)?
             if (hunter_cycles < -100i32) or (hunter_cycles > 1000i32) {
@@ -911,6 +970,34 @@ impl SaveState {
             }
         }
 
+        if ver >= SAVE_VERSION {
+            let mod_mask = read_u8(data, inout cur)?
+            match mods_mod.EnabledMods.from_mask_checked(mod_mask) {
+                .Some(em) => { enabled_mods = em }
+                .None => { fail SaveError.InvalidData }
+            }
+            let pup_b = read_u8(data, inout cur)?
+            if pup_b > 1u8 { fail SaveError.InvalidData }
+            slugpups_unlocked = pup_b != 0u8
+            let mh_b = read_u8(data, inout cur)?
+            if mh_b > 1u8 { fail SaveError.InvalidData }
+            moon_heart_restored = mh_b != 0u8
+            let sb_b = read_u8(data, inout cur)?
+            if sb_b > 1u8 { fail SaveError.InvalidData }
+            spearmaster_broadcast_sent = sb_b != 0u8
+            let ch_b = read_u8(data, inout cur)?
+            if ch_b > 1u8 { fail SaveError.InvalidData }
+            chieftain_defeated = ch_b != 0u8
+            let sa_b = read_u8(data, inout cur)?
+            if sa_b > 1u8 { fail SaveError.InvalidData }
+            saint_attuned = sa_b != 0u8
+            let _v4_pad = read_u16(data, inout cur)?
+            gourmand_food_quest_mask = read_u32(data, inout cur)?
+            if (gourmand_food_quest_mask & (~GOURMAND_FOOD_QUEST_FULL_MASK)) != 0u32 {
+                fail SaveError.InvalidData
+            }
+        }
+
         if cur != total {
             fail SaveError.InvalidData
         }
@@ -938,6 +1025,13 @@ impl SaveState {
             scavenger_tolls_paid: move tolls_paid,
             hunter_cycles_remaining: hunter_cycles,
             campaign_completed: ending,
+            enabled_mods: enabled_mods,
+            gourmand_food_quest_mask: gourmand_food_quest_mask,
+            slugpups_unlocked: slugpups_unlocked,
+            moon_heart_restored: moon_heart_restored,
+            spearmaster_broadcast_sent: spearmaster_broadcast_sent,
+            chieftain_defeated: chieftain_defeated,
+            saint_attuned: saint_attuned,
         }
     }
 
@@ -1029,6 +1123,23 @@ impl SaveState {
         rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.scavenger_tolls_paid)))
         for i in 0usize..Vec.len(self.scavenger_tolls_paid) {
             rwc.StateHasher.write_u32(inout h, self.scavenger_tolls_paid[i])
+        }
+        // Only hash v4 DLC fields when non-default so vanilla SaveState hashes stay 100% untouched!
+        if mods_mod.EnabledMods.any_enabled(in self.enabled_mods) or
+            (self.gourmand_food_quest_mask != 0u32) or
+            self.slugpups_unlocked or
+            self.moon_heart_restored or
+            self.spearmaster_broadcast_sent or
+            self.chieftain_defeated or
+            self.saint_attuned {
+            rwc.StateHasher.write_u8(inout h, 0xD4u8)
+            mods_mod.EnabledMods.hash_into(in self.enabled_mods, inout h)
+            rwc.StateHasher.write_u32(inout h, self.gourmand_food_quest_mask)
+            rwc.StateHasher.write_bool(inout h, self.slugpups_unlocked)
+            rwc.StateHasher.write_bool(inout h, self.moon_heart_restored)
+            rwc.StateHasher.write_bool(inout h, self.spearmaster_broadcast_sent)
+            rwc.StateHasher.write_bool(inout h, self.chieftain_defeated)
+            rwc.StateHasher.write_bool(inout h, self.saint_attuned)
         }
     }
 }
@@ -1215,10 +1326,10 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in decoded.communities, sw.COMM_SCAVENGERS, 0u32), 0.6f32, 1.0e-4f32))
     assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in decoded.communities, sw.COMM_SCAVENGERS, 1u32), 0.3f32, 1.0e-4f32))
 
-    // Backwards compatibility: v1 save without trailing v2/v3 sections decodes cleanly!
-    // Base empty v3 trailing bytes = v2 (36B) + v3 (20B) = 56B.
+    // Backwards compatibility: v1 save without trailing v2/v3/v4 sections decodes cleanly!
+    // Base empty v4 trailing bytes = v2 (36B) + v3 (20B) + v4 (12B) = 68B.
     var v1_buf = SaveState.encode(in SaveState.new(0u8, ""))
-    let v1_len = Vec.len(v1_buf) - 56usize
+    let v1_len = Vec.len(v1_buf) - 68usize
     Vec.resize(inout v1_buf, v1_len, 0u8)
     patch_u32(inout v1_buf, 4usize, SAVE_VERSION_V1)
     reseal_save_crc(inout v1_buf)
@@ -1229,9 +1340,9 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in v1_dec.communities, sw.COMM_SCAVENGERS, 0u32), 0.0f32, 1.0e-5f32))
     assert((!v1_dec.has_mark_of_communication) and (v1_dec.moon_neurons_remaining == 5u8))
 
-    // Backwards compatibility: v2 save without trailing v3 section decodes cleanly!
+    // Backwards compatibility: v2 save without trailing v3/v4 sections decodes cleanly!
     var v2_buf = SaveState.encode(in SaveState.new(2u8, "LF_S01"))
-    let v2_len = Vec.len(v2_buf) - 20usize
+    let v2_len = Vec.len(v2_buf) - 32usize
     Vec.resize(inout v2_buf, v2_len, 0u8)
     patch_u32(inout v2_buf, 4usize, SAVE_VERSION_V2)
     reseal_save_crc(inout v2_buf)
@@ -1240,6 +1351,18 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
         return
     }
     assert((v2_dec.slugcat_class == 2u8) and (v2_dec.hunter_cycles_remaining == HUNTER_DEFAULT_CYCLES) and (v2_dec.moon_neurons_remaining == 5u8))
+
+    // Backwards compatibility: v3 save without trailing v4 section decodes cleanly!
+    var v3_buf = SaveState.encode(in SaveState.new(1u8, "SU_S01"))
+    let v3_len = Vec.len(v3_buf) - 12usize
+    Vec.resize(inout v3_buf, v3_len, 0u8)
+    patch_u32(inout v3_buf, 4usize, SAVE_VERSION_V3)
+    reseal_save_crc(inout v3_buf)
+    let v3_dec = SaveState.decode(Vec.as_slice(v3_buf)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((v3_dec.slugcat_class == 1u8) and (!v3_dec.enabled_mods.msc) and (v3_dec.gourmand_food_quest_mask == 0u32))
 
     // Corrupt byte fails with ChecksumMismatch.
     var bad = SaveState.encode(in st)
@@ -1336,10 +1459,10 @@ test "save v2 communities validation duplicate slots out of range nan dos and hi
     let after_like = sw.CreatureCommunities.like_of_player(in st_dec.communities, sw.COMM_SCAVENGERS, 0u32)
     assert((after_like > 0.0f32) and (after_like < before_like))
 
-    // Helper: base empty v2 save (truncate trailing 20B v3 section and tag version=2) has communities section at (len - 36):
+    // Helper: base empty v2 save (truncate trailing 20B v3 + 12B v4 sections and tag version=2) has communities section at (len - 36):
     let base_empty = SaveState.new(0u8, "")
     var v2_template = SaveState.encode(in base_empty)
-    let v2_tlen = Vec.len(v2_template) - 20usize
+    let v2_tlen = Vec.len(v2_template) - 32usize
     Vec.resize(inout v2_template, v2_tlen, 0u8)
     patch_u32(inout v2_template, 4usize, SAVE_VERSION_V2)
     reseal_save_crc(inout v2_template)
@@ -1528,8 +1651,13 @@ test "save v3 negative decode validation duplicates dos truncation and grant_mar
 
     // 3. Raw wire decode rejects corrupt v3 fields, karma_cap < 4, DoS counts, truncation, duplicates, and trailing bytes!
     let base = SaveState.new(0u8, "")
-    let v3_tmpl = SaveState.encode(in base)
-    // v3 tail layout at end of empty SaveState:
+    var v3_tmpl = SaveState.encode(in base)
+    // Trim trailing 12B v4 section and tag version=3 so v3 wire validation tests run cleanly on v3!
+    let v3_tlen = Vec.len(v3_tmpl) - 12usize
+    Vec.resize(inout v3_tmpl, v3_tlen, 0u8)
+    patch_u32(inout v3_tmpl, 4usize, SAVE_VERSION_V3)
+    reseal_save_crc(inout v3_tmpl)
+    // v3 tail layout at end of empty v3 SaveState:
     // [mark:1, moon_n:1, rev:1, end:1, h_cyc:4, e_cnt:4, p_cnt:4, t_cnt:4] = 20 bytes from end!
     let v3_off = Vec.len(v3_tmpl) - 20usize
 
@@ -1608,4 +1736,93 @@ test "save v3 negative decode validation duplicates dos truncation and grant_mar
     assert(decode_fails_with(Vec.as_slice(enc_dp), in SaveError.InvalidData))
     let enc_dt = SaveState.encode(in bad_dup_toll)
     assert(decode_fails_with(Vec.as_slice(enc_dt), in SaveError.InvalidData))
+}
+
+test "save v4 downpour roundtrip food quest unlock and strict negative decode validation" {
+    let dp = mods_mod.EnabledMods.downpour()
+    var st = SaveState.new_with_mods(3u8, "OE_S01", in dp)
+    for bi in 0u8..22u8 {
+        SaveState.record_gourmand_food_bit(inout st, bi)
+    }
+    assert((st.gourmand_food_quest_mask == GOURMAND_FOOD_QUEST_FULL_MASK) and st.slugpups_unlocked)
+    st.moon_heart_restored = true
+    st.spearmaster_broadcast_sent = true
+    st.chieftain_defeated = true
+    st.saint_attuned = true
+    st.campaign_completed = rcmd.CampaignEnding.JourneyEnd
+
+    let enc = SaveState.encode_checked(in st) catch |_| {
+        assert(false)
+        return
+    }
+    let dec = SaveState.decode(Vec.as_slice(enc)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(dec.enabled_mods.msc and (!dec.enabled_mods.watcher))
+    assert(dec.slugcat_class == 3u8)
+    assert((dec.gourmand_food_quest_mask == GOURMAND_FOOD_QUEST_FULL_MASK) and dec.slugpups_unlocked)
+    assert(dec.moon_heart_restored and dec.spearmaster_broadcast_sent and dec.chieftain_defeated and dec.saint_attuned)
+    assert(rcmd.campaign_ending_to_u8(dec.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.JourneyEnd))
+
+    // Negative v4 validation: unknown mod bits, invalid bool bytes, high bits in food quest mask, ending > 7, slugcat > 8!
+    let base_v4 = SaveState.encode(in SaveState.new(3u8, ""))
+    let v4_off = Vec.len(base_v4) - 12usize
+
+    // Unknown mod bit (0x80) rejected!
+    var bad_mod = Vec.[u8].with_capacity(Vec.len(base_v4))
+    for bi in 0usize..Vec.len(base_v4) { Vec.push(inout bad_mod, base_v4[bi]) }
+    bad_mod[v4_off] = 0x80u8
+    reseal_save_crc(inout bad_mod)
+    assert(decode_fails_with(Vec.as_slice(bad_mod), in SaveError.InvalidData))
+
+    // Non-boolean bytes at all 5 v4 boolean offsets rejected!
+    for boff in 1usize..6usize {
+        var bad_b = Vec.[u8].with_capacity(Vec.len(base_v4))
+        for bi in 0usize..Vec.len(base_v4) { Vec.push(inout bad_b, base_v4[bi]) }
+        bad_b[v4_off + boff] = 2u8
+        reseal_save_crc(inout bad_b)
+        assert(decode_fails_with(Vec.as_slice(bad_b), in SaveError.InvalidData))
+    }
+
+    // Truncated v4 trailer -> UnexpectedEof!
+    var trunc_v4 = Vec.[u8].with_capacity(Vec.len(base_v4) - 4usize)
+    for bi in 0usize..(Vec.len(base_v4) - 4usize) { Vec.push(inout trunc_v4, base_v4[bi]) }
+    reseal_save_crc(inout trunc_v4)
+    assert(decode_fails_with(Vec.as_slice(trunc_v4), in SaveError.UnexpectedEof))
+
+    // v4 trailing garbage byte -> InvalidData!
+    var trail_v4 = Vec.[u8].with_capacity(Vec.len(base_v4) + 1usize)
+    for bi in 0usize..Vec.len(base_v4) { Vec.push(inout trail_v4, base_v4[bi]) }
+    Vec.push(inout trail_v4, 0x5Au8)
+    reseal_save_crc(inout trail_v4)
+    assert(decode_fails_with(Vec.as_slice(trail_v4), in SaveError.InvalidData))
+
+    // Invalid high bit (bit 22) in gourmand_food_quest_mask rejected on both encode_checked and decode!
+    var bad_fq_st = SaveState.new_with_mods(3u8, "", in dp)
+    bad_fq_st.gourmand_food_quest_mask = 0x0040_0000u32
+    assert(encode_fails_with(in bad_fq_st, in SaveError.InvalidData))
+    let bad_fq_raw = SaveState.encode(in bad_fq_st)
+    assert(decode_fails_with(Vec.as_slice(bad_fq_raw), in SaveError.InvalidData))
+
+    // v4 campaign_ending > 7 rejected!
+    var bad_end4 = Vec.[u8].with_capacity(Vec.len(base_v4))
+    for bi in 0usize..Vec.len(base_v4) { Vec.push(inout bad_end4, base_v4[bi]) }
+    bad_end4[v4_off - 20usize + 3usize] = 8u8
+    reseal_save_crc(inout bad_end4)
+    assert(decode_fails_with(Vec.as_slice(bad_end4), in SaveError.InvalidData))
+
+    // v4 slugcat_class > 8 rejected!
+    var bad_cls4 = SaveState.new(9u8, "")
+    assert(encode_fails_with(in bad_cls4, in SaveError.InvalidData))
+    let bad_cls4_raw = SaveState.encode(in bad_cls4)
+    assert(decode_fails_with(Vec.as_slice(bad_cls4_raw), in SaveError.InvalidData))
+
+    // v3 wire rejects Downpour slugcat_class == 3u8!
+    var v3_bad_cls = SaveState.encode(in SaveState.new(3u8, ""))
+    let v3_blen = Vec.len(v3_bad_cls) - 12usize
+    Vec.resize(inout v3_bad_cls, v3_blen, 0u8)
+    patch_u32(inout v3_bad_cls, 4usize, SAVE_VERSION_V3)
+    reseal_save_crc(inout v3_bad_cls)
+    assert(decode_fails_with(Vec.as_slice(v3_bad_cls), in SaveError.InvalidData))
 }

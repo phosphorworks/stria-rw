@@ -1,0 +1,233 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Downpour / MoreSlugcats item mechanics: GooieDuck WormGrass repulsion, FireEgg warmth & fiery blast,
+// SingularityBomb implosive vortex pull + black-hole detonation, ElectricSpear charge zaps,
+// LillyPuck dual spear/food glow, GlowWeed underwater light, and EnergyCell Rarefaction Cell propulsion.
+
+module dlc/msc/items
+
+import dlc/mods as mods_mod
+import entities/items as items_mod
+import math/custom as rwc
+import physics/chunks as pchunks
+import std/math as math
+import world/cmd as rcmd
+
+pub const SINGULARITY_VORTEX_TICKS: u16 = 36u16
+pub const SINGULARITY_PULL_RADIUS: f32 = 240.0f32
+pub const SINGULARITY_KILL_RADIUS: f32 = 165.0f32
+pub const FIRE_EGG_BLAST_RADIUS: f32 = 115.0f32
+pub const FIRE_EGG_WARMTH_RADIUS: f32 = 150.0f32
+pub const GOOIE_DUCK_REPEL_RADIUS: f32 = 120.0f32
+
+// Returns true if an active GooieDuck is near (x, y) — repelling WormGrass from grabbing the target!
+pub fn has_gooie_duck_repellent(
+    in items: items_mod.ItemStore,
+    in chunks: pchunks.BodyChunkTable,
+    x: f32,
+    y: f32,
+) -> bool {
+    if !math.is_finite_f32(x) or !math.is_finite_f32(y) {
+        return false
+    }
+    let duck_id = items_mod.item_kind_to_u8(items_mod.ItemKind.GooieDuck)
+    let target = rwc.Vec2.new(x, y)
+    let n = Vec.len(items.alive)
+    let cn = Vec.len(chunks.alive)
+    for i in 0usize..n {
+        if (!items.alive[i]) or (items_mod.item_kind_to_u8(items.kind[i]) != duck_id) {
+            continue
+        }
+        let ci = usize.from(items.chunk_idx[i])
+        if (ci >= cn) or (!chunks.alive[ci]) {
+            continue
+        }
+        let ip = rwc.Vec2.new(chunks.pos_x[ci], chunks.pos_y[ci])
+        if math.is_finite_f32(ip.x) and math.is_finite_f32(ip.y) and rwc.dist_less(target, ip, GOOIE_DUCK_REPEL_RADIUS) {
+            return true
+        }
+    }
+    false
+}
+
+// Computes total warmth rate contributed by nearby Lanterns and FireEggs (reduces Saint hypothermia).
+pub fn nearby_warmth_at(
+    in items: items_mod.ItemStore,
+    in chunks: pchunks.BodyChunkTable,
+    x: f32,
+    y: f32,
+) -> f32 {
+    if !math.is_finite_f32(x) or !math.is_finite_f32(y) {
+        return 0.0f32
+    }
+    let target = rwc.Vec2.new(x, y)
+    let n = Vec.len(items.alive)
+    let cn = Vec.len(chunks.alive)
+    var warmth: f32 = 0.0f32
+    for i in 0usize..n {
+        if !items.alive[i] {
+            continue
+        }
+        let (rad, rate) = match items.kind[i] {
+            .FireEgg => (FIRE_EGG_WARMTH_RADIUS, 0.0085f32),
+            .Lantern => (125.0f32, 0.0055f32),
+            _ => (0.0f32, 0.0f32),
+        }
+        if rate <= 0.0f32 {
+            continue
+        }
+        let ci = usize.from(items.chunk_idx[i])
+        if (ci >= cn) or (!chunks.alive[ci]) {
+            continue
+        }
+        let ip = rwc.Vec2.new(chunks.pos_x[ci], chunks.pos_y[ci])
+        if math.is_finite_f32(ip.x) and math.is_finite_f32(ip.y) and rwc.dist_less(target, ip, rad) {
+            warmth = warmth + rate
+        }
+    }
+    if math.is_finite_f32(warmth) {
+        math.clamp_f32(warmth, 0.0f32, 0.025f32)
+    } else {
+        0.0f32
+    }
+}
+
+// Returns true if an item kind acts as a portable light source (Lantern, GlowWeed, LillyPuck, FireEgg, EnergyCell).
+pub fn item_provides_light(k: items_mod.ItemKind, msc_enabled: bool) -> bool {
+    match k {
+        .Lantern => true,
+        .GlowWeed | .LillyPuck | .FireEgg | .EnergyCell => msc_enabled,
+        _ => false,
+    }
+}
+
+// Steps active SingularityBomb implosive vortices: pulls nearby non-kinematic chunks inward and
+// triggers lethal black-hole detonation on SINGULARITY_VORTEX_TICKS!
+pub fn step_singularity_vortices(
+    in mods: mods_mod.EnabledMods,
+    room_idx: u32,
+    inout items: items_mod.ItemStore,
+    inout chunks: pchunks.BodyChunkTable,
+    inout out_cmds: Vec[rcmd.RoomCmd],
+) needs Alloc {
+    if !mods.msc {
+        return
+    }
+    let sing_id = items_mod.item_kind_to_u8(items_mod.ItemKind.SingularityBomb)
+    let n = Vec.len(items.alive)
+    let cn = Vec.len(chunks.alive)
+    for i in 0usize..n {
+        if (!items.alive[i]) or (items_mod.item_kind_to_u8(items.kind[i]) != sing_id) {
+            continue
+        }
+        let vt = items.vortex_timer[i]
+        if vt == 0u16 {
+            continue
+        }
+        let bci = usize.from(items.chunk_idx[i])
+        if (bci >= cn) or (!chunks.alive[bci]) {
+            continue
+        }
+        let bx = chunks.pos_x[bci]
+        let by = chunks.pos_y[bci]
+        if !math.is_finite_f32(bx) or !math.is_finite_f32(by) {
+            items_mod.ItemStore.despawn(inout items, inout chunks, u32.trunc(i))
+            continue
+        }
+        let center = rwc.Vec2.new(bx, by)
+
+        // Implosive radial suction pulls every nearby non-kinematic chunk toward the black-hole core!
+        let pull_scale = 0.65f32 + ((f32.from(vt) / f32.from(SINGULARITY_VORTEX_TICKS)) * 2.1f32)
+        for ci in 0usize..cn {
+            if (ci == bci) or (!chunks.alive[ci]) or chunks.kinematic[ci] {
+                continue
+            }
+            let cx = chunks.pos_x[ci]
+            let cy = chunks.pos_y[ci]
+            if !math.is_finite_f32(cx) or !math.is_finite_f32(cy) {
+                continue
+            }
+            let dx = bx - cx
+            let dy = by - cy
+            let d2 = (dx * dx) + (dy * dy)
+            if !math.is_finite_f32(d2) or (d2 < 1.0f32) or (d2 > (SINGULARITY_PULL_RADIUS * SINGULARITY_PULL_RADIUS)) {
+                continue
+            }
+            let d = math.sqrt_f32(d2)
+            if !math.is_finite_f32(d) or (d < 1.0f32) {
+                continue
+            }
+            let falloff = math.clamp_f32(1.0f32 - (d / SINGULARITY_PULL_RADIUS), 0.1f32, 1.0f32)
+            let force = pull_scale * falloff
+            let vx = chunks.vel_x[ci] + ((dx / d) * force)
+            let vy = chunks.vel_y[ci] + ((dy / d) * force)
+            if math.is_finite_f32(vx) and math.is_finite_f32(vy) {
+                chunks.vel_x[ci] = math.clamp_f32(vx, -24.0f32, 24.0f32)
+                chunks.vel_y[ci] = math.clamp_f32(vy, -24.0f32, 24.0f32)
+            }
+        }
+
+        if vt >= SINGULARITY_VORTEX_TICKS {
+            items_mod.ItemStore.push_impact_event(inout items, items_mod.ItemImpactEvent.{
+                item_kind: items_mod.ItemKind.SingularityBomb,
+                thrower_is_creature: items.thrower_is_creature[i],
+                pad0: 0u16,
+                thrower_id: items.thrower_id[i],
+                pos_x: center.x,
+                pos_y: center.y,
+            })
+            Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                room_idx: room_idx,
+                sound_kind: rcmd.SOUND_HINT_SINGULARITY_IMPLODE,
+                pad0: 0u16,
+                pos_x: center.x,
+                pos_y: center.y,
+                volume: 1.0f32,
+            }))
+            items_mod.ItemStore.despawn(inout items, inout chunks, u32.trunc(i))
+        } else {
+            items.vortex_timer[i] = vt + 1u16
+        }
+    }
+}
+
+test "msc items gooieduck repulsion fire egg warmth singularity vortex and electric spear charges" {
+    var chunks = pchunks.BodyChunkTable.new()
+    var items = items_mod.ItemStore.new()
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    let mods_on = mods_mod.EnabledMods.downpour()
+    let mods_off = mods_mod.EnabledMods.vanilla()
+
+    // 1. GooieDuck repels WormGrass within GOOIE_DUCK_REPEL_RADIUS.
+    assert(!has_gooie_duck_repellent(in items, in chunks, 100.0f32, 50.0f32))
+    let _ = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.GooieDuck, 120.0f32, 50.0f32)
+    assert(has_gooie_duck_repellent(in items, in chunks, 100.0f32, 50.0f32))
+    assert(!has_gooie_duck_repellent(in items, in chunks, 400.0f32, 50.0f32))
+
+    // 2. FireEgg warmth & light gating.
+    let _ = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.FireEgg, 200.0f32, 60.0f32)
+    assert(nearby_warmth_at(in items, in chunks, 210.0f32, 60.0f32) > 0.005f32)
+    assert(item_provides_light(items_mod.ItemKind.GlowWeed, true))
+    assert(!item_provides_light(items_mod.ItemKind.GlowWeed, false))
+
+    // 3. ElectricSpear spawns with 3 charges.
+    let es = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.ElectricSpear, 140.0f32, 60.0f32)
+    assert(items.charges[usize.from(es)] == 3u8)
+
+    // 4. SingularityBomb vortex pulls nearby chunk inward and detonates cleanly when MSC enabled (no-op when disabled).
+    let target_c = pchunks.BodyChunkTable.add_chunk(inout chunks, 380.0f32, 80.0f32, 8.0f32, 0.7f32, pchunks.OWNER_PLAYER, 0u32, 0u8)
+    let sb = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.SingularityBomb, 300.0f32, 80.0f32)
+    items.vortex_timer[usize.from(sb)] = 1u16
+    chunks.kinematic[usize.from(items.chunk_idx[usize.from(sb)])] = true
+    // Disabled mods must not step vortex!
+    step_singularity_vortices(in mods_off, 0u32, inout items, inout chunks, inout cmds)
+    assert(items.vortex_timer[usize.from(sb)] == 1u16)
+    // Enabled MSC pulls chunk left toward 300 and detonates after SINGULARITY_VORTEX_TICKS!
+    for _ in 0u16..SINGULARITY_VORTEX_TICKS {
+        step_singularity_vortices(in mods_on, 0u32, inout items, inout chunks, inout cmds)
+    }
+    assert(chunks.vel_x[usize.from(target_c)] < -1.0f32)
+    assert(!items.alive[usize.from(sb)])
+    assert(items_mod.ItemStore.impact_event_count(in items) == 1usize)
+}

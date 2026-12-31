@@ -1,0 +1,700 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Downpour / MoreSlugcats playable campaign metadata and end-to-end progression verification
+// across Gourmand (Outer Expanse), Artificer (Metropolis), Rivulet (Moon Heart), Spearmaster
+// (Communications Array), Saint (Rubicon), and Inv (SingularityBomb), plus 1T==2T==4T==8T
+// determinism, runtime gating, and zero steady-state allocation tests.
+
+module dlc/msc/campaigns
+
+import ai/world as sw
+import dlc/mods as mods_mod
+import dlc/msc/creatures as msc_cr
+import dlc/msc/items as msc_items
+import dlc/msc/slugcats as msc_slug
+import entities/items as items_mod
+import entities/player as player_mod
+import math/custom as rwc
+import pack/atlases as pa_c
+import pack/audio as pau_c
+import pack/images as pi_c
+import pack/screens as ps_c
+import pack/world as pworld
+import physics/chunks as pchunks
+import scenario as scen
+import session/game as game_mod
+import session/save as save_mod
+import std/core as core
+import std/mem as mem
+import story/void/sea as void_mod
+import world/cmd as rcmd
+import world/doors as doors_mod
+
+@flat
+pub struct CampaignInfo {
+    slugcat_class: player_mod.SlugcatClass,
+    is_msc: bool,
+    requires_unlock: bool,
+    pad0: u8,
+    default_cycle_ticks: i32,
+    expected_ending: rcmd.CampaignEnding,
+    pad1: u8,
+    pad2: u16,
+}
+
+@no_drop_alloc
+pub fn campaign_info(cls: player_mod.SlugcatClass) -> CampaignInfo {
+    match cls {
+        .Survivor => CampaignInfo.{ slugcat_class: cls, is_msc: false, requires_unlock: false, pad0: 0u8, default_cycle_ticks: 14400i32, expected_ending: rcmd.CampaignEnding.Ascended, pad1: 0u8, pad2: 0u16 },
+        .Monk => CampaignInfo.{ slugcat_class: cls, is_msc: false, requires_unlock: false, pad0: 0u8, default_cycle_ticks: 16800i32, expected_ending: rcmd.CampaignEnding.Ascended, pad1: 0u8, pad2: 0u16 },
+        .Hunter => CampaignInfo.{ slugcat_class: cls, is_msc: false, requires_unlock: true, pad0: 0u8, default_cycle_ticks: 14400i32, expected_ending: rcmd.CampaignEnding.Ascended, pad1: 0u8, pad2: 0u16 },
+        .Gourmand => CampaignInfo.{ slugcat_class: cls, is_msc: true, requires_unlock: false, pad0: 0u8, default_cycle_ticks: 14400i32, expected_ending: rcmd.CampaignEnding.JourneyEnd, pad1: 0u8, pad2: 0u16 },
+        .Artificer => CampaignInfo.{ slugcat_class: cls, is_msc: true, requires_unlock: false, pad0: 0u8, default_cycle_ticks: 14400i32, expected_ending: rcmd.CampaignEnding.ChieftainKill, pad1: 0u8, pad2: 0u16 },
+        .Rivulet => CampaignInfo.{ slugcat_class: cls, is_msc: true, requires_unlock: false, pad0: 0u8, default_cycle_ticks: 7200i32, expected_ending: rcmd.CampaignEnding.HeartRestored, pad1: 0u8, pad2: 0u16 },
+        .Spearmaster => CampaignInfo.{ slugcat_class: cls, is_msc: true, requires_unlock: true, pad0: 0u8, default_cycle_ticks: 14400i32, expected_ending: rcmd.CampaignEnding.BroadcastSent, pad1: 0u8, pad2: 0u16 },
+        .Saint => CampaignInfo.{ slugcat_class: cls, is_msc: true, requires_unlock: true, pad0: 0u8, default_cycle_ticks: 12000i32, expected_ending: rcmd.CampaignEnding.SaintAscension, pad1: 0u8, pad2: 0u16 },
+        .Inv => CampaignInfo.{ slugcat_class: cls, is_msc: true, requires_unlock: true, pad0: 0u8, default_cycle_ticks: 12000i32, expected_ending: rcmd.CampaignEnding.Ascended, pad1: 0u8, pad2: 0u16 },
+    }
+}
+
+pub fn campaign_start_region_code(cls: player_mod.SlugcatClass) -> Str {
+    match cls {
+        .Survivor | .Monk => "SU",
+        .Hunter => "LF",
+        .Gourmand => "SH",
+        .Artificer => "GW",
+        .Rivulet => "DS",
+        .Spearmaster => "SU",
+        .Saint => "SI",
+        .Inv => "SH",
+    }
+}
+
+fn empty_atlas_c() -> Vec[u8] needs Alloc {
+    let b = pa_c.AtlasPackBuilder.new()
+    pa_c.AtlasPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_audio_c() -> Vec[u8] needs Alloc {
+    let b = pau_c.AudioPackBuilder.new()
+    pau_c.AudioPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_images_c() -> Vec[u8] needs Alloc {
+    let b = pi_c.ImagePackBuilder.new()
+    pi_c.ImagePackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+fn empty_screens_c() -> Vec[u8] needs Alloc {
+    let b = ps_c.ScreenPackBuilder.new()
+    ps_c.ScreenPackBuilder.build(in b) catch |_| Vec.[u8].new()
+}
+
+// Builds a synthetic 8-room Downpour scenario with all 5 campaign objective rooms + gate + blizzard + arena rooms.
+fn make_downpour_test_scenario() -> scen.Scenario needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let _ = pworld.WorldPackBuilder.add_region(inout wb, "DP", pworld.RegionEntry.{
+        code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+        default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+        first_room: 0u32, room_count: 8u32, first_gate: 0u32, gate_count: 0u32,
+        first_shelter: 0u32, shelter_count: 1u32, first_subregion: 0u32, subregion_count: 0u32,
+        first_template: 0u32, template_count: 0u32,
+    }) catch |_| 0u32
+
+    for r in 0u32..8u32 {
+        let w: u32 = 24u32
+        let h: u32 = 14u32
+        let tile_off = u32.trunc(Vec.len(wb.tiles))
+        for x in 0u32..w {
+            for pack_y in 0u32..h {
+                let sim_ty = rwc.pack_y_to_sim_ty(i32.trunc(pack_y), h)
+                var cell = pworld.TileCell.air()
+                if (sim_ty == 0i32) or (pack_y == 0u32) or (x == 0u32) or (x == (w - 1u32)) {
+                    cell.terrain = pworld.TERRAIN_SOLID
+                }
+                Vec.push(inout wb.tiles, cell)
+                Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+                Vec.push(inout wb.aimap, 0u8)
+            }
+        }
+        let rname = if r == 0u32 {
+            "OE_FINAL03"
+        } else if r == 1u32 {
+            "LC_FINAL"
+        } else if r == 2u32 {
+            "SL_AI"
+        } else if r == 3u32 {
+            "SI_A07"
+        } else if r == 4u32 {
+            "HR_FINAL"
+        } else if r == 5u32 {
+            "DP_S01"
+        } else if r == 6u32 {
+            "DP_BLIZZ"
+        } else {
+            "DP_ARENA"
+        }
+        let is_sh = r == 5u32
+        let is_water = r == 7u32
+        var settings_idx = 0xFFFF_FFFFu32
+        if r == 6u32 {
+            settings_idx = u32.trunc(Vec.len(wb.settings))
+            var rs = pworld.RoomSettingsEntry.default_entry()
+            rs.danger_type = pworld.DANGER_BLIZZARD
+            Vec.push(inout wb.settings, rs)
+        }
+        let rflags = if is_sh {
+            pworld.ROOM_FLAG_IS_SHELTER | pworld.ROOM_FLAG_BORDER_SOLID
+        } else if is_water {
+            pworld.ROOM_FLAG_HAS_WATER | pworld.ROOM_FLAG_BORDER_SOLID
+        } else {
+            pworld.ROOM_FLAG_BORDER_SOLID
+        }
+        let _ = pworld.WorldPackBuilder.add_room(inout wb, rname, pworld.RoomEntry.{
+            name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+            width: w, height: h, water_level: if is_water { 6i32 } else { -1i32 }, default_water: if is_water { 6i32 } else { -1i32 },
+            flags: rflags,
+            camera_first: 0u32, camera_count: 0u32, tile_offset: tile_off, tile_len: w * h,
+            exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+            node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+            effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+            spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+            settings_idx: settings_idx, terrain_prox_offset: tile_off, aimap_offset: tile_off, reserved: 0u32,
+        }) catch |_| 0u32
+    }
+
+    scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_c(),
+        empty_audio_c(),
+        empty_images_c(),
+        empty_screens_c(),
+    ) catch |_| {
+        assert(false)
+        return make_downpour_test_scenario()
+    }
+}
+
+test "msc all five downpour campaigns plus inv end to end" {
+    let sc = make_downpour_test_scenario()
+    let dp = mods_mod.EnabledMods.downpour()
+    let neutral = player_mod.PlayerInput.neutral()
+
+    // 1. Gourmand: reaches OE_FINAL03 -> JourneyEnd, completes 22-item Food Quest -> unlocks Slugpups!
+    var w_gourm = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Gourmand, 1200i32, in dp)
+    for bi in 0u8..22u8 {
+        save_mod.SaveState.record_gourmand_food_bit(inout w_gourm.meta.save, bi)
+    }
+    assert(w_gourm.meta.save.slugpups_unlocked)
+    game_mod.SimWorld.step_sequential(inout w_gourm, in sc, in neutral)
+    assert(rcmd.campaign_ending_to_u8(w_gourm.meta.save.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.JourneyEnd))
+
+    // 2. Artificer: permanent hostile Scavenger rep (-1.0), kills ScavengerKing -> ChieftainKill + chieftain_defeated!
+    var w_arti = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Artificer, 1200i32, in dp)
+    assert(w_arti.meta.save.communities.global_like[usize.from(sw.COMM_SCAVENGERS)] <= -0.99f32)
+    let king_h = game_mod.SimWorld.spawn_creature_in_room(inout w_arti, 1u32, sw.CreatureKind.ScavengerKing, 200.0f32, 48.0f32, 0u32)
+    assert(match king_h { .Some(_) => true, .None => false })
+    // Move player to room 1 and hit ScavengerKing with SingularityBomb -> ChieftainKill!
+    let sb_id = game_mod.SimWorld.spawn_item_in_room(inout w_arti, 1u32, items_mod.ItemKind.SingularityBomb, 200.0f32, 48.0f32)
+    match sb_id {
+        .Some(id) => {
+            w_arti.rooms[1usize].items.vortex_timer[usize.from(id)] = msc_items.SINGULARITY_VORTEX_TICKS - 1u16
+        }
+        .None => assert(false),
+    }
+    for _ in 0u32..4u32 {
+        game_mod.SimWorld.step_sequential(inout w_arti, in sc, in neutral)
+    }
+    assert(w_arti.meta.save.chieftain_defeated)
+    assert(rcmd.campaign_ending_to_u8(w_arti.meta.save.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.ChieftainKill))
+    // Verify Artificer Scavenger rep stays -1.0 even after a positive community rep command!
+    Vec.push(inout w_arti.rooms[0usize].out_cmds, rcmd.RoomCmd.ModifyCommunityRep(rcmd.CommunityRepCmd.{
+        community_id: sw.COMM_SCAVENGERS, pad0: 0u8, pad1: 0u16, region_idx: 0u32, delta: 0.9f32,
+    }))
+    game_mod.SimWorld.step_sequential(inout w_arti, in sc, in neutral)
+    assert(w_arti.meta.save.communities.global_like[usize.from(sw.COMM_SCAVENGERS)] <= -0.99f32)
+
+    // 3. Rivulet: accelerated short cycle + delivers EnergyCell to Looks to the Moon (SL_AI, room 2) -> HeartRestored!
+    var w_riv = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Rivulet, 1200i32, in dp)
+    assert(w_riv.meta.global_rain.cycle.cycle_length < 1200i32)
+    let moon_x = w_riv.rooms[2usize].sl_oracle.pos_x
+    let moon_y = w_riv.rooms[2usize].sl_oracle.pos_y
+    let _ = game_mod.SimWorld.spawn_item_in_room(inout w_riv, 2u32, items_mod.ItemKind.EnergyCell, moon_x + 12.0f32, moon_y)
+    game_mod.SimWorld.step_sequential(inout w_riv, in sc, in neutral)
+    assert(w_riv.meta.save.moon_heart_restored)
+    assert(w_riv.rooms[2usize].sl_oracle.heart_restored)
+    assert(rcmd.campaign_ending_to_u8(w_riv.meta.save.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.HeartRestored))
+
+    // 4. Spearmaster: chest pearl broadcast in SI_A07 (room 3) -> BroadcastSent!
+    var w_spear = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Spearmaster, 1200i32, in dp)
+    game_mod.RoomSim.remove_player(inout w_spear.rooms[0usize], 0u32)
+    let sp_idx = game_mod.RoomSim.spawn_player(inout w_spear.rooms[3usize], 0u32, player_mod.SlugcatClass.Spearmaster, 160.0f32, 40.0f32, 0i32)
+    assert(w_spear.rooms[3usize].players.players[sp_idx].msc.has_chest_pearl)
+    w_spear.meta.player_room_idx = 3u32
+    game_mod.SimWorld.step_sequential(inout w_spear, in sc, in neutral)
+    assert(w_spear.meta.save.spearmaster_broadcast_sent)
+    assert(rcmd.campaign_ending_to_u8(w_spear.meta.save.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.BroadcastSent))
+
+    // 5. Saint: Karma X attunement in HR_FINAL (room 4) -> SaintAscension!
+    var w_saint = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Saint, 1200i32, in dp)
+    w_saint.meta.save.karma_cap = 9i32
+    w_saint.meta.save.karma = 9i32
+    game_mod.RoomSim.remove_player(inout w_saint.rooms[0usize], 0u32)
+    let st_idx = game_mod.RoomSim.spawn_player(inout w_saint.rooms[4usize], 0u32, player_mod.SlugcatClass.Saint, 160.0f32, 40.0f32, 0i32)
+    w_saint.meta.player_room_idx = 4u32
+    // Activate Karma X attunement (Jump + Grab edge), then fire (Throw edge)!
+    var act_in = player_mod.PlayerInput.neutral()
+    act_in.jmp = true
+    act_in.pckp = true
+    game_mod.SimWorld.step_sequential(inout w_saint, in sc, in act_in)
+    assert(w_saint.rooms[4usize].players.players[st_idx].msc.ascension_active)
+    var fire_in = player_mod.PlayerInput.neutral()
+    fire_in.thrw = true
+    game_mod.SimWorld.step_sequential(inout w_saint, in sc, in fire_in)
+    assert(w_saint.meta.save.saint_attuned)
+    assert(rcmd.campaign_ending_to_u8(w_saint.meta.save.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.SaintAscension))
+
+    // 6. Inv: starts holding a SingularityBomb!
+    let w_inv = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Inv, 1200i32, in dp)
+    let inv_h = w_inv.rooms[0usize].players.players[0usize].grasps[0usize]
+    assert(items_mod.ItemStore.is_handle_valid(in w_inv.rooms[0usize].items, inv_h))
+    assert(items_mod.item_kind_to_u8(w_inv.rooms[0usize].items.kind[usize.from(inv_h.idx)]) == items_mod.item_kind_to_u8(items_mod.ItemKind.SingularityBomb))
+}
+
+fn run_msc_steady_state_ticks(extra_ticks: u32) -> u64 needs Alloc {
+    var sc = make_downpour_test_scenario()
+    let dp = mods_mod.EnabledMods.downpour()
+    var run_right = player_mod.PlayerInput.neutral()
+    run_right.x = 1i8
+    var w_zero = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Saint, 1200i32, in dp)
+    let _ = game_mod.SimWorld.spawn_creature_in_room(inout w_zero, 0u32, sw.CreatureKind.SlugNPC, 140.0f32, 48.0f32, 0u32)
+    let _ = game_mod.SimWorld.spawn_creature_in_room(inout w_zero, 0u32, sw.CreatureKind.Yeek, 220.0f32, 48.0f32, 0u32)
+    let _ = game_mod.SimWorld.spawn_item_in_room(inout w_zero, 0u32, items_mod.ItemKind.FireEgg, 130.0f32, 48.0f32)
+    let _ = game_mod.SimWorld.spawn_item_in_room(inout w_zero, 0u32, items_mod.ItemKind.GooieDuck, 150.0f32, 48.0f32)
+    for _ in 0u32..10u32 {
+        game_mod.SimWorld.step_sequential(inout w_zero, in sc, in run_right)
+    }
+    for _ in 0u32..extra_ticks {
+        game_mod.SimWorld.step_sequential(inout w_zero, in sc, in run_right)
+    }
+    let h = game_mod.SimWorld.state_hash(in w_zero)
+    scen.Scenario.close(inout sc)
+    h
+}
+
+test "msc runtime gating vanilla untouched determinism 1t 2t 4t 8t and zero steady state allocs" {
+    let sc = make_downpour_test_scenario()
+    let vanilla = mods_mod.EnabledMods.vanilla()
+    let dp = mods_mod.EnabledMods.downpour()
+    var run_right = player_mod.PlayerInput.neutral()
+    run_right.x = 1i8
+
+    // 1. Vanilla gating: default load_region == load_region_with_mods(vanilla) bit-exact!
+    var w_def = game_mod.SimWorld.load_region(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32)
+    var w_van = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32, in vanilla)
+    for _ in 0u32..25u32 {
+        game_mod.SimWorld.step_sequential(inout w_def, in sc, in run_right)
+        game_mod.SimWorld.step_sequential(inout w_van, in sc, in run_right)
+    }
+    assert(game_mod.SimWorld.state_hash(in w_def) == game_mod.SimWorld.state_hash(in w_van))
+
+    // 2. Bit-exact 1T == 2T == 4T == 8T determinism with MSC active across 8 rooms populated with MSC creatures & items!
+    var hashes: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let thread_counts: [u32; 4] = [1u32, 2u32, 4u32, 8u32]
+    for ti in 0usize..4usize {
+        var w = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Rivulet, 1200i32, in dp)
+        let _ = game_mod.SimWorld.spawn_creature_in_room(inout w, 0u32, sw.CreatureKind.SlugNPC, 120.0f32, 48.0f32, 0u32)
+        let _ = game_mod.SimWorld.spawn_creature_in_room(inout w, 1u32, sw.CreatureKind.ScavengerElite, 180.0f32, 48.0f32, 0u32)
+        let _ = game_mod.SimWorld.spawn_creature_in_room(inout w, 2u32, sw.CreatureKind.Inspector, 160.0f32, 120.0f32, 0u32)
+        let _ = game_mod.SimWorld.spawn_creature_in_room(inout w, 3u32, sw.CreatureKind.MirosVulture, 220.0f32, 160.0f32, 0u32)
+        let _ = game_mod.SimWorld.spawn_creature_in_room(inout w, 4u32, sw.CreatureKind.FireBug, 140.0f32, 48.0f32, 0u32)
+        let _ = game_mod.SimWorld.spawn_creature_in_room(inout w, 5u32, sw.CreatureKind.Yeek, 180.0f32, 48.0f32, 0u32)
+        let _ = game_mod.SimWorld.spawn_creature_in_room(inout w, 6u32, sw.CreatureKind.StowawayBug, 200.0f32, 200.0f32, 0u32)
+        let _ = game_mod.SimWorld.spawn_creature_in_room(inout w, 7u32, sw.CreatureKind.Aquapede, 160.0f32, 48.0f32, 0u32)
+        let _ = game_mod.SimWorld.spawn_item_in_room(inout w, 0u32, items_mod.ItemKind.GlowWeed, 100.0f32, 48.0f32)
+        let _ = game_mod.SimWorld.spawn_item_in_room(inout w, 1u32, items_mod.ItemKind.ElectricSpear, 140.0f32, 48.0f32)
+        let _ = game_mod.SimWorld.spawn_item_in_room(inout w, 6u32, items_mod.ItemKind.FireEgg, 160.0f32, 48.0f32)
+        let _ = game_mod.SimWorld.spawn_item_in_room(inout w, 7u32, items_mod.ItemKind.LillyPuck, 180.0f32, 48.0f32)
+        for _ in 0u32..40u32 {
+            game_mod.SimWorld.step_parallel(inout w, in sc, in run_right, thread_counts[ti])
+        }
+        hashes[ti] = game_mod.SimWorld.state_hash(in w)
+    }
+    assert(hashes[0usize] != 0u64)
+    assert(hashes[0usize] == hashes[1usize])
+    assert(hashes[0usize] == hashes[2usize])
+    assert(hashes[0usize] == hashes[3usize])
+
+    // 3. Zero steady-state heap allocations (TestingAllocator) with MSC active!
+    var ta_short = mem.TestingAllocator.with_capacity(16777216usize, 32768usize)
+    var h_short: u64 = 0u64
+    with Alloc = ta_short {
+        h_short = run_msc_steady_state_ticks(0u32)
+    }
+    var ta_long = mem.TestingAllocator.with_capacity(16777216usize, 32768usize)
+    var h_long: u64 = 0u64
+    with Alloc = ta_long {
+        h_long = run_msc_steady_state_ticks(40u32)
+    }
+    assert((h_short != 0u64) and (h_long != 0u64))
+    let st_short = mem.TestingAllocator.stats(in ta_short)
+    let st_long = mem.TestingAllocator.stats(in ta_long)
+    assert(st_long.alloc_count == st_short.alloc_count)
+    assert(st_long.free_count == st_long.alloc_count)
+    assert((st_long.live_allocs == 0usize) and (st_long.live_bytes == 0usize))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_short) catch |_| assert(false))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_long) catch |_| assert(false))
+}
+
+fn room_equip_item(inout room: game_mod.RoomSim, player_slot: usize, grasp_slot: usize, item_idx: u32) {
+    var items = core.replace(inout room.items, items_mod.ItemStore.new())
+    items_mod.ItemStore.set_carried(inout items, inout room.chunks, item_idx)
+    let gen = items.gen[usize.from(item_idx)]
+    room.items = move items
+    room.players.players[player_slot].grasps[grasp_slot] = items_mod.ItemHandle.{ idx: item_idx, gen: gen }
+}
+
+fn room_throw_item(
+    inout room: game_mod.RoomSim,
+    item_idx: u32,
+    thrower_id: u32,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    power: f32,
+) {
+    var items = core.replace(inout room.items, items_mod.ItemStore.new())
+    items_mod.ItemStore.throw_item(inout items, inout room.chunks, item_idx, thrower_id, x, y, dx, dy, power)
+    room.items = move items
+}
+
+test "msc r1 regression artificer overheat single tick blast" {
+    let sc = make_downpour_test_scenario()
+    let dp = mods_mod.EnabledMods.downpour()
+    let neutral = player_mod.PlayerInput.neutral()
+
+    var w_arti = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Artificer, 1200i32, in dp)
+    let a_hi = usize.from(w_arti.rooms[0usize].players.players[0usize].head_chunk)
+    let a_bi = usize.from(w_arti.rooms[0usize].players.players[0usize].body_chunk)
+    w_arti.rooms[0usize].chunks.pos_y[a_hi] = 140.0f32
+    w_arti.rooms[0usize].chunks.pos_y[a_bi] = 120.0f32
+    w_arti.rooms[0usize].players.players[0usize].msc.overheat = 7u8
+    w_arti.rooms[0usize].players.players[0usize].prev_input.jmp = false
+    var jump_grab = player_mod.PlayerInput.neutral()
+    jump_grab.jmp = true
+    jump_grab.pckp = true
+    game_mod.SimWorld.step_sequential(inout w_arti, in sc, in jump_grab)
+    assert(w_arti.rooms[0usize].players.players[0usize].stun_ticks > 0i32)
+    assert(w_arti.rooms[0usize].players.players[0usize].msc.blast_triggered)
+    game_mod.SimWorld.step_sequential(inout w_arti, in sc, in neutral)
+    assert(!w_arti.rooms[0usize].players.players[0usize].msc.blast_triggered)
+}
+
+test "msc r1 regression gourmand body slam landing" {
+    let sc = make_downpour_test_scenario()
+    let dp = mods_mod.EnabledMods.downpour()
+    let neutral = player_mod.PlayerInput.neutral()
+
+    var w_slam = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Gourmand, 1200i32, in dp)
+    let g_hi = usize.from(w_slam.rooms[0usize].players.players[0usize].head_chunk)
+    let g_bi = usize.from(w_slam.rooms[0usize].players.players[0usize].body_chunk)
+    let px_g = w_slam.rooms[0usize].chunks.pos_x[g_bi]
+    let _ = game_mod.SimWorld.spawn_creature_in_room(inout w_slam, 0u32, sw.CreatureKind.GreenLizard, px_g + 34.0f32, 34.0f32, 0u32)
+    w_slam.rooms[0usize].creatures.slots[0usize].in_den = false
+    w_slam.rooms[0usize].creatures.slots[0usize].facing = 1i8
+    let hp_before = w_slam.rooms[0usize].creatures.slots[0usize].health_state.health
+    w_slam.rooms[0usize].chunks.pos_y[g_hi] = 52.0f32
+    w_slam.rooms[0usize].chunks.pos_y[g_bi] = 35.0f32
+    w_slam.rooms[0usize].chunks.vel_y[g_hi] = -14.0f32
+    w_slam.rooms[0usize].chunks.vel_y[g_bi] = -14.0f32
+    w_slam.rooms[0usize].players.players[0usize].last_air_vel_y = -14.0f32
+    var slammed = false
+    for _ in 0u32..3u32 {
+        game_mod.SimWorld.step_sequential(inout w_slam, in sc, in neutral)
+        if w_slam.rooms[0usize].players.players[0usize].msc.slam_triggered {
+            slammed = true
+        }
+    }
+    assert(slammed)
+    assert(w_slam.rooms[0usize].creatures.slots[0usize].health_state.health < hp_before)
+}
+
+test "msc r1 regression spit lizard dart" {
+    let sc = make_downpour_test_scenario()
+    let dp = mods_mod.EnabledMods.downpour()
+    let neutral = player_mod.PlayerInput.neutral()
+
+    var w_liz = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32, in dp)
+    let lpx = w_liz.rooms[0usize].chunks.pos_x[usize.from(w_liz.rooms[0usize].players.players[0usize].body_chunk)]
+    let lpy = w_liz.rooms[0usize].chunks.pos_y[usize.from(w_liz.rooms[0usize].players.players[0usize].body_chunk)]
+    let _ = game_mod.SimWorld.spawn_creature_in_room(inout w_liz, 0u32, sw.CreatureKind.SpitLizard, lpx + 140.0f32, lpy, 0u32)
+    w_liz.rooms[0usize].creatures.slots[0usize].in_den = false
+    let spit_ti = usize.from(w_liz.rooms[0usize].creatures.slots[0usize].tier1_idx)
+    var spit_fired = false
+    for _ in 0u32..45u32 {
+        game_mod.SimWorld.step_sequential(inout w_liz, in sc, in neutral)
+        if w_liz.rooms[0usize].creatures.lizards.states[spit_ti].spit_dart.active {
+            spit_fired = true
+            break
+        }
+    }
+    assert(spit_fired)
+}
+
+test "msc r1 regression eel lizard underwater swim burst" {
+    let sc = make_downpour_test_scenario()
+    let dp = mods_mod.EnabledMods.downpour()
+    let neutral = player_mod.PlayerInput.neutral()
+
+    var w_eel = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32, in dp)
+    let _ = game_mod.SimWorld.spawn_creature_in_room(inout w_eel, 7u32, sw.CreatureKind.EelLizard, 220.0f32, 50.0f32, 0u32)
+    let _ = game_mod.RoomSim.spawn_player(inout w_eel.rooms[7usize], 99u32, player_mod.SlugcatClass.Survivor, 120.0f32, 50.0f32, 3i32)
+    w_eel.rooms[7usize].creatures.slots[0usize].in_den = false
+    let eel_ti = usize.from(w_eel.rooms[7usize].creatures.slots[0usize].tier1_idx)
+    var eel_burst = false
+    for _ in 0u32..24u32 {
+        game_mod.SimWorld.step_sequential(inout w_eel, in sc, in neutral)
+        if w_eel.rooms[7usize].creatures.lizards.states[eel_ti].swim_boost_timer > 0u16 {
+            eel_burst = true
+            break
+        }
+    }
+    assert(eel_burst)
+}
+
+test "msc r1 regressions moon heart persistence vortex pickup yeek drop and vanilla isolation" {
+    let sc = make_downpour_test_scenario()
+    let dp = mods_mod.EnabledMods.downpour()
+    let van = mods_mod.EnabledMods.vanilla()
+    let neutral = player_mod.PlayerInput.neutral()
+
+    // 4. Moon heart restoration persists across ticks & sync_rooms_from_save AND SaintAscension syncs void_sea!
+    var w_moon = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Rivulet, 1200i32, in dp)
+    w_moon.meta.save.moon_neurons_remaining = 0u8
+    w_moon.rooms[2usize].sl_oracle.collapsed = true
+    w_moon.rooms[2usize].sl_oracle.neurons_remaining = 0u8
+    let m_ox = w_moon.rooms[2usize].sl_oracle.pos_x
+    let m_oy = w_moon.rooms[2usize].sl_oracle.pos_y
+    let _ = game_mod.RoomSim.spawn_player(inout w_moon.rooms[2usize], 10u32, player_mod.SlugcatClass.Rivulet, m_ox + 12.0f32, m_oy, 3i32)
+    let ec_opt = game_mod.SimWorld.spawn_item_in_room(inout w_moon, 2u32, items_mod.ItemKind.EnergyCell, m_ox + 12.0f32, m_oy)
+    match ec_opt {
+        .Some(ec_idx) => room_equip_item(inout w_moon.rooms[2usize], 0usize, 0usize, ec_idx),
+        .None => assert(false),
+    }
+    game_mod.SimWorld.step_sequential(inout w_moon, in sc, in neutral)
+    assert(w_moon.meta.save.moon_heart_restored and (w_moon.meta.save.moon_neurons_remaining == 5u8))
+    // Step 5 more ticks -> must stay restored (not overwritten back to collapsed)!
+    for _ in 0u32..5u32 {
+        game_mod.SimWorld.step_sequential(inout w_moon, in sc, in neutral)
+    }
+    assert((!w_moon.rooms[2usize].sl_oracle.collapsed) and (w_moon.rooms[2usize].sl_oracle.neurons_remaining == 5u8))
+    // Simulate reload with SaintAscension -> sync_rooms_from_save sets void_sea Ascended!
+    w_moon.rooms[0usize].void_sea.enabled = true
+    w_moon.meta.save.campaign_completed = rcmd.CampaignEnding.SaintAscension
+    game_mod.SimWorld.sync_rooms_from_save(inout w_moon)
+    assert((!w_moon.rooms[2usize].sl_oracle.collapsed) and (w_moon.rooms[2usize].sl_oracle.neurons_remaining == 5u8))
+    assert(void_mod.void_sea_stage_to_u8(w_moon.rooms[0usize].void_sea.stage) == void_mod.void_sea_stage_to_u8(void_mod.VoidSeaStage.Ascended))
+
+    // 5. Active SingularityBomb vortex cannot be picked up via find_nearest_free!
+    var w_sb = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Inv, 1200i32, in dp)
+    let sb_opt = game_mod.SimWorld.spawn_item_in_room(inout w_sb, 0u32, items_mod.ItemKind.SingularityBomb, 200.0f32, 48.0f32)
+    match sb_opt {
+        .Some(sb_idx) => {
+            w_sb.rooms[0usize].items.vortex_timer[usize.from(sb_idx)] = 20u16
+        }
+        .None => assert(false),
+    }
+    let found_sb = items_mod.ItemStore.find_nearest_free(in w_sb.rooms[0usize].items, in w_sb.rooms[0usize].chunks, 200.0f32, 48.0f32, 40.0f32, false)
+    assert(!items_mod.ItemHandle.is_valid(found_sb))
+
+    // 6. held_yeek_boost clears cleanly when dropping held creature (Down + Grab)!
+    var w_yk = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32, in dp)
+    w_yk.rooms[0usize].players.players[0usize].held_creature_id = 42u32
+    w_yk.rooms[0usize].players.players[0usize].msc.held_yeek_boost = true
+    var drop_inp = player_mod.PlayerInput.neutral()
+    drop_inp.y = -1i8
+    drop_inp.pckp = true
+    game_mod.SimWorld.step_sequential(inout w_yk, in sc, in drop_inp)
+    assert(!w_yk.rooms[0usize].players.players[0usize].msc.held_yeek_boost)
+
+    // 7. Strict enabled_mods.msc == false runtime isolation:
+    // GlowWeed does NOT set carrying_light_source; FireEgg/SingularityBomb do NOT detonate/vortex; MscProgress cmds are ignored!
+    var w_iso = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32, in van)
+    match game_mod.SimWorld.spawn_item_in_room(inout w_iso, 0u32, items_mod.ItemKind.GlowWeed, 100.0f32, 48.0f32) {
+        .Some(gi) => room_equip_item(inout w_iso.rooms[0usize], 0usize, 0usize, gi),
+        .None => assert(false),
+    }
+    match game_mod.SimWorld.spawn_item_in_room(inout w_iso, 0u32, items_mod.ItemKind.FireEgg, 160.0f32, 48.0f32) {
+        .Some(fi) => room_throw_item(inout w_iso.rooms[0usize], fi, 1u32, 160.0f32, 48.0f32, 1.0f32, 0.0f32, 24.0f32),
+        .None => assert(false),
+    }
+    var sb_iso_idx: u32 = 0u32
+    match game_mod.SimWorld.spawn_item_in_room(inout w_iso, 0u32, items_mod.ItemKind.SingularityBomb, 160.0f32, 68.0f32) {
+        .Some(si) => {
+            sb_iso_idx = si
+            room_throw_item(inout w_iso.rooms[0usize], si, 1u32, 160.0f32, 68.0f32, 1.0f32, 0.0f32, 24.0f32)
+        }
+        .None => assert(false),
+    }
+    for _ in 0u32..12u32 {
+        game_mod.SimWorld.step_sequential(inout w_iso, in sc, in neutral)
+    }
+    assert(!w_iso.rooms[0usize].players.players[0usize].carrying_light_source)
+    assert(w_iso.rooms[0usize].items.vortex_timer[usize.from(sb_iso_idx)] == 0u16)
+    assert(w_iso.rooms[0usize].smoke.active_count == 0u8)
+    // Inject MscProgress cmd directly under vanilla -> must be ignored!
+    Vec.push(inout w_iso.rooms[0usize].out_cmds, rcmd.RoomCmd.MscProgress(rcmd.MscProgressCmd.{
+        event_kind: rcmd.MSC_EVENT_CHIEFTAIN_DEFEATED,
+        pad0: 0u8,
+        pad1: 0u16,
+        value: 0u32,
+    }))
+    game_mod.SimWorld.step_sequential(inout w_iso, in sc, in neutral)
+    assert(!w_iso.meta.save.chieftain_defeated)
+
+    // 7b. MscProgressCmd with MSC_EVENT_FOOD_QUEST_BIT and out-of-range value = 256 (truncates to 0u8!) must NOT set bit 0!
+    var w_oob = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Gourmand, 1200i32, in dp)
+    Vec.push(inout w_oob.rooms[0usize].out_cmds, rcmd.RoomCmd.MscProgress(rcmd.MscProgressCmd.{
+        event_kind: rcmd.MSC_EVENT_FOOD_QUEST_BIT,
+        pad0: 0u8,
+        pad1: 0u16,
+        value: 256u32,
+    }))
+    game_mod.SimWorld.step_sequential(inout w_oob, in sc, in neutral)
+    assert(w_oob.meta.save.gourmand_food_quest_mask == 0u32)
+}
+
+test "msc r1 regression electric spear shock on lizard" {
+    let sc = make_downpour_test_scenario()
+    let dp = mods_mod.EnabledMods.downpour()
+    let neutral = player_mod.PlayerInput.neutral()
+
+    var w_el = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32, in dp)
+    let _ = game_mod.SimWorld.spawn_creature_in_room(inout w_el, 0u32, sw.CreatureKind.GreenLizard, 220.0f32, 32.0f32, 0u32)
+    w_el.rooms[0usize].creatures.slots[0usize].in_den = false
+    w_el.rooms[0usize].creatures.slots[0usize].facing = 1i8
+    let el_hp0 = w_el.rooms[0usize].creatures.slots[0usize].health_state.health
+    match game_mod.SimWorld.spawn_item_in_room(inout w_el, 0u32, items_mod.ItemKind.ElectricSpear, 192.0f32, 32.0f32) {
+        .Some(ei) => room_throw_item(inout w_el.rooms[0usize], ei, 1u32, 192.0f32, 32.0f32, 1.0f32, 0.0f32, 24.0f32),
+        .None => assert(false),
+    }
+    for _ in 0u32..5u32 {
+        game_mod.SimWorld.step_sequential(inout w_el, in sc, in neutral)
+    }
+    let el_dmg = el_hp0 - w_el.rooms[0usize].creatures.slots[0usize].health_state.health
+    // GreenLizard has base_damage_resistance=5.2 and base_stun_resistance=2.4:
+    // ElectricSpear shock deals >= 2.6 damage (vs 0.85 normal spear) and ~52 stun ticks (125 / 2.4, vs 18 normal)!
+    assert(el_dmg >= 2.5f32)
+    assert(w_el.rooms[0usize].creatures.slots[0usize].health_state.stun_ticks >= 40u16)
+}
+
+test "msc r1 regression inv transfer zero orphan and glowweed light" {
+    let sc = make_downpour_test_scenario()
+    let dp = mods_mod.EnabledMods.downpour()
+    let neutral = player_mod.PlayerInput.neutral()
+
+    var w_inv = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Inv, 1200i32, in dp)
+    let prev_inv_h = w_inv.rooms[0usize].players.players[0usize].grasps[0usize]
+    assert(items_mod.ItemStore.is_handle_valid(in w_inv.rooms[0usize].items, prev_inv_h))
+    w_inv.meta.player_room_idx = 0u32
+    var ow = game_mod.OverWorld.new(0u32)
+    game_mod.OverWorld.world_loaded(inout ow, inout w_inv, in sc, 0u32)
+    var alive_items: usize = 0usize
+    for ii in 0usize..Vec.len(w_inv.rooms[0usize].items.alive) {
+        if w_inv.rooms[0usize].items.alive[ii] {
+            alive_items = alive_items + 1usize
+        }
+    }
+    assert(alive_items == 1usize)
+    let carried_after = w_inv.rooms[0usize].players.players[0usize].grasps[0usize]
+    assert(items_mod.ItemStore.is_handle_mode(in w_inv.rooms[0usize].items, carried_after, items_mod.ItemMode.Carried))
+
+    var w_gw = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32, in dp)
+    match game_mod.SimWorld.spawn_item_in_room(inout w_gw, 0u32, items_mod.ItemKind.GlowWeed, 100.0f32, 48.0f32) {
+        .Some(gi) => room_equip_item(inout w_gw.rooms[0usize], 0usize, 0usize, gi),
+        .None => assert(false),
+    }
+    game_mod.SimWorld.step_sequential(inout w_gw, in sc, in neutral)
+    assert(w_gw.rooms[0usize].players.players[0usize].carrying_light_source)
+}
+
+test "msc r1 regression miros vulture beak bite creature prey" {
+    let sc = make_downpour_test_scenario()
+    let dp = mods_mod.EnabledMods.downpour()
+    let neutral = player_mod.PlayerInput.neutral()
+
+    var w_mv = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32, in dp)
+    let mv_pbi = usize.from(w_mv.rooms[0usize].players.players[0usize].body_chunk)
+    let mv_px = w_mv.rooms[0usize].chunks.pos_x[mv_pbi]
+    let mv_py = w_mv.rooms[0usize].chunks.pos_y[mv_pbi]
+    let _ = game_mod.SimWorld.spawn_creature_in_room(inout w_mv, 0u32, sw.CreatureKind.MirosVulture, mv_px + 18.0f32, mv_py, 0u32)
+    let _ = game_mod.SimWorld.spawn_creature_in_room(inout w_mv, 0u32, sw.CreatureKind.Yeek, mv_px + 24.0f32, mv_py, 0u32)
+    w_mv.rooms[0usize].creatures.slots[0usize].in_den = false
+    w_mv.rooms[0usize].creatures.slots[1usize].in_den = false
+    for _ in 0u32..4u32 {
+        game_mod.SimWorld.step_sequential(inout w_mv, in sc, in neutral)
+    }
+    assert(w_mv.rooms[0usize].creatures.slots[1usize].health_state.dead)
+}
+
+test "msc r1 regressions artificer craft maul cap and gourmand food quest creature and bubblegrass" {
+    let sc = make_downpour_test_scenario()
+    let dp = mods_mod.EnabledMods.downpour()
+
+    // 12. Artificer Up + Grab crafts ExplosiveSpear from Spear without dropping it!
+    var w_ac = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Artificer, 1200i32, in dp)
+    w_ac.rooms[0usize].players.players[0usize].food_in_stomach = 4i32
+    match game_mod.SimWorld.spawn_item_in_room(inout w_ac, 0u32, items_mod.ItemKind.Spear, 100.0f32, 48.0f32) {
+        .Some(spi) => room_equip_item(inout w_ac.rooms[0usize], 0usize, 0usize, spi),
+        .None => assert(false),
+    }
+    var up_grab = player_mod.PlayerInput.neutral()
+    up_grab.y = 1i8
+    up_grab.pckp = true
+    for _ in 0u32..20u32 {
+        game_mod.SimWorld.step_sequential(inout w_ac, in sc, in up_grab)
+    }
+    let crafted_h = w_ac.rooms[0usize].players.players[0usize].grasps[0usize]
+    assert(items_mod.ItemStore.is_handle_mode(in w_ac.rooms[0usize].items, crafted_h, items_mod.ItemMode.Carried))
+    assert(items_mod.item_kind_to_u8(w_ac.rooms[0usize].items.kind[usize.from(crafted_h.idx)]) == items_mod.item_kind_to_u8(items_mod.ItemKind.ExplosiveSpear))
+
+    // Artificer cannot grab stunned BigEel / Leviathan (body_mass > 4.5)!
+    var w_am = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Artificer, 1200i32, in dp)
+    let am_x = w_am.rooms[0usize].chunks.pos_x[usize.from(w_am.rooms[0usize].players.players[0usize].body_chunk)]
+    let am_y = w_am.rooms[0usize].chunks.pos_y[usize.from(w_am.rooms[0usize].players.players[0usize].body_chunk)]
+    let _ = game_mod.SimWorld.spawn_creature_in_room(inout w_am, 0u32, sw.CreatureKind.BigEel, am_x + 4.0f32, am_y, 0u32)
+    w_am.rooms[0usize].creatures.slots[0usize].in_den = false
+    w_am.rooms[0usize].creatures.slots[0usize].health_state.stun_ticks = 40u16
+    var tap_grab = player_mod.PlayerInput.neutral()
+    tap_grab.pckp = true
+    game_mod.SimWorld.step_sequential(inout w_am, in sc, in tap_grab)
+    assert(w_am.rooms[0usize].players.players[0usize].held_creature_id == player_mod.INVALID_HELD_CREATURE)
+
+    // 13. Gourmand eats dead Food Quest Centipede AND eats BubbleGrass -> both earn their Food Quest bits!
+    var w_fq = game_mod.SimWorld.load_region_with_mods(in sc, 0u32, player_mod.SlugcatClass.Gourmand, 1200i32, in dp)
+    let fq_x = w_fq.rooms[0usize].chunks.pos_x[usize.from(w_fq.rooms[0usize].players.players[0usize].body_chunk)]
+    let fq_y = w_fq.rooms[0usize].chunks.pos_y[usize.from(w_fq.rooms[0usize].players.players[0usize].body_chunk)]
+    let _ = game_mod.SimWorld.spawn_creature_in_room(inout w_fq, 0u32, sw.CreatureKind.Centipede, fq_x + 6.0f32, fq_y, 0u32)
+    w_fq.rooms[0usize].creatures.slots[0usize].in_den = false
+    w_fq.rooms[0usize].creatures.slots[0usize].health_state.dead = true
+    w_fq.rooms[0usize].creatures.slots[0usize].health_state.alive = false
+    var hold_grab = player_mod.PlayerInput.neutral()
+    hold_grab.pckp = true
+    for _ in 0u32..20u32 {
+        game_mod.SimWorld.step_sequential(inout w_fq, in sc, in hold_grab)
+    }
+    // Centipede is bit 11!
+    assert((w_fq.meta.save.gourmand_food_quest_mask & (1u32 << 11u32)) != 0u32)
+
+    // Now give Gourmand BubbleGrass (bit 8) and hold Grab to eat it!
+    match game_mod.SimWorld.spawn_item_in_room(inout w_fq, 0u32, items_mod.ItemKind.BubbleGrass, fq_x, fq_y) {
+        .Some(bgi) => room_equip_item(inout w_fq.rooms[0usize], 0usize, 0usize, bgi),
+        .None => assert(false),
+    }
+    for _ in 0u32..18u32 {
+        game_mod.SimWorld.step_sequential(inout w_fq, in sc, in hold_grab)
+    }
+    assert((w_fq.meta.save.gourmand_food_quest_mask & (1u32 << 8u32)) != 0u32)
+}
