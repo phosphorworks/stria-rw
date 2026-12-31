@@ -93,6 +93,10 @@ impl WormGrassTarget {
 @flat
 pub struct WormGrassStore {
     patches: [WormGrassPatch; 16],
+    patch_min_x: [f32; 16],
+    patch_max_x: [f32; 16],
+    patch_min_y: [f32; 16],
+    patch_max_y: [f32; 16],
     patch_count: u8,
     target_count: u8,
     pad0: u16,
@@ -106,6 +110,22 @@ impl WormGrassStore {
         let t = WormGrassTarget.empty()
         Self.{
             patches: [p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p],
+            patch_min_x: [
+                1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32,
+                1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32,
+            ],
+            patch_max_x: [
+                -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32,
+                -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32,
+            ],
+            patch_min_y: [
+                1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32,
+                1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32, 1.0e30f32,
+            ],
+            patch_max_y: [
+                -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32,
+                -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32,
+            ],
             patch_count: 0u8,
             target_count: 0u8,
             pad0: 0u16,
@@ -132,8 +152,50 @@ impl WormGrassStore {
             floor_y: floor_y,
             reach_height: 44.0f32,
         }
+        self.patch_min_x[idx] = lo
+        self.patch_max_x[idx] = hi
+        self.patch_min_y[idx] = floor_y - 12.0f32
+        self.patch_max_y[idx] = floor_y + 44.0f32
         self.patch_count = self.patch_count + 1u8
         true
+    }
+
+    // SIMD f32x4 4-patch-at-a-time AABB containment check across parallel SoA patch bounds.
+    @no_drop_alloc
+    pub fn contains_any_simd(in self: Self, px: f32, py: f32) -> bool {
+        if (self.patch_count == 0u8) or (!math.is_finite_f32(px)) or (!math.is_finite_f32(py)) {
+            return false
+        }
+        let pn = if usize.from(self.patch_count) > MAX_WORM_GRASS_PATCHES { MAX_WORM_GRASS_PATCHES } else { usize.from(self.patch_count) }
+        let v_px = f32x4.splat(px)
+        let v_py = f32x4.splat(py)
+        let v_zero = f32x4.splat(0.0f32)
+        var i: usize = 0usize
+        loop {
+            if i >= pn {
+                break
+            }
+            let min_x = f32x4.load(Slice.as_view(self.patch_min_x), i)
+            let max_x = f32x4.load(Slice.as_view(self.patch_max_x), i)
+            let min_y = f32x4.load(Slice.as_view(self.patch_min_y), i)
+            let max_y = f32x4.load(Slice.as_view(self.patch_max_y), i)
+            // Lane is inside patch iff max(min_x - px, px - max_x, min_y - py, py - max_y) <= 0.0.
+            let dx = vec.max(min_x - v_px, v_px - max_x)
+            let dy = vec.max(min_y - v_py, v_py - max_y)
+            let dmax = vec.max(dx, dy)
+            let clamped = vec.min(dmax, v_zero)
+            if (clamped.x == dmax.x) or (clamped.y == dmax.y) or (clamped.z == dmax.z) or (clamped.w == dmax.w) {
+                // Verify exact lane within [0..pn) to handle NaN/boundary safely.
+                let end = if (i + 4usize) < pn { i + 4usize } else { pn }
+                for k in i..end {
+                    if WormGrassPatch.contains(in self.patches[k], px, py) {
+                        return true
+                    }
+                }
+            }
+            i = i + 4usize
+        }
+        false
     }
 
     // Populates WormGrass patches directly from TILE_FLAG_WORM_GRASS runs in a compiled room!
@@ -208,14 +270,7 @@ impl WormGrassStore {
         }
         let px = chunks.pos_x[cu]
         let py = chunks.pos_y[cu]
-        var inside = false
-        let pn = if usize.from(self.patch_count) > MAX_WORM_GRASS_PATCHES { MAX_WORM_GRASS_PATCHES } else { usize.from(self.patch_count) }
-        for pi in 0usize..pn {
-            if WormGrassPatch.contains(in self.patches[pi], px, py) {
-                inside = true
-                break
-            }
-        }
+        let inside = Self.contains_any_simd(in self, px, py)
 
         // Locate existing target entry (or free slot if inside).
         var found: usize = MAX_WORM_GRASS_TARGETS
@@ -516,4 +571,36 @@ test "tube worm grapple garbage worm steal vs angry eggbug 6 egg burst hazer ink
 
     scen.Scenario.close(inout sc_sky)
     scen.Scenario.close(inout sc_indoor)
+}
+
+test "m7 simd wormgrass 4-patch containment matches scalar across 7 patches" {
+    let wg_empty = WormGrassStore.new()
+    assert(!WormGrassStore.contains_any_simd(in wg_empty, 0.0f32, 0.0f32))
+
+    var wg = WormGrassStore.new()
+    for i in 0u32..7u32 {
+        let bx = f32.from(i) * 100.0f32
+        assert(WormGrassStore.add_patch(inout wg, bx, bx + 40.0f32, 20.0f32 + (f32.from(i) * 10.0f32)))
+    }
+    // Check inside, outside, exact AABB boundaries, and NaN/Inf inputs across full 4-lane block (0..3) and partial tail (4..6).
+    assert(WormGrassStore.contains_any_simd(in wg, 20.0f32, 30.0f32))
+    assert(WormGrassStore.contains_any_simd(in wg, 0.0f32, 8.0f32))
+    assert(WormGrassStore.contains_any_simd(in wg, 40.0f32, 64.0f32))
+    assert(!WormGrassStore.contains_any_simd(in wg, 40.0f32, 64.01f32))
+    assert(WormGrassStore.contains_any_simd(in wg, 620.0f32, 95.0f32))
+    assert(!WormGrassStore.contains_any_simd(in wg, 60.0f32, 30.0f32))
+    assert(!WormGrassStore.contains_any_simd(in wg, 620.0f32, 200.0f32))
+    assert(!WormGrassStore.contains_any_simd(in wg, 850.0f32, 30.0f32))
+    assert(!WormGrassStore.contains_any_simd(in wg, math.nan_f32(), 30.0f32))
+    assert(!WormGrassStore.contains_any_simd(in wg, bitcast.[f32](0x7F80_0000u32), 30.0f32))
+
+    // Full 16-patch capacity check (all 4 SIMD blocks).
+    var wg16 = WormGrassStore.new()
+    for i in 0u32..16u32 {
+        let bx = f32.from(i) * 100.0f32
+        assert(WormGrassStore.add_patch(inout wg16, bx, bx + 40.0f32, 20.0f32))
+    }
+    assert(!WormGrassStore.add_patch(inout wg16, 2000.0f32, 2040.0f32, 20.0f32))
+    assert(WormGrassStore.contains_any_simd(in wg16, 1520.0f32, 30.0f32))
+    assert(!WormGrassStore.contains_any_simd(in wg16, 1560.0f32, 30.0f32))
 }

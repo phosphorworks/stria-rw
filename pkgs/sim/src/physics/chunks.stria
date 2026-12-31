@@ -458,9 +458,9 @@ pub fn step_chunk_terrain_with_overrides(
     vx = vx * drag
     vy = vy * drag
 
-    // Clamp extreme velocities for numerical stability.
-    vx = math.clamp_f32(vx, -80.0f32, 80.0f32)
-    vy = math.clamp_f32(vy, -80.0f32, 80.0f32)
+    // Clamp extreme velocities for numerical stability (min/max nesting matches SIMD f32x4 lane semantics on NaN).
+    vx = math.max_f32(-80.0f32, math.min_f32(80.0f32, vx))
+    vy = math.max_f32(-80.0f32, math.min_f32(80.0f32, vy))
 
     var px = chunks.pos_x[idx] + vx
     var py = chunks.pos_y[idx] + vy
@@ -655,6 +655,330 @@ pub fn step_chunk_terrain_with_overrides(
     chunks.contact_y[idx] = cy
 }
 
+// Stage 0 SIMD pass: integrates velocity, gravity, water drag, [-80, 80] clamp, and position across 4 chunks at a time.
+// Bit-exact with scalar step_chunk_terrain_with_overrides (no fused FMA drift; dead/kinematic masked cleanly).
+pub fn integrate_chunks_simd(
+    inout chunks: BodyChunkTable,
+    gravity: f32,
+    air_friction: f32,
+    water_friction: f32,
+) {
+    let n = Vec.len(chunks.alive)
+    if n == 0usize {
+        return
+    }
+    let v_grav = f32x4.splat(gravity)
+    let v_one = f32x4.splat(1.0f32)
+    let v_buoy = f32x4.splat(0.75f32)
+    let v_air = f32x4.splat(air_friction)
+    let v_drag_delta = f32x4.splat(water_friction - air_friction)
+    let v_neg80 = f32x4.splat(-80.0f32)
+    let v_pos80 = f32x4.splat(80.0f32)
+    let v_zero = f32x4.splat(0.0f32)
+
+    var i: usize = 0usize
+    loop {
+        if (i + 4usize) > n {
+            break
+        }
+        let a0 = chunks.alive[i]
+        let a1 = chunks.alive[i + 1usize]
+        let a2 = chunks.alive[i + 2usize]
+        let a3 = chunks.alive[i + 3usize]
+        if (!a0) and (!a1) and (!a2) and (!a3) {
+            i = i + 4usize
+            continue
+        }
+        let k0 = chunks.kinematic[i]
+        let k1 = chunks.kinematic[i + 1usize]
+        let k2 = chunks.kinematic[i + 2usize]
+        let k3 = chunks.kinematic[i + 3usize]
+
+        let alive_mask = i32x4.new(
+            if a0 { -1 } else { 0 },
+            if a1 { -1 } else { 0 },
+            if a2 { -1 } else { 0 },
+            if a3 { -1 } else { 0 },
+        )
+        let dyn_mask = i32x4.new(
+            if a0 and (!k0) { -1 } else { 0 },
+            if a1 and (!k1) { -1 } else { 0 },
+            if a2 and (!k2) { -1 } else { 0 },
+            if a3 and (!k3) { -1 } else { 0 },
+        )
+
+        let px = f32x4.load(Vec.as_slice(chunks.pos_x), i)
+        let py = f32x4.load(Vec.as_slice(chunks.pos_y), i)
+        let old_lx = f32x4.load(Vec.as_slice(chunks.last_pos_x), i)
+        let old_ly = f32x4.load(Vec.as_slice(chunks.last_pos_y), i)
+        let vx = f32x4.load(Vec.as_slice(chunks.vel_x), i)
+        let vy = f32x4.load(Vec.as_slice(chunks.vel_y), i)
+        let sub = f32x4.load(Vec.as_slice(chunks.submersion), i)
+
+        let new_lx = vec.select(alive_mask, px, old_lx)
+        let new_ly = vec.select(alive_mask, py, old_ly)
+
+        let eff_grav = v_grav * (v_one - (v_buoy * sub))
+        let vy_g = vy - eff_grav
+        let drag = v_air + (v_drag_delta * sub)
+        let dvx = vec.max(v_neg80, vec.min(v_pos80, vx * drag))
+        let dvy = vec.max(v_neg80, vec.min(v_pos80, vy_g * drag))
+        let dpx = px + dvx
+        let dpy = py + dvy
+
+        // Alive kinematic chunks keep pos and zero vel; dead chunks remain untouched.
+        let kvx = vec.select(alive_mask, v_zero, vx)
+        let kvy = vec.select(alive_mask, v_zero, vy)
+        let final_vx = vec.select(dyn_mask, dvx, kvx)
+        let final_vy = vec.select(dyn_mask, dvy, kvy)
+        let final_px = vec.select(dyn_mask, dpx, px)
+        let final_py = vec.select(dyn_mask, dpy, py)
+
+        let lx_s = Vec.as_mut_slice(inout chunks.last_pos_x)
+        f32x4.store(inout lx_s, i, new_lx)
+        let ly_s = Vec.as_mut_slice(inout chunks.last_pos_y)
+        f32x4.store(inout ly_s, i, new_ly)
+        let vx_s = Vec.as_mut_slice(inout chunks.vel_x)
+        f32x4.store(inout vx_s, i, final_vx)
+        let vy_s = Vec.as_mut_slice(inout chunks.vel_y)
+        f32x4.store(inout vy_s, i, final_vy)
+        let px_s = Vec.as_mut_slice(inout chunks.pos_x)
+        f32x4.store(inout px_s, i, final_px)
+        let py_s = Vec.as_mut_slice(inout chunks.pos_y)
+        f32x4.store(inout py_s, i, final_py)
+
+        if a0 {
+            chunks.contact_x[i] = 0i8
+            chunks.contact_y[i] = 0i8
+        }
+        if a1 {
+            chunks.contact_x[i + 1usize] = 0i8
+            chunks.contact_y[i + 1usize] = 0i8
+        }
+        if a2 {
+            chunks.contact_x[i + 2usize] = 0i8
+            chunks.contact_y[i + 2usize] = 0i8
+        }
+        if a3 {
+            chunks.contact_x[i + 3usize] = 0i8
+            chunks.contact_y[i + 3usize] = 0i8
+        }
+
+        i = i + 4usize
+    }
+
+    // Scalar tail for remaining (n % 4) chunks with identical bit-exact arithmetic.
+    loop {
+        if i >= n {
+            break
+        }
+        if chunks.alive[i] {
+            chunks.last_pos_x[i] = chunks.pos_x[i]
+            chunks.last_pos_y[i] = chunks.pos_y[i]
+            chunks.contact_x[i] = 0i8
+            chunks.contact_y[i] = 0i8
+            if chunks.kinematic[i] {
+                chunks.vel_x[i] = 0.0f32
+                chunks.vel_y[i] = 0.0f32
+            } else {
+                let sub = chunks.submersion[i]
+                let eff_grav = gravity * (1.0f32 - (0.75f32 * sub))
+                let vy_g = chunks.vel_y[i] - eff_grav
+                let drag = air_friction + ((water_friction - air_friction) * sub)
+                let vx = math.max_f32(-80.0f32, math.min_f32(80.0f32, chunks.vel_x[i] * drag))
+                let vy = math.max_f32(-80.0f32, math.min_f32(80.0f32, vy_g * drag))
+                chunks.vel_x[i] = vx
+                chunks.vel_y[i] = vy
+                chunks.pos_x[i] = chunks.pos_x[i] + vx
+                chunks.pos_y[i] = chunks.pos_y[i] + vy
+            }
+        }
+        i = i + 1usize
+    }
+}
+
+// Stage 1: Resolves terrain, one-way platform, and slope collisions for an already-integrated dynamic chunk.
+fn resolve_chunk_terrain_with_overrides(
+    inout chunks: BodyChunkTable,
+    idx: usize,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    in overrides: rwc.TileSolidOverrides,
+    bounce: f32,
+    surface_friction: f32,
+) {
+    if (!chunks.alive[idx]) or chunks.kinematic[idx] or (!chunks.collide_with_terrain[idx]) {
+        return
+    }
+    let rad = chunks.rad[idx]
+    var px = chunks.pos_x[idx]
+    var py = chunks.pos_y[idx]
+    var vx = chunks.vel_x[idx]
+    var vy = chunks.vel_y[idx]
+    let old_y = chunks.last_pos_y[idx]
+    var cx: i8 = 0i8
+    var cy: i8 = 0i8
+
+    let tx = f32.to_i32_sat(math.floor_f32(px * rwc.INV_TILE_SIZE))
+    let ty = f32.to_i32_sat(math.floor_f32(py * rwc.INV_TILE_SIZE))
+    let rw = i32.trunc(rm.width)
+    let rh = i32.trunc(rm.height)
+    let span = f32.to_i32_sat(math.ceil_f32(rad * rwc.INV_TILE_SIZE)) + 1i32
+
+    if (!overrides.has_any) and (span >= 0i32) and (span < 255i32) and (tx >= 0i32) and (ty >= 0i32) and (tx < rw) and (ty < rh) {
+        let prox = rwc.query_room_terrain_prox(in scenario, in rm, tx, ty)
+        let min_safe = u8.trunc(span)
+        let border_solid = (rm.flags & pworld.ROOM_FLAG_BORDER_SOLID) != 0u32
+        let near_border = border_solid and ((tx <= span) or (ty <= span) or ((rw - 1i32 - tx) <= span) or ((rh - 1i32 - ty) <= span))
+        if (prox > min_safe) and !near_border {
+            chunks.proximity_skips = chunks.proximity_skips + 1u64
+            return
+        }
+    }
+
+    let clamped_span = if span < 1i32 { 1i32 } else if span > 32i32 { 32i32 } else { span }
+    let min_x = tx - clamped_span
+    let max_x = tx + clamped_span
+    let min_y = ty - clamped_span
+    let max_y = ty + clamped_span
+    let go_thru = chunks.go_through_floors[idx]
+    let do_slopes = chunks.collide_with_slopes[idx]
+
+    // Pass 1: horizontal solid tile push-out.
+    var gy = min_y
+    loop {
+        if gy > max_y { break }
+        var gx = min_x
+        loop {
+            if gx > max_x { break }
+            let cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy)
+            if cell.terrain == pworld.TERRAIN_SOLID {
+                let left = f32.from(gx) * rwc.TILE_SIZE
+                let right = left + rwc.TILE_SIZE
+                let bottom = f32.from(gy) * rwc.TILE_SIZE
+                let top = bottom + rwc.TILE_SIZE
+                if (py > (bottom + 1.0f32)) and (py < (top - 1.0f32)) {
+                    if (px < left) and ((px + rad) > left) {
+                        px = left - rad
+                        if vx > 0.0f32 { vx = -vx * bounce }
+                        cx = 1i8
+                    } else if (px > right) and ((px - rad) < right) {
+                        px = right + rad
+                        if vx < 0.0f32 { vx = -vx * bounce }
+                        cx = -1i8
+                    }
+                }
+            }
+            gx = gx + 1i32
+        }
+        gy = gy + 1i32
+    }
+
+    // Pass 2: vertical solid tiles, one-way Floor platforms, and exact right-triangle slopes.
+    gy = min_y
+    loop {
+        if gy > max_y { break }
+        var gx = min_x
+        loop {
+            if gx > max_x { break }
+            let cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy)
+            let left = f32.from(gx) * rwc.TILE_SIZE
+            let right = left + rwc.TILE_SIZE
+            let bottom = f32.from(gy) * rwc.TILE_SIZE
+            let top = bottom + rwc.TILE_SIZE
+            if cell.terrain == pworld.TERRAIN_SOLID {
+                if (px > (left - rad + 0.5f32)) and (px < (right + rad - 0.5f32)) {
+                    let near_x = math.clamp_f32(px, left, right)
+                    let near_y = math.clamp_f32(py, bottom, top)
+                    let dx = px - near_x
+                    let dy = py - near_y
+                    let d2 = (dx * dx) + (dy * dy)
+                    if (d2 > 1.0e-6f32) and (d2 < (rad * rad)) {
+                        let d = math.sqrt_f32(d2)
+                        let pen = rad - d
+                        let nx = dx / d
+                        let ny = dy / d
+                        px = px + (nx * pen)
+                        py = py + (ny * pen)
+                        if ny > 0.5f32 {
+                            if vy < 0.0f32 { vy = -vy * bounce }
+                            vx = vx * surface_friction
+                            cy = -1i8
+                        } else if ny < -0.5f32 {
+                            if vy > 0.0f32 { vy = -vy * bounce }
+                            cy = 1i8
+                        }
+                        if nx > 0.5f32 {
+                            if vx < 0.0f32 { vx = -vx * bounce }
+                            cx = -1i8
+                        } else if nx < -0.5f32 {
+                            if vx > 0.0f32 { vx = -vx * bounce }
+                            cx = 1i8
+                        }
+                    } else if (px >= left) and (px <= right) and (py >= bottom) and (py <= top) {
+                        let d_top = top - py
+                        let d_bot = py - bottom
+                        let d_left = px - left
+                        let d_right = right - px
+                        if (d_top <= d_bot) and (d_top <= d_left) and (d_top <= d_right) {
+                            py = top + rad
+                            if vy < 0.0f32 { vy = 0.0f32 }
+                            cy = -1i8
+                        } else if (d_bot <= d_left) and (d_bot <= d_right) {
+                            py = bottom - rad
+                            if vy > 0.0f32 { vy = 0.0f32 }
+                            cy = 1i8
+                        } else if d_left <= d_right {
+                            px = left - rad
+                            if vx > 0.0f32 { vx = 0.0f32 }
+                            cx = 1i8
+                        } else {
+                            px = right + rad
+                            if vx < 0.0f32 { vx = 0.0f32 }
+                            cx = -1i8
+                        }
+                    }
+                }
+            } else if (cell.terrain == pworld.TERRAIN_FLOOR) and !go_thru {
+                if (px > (left - (rad * 0.5f32))) and (px < (right + (rad * 0.5f32))) {
+                    let prev_feet = old_y - rad
+                    let cur_feet = py - rad
+                    if (vy <= 0.0f32) and (prev_feet >= (top - 2.0f32)) and (cur_feet < top) {
+                        py = top + rad
+                        vy = 0.0f32
+                        vx = vx * surface_friction
+                        cy = -1i8
+                    }
+                }
+            } else if (cell.terrain == pworld.TERRAIN_SLOPE) and do_slopes {
+                resolve_slope(
+                    cell.slope_dir,
+                    gx,
+                    gy,
+                    rad,
+                    bounce,
+                    surface_friction,
+                    inout px,
+                    inout py,
+                    inout vx,
+                    inout vy,
+                    inout cx,
+                    inout cy,
+                )
+            }
+            gx = gx + 1i32
+        }
+        gy = gy + 1i32
+    }
+
+    chunks.pos_x[idx] = px
+    chunks.pos_y[idx] = py
+    chunks.vel_x[idx] = vx
+    chunks.vel_y[idx] = vy
+    chunks.contact_x[idx] = cx
+    chunks.contact_y[idx] = cy
+}
+
 // Steps all alive chunks in a room, using RoomScratch to collect active indices with zero steady-state allocations.
 pub fn step_all_chunks(
     inout chunks: BodyChunkTable,
@@ -668,7 +992,7 @@ pub fn step_all_chunks(
     step_all_chunks_with_overrides(inout chunks, inout sc, in scenario, in rm, in no_ov, gravity, water_friction)
 }
 
-// Steps all alive chunks against terrain + dynamic door/gate barriers, then resolves layer-matched chunk-vs-chunk collisions.
+// Steps all alive chunks via SIMD Stage 0 integration, Stage 1 terrain collision, and Stage 2 layer-filtered chunk-vs-chunk collisions.
 pub fn step_all_chunks_with_overrides(
     inout chunks: BodyChunkTable,
     inout sc: scratch.RoomScratch,
@@ -678,28 +1002,26 @@ pub fn step_all_chunks_with_overrides(
     gravity: f32,
     water_friction: f32,
 ) needs Alloc {
+    // Stage 0: SIMD f32x4 contiguous integration pass over all SoA body chunk columns.
+    integrate_chunks_simd(inout chunks, gravity, 0.999f32, water_friction)
+
+    // Stage 1: TerrainProximity early-out + terrain/slope resolution, while gathering collidable layer-1+ indices.
     let n = Vec.len(chunks.alive)
     for i in 0usize..n {
-        if chunks.alive[i] {
-            scratch.RoomScratch.push_active_chunk(inout sc, u32.trunc(i))
+        if !chunks.alive[i] {
+            continue
+        }
+        if !chunks.kinematic[i] {
+            if chunks.collide_with_terrain[i] {
+                resolve_chunk_terrain_with_overrides(inout chunks, i, in scenario, in rm, in overrides, 0.2f32, 0.7f32)
+            }
+            if chunks.collide_with_objects[i] and (chunks.collision_layer[i] != 0u8) {
+                scratch.RoomScratch.push_active_chunk(inout sc, u32.trunc(i))
+            }
         }
     }
-    let active_n = scratch.RoomScratch.active_chunk_count(in sc)
-    for k in 0usize..active_n {
-        let idx = usize.from(scratch.RoomScratch.active_chunk_at(in sc, k))
-        step_chunk_terrain_with_overrides(
-            inout chunks,
-            idx,
-            in scenario,
-            in rm,
-            in overrides,
-            gravity,
-            0.999f32,
-            water_friction,
-            0.2f32,
-            0.7f32,
-        )
-    }
+
+    // Stage 2: Pre-filtered layer-matched chunk-vs-chunk collisions.
     step_chunk_collisions(inout chunks, in sc)
 }
 
@@ -1221,6 +1543,107 @@ test "floating slope underside and vertical back wall block without teleporting"
     assert(chunks.pos_x[usize.from(c_wall)] >= 107.5f32)
     assert(chunks.pos_y[usize.from(c_wall)] <= 92.0f32)
     assert(chunks.contact_x[usize.from(c_wall)] == -1i8)
+
+    scen.Scenario.close(inout sc)
+}
+
+test "m7 simd body chunk integration bit-exact parity with scalar" {
+    var c_simd = BodyChunkTable.new()
+    var c_ref = BodyChunkTable.new()
+    // Add 11 chunks (two full f32x4 blocks + 3-chunk scalar tail) covering dynamic, kinematic, dead, submerged, and velocity-clamped cases.
+    for k in 0u32..11u32 {
+        let fx = 100.0f32 + (f32.from(k) * 17.5f32)
+        let fy = 120.0f32 + (f32.from(k) * 9.25f32)
+        let i0 = BodyChunkTable.add_chunk(inout c_simd, fx, fy, 8.0f32, 0.7f32, OWNER_CREATURE, k, 0u8)
+        let i1 = BodyChunkTable.add_chunk(inout c_ref, fx, fy, 8.0f32, 0.7f32, OWNER_CREATURE, k, 0u8)
+        let u0 = usize.from(i0)
+        let u1 = usize.from(i1)
+        let vx = if k == 5u32 { 120.0f32 } else { (f32.from(k) - 4.0f32) * 3.25f32 }
+        let vy = if k == 9u32 { -150.0f32 } else { (f32.from(k) - 5.0f32) * 2.5f32 }
+        let sub = if (k % 3u32) == 0u32 { 0.65f32 } else if (k % 3u32) == 1u32 { 1.0f32 } else { 0.0f32 }
+        c_simd.vel_x[u0] = vx
+        c_simd.vel_y[u0] = vy
+        c_simd.submersion[u0] = sub
+        c_simd.collide_with_terrain[u0] = false
+        c_ref.vel_x[u1] = vx
+        c_ref.vel_y[u1] = vy
+        c_ref.submersion[u1] = sub
+        c_ref.collide_with_terrain[u1] = false
+        if (k == 2u32) or (k == 10u32) {
+            c_simd.kinematic[u0] = true
+            c_ref.kinematic[u1] = true
+        }
+    }
+    // Kill slot 6 after all 11 slots are allocated so slot 6 stays dead inside a full 4-lane block.
+    BodyChunkTable.kill_chunk(inout c_simd, 6u32)
+    BodyChunkTable.kill_chunk(inout c_ref, 6u32)
+
+    // Run SIMD integrate_chunks_simd vs scalar step_chunk_terrain (no terrain collision) for 10 ticks.
+    var wb = pworld.WorldPackBuilder.new()
+    let tile_off = u32.trunc(Vec.len(wb.tiles))
+    for _ in 0u32..4u32 {
+        Vec.push(inout wb.tiles, pworld.TileCell.air())
+        Vec.push(inout wb.terrain_prox, 4u8)
+        Vec.push(inout wb.aimap, 0u8)
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SU_M7C", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: 2u32, height: 2u32, water_level: -1i32, default_water: -1i32, flags: 0u32,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: tile_off, tile_len: 4u32,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: tile_off, aimap_offset: tile_off, reserved: 0u32,
+    }) catch |_| 0u32
+    var sc = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        pack_empty_atlas(), pack_empty_audio(), pack_empty_images(), pack_empty_screens(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    for _ in 0u32..10u32 {
+        integrate_chunks_simd(inout c_simd, 0.9f32, 0.999f32, 0.86f32)
+        for k in 0usize..11usize {
+            step_chunk_terrain(inout c_ref, k, in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        }
+    }
+    var h_simd = rwc.StateHasher.new()
+    var h_ref = rwc.StateHasher.new()
+    BodyChunkTable.hash_into(in c_simd, inout h_simd)
+    BodyChunkTable.hash_into(in c_ref, inout h_ref)
+    assert(rwc.StateHasher.finish(in h_simd) == rwc.StateHasher.finish(in h_ref))
+
+    // Verify NaN velocity lane and tail sizes (n=0..5) stay bit-exact between SIMD and scalar.
+    for sz in 0u32..6u32 {
+        var cs = BodyChunkTable.new()
+        var cr = BodyChunkTable.new()
+        for k in 0u32..sz {
+            let a = BodyChunkTable.add_chunk(inout cs, 50.0f32 + f32.from(k), 60.0f32, 6.0f32, 0.5f32, OWNER_ITEM, k, 0u8)
+            let b = BodyChunkTable.add_chunk(inout cr, 50.0f32 + f32.from(k), 60.0f32, 6.0f32, 0.5f32, OWNER_ITEM, k, 0u8)
+            cs.collide_with_terrain[usize.from(a)] = false
+            cr.collide_with_terrain[usize.from(b)] = false
+            if k == (sz - 1u32) {
+                cs.vel_x[usize.from(a)] = math.nan_f32()
+                cr.vel_x[usize.from(b)] = math.nan_f32()
+            }
+        }
+        integrate_chunks_simd(inout cs, 0.9f32, 0.999f32, 0.86f32)
+        for k in 0usize..usize.from(sz) {
+            step_chunk_terrain(inout cr, k, in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        }
+        var hs = rwc.StateHasher.new()
+        var hr = rwc.StateHasher.new()
+        BodyChunkTable.hash_into(in cs, inout hs)
+        BodyChunkTable.hash_into(in cr, inout hr)
+        assert(rwc.StateHasher.finish(in hs) == rwc.StateHasher.finish(in hr))
+    }
 
     scen.Scenario.close(inout sc)
 }
