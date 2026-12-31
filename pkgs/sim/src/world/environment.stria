@@ -185,6 +185,69 @@ impl GlobalRain {
     }
 }
 
+// ---- BrokenAntiGravity (AntiGravity.cs flicker cycle for BrokenZeroG rooms in SS_*) ----
+
+@flat
+pub struct BrokenAntiGravity {
+    counter: i32,
+    on: bool,
+    pad0: u8,
+    pad1: u16,
+    from: f32,
+    to: f32,
+    progress: f32,
+    cycle_min_sec: i32,
+    cycle_max_sec: i32,
+}
+
+impl BrokenAntiGravity {
+    @no_drop_alloc
+    pub fn new(seed: u32) -> Self {
+        let start_on = (rwc.lowbias32(seed ^ 0x4147_5256u32) & 1u32) != 0u32
+        let v: f32 = if start_on { 1.0f32 } else { 0.0f32 }
+        Self.{
+            counter: 320i32,
+            on: start_on,
+            pad0: 0u8,
+            pad1: 0u16,
+            from: v,
+            to: v,
+            progress: 1.0f32,
+            cycle_min_sec: 8i32,
+            cycle_max_sec: 18i32,
+        }
+    }
+
+    // Matches AntiGravity.cs:31 CurrentAntiGravity = Lerp(from, to, SCurve(InverseLerp(0.35, 1, progress), 0.5)).
+    @no_drop_alloc
+    pub fn current_anti_gravity(in self: Self) -> f32 {
+        let inv = math.clamp_f32((self.progress - 0.35f32) / 0.65f32, 0.0f32, 1.0f32)
+        rwc.lerp(self.from, self.to, rwc.s_curve(inv, 0.5f32))
+    }
+
+    pub fn step(inout self: Self, tick: u32) {
+        self.counter = self.counter - 1i32
+        if self.counter < 1i32 {
+            self.on = !self.on
+            self.counter = rwc.rng_range_i32(tick, 0u32, 0u32, 0x4247u32, self.cycle_min_sec * 40i32, self.cycle_max_sec * 40i32)
+            self.from = self.to
+            self.to = if self.on { 1.0f32 } else { 0.0f32 }
+            self.progress = 0.0f32
+        }
+        if self.progress < 1.0f32 {
+            self.progress = math.min_f32(1.0f32, self.progress + (1.0f32 / 120.0f32))
+        }
+    }
+
+    pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
+        rwc.StateHasher.write_i32(inout h, self.counter)
+        rwc.StateHasher.write_bool(inout h, self.on)
+        rwc.StateHasher.write_f32(inout h, self.from)
+        rwc.StateHasher.write_f32(inout h, self.to)
+        rwc.StateHasher.write_f32(inout h, self.progress)
+    }
+}
+
 // ---- Per-room RoomRain ----
 
 @flat
@@ -206,14 +269,41 @@ impl RoomRain {
     }
 
     pub fn step(inout self: Self, in global: GlobalRain) {
-        if self.is_shelter or (self.danger_type == pworld.DANGER_NONE) {
+        if self.is_shelter or (self.danger_type == pworld.DANGER_NONE) or (self.danger_type == pworld.DANGER_FLOOD) or (self.danger_type == pworld.DANGER_BLIZZARD) {
             self.intensity = 0.0f32
             return
         }
         self.intensity = math.clamp_f32(global.intensity * self.base_rain_mult, 0.0f32, 1.0f32)
     }
 
-    // Applies downward rain crush force to non-kinematic chunks exposed to the sky (no solid tile above in Y-up coords).
+    // Traces upward to the full room ceiling (no 12-tile cap, matching RoomRain.cs GenerateShelterTex rainReach).
+    // Returns true when no solid tile sits above (tx, ty) up to the top of the room.
+    pub fn is_tile_exposed_to_sky(
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        tx: i32,
+        ty: i32,
+    ) -> bool {
+        let rw = i32.trunc(rm.width)
+        let rh = i32.trunc(rm.height)
+        if (tx < 0i32) or (tx >= rw) {
+            return false
+        }
+        var check_y = if ty < -1i32 { 0i32 } else { ty + 1i32 }
+        loop {
+            if check_y >= rh {
+                break
+            }
+            let cell = rwc.query_room_tile(in scenario, in rm, tx, check_y)
+            if cell.terrain == pworld.TERRAIN_SOLID {
+                return false
+            }
+            check_y = check_y + 1i32
+        }
+        true
+    }
+
+    // Applies downward rain crush force to non-kinematic chunks exposed to the sky (full ceiling scan, RoomRain.cs ThrowAroundObjects).
     pub fn apply_to_chunks(
         in self: Self,
         inout chunks: pchunks.BodyChunkTable,
@@ -230,35 +320,17 @@ impl RoomRain {
         if n == 0usize {
             return
         }
-        let push = (self.intensity - 0.3f32) * 1.4f32
-        let rw = i32.trunc(rm.width)
-        let rh = i32.trunc(rm.height)
+        // Crushing force escalates strongly in heavy Death Rain and scales inversely with chunk mass (RoomRain.cs:515).
+        let base_push = (self.intensity - 0.3f32) * 2.8f32
         for i in 0usize..n {
             if (!chunks.alive[i]) or chunks.kinematic[i] {
                 continue
             }
             let tx = f32.to_i32_sat(math.floor_f32(chunks.pos_x[i] * rwc.INV_TILE_SIZE))
             let ty = f32.to_i32_sat(math.floor_f32(chunks.pos_y[i] * rwc.INV_TILE_SIZE))
-            if (tx < 0i32) or (tx >= rw) {
-                continue
-            }
-            var sheltered = false
-            var check_y = ty + 1i32
-            let max_check = if (ty + 12i32) < rh { ty + 12i32 } else { rh }
-            loop {
-                if check_y >= max_check {
-                    break
-                }
-                if check_y >= 0i32 {
-                    let cell = rwc.query_room_tile(in scenario, in rm, tx, check_y)
-                    if cell.terrain == pworld.TERRAIN_SOLID {
-                        sheltered = true
-                        break
-                    }
-                }
-                check_y = check_y + 1i32
-            }
-            if !sheltered {
+            if Self.is_tile_exposed_to_sky(in scenario, in rm, tx, ty) {
+                let m = math.max_f32(chunks.mass[i], 0.25f32)
+                let push = math.min_f32(base_push / m, 18.0f32)
                 chunks.vel_y[i] = chunks.vel_y[i] - push
             }
         }
@@ -371,12 +443,31 @@ impl Water {
         y < Self.surface_y_at(in self, x)
     }
 
+    // Activates dynamic flood water in a dry room when Death Rain flood rises (RoomRain.cs:354 room.AddWater).
+    pub fn activate_flood_water(inout self: Self, room_width: u32) needs Alloc {
+        if self.enabled {
+            return
+        }
+        let count = if room_width == 0u32 { 1usize } else { usize.from(room_width) }
+        var pts = Vec.[SurfacePoint].with_capacity(count)
+        for _ in 0usize..count {
+            Vec.push(inout pts, SurfacePoint.{ height: 0.0f32, vel: 0.0f32 })
+        }
+        self.enabled = true
+        self.base_level = -200.0f32
+        self.current_level = -200.0f32
+        self.points = move pts
+        self.wave_speed = 0.22f32
+        self.damping = 0.96f32
+    }
+
     pub fn sync_flood(inout self: Self, danger_type: u8, flood_offset: f32) {
         if !self.enabled {
             return
         }
         if (danger_type == pworld.DANGER_FLOOD) or (danger_type == pworld.DANGER_FLOOD_AND_RAIN) {
-            self.current_level = self.base_level + (flood_offset * 0.25f32)
+            // 1:1 parity with RoomRain.cs FloodLevel = originalWaterLevel + globalRain.flood.
+            self.current_level = self.base_level + flood_offset
         } else {
             self.current_level = self.base_level
         }
@@ -628,6 +719,10 @@ impl ShortcutHandler {
                 continue
             }
             if (sp.start_x == sim_tx) and (sp.start_y == pack_y) and (sp.shortcut_type != pworld.SHORTCUT_DEAD_END) {
+                // ShortcutHandler.cs / Player.cs: Slugcat may only enter Normal or RoomExit shortcuts, never CreatureHole dens.
+                if (entity_kind == VESSEL_ENTITY_PLAYER) and (sp.shortcut_type != pworld.SHORTCUT_NORMAL) and (sp.shortcut_type != pworld.SHORTCUT_ROOM_EXIT) {
+                    continue
+                }
                 let is_exit = sp.shortcut_type == pworld.SHORTCUT_ROOM_EXIT
                 let vessel = ShortcutVessel.{
                     active: true,

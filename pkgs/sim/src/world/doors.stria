@@ -7,6 +7,7 @@ module world/doors
 
 import math/custom as rwc
 import pack/world as pworld
+import scenario as scen
 import std/math as math
 import world/cmd as rcmd
 
@@ -38,9 +39,14 @@ pub struct ShelterDoor {
     close_speed: f32,
     open_speed: f32,
     hold_down_ticks: u16,
+    auto_sleep_ticks: u16,
+    force_sleep_ticks: u16,
     hibernation_triggered: bool,
+    closing_for_starve: bool,
+    pad0: u16,
     door_x: f32,
     door_y: f32,
+    close_box: rwc.TileSolidBox,
 }
 
 impl ShelterDoor {
@@ -51,14 +57,97 @@ impl ShelterDoor {
             close_speed: 0.025f32,
             open_speed: 0.015f32,
             hold_down_ticks: 0u16,
+            auto_sleep_ticks: 0u16,
+            force_sleep_ticks: 0u16,
             hibernation_triggered: false,
+            closing_for_starve: false,
+            pad0: 0u16,
             door_x: door_x,
             door_y: door_y,
+            close_box: rwc.TileSolidBox.inactive(),
         }
+    }
+
+    // Computes closeTiles from the shelter entrance SHORTCUT_ROOM_EXIT and its open cardinal direction (ShelterDoor.cs:1158-1182).
+    pub fn from_room(
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        room_idx: u32,
+        start_closed: bool,
+    ) -> Self needs Alloc {
+        var door_x = f32.from(rm.width) * rwc.HALF_TILE
+        var door_y = f32.from(rm.height) * rwc.HALF_TILE
+        var cbox = rwc.TileSolidBox.inactive()
+        let sc_count = rm.shortcut_count
+        if sc_count > 0u32 {
+            let scs = scen.Scenario.room_shortcuts(in scenario, room_idx) catch |_| Vec.[pworld.ShortcutPath].new()
+            let dx_dirs: [i32; 4] = [0i32, 1i32, 0i32, -1i32]
+            let dy_dirs: [i32; 4] = [1i32, 0i32, -1i32, 0i32]
+            for si in 0usize..Vec.len(scs) {
+                if scs[si].shortcut_type != pworld.SHORTCUT_ROOM_EXIT {
+                    continue
+                }
+                let lx = scs[si].start_x
+                let my = rwc.pack_y_to_sim_ty(scs[si].start_y, rm.height)
+                let p0 = rwc.tile_center(lx, my)
+                door_x = p0.x
+                door_y = p0.y
+                for di in 0usize..4usize {
+                    let nx = lx + dx_dirs[di]
+                    let ny = my + dy_dirs[di]
+                    if rwc.query_room_tile(in scenario, in rm, nx, ny).terrain != pworld.TERRAIN_SOLID {
+                        let ax = lx + (dx_dirs[di] * 2i32)
+                        let ay = my + (dy_dirs[di] * 2i32)
+                        let bx = lx + (dx_dirs[di] * 5i32)
+                        let by = my + (dy_dirs[di] * 5i32)
+                        let x0 = if ax < bx { ax } else { bx }
+                        let x1 = if ax > bx { ax } else { bx }
+                        let y0 = if ay < by { ay } else { by }
+                        let y1 = if ay > by { ay } else { by }
+                        cbox = rwc.TileSolidBox.new(x0, x1, y0, y1)
+                        break
+                    }
+                }
+                if cbox.active {
+                    break
+                }
+            }
+        }
+        var d = Self.new(door_x, door_y, start_closed)
+        d.close_box = cbox
+        d
     }
 
     pub fn set_broken(inout self: Self) {
         self.state = ShelterDoorState.Broken
+    }
+
+    // Computes physical solid tile barriers when the shelter door is closed or closing (ShelterDoor.cs:960, 1158-1182, 1719).
+    pub fn solid_overrides(in self: Self, in rm: pworld.RoomEntry) -> rwc.TileSolidOverrides {
+        var ov = rwc.TileSolidOverrides.empty()
+        if (shelter_door_state_id(self.state) == shelter_door_state_id(ShelterDoorState.Broken)) or (!(self.closed_fac > 0.0f32)) {
+            return ov
+        }
+        let is_ancient = (rm.flags & pworld.ROOM_FLAG_IS_ANCIENT_SHELTER) != 0u32
+        if is_ancient and (rm.width >= 36u32) and (rm.height >= 22u32) {
+            rwc.TileSolidOverrides.set_box(inout ov, 0usize, rwc.TileSolidBox.new(12i32, 13i32, 13i32, 21i32))
+            rwc.TileSolidOverrides.set_box(inout ov, 1usize, rwc.TileSolidBox.new(33i32, 34i32, 13i32, 21i32))
+            return ov
+        }
+        if self.close_box.active {
+            rwc.TileSolidOverrides.set_box(inout ov, 0usize, self.close_box)
+            return ov
+        }
+        let dtx = f32.to_i32_sat(math.floor_f32(self.door_x * rwc.INV_TILE_SIZE))
+        let dty = f32.to_i32_sat(math.floor_f32(self.door_y * rwc.INV_TILE_SIZE))
+        let max_tx = i32.trunc(rm.width) - 1i32
+        let max_ty = i32.trunc(rm.height) - 1i32
+        let x0 = if dtx < 0i32 { 0i32 } else if dtx > max_tx { max_tx } else { dtx }
+        let x1 = if (x0 + 1i32) > max_tx { max_tx } else { x0 + 1i32 }
+        let y0 = if (dty - 1i32) < 0i32 { 0i32 } else { dty - 1i32 }
+        let y1 = if (dty + 2i32) > max_ty { max_ty } else { dty + 2i32 }
+        rwc.TileSolidOverrides.set_box(inout ov, 0usize, rwc.TileSolidBox.new(x0, x1, y0, y1))
+        ov
     }
 
     pub fn step(
@@ -72,37 +161,119 @@ impl ShelterDoor {
         hostile_present: bool,
         inout out_cmds: Vec[rcmd.RoomCmd],
     ) needs Alloc {
+        // Legacy wrapper: preserves non-starving call sites while routing through full ShelterDoor logic.
+        Self.step_full(
+            inout self,
+            room_idx,
+            player_present,
+            player_id,
+            holding_down,
+            false,
+            false,
+            player_food,
+            food_to_hibernate,
+            food_to_hibernate,
+            false,
+            hostile_present,
+            inout out_cmds,
+        )
+    }
+
+    // Full ShelterDoor update matching ShelterDoor.cs & Player.cs:5718-5788:
+    // - Automatic sleep countdown when player is still with food >= required (no Down-hold needed).
+    // - Starvation hibernate when holding Down for 260 ticks with 0 < food < food_to_hibernate and !malnourished.
+    // - Starvation death when malnourished and attempting to sleep with food < max_food.
+    // - Hostile creature inside shelter prevents safe sleep.
+    pub fn step_full(
+        inout self: Self,
+        room_idx: u32,
+        player_present: bool,
+        player_id: u32,
+        holding_down: bool,
+        player_no_input: bool,
+        still_in_start_shelter: bool,
+        player_food: i32,
+        food_to_hibernate: i32,
+        max_food: i32,
+        malnourished: bool,
+        hostile_present: bool,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
         let prev_id = shelter_door_state_id(self.state)
+        let req_food = if malnourished { max_food } else { food_to_hibernate }
         match self.state {
             .Broken => {
                 self.hold_down_ticks = 0u16
+                self.auto_sleep_ticks = 0u16
+                self.force_sleep_ticks = 0u16
             }
             .Open => {
                 self.closed_fac = 0.0f32
-                if player_present and holding_down and (player_food >= food_to_hibernate) and !hostile_present {
-                    self.hold_down_ticks = self.hold_down_ticks + 1u16
-                    if self.hold_down_ticks >= 20u16 {
-                        self.state = ShelterDoorState.Closing
+                self.closing_for_starve = false
+                if player_present and !hostile_present {
+                    if player_food >= req_food {
+                        self.force_sleep_ticks = 0u16
+                        if holding_down {
+                            self.hold_down_ticks = self.hold_down_ticks + 1u16
+                        } else {
+                            self.hold_down_ticks = 0u16
+                        }
+                        if player_no_input and !still_in_start_shelter {
+                            self.auto_sleep_ticks = self.auto_sleep_ticks + 1u16
+                        } else {
+                            self.auto_sleep_ticks = 0u16
+                        }
+                        // Player.cs:5771 touchedNoInputCounter > 20 triggers room.shelterDoor.Close() automatically.
+                        if (self.hold_down_ticks >= 20u16) or (self.auto_sleep_ticks > 20u16) {
+                            self.state = ShelterDoorState.Closing
+                            self.hold_down_ticks = 0u16
+                            self.auto_sleep_ticks = 0u16
+                        }
+                    } else if holding_down and (player_food > 0i32) {
+                        // Player.cs:5748-5784 forceSleepCounter > 260 triggers starvation hibernate (or starve death if already malnourished).
                         self.hold_down_ticks = 0u16
+                        self.auto_sleep_ticks = 0u16
+                        self.force_sleep_ticks = self.force_sleep_ticks + 1u16
+                        if self.force_sleep_ticks > 260u16 {
+                            self.state = ShelterDoorState.Closing
+                            self.closing_for_starve = true
+                            self.force_sleep_ticks = 0u16
+                        }
+                    } else {
+                        self.hold_down_ticks = 0u16
+                        self.auto_sleep_ticks = 0u16
+                        self.force_sleep_ticks = 0u16
                     }
                 } else {
                     self.hold_down_ticks = 0u16
+                    self.auto_sleep_ticks = 0u16
+                    self.force_sleep_ticks = 0u16
                 }
             }
             .Closing => {
                 if (!player_present) or hostile_present {
                     self.state = ShelterDoorState.Opening
+                    self.closing_for_starve = false
                 } else {
                     self.closed_fac = math.min_f32(1.0f32, self.closed_fac + self.close_speed)
                     if self.closed_fac >= 1.0f32 {
                         self.state = ShelterDoorState.Closed
                         if !self.hibernation_triggered {
                             self.hibernation_triggered = true
-                            Vec.push(inout out_cmds, rcmd.RoomCmd.TriggerHibernation(rcmd.HibernationCmd.{
+                            let hcmd = rcmd.HibernationCmd.{
                                 shelter_room_idx: room_idx,
                                 player_id: player_id,
                                 food_stored: player_food,
-                            }))
+                            }
+                            if player_food >= req_food {
+                                Vec.push(inout out_cmds, rcmd.RoomCmd.TriggerHibernation(hcmd))
+                            } else if malnourished {
+                                Vec.push(inout out_cmds, rcmd.RoomCmd.TriggerStarveDeath(hcmd))
+                            } else if self.closing_for_starve and (player_food > 0i32) {
+                                Vec.push(inout out_cmds, rcmd.RoomCmd.TriggerStarveHibernate(hcmd))
+                            } else {
+                                Vec.push(inout out_cmds, rcmd.RoomCmd.TriggerStarveDeath(hcmd))
+                            }
                         }
                     }
                 }
@@ -115,6 +286,7 @@ impl ShelterDoor {
                 if self.closed_fac <= 0.0f32 {
                     self.state = ShelterDoorState.Open
                     self.hibernation_triggered = false
+                    self.closing_for_starve = false
                 }
             }
         }
@@ -142,7 +314,17 @@ impl ShelterDoor {
         rwc.StateHasher.write_u8(inout h, shelter_door_state_id(self.state))
         rwc.StateHasher.write_f32(inout h, self.closed_fac)
         rwc.StateHasher.write_u32(inout h, u32.from(self.hold_down_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.auto_sleep_ticks))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.force_sleep_ticks))
         rwc.StateHasher.write_bool(inout h, self.hibernation_triggered)
+        rwc.StateHasher.write_bool(inout h, self.closing_for_starve)
+        rwc.StateHasher.write_bool(inout h, self.close_box.active)
+        if self.close_box.active {
+            rwc.StateHasher.write_i32(inout h, self.close_box.min_tx)
+            rwc.StateHasher.write_i32(inout h, self.close_box.max_tx)
+            rwc.StateHasher.write_i32(inout h, self.close_box.min_ty)
+            rwc.StateHasher.write_i32(inout h, self.close_box.max_ty)
+        }
     }
 }
 
@@ -212,6 +394,39 @@ impl RegionGate {
 
     pub fn required_karma(in self: Self, from_left: bool) -> i32 {
         if from_left { self.left_karma_req } else { self.right_karma_req }
+    }
+
+    // Computes physical solid tile barriers for the 3 gate doors matching RegionGate.cs:650 ChangeDoorStatus.
+    // Standard 48-tile gate rooms use x = (14 + door*9)..(15 + door*9), y = 8..16. Smaller synthetic rooms scale cleanly.
+    pub fn solid_overrides(in self: Self, in rm: pworld.RoomEntry) -> rwc.TileSolidOverrides {
+        var ov = rwc.TileSolidOverrides.empty()
+        let rw = i32.trunc(rm.width)
+        let rh = i32.trunc(rm.height)
+        if (rw < 6i32) or (rh < 4i32) {
+            return ov
+        }
+        let standard = (rw >= 38i32) and (rh >= 18i32)
+        let y0: i32 = if standard { 8i32 } else { 1i32 }
+        let y1: i32 = if standard { 16i32 } else { rh - 2i32 }
+        let d0_x: i32 = if standard { 14i32 } else { rw / 4i32 }
+        let d1_x: i32 = if standard { 23i32 } else { rw / 2i32 }
+        let d2_x: i32 = if standard { 32i32 } else { (rw * 3i32) / 4i32 }
+
+        let mid_closed = self.middle_open_fac < 0.99f32
+        let airlock_closed = self.airlock_closed_fac > 0.01f32
+        let d0_solid = airlock_closed and self.entering_from_left
+        let d2_solid = airlock_closed and (!self.entering_from_left)
+
+        if d0_solid {
+            rwc.TileSolidOverrides.set_box(inout ov, 0usize, rwc.TileSolidBox.new(d0_x, d0_x + 1i32, y0, y1))
+        }
+        if mid_closed {
+            rwc.TileSolidOverrides.set_box(inout ov, 1usize, rwc.TileSolidBox.new(d1_x, d1_x + 1i32, y0, y1))
+        }
+        if d2_solid {
+            rwc.TileSolidOverrides.set_box(inout ov, 2usize, rwc.TileSolidBox.new(d2_x, d2_x + 1i32, y0, y1))
+        }
+        ov
     }
 
     pub fn step(

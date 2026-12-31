@@ -43,6 +43,7 @@ pub struct BodyChunkTable {
     owner_kind: Vec[u8],
     owner_idx: Vec[u32],
     chunk_idx: Vec[u8],
+    collision_layer: Vec[u8],
     alive: Vec[bool],
     proximity_skips: u64,
 }
@@ -69,6 +70,7 @@ impl BodyChunkTable {
             owner_kind: Vec.[u8].new(),
             owner_idx: Vec.[u32].new(),
             chunk_idx: Vec.[u8].new(),
+            collision_layer: Vec.[u8].new(),
             alive: Vec.[bool].new(),
             proximity_skips: 0u64,
         }
@@ -101,6 +103,7 @@ impl BodyChunkTable {
         self.owner_kind = Vec.[u8].with_capacity(capacity)
         self.owner_idx = Vec.[u32].with_capacity(capacity)
         self.chunk_idx = Vec.[u8].with_capacity(capacity)
+        self.collision_layer = Vec.[u8].with_capacity(capacity)
         self.alive = Vec.[bool].with_capacity(capacity)
     }
 
@@ -114,6 +117,8 @@ impl BodyChunkTable {
         owner_idx: u32,
         chunk_idx: u8,
     ) -> u32 needs Alloc {
+        // Layer 1 for players and creatures, layer 0 for physical items (matching Rain World PhysicalObject.collisionLayer).
+        let default_layer: u8 = if (owner_kind == OWNER_PLAYER) or (owner_kind == OWNER_CREATURE) { 1u8 } else { 0u8 }
         // Reuse a dead slot if available so steady-state spawns do not grow allocations.
         let n = Vec.len(self.alive)
         for i in 0usize..n {
@@ -137,6 +142,7 @@ impl BodyChunkTable {
                 self.owner_kind[i] = owner_kind
                 self.owner_idx[i] = owner_idx
                 self.chunk_idx[i] = chunk_idx
+                self.collision_layer[i] = default_layer
                 self.alive[i] = true
                 return u32.trunc(i)
             }
@@ -161,6 +167,7 @@ impl BodyChunkTable {
         Vec.push(inout self.owner_kind, owner_kind)
         Vec.push(inout self.owner_idx, owner_idx)
         Vec.push(inout self.chunk_idx, chunk_idx)
+        Vec.push(inout self.collision_layer, default_layer)
         Vec.push(inout self.alive, true)
         idx
     }
@@ -215,6 +222,7 @@ impl BodyChunkTable {
                 rwc.StateHasher.write_u8(inout h, bitcast.[u8](self.contact_y[i]))
                 rwc.StateHasher.write_u8(inout h, self.owner_kind[i])
                 rwc.StateHasher.write_u32(inout h, self.owner_idx[i])
+                rwc.StateHasher.write_u8(inout h, self.collision_layer[i])
             }
         }
     }
@@ -405,6 +413,23 @@ pub fn step_chunk_terrain(
     bounce: f32,
     surface_friction: f32,
 ) {
+    let no_ov = rwc.TileSolidOverrides.empty()
+    step_chunk_terrain_with_overrides(inout chunks, idx, in scenario, in rm, in no_ov, gravity, air_friction, water_friction, bounce, surface_friction)
+}
+
+// Integrates a single alive body chunk with dynamic solid tile overrides (closed ShelterDoor and RegionGate barriers).
+pub fn step_chunk_terrain_with_overrides(
+    inout chunks: BodyChunkTable,
+    idx: usize,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    in overrides: rwc.TileSolidOverrides,
+    gravity: f32,
+    air_friction: f32,
+    water_friction: f32,
+    bounce: f32,
+    surface_friction: f32,
+) {
     if !chunks.alive[idx] {
         return
     }
@@ -450,9 +475,9 @@ pub fn step_chunk_terrain(
         let rh = i32.trunc(rm.height)
         let span = f32.to_i32_sat(math.ceil_f32(rad * rwc.INV_TILE_SIZE)) + 1i32
 
-        // TerrainProximity fast early-out: skip neighborhood scan only when span < 255 and prox > span.
+        // TerrainProximity fast early-out: skip neighborhood scan only when no door/gate overrides are active and prox > span.
         var skip_scan = false
-        if (span >= 0i32) and (span < 255i32) and (tx >= 0i32) and (ty >= 0i32) and (tx < rw) and (ty < rh) {
+        if (!overrides.has_any) and (span >= 0i32) and (span < 255i32) and (tx >= 0i32) and (ty >= 0i32) and (tx < rw) and (ty < rh) {
             let prox = rwc.query_room_terrain_prox(in scenario, in rm, tx, ty)
             let min_safe = u8.trunc(span)
             let border_solid = (rm.flags & pworld.ROOM_FLAG_BORDER_SOLID) != 0u32
@@ -483,7 +508,7 @@ pub fn step_chunk_terrain(
                     if gx > max_x {
                         break
                     }
-                    let cell = rwc.query_room_tile(in scenario, in rm, gx, gy)
+                    let cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy)
                     if cell.terrain == pworld.TERRAIN_SOLID {
                         let left = f32.from(gx) * rwc.TILE_SIZE
                         let right = left + rwc.TILE_SIZE
@@ -521,7 +546,7 @@ pub fn step_chunk_terrain(
                     if gx > max_x {
                         break
                     }
-                    let cell = rwc.query_room_tile(in scenario, in rm, gx, gy)
+                    let cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy)
                     let left = f32.from(gx) * rwc.TILE_SIZE
                     let right = left + rwc.TILE_SIZE
                     let bottom = f32.from(gy) * rwc.TILE_SIZE
@@ -639,6 +664,20 @@ pub fn step_all_chunks(
     gravity: f32,
     water_friction: f32,
 ) needs Alloc {
+    let no_ov = rwc.TileSolidOverrides.empty()
+    step_all_chunks_with_overrides(inout chunks, inout sc, in scenario, in rm, in no_ov, gravity, water_friction)
+}
+
+// Steps all alive chunks against terrain + dynamic door/gate barriers, then resolves layer-matched chunk-vs-chunk collisions.
+pub fn step_all_chunks_with_overrides(
+    inout chunks: BodyChunkTable,
+    inout sc: scratch.RoomScratch,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    in overrides: rwc.TileSolidOverrides,
+    gravity: f32,
+    water_friction: f32,
+) needs Alloc {
     let n = Vec.len(chunks.alive)
     for i in 0usize..n {
         if chunks.alive[i] {
@@ -648,17 +687,65 @@ pub fn step_all_chunks(
     let active_n = scratch.RoomScratch.active_chunk_count(in sc)
     for k in 0usize..active_n {
         let idx = usize.from(scratch.RoomScratch.active_chunk_at(in sc, k))
-        step_chunk_terrain(
+        step_chunk_terrain_with_overrides(
             inout chunks,
             idx,
             in scenario,
             in rm,
+            in overrides,
             gravity,
             0.999f32,
             water_friction,
             0.2f32,
             0.7f32,
         )
+    }
+    step_chunk_collisions(inout chunks, in sc)
+}
+
+// Deterministic chunk-vs-chunk collision pass matching PhysicalObject.cs CollisionLayer rules.
+// Held/kinematic chunks and same-owner chunks never collide with each other.
+pub fn step_chunk_collisions(inout chunks: BodyChunkTable, in sc: scratch.RoomScratch) {
+    let active_n = scratch.RoomScratch.active_chunk_count(in sc)
+    if active_n < 2usize {
+        return
+    }
+    for i in 0usize..active_n {
+        let a = scratch.RoomScratch.active_chunk_at(in sc, i)
+        let ia = usize.from(a)
+        if (!chunks.alive[ia]) or (!chunks.collide_with_objects[ia]) or chunks.kinematic[ia] {
+            continue
+        }
+        let ok_a = chunks.owner_kind[ia]
+        let oi_a = chunks.owner_idx[ia]
+        let lay_a = chunks.collision_layer[ia]
+        if lay_a == 0u8 {
+            continue
+        }
+        let ar = chunks.rad[ia]
+        for j in (i + 1usize)..active_n {
+            let b = scratch.RoomScratch.active_chunk_at(in sc, j)
+            let ib = usize.from(b)
+            if (!chunks.alive[ib]) or (!chunks.collide_with_objects[ib]) or chunks.kinematic[ib] {
+                continue
+            }
+            if chunks.collision_layer[ib] != lay_a {
+                continue
+            }
+            if (chunks.owner_kind[ib] == ok_a) and (chunks.owner_idx[ib] == oi_a) {
+                continue
+            }
+            let min_d = ar + chunks.rad[ib]
+            let dx = chunks.pos_x[ib] - chunks.pos_x[ia]
+            if (dx > min_d) or (dx < -min_d) {
+                continue
+            }
+            let dy = chunks.pos_y[ib] - chunks.pos_y[ia]
+            if (dy > min_d) or (dy < -min_d) {
+                continue
+            }
+            let _ = collide_chunk_pair(inout chunks, a, b, 0.0f32, 0.5f32)
+        }
     }
 }
 
@@ -809,6 +896,22 @@ pub fn trace_projectile_ray(
     ignore_owner_idx: u32,
     ignore_chunk_idx: u32,
 ) -> ProjectileHit {
+    let no_ov = rwc.TileSolidOverrides.empty()
+    trace_projectile_ray_with_overrides(in scenario, in rm, in no_ov, in chunks, start, end, ignore_owner_kind, ignore_owner_idx, ignore_chunk_idx)
+}
+
+// Traces a projectile segment against terrain + dynamic door/gate overrides and alive chunk circles.
+pub fn trace_projectile_ray_with_overrides(
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    in overrides: rwc.TileSolidOverrides,
+    in chunks: BodyChunkTable,
+    start: rwc.Vec2,
+    end: rwc.Vec2,
+    ignore_owner_kind: u8,
+    ignore_owner_idx: u32,
+    ignore_chunk_idx: u32,
+) -> ProjectileHit {
     var best = ProjectileHit.none()
     let dx = end.x - start.x
     let dy = end.y - start.y
@@ -826,7 +929,7 @@ pub fn trace_projectile_ray(
         let py = start.y + (dy * t)
         let tx = f32.to_i32_sat(math.floor_f32(px * rwc.INV_TILE_SIZE))
         let ty = f32.to_i32_sat(math.floor_f32(py * rwc.INV_TILE_SIZE))
-        let cell = rwc.query_room_tile(in scenario, in rm, tx, ty)
+        let cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, tx, ty)
         if cell.terrain == pworld.TERRAIN_SOLID {
             best = ProjectileHit.{
                 kind: ProjectileHitKind.Terrain,

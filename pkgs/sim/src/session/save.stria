@@ -24,7 +24,8 @@ pub const SAVE_MAGIC: u32 = 0x5653_5752u32 // "RWSV" LE
 pub const SAVE_VERSION_V1: u32 = 1u32
 pub const SAVE_VERSION_V2: u32 = 2u32
 pub const SAVE_VERSION_V3: u32 = 3u32
-pub const SAVE_VERSION: u32 = 4u32
+pub const SAVE_VERSION_V4: u32 = 4u32
+pub const SAVE_VERSION: u32 = 5u32
 pub const SAVE_HEADER_SIZE: usize = 20usize
 pub const GOURMAND_FOOD_QUEST_FULL_MASK: u32 = 0x003F_FFFFu32 // 22 items (bits 0..21)
 
@@ -40,6 +41,7 @@ pub const HUNTER_DEFAULT_CYCLES: i32 = 20i32
 
 // Minimum encoded byte size per record type for preallocation bounds checking.
 const WIRE_STORED_ITEM: usize = 4usize
+const WIRE_SHELTER_DETAIL: usize = 6usize
 const WIRE_REGION_MIN: usize = 20usize
 const WIRE_CONSUMED_ITEM: usize = 12usize
 const WIRE_LINEAGE_PROGRESS: usize = 8usize
@@ -96,6 +98,15 @@ pub struct StoredItem {
     item_kind: u8,
     pad0: u8,
     count: u16,
+}
+
+@flat
+pub struct ShelterItemDetail {
+    item_kind: u8,
+    subkind: u8,
+    bites: u8,
+    charges: u8,
+    pearl_id: u16,
 }
 
 @flat
@@ -169,6 +180,83 @@ impl RegionState {
         })
     }
 
+    pub fn report_consumed_item(inout self: Self, room_idx: u32, obj_idx: u32, wait_cycles: u16) needs Alloc {
+        if wait_cycles == 0u16 {
+            return
+        }
+        for i in 0usize..Vec.len(self.consumed_items) {
+            if (self.consumed_items[i].room_idx == room_idx) and (self.consumed_items[i].obj_idx == obj_idx) {
+                if wait_cycles > self.consumed_items[i].wait_cycles {
+                    self.consumed_items[i].wait_cycles = wait_cycles
+                }
+                return
+            }
+        }
+        if Vec.len(self.consumed_items) < MAX_REGION_ENTRIES {
+            Vec.push(inout self.consumed_items, ConsumedItem.{
+                room_idx: room_idx,
+                obj_idx: obj_idx,
+                wait_cycles: wait_cycles,
+                pad0: 0u16,
+            })
+        }
+    }
+
+    pub fn is_item_consumed(in self: Self, room_idx: u32, obj_idx: u32) -> bool {
+        for i in 0usize..Vec.len(self.consumed_items) {
+            if (self.consumed_items[i].room_idx == room_idx) and (self.consumed_items[i].obj_idx == obj_idx) and (self.consumed_items[i].wait_cycles > 0u16) {
+                return true
+            }
+        }
+        false
+    }
+
+    // Decrements wait_cycles on hibernation. Entries reaching 0 respawn next cycle (0xFFFF is permanent).
+    pub fn decrement_consumed_items(inout self: Self) needs Alloc {
+        var kept = Vec.[ConsumedItem].with_capacity(Vec.len(self.consumed_items))
+        for i in 0usize..Vec.len(self.consumed_items) {
+            let item = self.consumed_items[i]
+            if item.wait_cycles == 0xFFFFu16 {
+                Vec.push(inout kept, item)
+            } else if item.wait_cycles > 1u16 {
+                Vec.push(inout kept, ConsumedItem.{
+                    room_idx: item.room_idx,
+                    obj_idx: item.obj_idx,
+                    wait_cycles: item.wait_cycles - 1u16,
+                    pad0: 0u16,
+                })
+            }
+        }
+        self.consumed_items = move kept
+    }
+
+    pub fn lineage_step_for(in self: Self, lineage_group_id: u32) -> u32 {
+        for i in 0usize..Vec.len(self.lineage_steps) {
+            if self.lineage_steps[i].lineage_group_id == lineage_group_id {
+                return self.lineage_steps[i].step
+            }
+        }
+        0u32
+    }
+
+    pub fn advance_lineage(inout self: Self, lineage_group_id: u32) needs Alloc {
+        if lineage_group_id == 0u32 {
+            return
+        }
+        for i in 0usize..Vec.len(self.lineage_steps) {
+            if self.lineage_steps[i].lineage_group_id == lineage_group_id {
+                self.lineage_steps[i].step = self.lineage_steps[i].step + 1u32
+                return
+            }
+        }
+        if Vec.len(self.lineage_steps) < MAX_REGION_ENTRIES {
+            Vec.push(inout self.lineage_steps, LineageProgress.{
+                lineage_group_id: lineage_group_id,
+                step: 1u32,
+            })
+        }
+    }
+
     pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
         let s = String.as_str(self.region_code)
         rwc.StateHasher.write_u32(inout h, u32.trunc(Slice.len(s)))
@@ -231,6 +319,15 @@ pub struct SaveState {
     spearmaster_broadcast_sent: bool,
     chieftain_defeated: bool,
     saint_attuned: bool,
+    // SaveState v5 survival & stomach persistence fields:
+    malnourished: bool,
+    food_quarters: u8,
+    stomach_item_valid: bool,
+    stomach_item_kind: u8,
+    stomach_item_bites: u8,
+    stomach_item_subkind: u8,
+    stomach_item_pearl_id: u16,
+    shelter_item_details: Vec[ShelterItemDetail],
 }
 
 fn check_vec_count(
@@ -305,6 +402,14 @@ impl SaveState {
             spearmaster_broadcast_sent: false,
             chieftain_defeated: false,
             saint_attuned: false,
+            malnourished: false,
+            food_quarters: 0u8,
+            stomach_item_valid: false,
+            stomach_item_kind: 0u8,
+            stomach_item_bites: 0u8,
+            stomach_item_subkind: 0u8,
+            stomach_item_pearl_id: 0u16,
+            shelter_item_details: Vec.[ShelterItemDetail].new(),
         }
     }
 
@@ -466,9 +571,35 @@ impl SaveState {
         }
         Self.add_karma(inout self, 1i32)
         self.food = if remaining_food < 0i32 { 0i32 } else { remaining_food }
+        self.malnourished = false
         self.den_room_name = String.from_str(den_room)
         if self.karma >= self.karma_cap {
             self.passages[PASSAGE_SURVIVOR] = self.passages[PASSAGE_SURVIVOR] + 1i32
+        }
+        for ri in 0usize..Vec.len(self.regions) {
+            RegionState.decrement_consumed_items(inout self.regions[ri])
+        }
+        sw.CreatureCommunities.cycle_decay(inout self.communities)
+    }
+
+    pub fn on_starve_hibernate(inout self: Self, den_room: Str) needs Alloc {
+        self.cycle_number = self.cycle_number + 1u32
+        if self.slugcat_class == 2u8 {
+            if self.hunter_cycles_remaining > -100i32 {
+                self.hunter_cycles_remaining = self.hunter_cycles_remaining - 1i32
+            } else {
+                self.hunter_cycles_remaining = -100i32
+            }
+            if self.hunter_cycles_remaining > 1000i32 {
+                self.hunter_cycles_remaining = 1000i32
+            }
+        }
+        self.food = 0i32
+        self.food_quarters = 0u8
+        self.malnourished = true
+        self.den_room_name = String.from_str(den_room)
+        for ri in 0usize..Vec.len(self.regions) {
+            RegionState.decrement_consumed_items(inout self.regions[ri])
         }
         sw.CreatureCommunities.cycle_decay(inout self.communities)
     }
@@ -483,6 +614,29 @@ impl SaveState {
             }
         }
         Vec.push(inout self.shelter_items, StoredItem.{ item_kind: item_kind, pad0: 0u8, count: count })
+    }
+
+    pub fn add_shelter_item_detail(
+        inout self: Self,
+        item_kind: u8,
+        subkind: u8,
+        bites: u8,
+        charges: u8,
+        pearl_id: u16,
+    ) needs Alloc {
+        Self.add_shelter_item(inout self, item_kind, 1u16)
+        Vec.push(inout self.shelter_item_details, ShelterItemDetail.{
+            item_kind: item_kind,
+            subkind: subkind,
+            bites: bites,
+            charges: charges,
+            pearl_id: pearl_id,
+        })
+    }
+
+    pub fn clear_shelter_items(inout self: Self) {
+        Vec.clear(inout self.shelter_items)
+        Vec.clear(inout self.shelter_item_details)
     }
 
     pub fn find_or_add_region(inout self: Self, code: Str) -> usize needs Alloc {
@@ -509,8 +663,18 @@ impl SaveState {
         if (String.len(self.flower_room_name) > MAX_STRING_LEN) or (String.len(self.den_room_name) > MAX_STRING_LEN) {
             fail SaveError.LimitExceeded
         }
-        if (Vec.len(self.shelter_items) > MAX_ITEMS_COUNT) or (Vec.len(self.regions) > MAX_REGIONS_COUNT) {
+        if (Vec.len(self.shelter_items) > MAX_ITEMS_COUNT) or (Vec.len(self.shelter_item_details) > MAX_ITEMS_COUNT) or (Vec.len(self.regions) > MAX_REGIONS_COUNT) {
             fail SaveError.LimitExceeded
+        }
+        for si in 0usize..Vec.len(self.shelter_items) {
+            if self.shelter_items[si].item_kind > 24u8 {
+                fail SaveError.InvalidData
+            }
+        }
+        for sdi in 0usize..Vec.len(self.shelter_item_details) {
+            if (self.shelter_item_details[sdi].item_kind > 24u8) or (self.shelter_item_details[sdi].subkind > 8u8) {
+                fail SaveError.InvalidData
+            }
         }
         for ri in 0usize..Vec.len(self.regions) {
             if String.len(self.regions[ri].region_code) > MAX_STRING_LEN {
@@ -587,6 +751,9 @@ impl SaveState {
             fail SaveError.InvalidData
         }
         if (self.gourmand_food_quest_mask & (~GOURMAND_FOOD_QUEST_FULL_MASK)) != 0u32 {
+            fail SaveError.InvalidData
+        }
+        if (self.food_quarters > 3u8) or (self.stomach_item_kind > 24u8) or (self.stomach_item_subkind > 8u8) {
             fail SaveError.InvalidData
         }
     }
@@ -707,6 +874,23 @@ impl SaveState {
         push_u16(inout out, 0u16)
         push_u32(inout out, self.gourmand_food_quest_mask)
 
+        // Version 5 trailing survival, stomach, and shelter detail persistence section (12 bytes + 6 bytes per shelter detail):
+        Vec.push(inout out, if self.malnourished { 1u8 } else { 0u8 })
+        Vec.push(inout out, self.food_quarters)
+        Vec.push(inout out, if self.stomach_item_valid { 1u8 } else { 0u8 })
+        Vec.push(inout out, self.stomach_item_kind)
+        Vec.push(inout out, self.stomach_item_bites)
+        Vec.push(inout out, self.stomach_item_subkind)
+        push_u16(inout out, self.stomach_item_pearl_id)
+        push_u32(inout out, u32.trunc(Vec.len(self.shelter_item_details)))
+        for sdi in 0usize..Vec.len(self.shelter_item_details) {
+            Vec.push(inout out, self.shelter_item_details[sdi].item_kind)
+            Vec.push(inout out, self.shelter_item_details[sdi].subkind)
+            Vec.push(inout out, self.shelter_item_details[sdi].bites)
+            Vec.push(inout out, self.shelter_item_details[sdi].charges)
+            push_u16(inout out, self.shelter_item_details[sdi].pearl_id)
+        }
+
         let total = Vec.len(out)
         let body_crc = crc32.ieee(Slice.sub(Vec.as_slice(out), SAVE_HEADER_SIZE, total))
         patch_u32(inout out, 0usize, SAVE_MAGIC)
@@ -740,7 +924,7 @@ impl SaveState {
             fail SaveError.InvalidMagic
         }
         let ver = read_u32(data, inout cur)?
-        if (ver != SAVE_VERSION_V1) and (ver != SAVE_VERSION_V2) and (ver != SAVE_VERSION_V3) and (ver != SAVE_VERSION) {
+        if (ver != SAVE_VERSION_V1) and (ver != SAVE_VERSION_V2) and (ver != SAVE_VERSION_V3) and (ver != SAVE_VERSION_V4) and (ver != SAVE_VERSION) {
             fail SaveError.UnsupportedVersion
         }
         let declared_len = read_u32(data, inout cur)?
@@ -765,7 +949,7 @@ impl SaveState {
             fail SaveError.InvalidData
         }
         let slug_cls = read_u8(data, inout cur)?
-        let max_cls: u8 = if ver >= SAVE_VERSION { 8u8 } else { 2u8 }
+        let max_cls: u8 = if ver >= SAVE_VERSION_V4 { 8u8 } else { 2u8 }
         if slug_cls > max_cls {
             fail SaveError.InvalidData
         }
@@ -792,6 +976,9 @@ impl SaveState {
         var shelter_items = Vec.[StoredItem].with_capacity(item_cnt)
         for _ in 0usize..item_cnt {
             let ik = read_u8(data, inout cur)?
+            if ik > 24u8 {
+                fail SaveError.InvalidData
+            }
             let _p0 = read_u8(data, inout cur)?
             let cnt = read_u16(data, inout cur)?
             Vec.push(inout shelter_items, StoredItem.{ item_kind: ik, pad0: 0u8, count: cnt })
@@ -915,7 +1102,7 @@ impl SaveState {
             if rev_b > 1u8 { fail SaveError.InvalidData }
             revived_hunter = rev_b != 0u8
             let end_b = read_u8(data, inout cur)?
-            let max_end: u8 = if ver >= SAVE_VERSION { 7u8 } else { 2u8 }
+            let max_end: u8 = if ver >= SAVE_VERSION_V4 { 7u8 } else { 2u8 }
             if end_b > max_end { fail SaveError.InvalidData }
             ending = rcmd.campaign_ending_from_u8(end_b)
             hunter_cycles = read_i32(data, inout cur)?
@@ -970,7 +1157,16 @@ impl SaveState {
             }
         }
 
-        if ver >= SAVE_VERSION {
+        var malnourished = false
+        var food_quarters: u8 = 0u8
+        var stomach_item_valid = false
+        var stomach_item_kind: u8 = 0u8
+        var stomach_item_bites: u8 = 0u8
+        var stomach_item_subkind: u8 = 0u8
+        var stomach_item_pearl_id: u16 = 0u16
+        var shelter_item_details = Vec.[ShelterItemDetail].new()
+
+        if ver >= SAVE_VERSION_V4 {
             let mod_mask = read_u8(data, inout cur)?
             match mods_mod.EnabledMods.from_mask_checked(mod_mask) {
                 .Some(em) => { enabled_mods = em }
@@ -995,6 +1191,41 @@ impl SaveState {
             gourmand_food_quest_mask = read_u32(data, inout cur)?
             if (gourmand_food_quest_mask & (~GOURMAND_FOOD_QUEST_FULL_MASK)) != 0u32 {
                 fail SaveError.InvalidData
+            }
+        }
+
+        if ver >= SAVE_VERSION {
+            let mal_b = read_u8(data, inout cur)?
+            if mal_b > 1u8 { fail SaveError.InvalidData }
+            malnourished = mal_b != 0u8
+            food_quarters = read_u8(data, inout cur)?
+            if food_quarters > 3u8 { fail SaveError.InvalidData }
+            let st_b = read_u8(data, inout cur)?
+            if st_b > 1u8 { fail SaveError.InvalidData }
+            stomach_item_valid = st_b != 0u8
+            stomach_item_kind = read_u8(data, inout cur)?
+            if stomach_item_kind > 24u8 { fail SaveError.InvalidData }
+            stomach_item_bites = read_u8(data, inout cur)?
+            stomach_item_subkind = read_u8(data, inout cur)?
+            if stomach_item_subkind > 8u8 { fail SaveError.InvalidData }
+            stomach_item_pearl_id = read_u16(data, inout cur)?
+            let sd_cnt = usize.from(read_u32(data, inout cur)?)
+            check_vec_count(total, cur, sd_cnt, WIRE_SHELTER_DETAIL, MAX_ITEMS_COUNT)?
+            shelter_item_details = Vec.[ShelterItemDetail].with_capacity(sd_cnt)
+            for _ in 0usize..sd_cnt {
+                let dik = read_u8(data, inout cur)?
+                let dsk = read_u8(data, inout cur)?
+                let dbi = read_u8(data, inout cur)?
+                let dch = read_u8(data, inout cur)?
+                let dpid = read_u16(data, inout cur)?
+                if (dik > 24u8) or (dsk > 8u8) { fail SaveError.InvalidData }
+                Vec.push(inout shelter_item_details, ShelterItemDetail.{
+                    item_kind: dik,
+                    subkind: dsk,
+                    bites: dbi,
+                    charges: dch,
+                    pearl_id: dpid,
+                })
             }
         }
 
@@ -1032,6 +1263,14 @@ impl SaveState {
             spearmaster_broadcast_sent: spearmaster_broadcast_sent,
             chieftain_defeated: chieftain_defeated,
             saint_attuned: saint_attuned,
+            malnourished: malnourished,
+            food_quarters: food_quarters,
+            stomach_item_valid: stomach_item_valid,
+            stomach_item_kind: stomach_item_kind,
+            stomach_item_bites: stomach_item_bites,
+            stomach_item_subkind: stomach_item_subkind,
+            stomach_item_pearl_id: stomach_item_pearl_id,
+            shelter_item_details: move shelter_item_details,
         }
     }
 
@@ -1140,6 +1379,24 @@ impl SaveState {
             rwc.StateHasher.write_bool(inout h, self.spearmaster_broadcast_sent)
             rwc.StateHasher.write_bool(inout h, self.chieftain_defeated)
             rwc.StateHasher.write_bool(inout h, self.saint_attuned)
+        }
+        if self.malnourished or (self.food_quarters != 0u8) or self.stomach_item_valid or (Vec.len(self.shelter_item_details) > 0usize) {
+            rwc.StateHasher.write_u8(inout h, 0xD5u8)
+            rwc.StateHasher.write_bool(inout h, self.malnourished)
+            rwc.StateHasher.write_u8(inout h, self.food_quarters)
+            rwc.StateHasher.write_bool(inout h, self.stomach_item_valid)
+            rwc.StateHasher.write_u8(inout h, self.stomach_item_kind)
+            rwc.StateHasher.write_u8(inout h, self.stomach_item_bites)
+            rwc.StateHasher.write_u8(inout h, self.stomach_item_subkind)
+            rwc.StateHasher.write_u32(inout h, u32.from(self.stomach_item_pearl_id))
+            rwc.StateHasher.write_u32(inout h, u32.trunc(Vec.len(self.shelter_item_details)))
+            for sdi in 0usize..Vec.len(self.shelter_item_details) {
+                rwc.StateHasher.write_u8(inout h, self.shelter_item_details[sdi].item_kind)
+                rwc.StateHasher.write_u8(inout h, self.shelter_item_details[sdi].subkind)
+                rwc.StateHasher.write_u8(inout h, self.shelter_item_details[sdi].bites)
+                rwc.StateHasher.write_u8(inout h, self.shelter_item_details[sdi].charges)
+                rwc.StateHasher.write_u32(inout h, u32.from(self.shelter_item_details[sdi].pearl_id))
+            }
         }
     }
 }
@@ -1326,10 +1583,10 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in decoded.communities, sw.COMM_SCAVENGERS, 0u32), 0.6f32, 1.0e-4f32))
     assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in decoded.communities, sw.COMM_SCAVENGERS, 1u32), 0.3f32, 1.0e-4f32))
 
-    // Backwards compatibility: v1 save without trailing v2/v3/v4 sections decodes cleanly!
-    // Base empty v4 trailing bytes = v2 (36B) + v3 (20B) + v4 (12B) = 68B.
+    // Backwards compatibility: v1 save without trailing v2/v3/v4/v5 sections decodes cleanly!
+    // Base empty v5 trailing bytes = v2 (36B) + v3 (20B) + v4 (12B) + v5 (12B) = 80B.
     var v1_buf = SaveState.encode(in SaveState.new(0u8, ""))
-    let v1_len = Vec.len(v1_buf) - 68usize
+    let v1_len = Vec.len(v1_buf) - 80usize
     Vec.resize(inout v1_buf, v1_len, 0u8)
     patch_u32(inout v1_buf, 4usize, SAVE_VERSION_V1)
     reseal_save_crc(inout v1_buf)
@@ -1340,9 +1597,9 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in v1_dec.communities, sw.COMM_SCAVENGERS, 0u32), 0.0f32, 1.0e-5f32))
     assert((!v1_dec.has_mark_of_communication) and (v1_dec.moon_neurons_remaining == 5u8))
 
-    // Backwards compatibility: v2 save without trailing v3/v4 sections decodes cleanly!
+    // Backwards compatibility: v2 save without trailing v3/v4/v5 sections decodes cleanly!
     var v2_buf = SaveState.encode(in SaveState.new(2u8, "LF_S01"))
-    let v2_len = Vec.len(v2_buf) - 32usize
+    let v2_len = Vec.len(v2_buf) - 44usize
     Vec.resize(inout v2_buf, v2_len, 0u8)
     patch_u32(inout v2_buf, 4usize, SAVE_VERSION_V2)
     reseal_save_crc(inout v2_buf)
@@ -1352,9 +1609,9 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     }
     assert((v2_dec.slugcat_class == 2u8) and (v2_dec.hunter_cycles_remaining == HUNTER_DEFAULT_CYCLES) and (v2_dec.moon_neurons_remaining == 5u8))
 
-    // Backwards compatibility: v3 save without trailing v4 section decodes cleanly!
+    // Backwards compatibility: v3 save without trailing v4/v5 sections decodes cleanly!
     var v3_buf = SaveState.encode(in SaveState.new(1u8, "SU_S01"))
-    let v3_len = Vec.len(v3_buf) - 12usize
+    let v3_len = Vec.len(v3_buf) - 24usize
     Vec.resize(inout v3_buf, v3_len, 0u8)
     patch_u32(inout v3_buf, 4usize, SAVE_VERSION_V3)
     reseal_save_crc(inout v3_buf)
@@ -1363,6 +1620,18 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
         return
     }
     assert((v3_dec.slugcat_class == 1u8) and (!v3_dec.enabled_mods.msc) and (v3_dec.gourmand_food_quest_mask == 0u32))
+
+    // Backwards compatibility: v4 save without trailing v5 section decodes cleanly!
+    var v4_buf = SaveState.encode(in SaveState.new(3u8, "OE_S01"))
+    let v4_len = Vec.len(v4_buf) - 12usize
+    Vec.resize(inout v4_buf, v4_len, 0u8)
+    patch_u32(inout v4_buf, 4usize, SAVE_VERSION_V4)
+    reseal_save_crc(inout v4_buf)
+    let v4_dec = SaveState.decode(Vec.as_slice(v4_buf)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((v4_dec.slugcat_class == 3u8) and (!v4_dec.malnourished) and (!v4_dec.stomach_item_valid))
 
     // Corrupt byte fails with ChecksumMismatch.
     var bad = SaveState.encode(in st)
@@ -1459,10 +1728,10 @@ test "save v2 communities validation duplicate slots out of range nan dos and hi
     let after_like = sw.CreatureCommunities.like_of_player(in st_dec.communities, sw.COMM_SCAVENGERS, 0u32)
     assert((after_like > 0.0f32) and (after_like < before_like))
 
-    // Helper: base empty v2 save (truncate trailing 20B v3 + 12B v4 sections and tag version=2) has communities section at (len - 36):
+    // Helper: base empty v2 save (truncate trailing 20B v3 + 12B v4 + 8B v5 sections and tag version=2) has communities section at (len - 36):
     let base_empty = SaveState.new(0u8, "")
     var v2_template = SaveState.encode(in base_empty)
-    let v2_tlen = Vec.len(v2_template) - 32usize
+    let v2_tlen = Vec.len(v2_template) - 44usize
     Vec.resize(inout v2_template, v2_tlen, 0u8)
     patch_u32(inout v2_template, 4usize, SAVE_VERSION_V2)
     reseal_save_crc(inout v2_template)
@@ -1652,8 +1921,8 @@ test "save v3 negative decode validation duplicates dos truncation and grant_mar
     // 3. Raw wire decode rejects corrupt v3 fields, karma_cap < 4, DoS counts, truncation, duplicates, and trailing bytes!
     let base = SaveState.new(0u8, "")
     var v3_tmpl = SaveState.encode(in base)
-    // Trim trailing 12B v4 section and tag version=3 so v3 wire validation tests run cleanly on v3!
-    let v3_tlen = Vec.len(v3_tmpl) - 12usize
+    // Trim trailing 12B v4 + 12B v5 sections and tag version=3 so v3 wire validation tests run cleanly on v3!
+    let v3_tlen = Vec.len(v3_tmpl) - 24usize
     Vec.resize(inout v3_tmpl, v3_tlen, 0u8)
     patch_u32(inout v3_tmpl, 4usize, SAVE_VERSION_V3)
     reseal_save_crc(inout v3_tmpl)
@@ -1766,7 +2035,11 @@ test "save v4 downpour roundtrip food quest unlock and strict negative decode va
     assert(rcmd.campaign_ending_to_u8(dec.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.JourneyEnd))
 
     // Negative v4 validation: unknown mod bits, invalid bool bytes, high bits in food quest mask, ending > 7, slugcat > 8!
-    let base_v4 = SaveState.encode(in SaveState.new(3u8, ""))
+    var base_v4 = SaveState.encode(in SaveState.new(3u8, ""))
+    let base_v4_len = Vec.len(base_v4) - 12usize
+    Vec.resize(inout base_v4, base_v4_len, 0u8)
+    patch_u32(inout base_v4, 4usize, SAVE_VERSION_V4)
+    reseal_save_crc(inout base_v4)
     let v4_off = Vec.len(base_v4) - 12usize
 
     // Unknown mod bit (0x80) rejected!
@@ -1820,9 +2093,52 @@ test "save v4 downpour roundtrip food quest unlock and strict negative decode va
 
     // v3 wire rejects Downpour slugcat_class == 3u8!
     var v3_bad_cls = SaveState.encode(in SaveState.new(3u8, ""))
-    let v3_blen = Vec.len(v3_bad_cls) - 12usize
+    let v3_blen = Vec.len(v3_bad_cls) - 24usize
     Vec.resize(inout v3_bad_cls, v3_blen, 0u8)
     patch_u32(inout v3_bad_cls, 4usize, SAVE_VERSION_V3)
     reseal_save_crc(inout v3_bad_cls)
     assert(decode_fails_with(Vec.as_slice(v3_bad_cls), in SaveError.InvalidData))
+}
+
+test "save v5 malnourished stomach item consumed_items decrement and lineage progress" {
+    var st = SaveState.new(0u8, "SU_S01")
+    st.malnourished = true
+    st.food_quarters = 2u8
+    st.stomach_item_valid = true
+    st.stomach_item_kind = 7u8
+    st.stomach_item_bites = 0u8
+    st.stomach_item_subkind = 0u8
+    st.stomach_item_pearl_id = 14u16
+    let ri = SaveState.find_or_add_region(inout st, "SU")
+    RegionState.report_consumed_item(inout st.regions[ri], 2u32, 5u32, 2u16)
+    RegionState.report_consumed_item(inout st.regions[ri], 2u32, 6u32, 1u16)
+    RegionState.advance_lineage(inout st.regions[ri], 11u32)
+    assert(RegionState.is_item_consumed(in st.regions[ri], 2u32, 5u32))
+    assert(RegionState.lineage_step_for(in st.regions[ri], 11u32) == 1u32)
+
+    let enc = SaveState.encode_checked(in st) catch |_| {
+        assert(false)
+        return
+    }
+    let dec = SaveState.decode(Vec.as_slice(enc)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(dec.malnourished and (dec.food_quarters == 2u8) and dec.stomach_item_valid)
+    assert((dec.stomach_item_kind == 7u8) and (dec.stomach_item_pearl_id == 14u16))
+    assert(RegionState.is_item_consumed(in dec.regions[0usize], 2u32, 5u32))
+    assert(RegionState.lineage_step_for(in dec.regions[0usize], 11u32) == 1u32)
+
+    // Normal hibernation clears malnourished and decrements consumed_items wait_cycles!
+    var st2 = move dec
+    SaveState.on_hibernate(inout st2, "SU_S01", 2i32)
+    assert(!st2.malnourished)
+    assert(RegionState.is_item_consumed(in st2.regions[0usize], 2u32, 5u32))
+    assert(!RegionState.is_item_consumed(in st2.regions[0usize], 2u32, 6u32))
+
+    // Starve hibernation sets malnourished=true and leaves karma unchanged!
+    let k_before = st2.karma
+    SaveState.on_starve_hibernate(inout st2, "SU_S01")
+    assert(st2.malnourished and (st2.food == 0i32) and (st2.karma == k_before))
+    assert(!RegionState.is_item_consumed(in st2.regions[0usize], 2u32, 5u32))
 }

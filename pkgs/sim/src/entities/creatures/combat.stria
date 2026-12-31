@@ -94,6 +94,43 @@ pub fn step_player_holds_and_catch(
             continue
         }
         let pid = players.players[pi].player_id
+        // 0-dg. Resolve DangerGrasp throw-to-escape (Player.cs:5130): stun grabbing creature and clear its grasp.
+        if players.players[pi].danger_grasp_throw_freed and (players.players[pi].danger_grasp_creature_id != player_mod.INVALID_HELD_CREATURE) {
+            let dg_cid = players.players[pi].danger_grasp_creature_id
+            players.players[pi].danger_grasp_creature_id = player_mod.INVALID_HELD_CREATURE
+            players.players[pi].danger_grasp_time = 0u16
+            players.players[pi].danger_grasp_throw_freed = false
+            match cstore.CreatureStore.find_slot_by_id(in store, dg_cid) {
+                .Some(dci) => {
+                    if store.slots[dci].health_state.stun_ticks < 45u16 {
+                        store.slots[dci].health_state.stun_ticks = 45u16
+                    }
+                    store.slots[dci].grasp_target_type = cslot.GraspTargetType.None
+                    store.slots[dci].bite_cooldown = 45u16
+                }
+                .None => {},
+            }
+        }
+        // 0-dg2. Reconcile active DangerGrasp against the grabbing creature (Player.cs:5125-5128).
+        if players.players[pi].danger_grasp_creature_id != player_mod.INVALID_HELD_CREATURE {
+            let dg_cid = players.players[pi].danger_grasp_creature_id
+            var dg_still_valid = false
+            match cstore.CreatureStore.find_slot_by_id(in store, dg_cid) {
+                .Some(dci) => {
+                    let g_is_player = cslot.grasp_target_type_to_u8(store.slots[dci].grasp_target_type) == cslot.grasp_target_type_to_u8(cslot.GraspTargetType.Player)
+                    let in_vessel = env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, dg_cid)
+                    if store.alive[dci] and (!store.slots[dci].health_state.dead) and (store.slots[dci].health_state.stun_ticks == 0u16) and (!store.in_den[dci]) and (!store.slots[dci].pending_transfer) and (!in_vessel) and g_is_player and (store.slots[dci].grasp_target_id == pid) {
+                        dg_still_valid = true
+                    }
+                }
+                .None => {},
+            }
+            if !dg_still_valid {
+                players.players[pi].danger_grasp_creature_id = player_mod.INVALID_HELD_CREATURE
+                players.players[pi].danger_grasp_time = 0u16
+                players.players[pi].danger_grasp_throw_freed = false
+            }
+        }
         // 0a. Release a creature dropped or thrown by this player this tick.
         if players.players[pi].dropped_creature_id != player_mod.INVALID_HELD_CREATURE {
             let was_thrown = players.players[pi].dropped_creature_thrown
@@ -162,7 +199,7 @@ pub fn step_player_holds_and_catch(
             }
         }
 
-        if players.players[pi].dead or players.players[pi].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid) {
+        if players.players[pi].dead {
             players.players[pi].held_creature_id = player_mod.INVALID_HELD_CREATURE
             players.players[pi].held_creature_kind = 0u8
             players.players[pi].held_creature_cicada_boost = false
@@ -171,6 +208,11 @@ pub fn step_player_holds_and_catch(
             players.players[pi].msc.held_yeek_boost = false
             players.players[pi].creature_eat_counter = 0i32
             cpools.refresh_player_light_source_with_msc(inout players.players[pi], in items, false, mods.msc)
+            continue
+        }
+        // Keep carried creature attached while Slugcat transits a shortcut vessel or awaits room transfer (ShortcutHandler.cs).
+        if players.players[pi].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid) {
+            players.players[pi].creature_eat_counter = 0i32
             continue
         }
         let p_hi = usize.from(players.players[pi].head_chunk)
@@ -301,9 +343,7 @@ pub fn step_player_holds_and_catch(
                             if players.players[pi].msc.maul_counter >= 10u16 {
                                 players.players[pi].msc.maul_counter = 0u16
                                 let mk = cslot.HealthState.apply_hit(inout store.slots[hi_s].health_state, in h_tpl, 2.5f32, 40.0f32, pid)
-                                let max_f = player_mod.slugcat_max_food(players.players[pi].slugcat_class)
-                                let next_f = players.players[pi].food_in_stomach + 2i32
-                                players.players[pi].food_in_stomach = if next_f > max_f { max_f } else { next_f }
+                                player_mod.Player.add_food(inout players.players[pi], 2i32)
                                 cstore.finalize_creature_victim_harm(
                                     hi_s,
                                     mk,
@@ -344,10 +384,23 @@ pub fn step_player_holds_and_catch(
                             players.players[pi].creature_eat_counter = players.players[pi].creature_eat_counter + 1i32
                             if players.players[pi].creature_eat_counter >= 12i32 {
                                 players.players[pi].creature_eat_counter = 0i32
-                                let max_f = player_mod.slugcat_max_food(players.players[pi].slugcat_class)
-                                let eat_gain = if h_tpl.food_value > 0i32 { h_tpl.food_value } else { 2i32 }
-                                let next_f = players.players[pi].food_in_stomach + eat_gain
-                                players.players[pi].food_in_stomach = if next_f > max_f { max_f } else { next_f }
+                                let is_saint_p = player_mod.slugcat_class_to_u8(players.players[pi].slugcat_class) == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Saint)
+                                if is_saint_p {
+                                    // Saint cannot digest animal meat (SlugcatStats.cs:295 returns -1 -> stun and 0 food).
+                                    if players.players[pi].stun_ticks < 45i32 {
+                                        players.players[pi].stun_ticks = 45i32
+                                    }
+                                } else {
+                                    let eat_gain = if h_tpl.food_value > 0i32 { h_tpl.food_value } else { 2i32 }
+                                    let pcls_u8 = player_mod.slugcat_class_to_u8(players.players[pi].slugcat_class)
+                                    let is_carnivore = (pcls_u8 == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Hunter)) or (pcls_u8 == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Artificer))
+                                    if is_carnivore and (hkid == sw.creature_kind_to_u8(sw.CreatureKind.Fly)) {
+                                        // SlugcatStats.cs:299 gives Hunter and Artificer 1 quarter-pip per Batfly.
+                                        player_mod.Player.add_quarter_food(inout players.players[pi], eat_gain)
+                                    } else {
+                                        player_mod.Player.add_food(inout players.players[pi], eat_gain)
+                                    }
+                                }
                                 if is_gourmand_p {
                                     match msc_slug.gourmand_food_quest_bit_for_creature(hk) {
                                         .Some(bit) => {
@@ -381,6 +434,8 @@ pub fn step_player_holds_and_catch(
                                     pos_y: hy,
                                     volume: 0.65f32,
                                 }))
+                                // Release any spears stuck in the consumed creature before despawning its chunks (Spear.cs:618).
+                                items_mod.ItemStore.release_spears_stuck_in_creature(inout items, inout chunks, store.slots[hi_s].creature_id)
                                 // Despawn consumed creature chunks & release its pool via shared helper!
                                 for ci in 0usize..hnc {
                                     pchunks.BodyChunkTable.kill_chunk(inout chunks, store.slots[hi_s].chunk_indices[ci])
@@ -559,6 +614,7 @@ pub fn step_shortcuts_and_dens(
                         store.slots[i].behavior_state = cslot.CreatureBehaviorState.InDen
                         store.behavior_state[i] = cslot.CreatureBehaviorState.InDen
                         store.slots[i].grasp_target_type = cslot.GraspTargetType.None
+                        items_mod.ItemStore.release_spears_stuck_in_creature(inout items, inout chunks, store.slots[i].creature_id)
                         cpools.release_active_attachments(
                             store.slots[i].kind,
                             store.slots[i].creature_id,
@@ -617,6 +673,7 @@ pub fn step_weapons_and_blasts(
     tick: u32,
     in mods: mods_mod.EnabledMods,
     in shortcuts: env_mod.ShortcutHandler,
+    in overrides: rwc.TileSolidOverrides,
     inout chunks: pchunks.BodyChunkTable,
     inout items: items_mod.ItemStore,
     inout players: player_mod.PlayerStore,
@@ -811,14 +868,44 @@ pub fn step_weapons_and_blasts(
         }
 
         let killed = cslot.HealthState.apply_hit(inout store.slots[si].health_state, in tpl, raw_dmg, raw_stun, hit.thrower_id)
-        // Spearmaster needle feeding: organic tail spear hitting a live creature feeds Spearmaster directly!
+        // Lodge thrown spear in creature and pin against solid background or wall tile (Spear.cs:HitSomething).
+        let is_spear_lodgeable = match hit.item_kind {
+            .Spear | .ElectricSpear | .LillyPuck => true,
+            _ => false,
+        }
+        if is_spear_lodgeable and (!deflected) {
+            let spear_dmg_bonus = if math.is_finite_f32(hit.damage_mult) and (hit.damage_mult > 0.0f32) { hit.damage_mult } else { 1.0f32 }
+            let _ = items_mod.ItemStore.lodge_in_creature(
+                inout items,
+                inout chunks,
+                hit.item_idx,
+                store.slots[si].creature_id,
+                hit.hit_chunk_idx,
+                hit.dir_x,
+                hit.dir_y,
+                spear_dmg_bonus,
+                in scenario,
+                in rm,
+                in overrides,
+            )
+        }
+        // Spearmaster needle feeding: organic tail spear hitting a live creature feeds Spearmaster in quarter pips!
         if mods.msc and hit.is_organic_spear and (!hit.thrower_is_creature) and (!deflected) {
+            let sm_quarters: i32 = if kid_s == sw.creature_kind_to_u8(sw.CreatureKind.EggBug) {
+                12i32
+            } else if (kid_s == sw.creature_kind_to_u8(sw.CreatureKind.Fly)) or
+                (kid_s == sw.creature_kind_to_u8(sw.CreatureKind.SmallCentipede)) or
+                (kid_s == sw.creature_kind_to_u8(sw.CreatureKind.SmallNeedleWorm)) or
+                (kid_s == sw.creature_kind_to_u8(sw.CreatureKind.VultureGrub)) or
+                (kid_s == sw.creature_kind_to_u8(sw.CreatureKind.Hazer)) or
+                sw.creature_kind_is_leech(kind_s) {
+                2i32
+            } else {
+                4i32
+            }
             for pi_f in 0usize..Vec.len(players.players) {
                 if players.players[pi_f].alive and (!players.players[pi_f].dead) and (players.players[pi_f].player_id == hit.thrower_id) and (player_mod.slugcat_class_to_u8(players.players[pi_f].slugcat_class) == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Spearmaster)) {
-                    let max_f = player_mod.slugcat_max_food(players.players[pi_f].slugcat_class)
-                    if players.players[pi_f].food_in_stomach < max_f {
-                        players.players[pi_f].food_in_stomach = players.players[pi_f].food_in_stomach + 1i32
-                    }
+                    player_mod.Player.add_quarter_food(inout players.players[pi_f], sm_quarters)
                     break
                 }
             }

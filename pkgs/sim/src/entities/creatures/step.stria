@@ -166,6 +166,64 @@ pub fn step_full_with_mods(
     in rm: pworld.RoomEntry,
     inout out_cmds: Vec[rcmd.RoomCmd],
 ) needs Alloc {
+    let no_ov = rwc.TileSolidOverrides.empty()
+    step_full_with_env(
+        inout store,
+        room_idx,
+        tick,
+        slugcat_mask,
+        slugcat_class,
+        has_mark,
+        in mods,
+        is_shelter,
+        neurons_harmed,
+        0.0f32,
+        in no_ov,
+        in global_rain,
+        in room_rain,
+        water_y,
+        in communities,
+        in smoke,
+        inout toll,
+        inout squad,
+        inout chunks,
+        inout items,
+        inout players,
+        inout shortcuts,
+        in scenario,
+        in rm,
+        inout out_cmds,
+    )
+}
+
+// Full room creature step with RoomEffects darkness and dynamic door/gate solidity overrides.
+pub fn step_full_with_env(
+    inout store: cstore.CreatureStore,
+    room_idx: u32,
+    tick: u32,
+    slugcat_mask: u64,
+    slugcat_class: u8,
+    has_mark: bool,
+    in mods: mods_mod.EnabledMods,
+    is_shelter: bool,
+    neurons_harmed: bool,
+    room_darkness: f32,
+    in overrides: rwc.TileSolidOverrides,
+    in global_rain: env_mod.GlobalRain,
+    in room_rain: env_mod.RoomRain,
+    water_y: f32,
+    in communities: sw.CreatureCommunities,
+    in smoke: effects_mod.SmokePool,
+    inout toll: scav_toll.ScavengerToll,
+    inout squad: scav_squad.ScavengerSquad,
+    inout chunks: pchunks.BodyChunkTable,
+    inout items: items_mod.ItemStore,
+    inout players: player_mod.PlayerStore,
+    inout shortcuts: env_mod.ShortcutHandler,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    inout out_cmds: Vec[rcmd.RoomCmd],
+) needs Alloc {
     let n = Vec.len(store.alive)
     let has_darts = spitter_mod.SpitterDartPool.active_count(in store.tier2.spitter_darts) > 0u32
     let has_harpoons = harpoon_mod.VultureHarpoonPool.active_count(in store.tier3.vulture_harpoons) > 0u32
@@ -231,6 +289,7 @@ pub fn step_full_with_mods(
         tick,
         in mods,
         in shortcuts,
+        in overrides,
         inout chunks,
         inout items,
         inout players,
@@ -398,6 +457,7 @@ pub fn step_full_with_mods(
 
         // Handle in-den hibernation/emergence timer.
         if store.slots[i].in_den {
+            items_mod.ItemStore.release_spears_stuck_in_creature(inout items, inout chunks, store.slots[i].creature_id)
             cpools.release_active_attachments(
                 store.slots[i].kind,
                 store.slots[i].creature_id,
@@ -449,6 +509,7 @@ pub fn step_full_with_mods(
 
         // Traveling inside shortcut pipe or awaiting cross-room transfer commit.
         if env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, cid) or store.slots[i].pending_transfer {
+            items_mod.ItemStore.release_spears_stuck_in_creature(inout items, inout chunks, store.slots[i].creature_id)
             cpools.release_active_attachments(
                 store.slots[i].kind,
                 store.slots[i].creature_id,
@@ -481,15 +542,31 @@ pub fn step_full_with_mods(
             continue
         }
 
-        // Held in Slugcat's hand: verify holder still exists/alive/in-room (otherwise release orphan!), tick health, and flutter live unstunned Cicada!
+        // Held in Slugcat's hand: keep valid while holder is alive (including during shortcut vessel transit!).
         if store.slots[i].held_by_player_id != cslot.INVALID_CREATURE {
             let h_pid = store.slots[i].held_by_player_id
             var holder_valid = false
+            var holder_in_transit = false
             for pi in 0usize..Vec.len(players.players) {
-                if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (players.players[pi].player_id == h_pid) and (players.players[pi].held_creature_id == cid) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, h_pid)) {
+                if players.players[pi].alive and (!players.players[pi].dead) and (players.players[pi].player_id == h_pid) and (players.players[pi].held_creature_id == cid) {
                     holder_valid = true
+                    holder_in_transit = players.players[pi].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, h_pid)
                     break
                 }
+            }
+            if holder_valid and holder_in_transit {
+                let hnc_t = usize.from(store.slots[i].chunk_count)
+                for ci in 0usize..hnc_t {
+                    let cu = usize.from(store.slots[i].chunk_indices[ci])
+                    if cu < Vec.len(chunks.alive) {
+                        chunks.kinematic[cu] = true
+                        chunks.collide_with_terrain[cu] = false
+                        chunks.collide_with_objects[cu] = false
+                        chunks.vel_x[cu] = 0.0f32
+                        chunks.vel_y[cu] = 0.0f32
+                    }
+                }
+                continue
             }
             if !holder_valid {
                 // Holder removed/transferred/dead/in-shortcut -> restore creature to free physics!
@@ -728,6 +805,38 @@ pub fn step_full_with_mods(
         let head_pos = rwc.Vec2.new(chunks.pos_x[head_u], chunks.pos_y[head_u])
         let head_tile = rwc.pos_to_tile(head_pos)
 
+        // Death Rain crushing exposure kills outdoor creatures under open sky (RoomRain.cs).
+        if (!room_rain.is_shelter) and (room_rain.intensity > 0.5f32) and ((room_rain.danger_type == pworld.DANGER_RAIN) or (room_rain.danger_type == pworld.DANGER_FLOOD_AND_RAIN)) and env_mod.RoomRain.is_tile_exposed_to_sky(in scenario, in rm, head_tile.x, head_tile.y) {
+            store.slots[i].rain_death = store.slots[i].rain_death + (room_rain.intensity / 20.0f32)
+            if (store.slots[i].rain_death > 1.0f32) and ((rwc.rng_f32(tick, room_idx, cid, 941u32) < 0.025f32) or (store.slots[i].rain_death >= 2.5f32)) {
+                cstore.finalize_creature_victim_harm(
+                    i,
+                    true,
+                    true,
+                    false,
+                    cslot.INVALID_CREATURE,
+                    room_idx,
+                    inout store,
+                    in shortcuts,
+                    inout chunks,
+                    inout items,
+                    inout players,
+                    inout lizards,
+                    inout centipedes,
+                    inout cicadas,
+                    inout leeches,
+                    inout rot_pool,
+                    inout tier2,
+                    inout tier3,
+                    inout msc,
+                    inout out_cmds,
+                )
+                continue
+            }
+        } else if store.slots[i].rain_death > 0.0f32 {
+            store.slots[i].rain_death = math.max_f32(0.0f32, store.slots[i].rain_death - 0.02f32)
+        }
+
         // 3a. Feed room SoundHintCmds into NoiseTracker (only pre-existing sounds from 0..sound_cmd_end!).
         for si_cmd in 0usize..sound_cmd_end {
             match out_cmds[si_cmd] {
@@ -758,6 +867,11 @@ pub fn step_full_with_mods(
                 }
                 let p_pos = rwc.Vec2.new(chunks.pos_x[p_bi], chunks.pos_y[p_bi])
                 let crouching = player_mod.body_mode_to_u8(players.players[pi].body_mode) == player_mod.body_mode_to_u8(player_mod.BodyModeIndex.Crawl)
+                let p_dark = if players.players[pi].carrying_light_source {
+                    math.max_f32(0.0f32, room_darkness - 0.55f32)
+                } else {
+                    room_darkness
+                }
                 var vis = if hazer_mod.HazerPool.line_occluded_by_ink(in tier2.hazers, head_pos, p_pos) {
                     0.0f32
                 } else {
@@ -769,7 +883,7 @@ pub fn step_full_with_mods(
                         head_pos,
                         p_pos,
                         crouching,
-                        0.0f32,
+                        p_dark,
                     )
                 }
                 // BlackLizard whisker proximity tactile sensing even with visual_radius == 0!
@@ -835,7 +949,7 @@ pub fn step_full_with_mods(
                         head_pos,
                         o_pos,
                         false,
-                        0.0f32,
+                        room_darkness,
                     )
                 }
                 if (sw.creature_kind_to_u8(store.slots[j].kind) == sw.creature_kind_to_u8(sw.CreatureKind.WhiteLizard)) and (store.slots[j].tier1_idx != cslot.INVALID_CREATURE) {
@@ -1136,6 +1250,7 @@ pub fn step_full_with_mods(
                 store.slots[i].transfer_origin_x = head_pos.x
                 store.slots[i].transfer_origin_y = head_pos.y
                 store.slots[i].grasp_target_type = cslot.GraspTargetType.None
+                items_mod.ItemStore.release_spears_stuck_in_creature(inout items, inout chunks, store.slots[i].creature_id)
                 cpools.release_active_attachments(
                     store.slots[i].kind,
                     store.slots[i].creature_id,
@@ -1173,6 +1288,7 @@ pub fn step_full_with_mods(
                 store.slots[i].behavior_state = cslot.CreatureBehaviorState.InDen
                 store.behavior_state[i] = cslot.CreatureBehaviorState.InDen
                 store.slots[i].grasp_target_type = cslot.GraspTargetType.None
+                items_mod.ItemStore.release_spears_stuck_in_creature(inout items, inout chunks, store.slots[i].creature_id)
                 cpools.release_active_attachments(
                     store.slots[i].kind,
                     store.slots[i].creature_id,
@@ -1463,11 +1579,12 @@ pub fn step_full_with_mods(
             (cur_kid == sw.creature_kind_to_u8(sw.CreatureKind.BigEel)) or
             (cur_kid == sw.creature_kind_to_u8(sw.CreatureKind.Overseer)) or
             (cur_mi != cslot.INVALID_CREATURE)
-        if (cslot.behavior_state_to_u8(next_beh) == cslot.behavior_state_to_u8(cslot.CreatureBehaviorState.Hunt)) and (store.slots[i].bite_cooldown == 0u16) and store.slots[i].prey_tracker.has_prey and (!uses_dedicated_combat) {
+        let already_grasping = cslot.grasp_target_type_to_u8(store.slots[i].grasp_target_type) != cslot.grasp_target_type_to_u8(cslot.GraspTargetType.None)
+        if (cslot.behavior_state_to_u8(next_beh) == cslot.behavior_state_to_u8(cslot.CreatureBehaviorState.Hunt)) and (store.slots[i].bite_cooldown == 0u16) and (!already_grasping) and store.slots[i].prey_tracker.has_prey and (!uses_dedicated_combat) {
             let bite_reach = tpl.body_chunk_radius + 16.0f32
             if store.slots[i].prey_tracker.prey_is_player and (store.slots[i].prey_tracker.prey_id != tamed_friend_id) {
                 for pi in 0usize..Vec.len(players.players) {
-                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (players.players[pi].player_id == store.slots[i].prey_tracker.prey_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, players.players[pi].player_id)) {
+                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (players.players[pi].danger_grasp_creature_id == player_mod.INVALID_HELD_CREATURE) and (players.players[pi].player_id == store.slots[i].prey_tracker.prey_id) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, players.players[pi].player_id)) {
                         let p_bi = usize.from(players.players[pi].body_chunk)
                         if (p_bi < Vec.len(chunks.alive)) and chunks.alive[p_bi] {
                             let d = rwc.dist(head_pos, rwc.Vec2.new(chunks.pos_x[p_bi], chunks.pos_y[p_bi]))
@@ -1475,10 +1592,20 @@ pub fn step_full_with_mods(
                                 store.slots[i].bite_cooldown = 35u16
                                 store.slots[i].grasp_target_type = cslot.GraspTargetType.Player
                                 store.slots[i].grasp_target_id = players.players[pi].player_id
-                                let lethal = tpl.danger_rating >= 0.45f32
+                                let lethal = if sw.creature_kind_is_lizard(cur_kind) {
+                                    // Exact per-breed biteDamageChance * deathByBiteMultiplier RNG (Lizard.cs:Bite).
+                                    let bchance = lizard_mod.lizard_bite_damage_chance(cur_kind)
+                                    let dmult = player_mod.slugcat_death_by_bite_multiplier(players.players[pi].slugcat_class)
+                                    let roll_b = rwc.rng_f32(tick, room_idx, cid, 901u32)
+                                    (bchance >= 1.0f32) or (roll_b < (bchance * dmult))
+                                } else {
+                                    tpl.danger_rating >= 0.45f32
+                                }
                                 if lethal {
                                     players.players[pi].dead = true
                                     players.players[pi].body_mode = player_mod.BodyModeIndex.Dead
+                                    players.players[pi].danger_grasp_creature_id = player_mod.INVALID_HELD_CREATURE
+                                    players.players[pi].danger_grasp_time = 0u16
                                     Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
                                         room_idx: room_idx,
                                         killer_id: cid,
@@ -1486,6 +1613,14 @@ pub fn step_full_with_mods(
                                         pad0: 0u8,
                                         pad1: 0u16,
                                     }))
+                                } else if sw.creature_kind_is_lizard(cur_kind) {
+                                    // Non-lethal Lizard bite enters 30-tick dangerGrasp escape window (Player.cs:5121).
+                                    players.players[pi].danger_grasp_creature_id = cid
+                                    players.players[pi].danger_grasp_time = 0u16
+                                    players.players[pi].danger_grasp_throw_freed = false
+                                    if players.players[pi].stun_ticks < 12i32 {
+                                        players.players[pi].stun_ticks = 12i32
+                                    }
                                 } else {
                                     players.players[pi].stun_ticks = 30i32
                                 }
