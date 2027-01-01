@@ -19,11 +19,13 @@ import std/time/instant as instant
 
 pub const EXP_CORE_MAGIC: u32 = 0x4345_5752u32 // "RWEC" LE
 pub const EXP_CORE_VERSION_V1: u32 = 1u32
-pub const EXP_CORE_VERSION: u32 = 2u32
+pub const EXP_CORE_VERSION_V2: u32 = 2u32
+pub const EXP_CORE_VERSION: u32 = 3u32
 pub const EXP_CORE_HEADER_SIZE: usize = 20usize
 pub const EXP_CORE_CHALLENGE_WIRE_SIZE: usize = 52usize
 pub const EXP_CORE_FIXED_BODY_SIZE: usize = 92usize
 pub const EXP_CORE_V2_TAIL_SIZE: usize = 28usize
+pub const EXP_CORE_V3_TAIL_SIZE: usize = 36usize
 pub const EXP_CORE_MAX_BYTES: usize = 4096usize
 pub const EXP_FAVORITE_SONG_NONE: u16 = 0xFFFFu16
 
@@ -56,8 +58,9 @@ pub struct ExpeditionCoreFile {
     difficulty: f32,
     active_challenge_count: u8,
     active_challenges: [echal.ExpeditionChallenge; 5],
-    // ExpeditionCoreFile v2 quest & jukebox persistence fields:
-    completed_quests_mask: u64,
+    // ExpeditionCoreFile v2/v3 quest (128-bit) & jukebox persistence fields:
+    completed_quests_lo: u64,
+    completed_quests_hi: u64,
     unlocked_songs_mask_lo: u64,
     unlocked_songs_mask_hi: u64,
     favorite_song_idx: u16,
@@ -91,13 +94,43 @@ impl ExpeditionCoreFile {
                 echal.ExpeditionChallenge.empty(),
                 echal.ExpeditionChallenge.empty(),
             ],
-            completed_quests_mask: 0u64,
+            completed_quests_lo: 0u64,
+            completed_quests_hi: 0u64,
             unlocked_songs_mask_lo: 0u64,
             unlocked_songs_mask_hi: 0u64,
             favorite_song_idx: EXP_FAVORITE_SONG_NONE,
             jukebox_repeat: false,
             jukebox_shuffle: false,
         }
+    }
+
+    @no_drop_alloc
+    pub fn is_quest_completed(in self: Self, idx: usize) -> bool {
+        if idx < 64usize {
+            return (self.completed_quests_lo & (1u64 << u64.from(u32.trunc(idx)))) != 0u64
+        }
+        if idx < 128usize {
+            let hi = idx - 64usize
+            return (self.completed_quests_hi & (1u64 << u64.from(u32.trunc(hi)))) != 0u64
+        }
+        false
+    }
+
+    @no_drop_alloc
+    pub fn mark_quest_completed(inout self: Self, idx: usize) {
+        if idx < 64usize {
+            self.completed_quests_lo = self.completed_quests_lo | (1u64 << u64.from(u32.trunc(idx)))
+        } else if idx < 128usize {
+            let hi = idx - 64usize
+            self.completed_quests_hi = self.completed_quests_hi | (1u64 << u64.from(u32.trunc(hi)))
+        }
+    }
+
+    @no_drop_alloc
+    pub fn completed_quest_count(in self: Self) -> i32 {
+        let lo_c = u32.popcnt(u32.trunc(self.completed_quests_lo & 0xFFFF_FFFFu64)) + u32.popcnt(u32.trunc(self.completed_quests_lo >> 32u64))
+        let hi_c = u32.popcnt(u32.trunc(self.completed_quests_hi & 0xFFFF_FFFFu64)) + u32.popcnt(u32.trunc(self.completed_quests_hi >> 32u64))
+        i32.trunc(lo_c + hi_c)
     }
 
     pub fn record_win(inout self: Self, slug_idx: usize, score: i32, in sess: eexp.ExpeditionSessionState) {
@@ -134,7 +167,7 @@ impl ExpeditionCoreFile {
         } else {
             usize.from(self.active_challenge_count)
         }
-        let total = EXP_CORE_HEADER_SIZE + EXP_CORE_FIXED_BODY_SIZE + (ch_cnt * EXP_CORE_CHALLENGE_WIRE_SIZE) + EXP_CORE_V2_TAIL_SIZE
+        let total = EXP_CORE_HEADER_SIZE + EXP_CORE_FIXED_BODY_SIZE + (ch_cnt * EXP_CORE_CHALLENGE_WIRE_SIZE) + EXP_CORE_V3_TAIL_SIZE
         var out = Vec.[u8].with_capacity(total)
         Vec.resize(inout out, total, 0u8)
         var s = Vec.as_mut_slice(inout out)
@@ -210,8 +243,8 @@ impl ExpeditionCoreFile {
             off = off + EXP_CORE_CHALLENGE_WIRE_SIZE
         }
 
-        // v2 tail (28 bytes): completed_quests_mask, unlocked_songs_mask_lo/hi, favorite_song_idx, repeat, shuffle.
-        bin.write_u64_le(inout s, off, self.completed_quests_mask)
+        // v2/v3 tail (36 bytes): completed_quests_lo, unlocked_songs_mask_lo/hi, favorite_song_idx, repeat, shuffle, completed_quests_hi.
+        bin.write_u64_le(inout s, off, self.completed_quests_lo)
         off = off + 8usize
         bin.write_u64_le(inout s, off, self.unlocked_songs_mask_lo)
         off = off + 8usize
@@ -220,6 +253,8 @@ impl ExpeditionCoreFile {
         bin.write_u16_le(inout s, off, self.favorite_song_idx)
         s[off + 2usize] = if self.jukebox_repeat { 1u8 } else { 0u8 }
         s[off + 3usize] = if self.jukebox_shuffle { 1u8 } else { 0u8 }
+        off = off + 4usize
+        bin.write_u64_le(inout s, off, self.completed_quests_hi)
 
         let body_crc = crc32.ieee(Slice.sub(Vec.as_slice(out), EXP_CORE_HEADER_SIZE, total))
         var s2 = Vec.as_mut_slice(inout out)
@@ -240,7 +275,7 @@ impl ExpeditionCoreFile {
             fail ExpeditionCoreError.InvalidMagic
         }
         let ver = bin.read_u32_le(data, 4usize)
-        if (ver != EXP_CORE_VERSION_V1) and (ver != EXP_CORE_VERSION) {
+        if (ver != EXP_CORE_VERSION_V1) and (ver != EXP_CORE_VERSION_V2) and (ver != EXP_CORE_VERSION) {
             fail ExpeditionCoreError.UnsupportedVersion
         }
         let declared_len = bin.read_u32_le(data, 8usize)
@@ -309,7 +344,13 @@ impl ExpeditionCoreFile {
         }
 
         let ch_cnt = usize.from(out.active_challenge_count)
-        let tail_bytes = if ver >= EXP_CORE_VERSION { EXP_CORE_V2_TAIL_SIZE } else { 0usize }
+        let tail_bytes = if ver >= EXP_CORE_VERSION {
+            EXP_CORE_V3_TAIL_SIZE
+        } else if ver >= EXP_CORE_VERSION_V2 {
+            EXP_CORE_V2_TAIL_SIZE
+        } else {
+            0usize
+        }
         let expected_total = EXP_CORE_HEADER_SIZE + EXP_CORE_FIXED_BODY_SIZE + (ch_cnt * EXP_CORE_CHALLENGE_WIRE_SIZE) + tail_bytes
         if total > expected_total {
             fail ExpeditionCoreError.TrailingBytes
@@ -367,8 +408,8 @@ impl ExpeditionCoreFile {
             out.active_challenges[ci] = c
             off = off + EXP_CORE_CHALLENGE_WIRE_SIZE
         }
-        if ver >= EXP_CORE_VERSION {
-            out.completed_quests_mask = bin.read_u64_le(data, off)
+        if ver >= EXP_CORE_VERSION_V2 {
+            out.completed_quests_lo = bin.read_u64_le(data, off)
             off = off + 8usize
             out.unlocked_songs_mask_lo = bin.read_u64_le(data, off)
             off = off + 8usize
@@ -382,6 +423,10 @@ impl ExpeditionCoreFile {
             }
             out.jukebox_repeat = rep_b != 0u8
             out.jukebox_shuffle = shuf_b != 0u8
+            off = off + 4usize
+            if ver >= EXP_CORE_VERSION {
+                out.completed_quests_hi = bin.read_u64_le(data, off)
+            }
         }
         out
     }
@@ -433,6 +478,13 @@ impl ExpeditionCoreFile {
         for i in 0usize..echal.MAX_EXPEDITION_CHALLENGES {
             echal.ExpeditionChallenge.hash_into(in self.active_challenges[i], inout h)
         }
+        rwc.StateHasher.write_u64(inout h, self.completed_quests_lo)
+        rwc.StateHasher.write_u64(inout h, self.completed_quests_hi)
+        rwc.StateHasher.write_u64(inout h, self.unlocked_songs_mask_lo)
+        rwc.StateHasher.write_u64(inout h, self.unlocked_songs_mask_hi)
+        rwc.StateHasher.write_u32(inout h, u32.from(self.favorite_song_idx))
+        rwc.StateHasher.write_bool(inout h, self.jukebox_repeat)
+        rwc.StateHasher.write_bool(inout h, self.jukebox_shuffle)
     }
 }
 
@@ -523,9 +575,11 @@ test "expedition core file atomic roundtrip and negative corruption trailing byt
     }
     assert(saw_eof)
 
-    // v2 quest/jukebox fields roundtrip + v1 backward-compatibility!
+    // v3 128-quest/jukebox fields roundtrip + v2 & v1 backward-compatibility!
     var cf2 = ExpeditionCoreFile.new()
-    cf2.completed_quests_mask = 0x0000_0000_0005_0013u64
+    cf2.completed_quests_lo = 0x0000_0000_0005_0013u64
+    cf2.completed_quests_hi = 0x0000_0000_0000_0801u64
+    ExpeditionCoreFile.mark_quest_completed(inout cf2, 74usize)
     cf2.unlocked_songs_mask_lo = 0x0000_0000_0000_000Fu64
     cf2.unlocked_songs_mask_hi = 0x0000_0000_0000_0003u64
     cf2.favorite_song_idx = 7u16
@@ -536,12 +590,30 @@ test "expedition core file atomic roundtrip and negative corruption trailing byt
         assert(false)
         ExpeditionCoreFile.new()
     }
-    assert((dec2.completed_quests_mask == cf2.completed_quests_mask) and (dec2.unlocked_songs_mask_lo == cf2.unlocked_songs_mask_lo))
-    assert((dec2.unlocked_songs_mask_hi == cf2.unlocked_songs_mask_hi) and (dec2.favorite_song_idx == 7u16))
-    assert(dec2.jukebox_repeat and dec2.jukebox_shuffle)
+    assert((dec2.completed_quests_lo == cf2.completed_quests_lo) and (dec2.completed_quests_hi == cf2.completed_quests_hi))
+    assert(ExpeditionCoreFile.is_quest_completed(in dec2, 74usize) and (!ExpeditionCoreFile.is_quest_completed(in dec2, 73usize)))
+    assert((dec2.unlocked_songs_mask_lo == cf2.unlocked_songs_mask_lo) and (dec2.unlocked_songs_mask_hi == cf2.unlocked_songs_mask_hi))
+    assert((dec2.favorite_song_idx == 7u16) and dec2.jukebox_repeat and dec2.jukebox_shuffle)
 
+    // Backwards-compatible v2 decode (28-byte tail -> completed_quests_hi == 0).
+    var v2_buf = ExpeditionCoreFile.encode(in cf2)
+    let v2_total = Vec.len(v2_buf) - (EXP_CORE_V3_TAIL_SIZE - EXP_CORE_V2_TAIL_SIZE)
+    Vec.resize(inout v2_buf, v2_total, 0u8)
+    var v2_s = Vec.as_mut_slice(inout v2_buf)
+    bin.write_u32_le(inout v2_s, 4usize, EXP_CORE_VERSION_V2)
+    bin.write_u32_le(inout v2_s, 8usize, u32.trunc(v2_total))
+    let v2_crc = crc32.ieee(Slice.sub(Vec.as_slice(v2_buf), EXP_CORE_HEADER_SIZE, v2_total))
+    var v2_s2 = Vec.as_mut_slice(inout v2_buf)
+    bin.write_u32_le(inout v2_s2, 12usize, v2_crc)
+    let dec_v2 = ExpeditionCoreFile.decode(Vec.as_slice(v2_buf)) catch |_| {
+        assert(false)
+        ExpeditionCoreFile.new()
+    }
+    assert((dec_v2.completed_quests_lo == cf2.completed_quests_lo) and (dec_v2.completed_quests_hi == 0u64) and (dec_v2.favorite_song_idx == 7u16))
+
+    // Backwards-compatible v1 decode (0-byte tail -> defaults).
     var v1_buf = ExpeditionCoreFile.encode(in cf2)
-    let v1_total = Vec.len(v1_buf) - EXP_CORE_V2_TAIL_SIZE
+    let v1_total = Vec.len(v1_buf) - EXP_CORE_V3_TAIL_SIZE
     Vec.resize(inout v1_buf, v1_total, 0u8)
     var v1_s = Vec.as_mut_slice(inout v1_buf)
     bin.write_u32_le(inout v1_s, 4usize, EXP_CORE_VERSION_V1)
@@ -553,5 +625,14 @@ test "expedition core file atomic roundtrip and negative corruption trailing byt
         assert(false)
         ExpeditionCoreFile.new()
     }
-    assert((dec_v1.completed_quests_mask == 0u64) and (dec_v1.favorite_song_idx == EXP_FAVORITE_SONG_NONE) and (!dec_v1.jukebox_repeat))
+    assert((dec_v1.completed_quests_lo == 0u64) and (dec_v1.completed_quests_hi == 0u64) and (dec_v1.favorite_song_idx == EXP_FAVORITE_SONG_NONE) and (!dec_v1.jukebox_repeat))
+
+    // hash_into sensitivity to v2/v3 tail fields (completed_quests_hi, jukebox_repeat).
+    var h_a = rwc.StateHasher.new()
+    var h_b = rwc.StateHasher.new()
+    ExpeditionCoreFile.hash_into(in cf2, inout h_a)
+    var cf2_mod = cf2
+    cf2_mod.completed_quests_hi = cf2_mod.completed_quests_hi ^ 1u64
+    ExpeditionCoreFile.hash_into(in cf2_mod, inout h_b)
+    assert(rwc.StateHasher.finish(in h_a) != rwc.StateHasher.finish(in h_b))
 }

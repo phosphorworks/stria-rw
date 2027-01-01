@@ -147,6 +147,8 @@ pub struct TickContext {
     jolly_friendly_steal: bool,
     jolly_camera_cycling: bool,
     jolly_camera_input_delay: u8,
+    jolly_smart_shortcuts: bool,
+    jolly_friendly_lizards: bool,
     arena_spears_hit_players: bool,
     arena_evil_ai: bool,
     arena_exits_open: bool,
@@ -1475,14 +1477,32 @@ impl RoomSim {
             // 2d. Deterministic abstract regional migration via AbstractWorldNavigator.
             if can_shortcuts and (!on_cd) {
                 var nav_route = Option.[aimap_mod.RoomExitRoute].None
-                if creatures.slots[i].pather.has_dest and (creatures.slots[i].pather.dest_room != ridx) and (creatures.slots[i].pather.dest_room != INVALID_ROOM) {
-                    nav_route = aimap_mod.AbstractWorldNavigator.find_exit_toward_room(in scenario, ridx, creatures.slots[i].pather.dest_room, ctx.slugcat_mask)
-                } else {
-                    let roam_ch = creatures.slots[i].tpl.roam_between_rooms_chance
-                    if roam_ch > 0.0f32 {
-                        let roll = rwc.rng_f32(ctx.tick, ridx, cid, 961u32)
-                        if roll < (roam_ch * 0.25f32) {
-                            nav_route = aimap_mod.AbstractWorldNavigator.pick_roam_exit(in scenario, in rm, ctx.slugcat_mask, ctx.tick ^ cid)
+                if ctx.exp_hunted_active and (ctx.player_room_idx != INVALID_ROOM) and (ridx != ctx.player_room_idx) {
+                    let rel_h = sw.StaticWorld.relationship_by_id(creatures.slots[i].kind_id, sw.KID_SLUGCAT)
+                    let is_pred_h = match rel_h.kind {
+                        .Eats | .Attacks => true,
+                        _ => false,
+                    }
+                    if is_pred_h {
+                        let h_roll = rwc.rng_f32(ctx.tick, ridx, cid, 963u32)
+                        if h_roll < 0.35f32 {
+                            nav_route = aimap_mod.AbstractWorldNavigator.find_exit_toward_room(in scenario, ridx, ctx.player_room_idx, ctx.slugcat_mask)
+                        }
+                    }
+                }
+                match nav_route {
+                    .Some(_) => {},
+                    .None => {
+                        if creatures.slots[i].pather.has_dest and (creatures.slots[i].pather.dest_room != ridx) and (creatures.slots[i].pather.dest_room != INVALID_ROOM) {
+                            nav_route = aimap_mod.AbstractWorldNavigator.find_exit_toward_room(in scenario, ridx, creatures.slots[i].pather.dest_room, ctx.slugcat_mask)
+                        } else {
+                            let roam_ch = creatures.slots[i].tpl.roam_between_rooms_chance
+                            if roam_ch > 0.0f32 {
+                                let roll = rwc.rng_f32(ctx.tick, ridx, cid, 961u32)
+                                if roll < (roam_ch * 0.25f32) {
+                                    nav_route = aimap_mod.AbstractWorldNavigator.pick_roam_exit(in scenario, in rm, ctx.slugcat_mask, ctx.tick ^ cid)
+                                }
+                            }
                         }
                     }
                 }
@@ -1748,7 +1768,8 @@ impl RoomSim {
                 let perk_bs = is_exp_mode and ((ctx.exp_perks_mask & eexp.PERK_BACKSPEAR) != 0u32)
                 let perk_ag = is_exp_mode and ctx.enabled_mods.msc and ((ctx.exp_perks_mask & eexp.PERK_AGILITY) != 0u32)
                 let perk_dw = is_exp_mode and ctx.enabled_mods.msc and ((ctx.exp_perks_mask & eexp.PERK_DUAL_WIELD) != 0u32)
-                player_mod.PlayerStore.step_multiplayer_grid_ex(
+                let smart_wait = jcoop.jolly_smart_shortcut_wait_ticks(is_coop_mode, ctx.jolly_smart_shortcuts, ctx.player_count)
+                player_mod.PlayerStore.step_multiplayer_grid_coop(
                     inout players,
                     ridx,
                     ctx.tick,
@@ -1759,6 +1780,7 @@ impl RoomSim {
                     self.void_sea.enabled,
                     ctx.jolly_friendly_steal,
                     ctx.jolly_camera_input_delay,
+                    smart_wait,
                     perk_bs,
                     perk_ag,
                     perk_dw,
@@ -1859,6 +1881,13 @@ impl RoomSim {
                                 players.players[pi_ff].dead = true
                                 players.players[pi_ff].body_mode = player_mod.BodyModeIndex.Dead
                                 items_mod.ItemStore.set_free(inout items, inout chunks, u32.trunc(ii_ff), 0.0f32, 0.0f32)
+                                Vec.push(inout out_cmds, rcmd.RoomCmd.RecordSpearHit(rcmd.RecordSpearHitCmd.{
+                                    room_idx: ridx,
+                                    thrower_id: thrower,
+                                    victim_kind: sw.KID_SLUGCAT,
+                                    pad0: 0u8,
+                                    pad1: 0u16,
+                                }))
                                 Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
                                     room_idx: ridx,
                                     killer_id: thrower,
@@ -1868,6 +1897,53 @@ impl RoomSim {
                                 }))
                                 break
                             }
+                        }
+                    }
+                }
+                // Blunt thrown rocks stun other players for 45 ticks (Rock.cs:56-79), NOT gated on friendly_fire / spears_hit_players!
+                for ii_rk in 0usize..Vec.len(items.alive) {
+                    if !items.alive[ii_rk] { continue }
+                    let is_thrown_rk = match items.mode[ii_rk] { .Thrown => true, _ => false }
+                    if !is_thrown_rk { continue }
+                    let is_rock_only = match items.kind[ii_rk] {
+                        .Rock => items.subkind[ii_rk] == items_mod.SUBKIND_NONE,
+                        _ => false,
+                    }
+                    if (!is_rock_only) or items.thrower_is_creature[ii_rk] { continue }
+                    let thrower_rk = items.thrower_id[ii_rk]
+                    let rci = usize.from(items.chunk_idx[ii_rk])
+                    if (rci >= Vec.len(chunks.alive)) or (!chunks.alive[rci]) { continue }
+                    let rx = chunks.pos_x[rci]
+                    let ry = chunks.pos_y[rci]
+                    let rvx = chunks.vel_x[rci]
+                    let rvy = chunks.vel_y[rci]
+                    for pi_rk in 0usize..Vec.len(players.players) {
+                        if (!players.players[pi_rk].alive) or players.players[pi_rk].dead or (players.players[pi_rk].player_id == thrower_rk) {
+                            continue
+                        }
+                        if players.players[pi_rk].jolly.on_back_player_id != player_mod.INVALID_HELD_CREATURE {
+                            continue
+                        }
+                        let pbi_rk = usize.from(players.players[pi_rk].body_chunk)
+                        if (pbi_rk >= Vec.len(chunks.alive)) or (!chunks.alive[pbi_rk]) { continue }
+                        let dx = chunks.pos_x[pbi_rk] - rx
+                        let dy = chunks.pos_y[pbi_rk] - ry
+                        if ((dx * dx) + (dy * dy)) <= (16.0f32 * 16.0f32) {
+                            if players.players[pi_rk].stun_ticks < 45i32 {
+                                players.players[pi_rk].stun_ticks = 45i32
+                            }
+                            chunks.vel_x[pbi_rk] = chunks.vel_x[pbi_rk] + (rvx * 0.25f32)
+                            chunks.vel_y[pbi_rk] = chunks.vel_y[pbi_rk] + (rvy * 0.25f32) + 2.0f32
+                            items_mod.ItemStore.set_free(inout items, inout chunks, u32.trunc(ii_rk), -rvx * 0.5f32, 3.0f32)
+                            Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                                room_idx: ridx,
+                                sound_kind: rcmd.SOUND_HINT_CREATURE_HIT,
+                                pad0: 0u16,
+                                pos_x: rx,
+                                pos_y: ry,
+                                volume: 0.75f32,
+                            }))
+                            break
                         }
                     }
                 }
@@ -2071,7 +2147,8 @@ impl RoomSim {
             var toll_tmp = self.scavenger_toll
             var squad_tmp = self.scavenger_squad
             let exp_imm_blast = is_exp_mode and ctx.enabled_mods.msc and ((ctx.exp_perks_mask & eexp.PERK_EXPLOSION_IMMUNITY) != 0u32)
-            creatures_step.step_full_with_env_perks_grid(
+            let coop_friendly_liz = is_coop_mode and ctx.jolly_friendly_lizards
+            creatures_step.step_full_with_env_perks_coop_grid(
                 inout creatures,
                 ridx,
                 ctx.tick,
@@ -2080,6 +2157,7 @@ impl RoomSim {
                 ctx.has_mark_of_communication,
                 in ctx.enabled_mods,
                 exp_imm_blast,
+                coop_friendly_liz,
                 ctx.exp_pursuer_creature_id,
                 is_shelter_room,
                 items.neurons_eaten_this_tick > 0u8,
@@ -3892,6 +3970,103 @@ impl SimWorld {
         move w
     }
 
+    fn spawn_arena_wildlife_and_items(
+        inout room: RoomSim,
+        in scenario: scen.Scenario,
+        target_ridx: u32,
+        in setup: abeh.GameTypeSetup,
+        cls: player_mod.SlugcatClass,
+        exit_tiles: view [rwc.IntVec2],
+        seed: u32,
+        in mods: mods_mod.EnabledMods,
+        inout next_cid: u32,
+    ) needs Alloc {
+        if setup.level_items {
+            let empty_u32 = Vec.[u32].new()
+            let _ = RoomSim.populate_placed_objects_and_random_items_with_mods(
+                inout room,
+                in scenario,
+                cls,
+                in mods,
+                seed,
+                Vec.as_slice(empty_u32),
+                Vec.as_slice(empty_u32),
+                inout next_cid,
+            )
+            // Guarantee minimal arena rocks/spears if room settings had zero random items.
+            if Vec.len(room.items.alive) == 0usize {
+                let sp = find_spawn_pos(in scenario, in room.rm)
+                let _ = RoomSim.spawn_item(inout room, items_mod.ItemKind.Spear, sp.x - 18.0f32, sp.y + 4.0f32)
+                let _ = RoomSim.spawn_item(inout room, items_mod.ItemKind.Rock, sp.x + 18.0f32, sp.y + 4.0f32)
+            }
+        }
+        let is_sandbox = abeh.arena_game_type_to_u8(setup.game_type) == abeh.arena_game_type_to_u8(abeh.ArenaGameType.Sandbox)
+        if is_sandbox {
+            return
+        }
+        let wl_u8 = abeh.wildlife_to_u8(setup.wildlife_setting)
+        if wl_u8 == 0u8 {
+            return
+        }
+        // Prefer packed *_arena.txt RoomSpawn entries when present, else deterministic competitive wildlife table scaled by WildLifeSetting.
+        let rm0 = room.rm
+        let base_sp = find_spawn_pos(in scenario, in rm0)
+        var spawned_wl: u32 = 0u32
+        let wl_cap: u32 = if wl_u8 == 1u8 { 2u32 } else if wl_u8 == 2u8 { 4u32 } else { 6u32 }
+        if rm0.spawn_count > 0u32 {
+            let room_sp = scen.Scenario.room_spawns(in scenario, target_ridx) catch |_| Vec.[pworld.CreatureSpawnEntry].new()
+            for si in 0usize..Vec.len(room_sp) {
+                if spawned_wl >= wl_cap { break }
+                let sp_e = room_sp[si]
+                let cname = scen.Scenario.world_string(in scenario, sp_e.creature_type_off, sp_e.creature_type_len) catch |_| String.new()
+                let ck = match sw.CreatureKind.from_rw_name(String.as_str(cname)) {
+                    .Some(k) => k,
+                    .None => { continue }
+                }
+                let cnt = if sp_e.count == 0u32 { 1u32 } else if sp_e.count > 3u32 { 3u32 } else { sp_e.count }
+                for ci_s in 0u32..cnt {
+                    if spawned_wl >= wl_cap { break }
+                    var wx = base_sp.x
+                    var wy = base_sp.y
+                    if Slice.len(exit_tiles) > 0usize {
+                        let exi = usize.from((spawned_wl + ci_s) % u32.trunc(Slice.len(exit_tiles)))
+                        let ep = rwc.tile_center(exit_tiles[exi].x, exit_tiles[exi].y)
+                        wx = ep.x
+                        wy = ep.y
+                    }
+                    let cid = next_cid
+                    next_cid = next_cid + 1u32
+                    let _ = RoomSim.spawn_creature(inout room, ck, cid, wx, wy, target_ridx, 0u32)
+                    spawned_wl = spawned_wl + 1u32
+                }
+            }
+        }
+        if spawned_wl == 0u32 {
+            let pool: [sw.CreatureKind; 6] = [
+                sw.CreatureKind.PinkLizard,
+                sw.CreatureKind.GreenLizard,
+                sw.CreatureKind.BlueLizard,
+                sw.CreatureKind.WhiteLizard,
+                sw.CreatureKind.Scavenger,
+                sw.CreatureKind.BigSpider,
+            ]
+            for wi in 0u32..wl_cap {
+                let pick = usize.from(rwc.rng_u32(seed, target_ridx, wi, 619u32) % 6u32)
+                var wx = base_sp.x + (f32.from(wi) * 28.0f32) - 40.0f32
+                var wy = base_sp.y + 8.0f32
+                if Slice.len(exit_tiles) > 0usize {
+                    let exi = usize.from(rwc.rng_u32(seed, target_ridx, wi, 620u32) % u32.trunc(Slice.len(exit_tiles)))
+                    let ep = rwc.tile_center(exit_tiles[exi].x, exit_tiles[exi].y)
+                    wx = ep.x
+                    wy = ep.y
+                }
+                let cid = next_cid
+                next_cid = next_cid + 1u32
+                let _ = RoomSim.spawn_creature(inout room, pool[pick], cid, wx, wy, target_ridx, 0u32)
+            }
+        }
+    }
+
     // Loads an Arena (Competitive or Sandbox Edit/Play) single-room session with deterministic exit selection.
     pub fn load_arena(
         in scenario: scen.Scenario,
@@ -3904,6 +4079,102 @@ impl SimWorld {
         seed: u32,
         in mods: mods_mod.EnabledMods,
     ) -> Self needs Alloc {
+        let classes: [player_mod.SlugcatClass; 4] = [cls, cls, cls, cls]
+        Self.load_arena_with_classes(in scenario, arena_room_idx, in setup, player_count, in classes, sandbox_play_mode, editor_icons, seed, in mods)
+    }
+
+    // Loads an Arena session with distinct per-player Slugcat classes (P1..P4).
+    pub fn load_arena_with_classes(
+        in scenario: scen.Scenario,
+        arena_room_idx: u32,
+        in setup: abeh.GameTypeSetup,
+        player_count: u8,
+        in player_classes: [player_mod.SlugcatClass; 4],
+        sandbox_play_mode: bool,
+        editor_icons: view [asand.PlacedIconData],
+        seed: u32,
+        in mods: mods_mod.EnabledMods,
+    ) -> Self needs Alloc {
+        let lvl_name = if arena_room_idx < scen.Scenario.room_count(in scenario) {
+            scen.Scenario.room_name(in scenario, arena_room_idx) catch |_| String.from_str("ARENA")
+        } else {
+            String.from_str("ARENA")
+        }
+        var arena_st = asess.ArenaSessionState.new_with_classes(in setup, player_count, in player_classes, String.as_str(lvl_name), sandbox_play_mode, seed)
+        for ii in 0usize..Slice.len(editor_icons) {
+            let _ = asand.SandboxEditorState.add_icon(inout arena_st.sandbox_editor, editor_icons[ii])
+        }
+        Self.load_arena_with_session(in scenario, arena_room_idx, move arena_st, seed, in mods)
+    }
+
+    // Loads a Challenge Mode Arena session (Challenges 1..70 with KILL/POINTS/SURVIVE/TAME/BRING/PARRY win conditions).
+    pub fn load_arena_challenge(
+        in scenario: scen.Scenario,
+        arena_room_idx: u32,
+        challenge_id: u8,
+        in setup: abeh.GameTypeSetup,
+        seed: u32,
+        in mods: mods_mod.EnabledMods,
+    ) -> Self needs Alloc {
+        let lvl_name = if arena_room_idx < scen.Scenario.room_count(in scenario) {
+            scen.Scenario.room_name(in scenario, arena_room_idx) catch |_| String.from_str("ARENA")
+        } else {
+            String.from_str("ARENA")
+        }
+        let ch_st = asess.ArenaSessionState.new_challenge(challenge_id, in setup, String.as_str(lvl_name), seed)
+        Self.load_arena_with_session(in scenario, arena_room_idx, move ch_st, seed, in mods)
+    }
+
+    // Advances an existing ArenaSessionState into the next round while preserving wins, deaths, tot_score, all_kills, and sandbox icons.
+    pub fn load_arena_next_round(
+        in scenario: scen.Scenario,
+        arena_room_idx: u32,
+        move prev_session: asess.ArenaSessionState,
+        seed: u32,
+        in mods: mods_mod.EnabledMods,
+    ) -> Self needs Alloc {
+        var next_st = move prev_session
+        let lvl_name = if arena_room_idx < scen.Scenario.room_count(in scenario) {
+            scen.Scenario.room_name(in scenario, arena_room_idx) catch |_| String.from_str("ARENA")
+        } else {
+            String.from_str("ARENA")
+        }
+        asess.ArenaSessionState.prepare_next_round(inout next_st, String.as_str(lvl_name), arena_room_idx, seed)
+        Self.load_arena_with_session(in scenario, arena_room_idx, move next_st, seed, in mods)
+    }
+
+    // Toggles Sandbox Edit <-> Play mode while preserving all sandbox_editor.icons and spawning them on Play.
+    pub fn toggle_sandbox_play_mode(
+        inout world: Self,
+        in scenario: scen.Scenario,
+        seed: u32,
+    ) -> bool needs Alloc {
+        let is_sb = mods_mod.session_mode_to_u8(world.meta.session_mode) == mods_mod.session_mode_to_u8(mods_mod.SessionMode.ArenaSandbox)
+        if (!is_sb) or (Vec.len(world.meta.arena_state) == 0usize) {
+            return false
+        }
+        let ridx = world.meta.player_room_idx
+        let mods = world.meta.enabled_mods
+        var a_slot = core.replace(inout world.meta.arena_state, Vec.[asess.ArenaSessionState].new())
+        var st = Vec.remove(inout a_slot, 0usize)
+        st.sandbox_play_mode = !st.sandbox_play_mode
+        let prev_round = st.round_number
+        let cur_lvl = String.from_str(String.as_str(st.current_level_name))
+        let cur_idx = st.current_level_idx
+        asess.ArenaSessionState.prepare_next_round(inout st, String.as_str(cur_lvl), cur_idx, seed)
+        st.round_number = prev_round
+        world = Self.load_arena_with_session(in scenario, ridx, move st, seed, in mods)
+        true
+    }
+
+    fn load_arena_with_session(
+        in scenario: scen.Scenario,
+        arena_room_idx: u32,
+        move arena_st_in: asess.ArenaSessionState,
+        seed: u32,
+        in mods: mods_mod.EnabledMods,
+    ) -> Self needs Alloc {
+        var arena_st = move arena_st_in
         let total_rooms = scen.Scenario.room_count(in scenario)
         let target_ridx = if arena_room_idx < total_rooms {
             arena_room_idx
@@ -3925,9 +4196,12 @@ impl SimWorld {
             lvl_name = scen.Scenario.room_name(in scenario, target_ridx) catch |_| String.from_str("ARENA")
         }
 
+        let setup = arena_st.setup
+        let sandbox_play_mode = arena_st.sandbox_play_mode
         let is_sandbox = abeh.arena_game_type_to_u8(setup.game_type) == abeh.arena_game_type_to_u8(abeh.ArenaGameType.Sandbox)
         let s_mode = if is_sandbox { mods_mod.SessionMode.ArenaSandbox } else { mods_mod.SessionMode.ArenaCompetitive }
-        let p_cnt = if player_count > 4u8 { 4u8 } else { player_count }
+        let p_cnt = u8.trunc(if Vec.len(arena_st.players) > 4usize { 4usize } else { Vec.len(arena_st.players) })
+        let cls = if Vec.len(arena_st.players) > 0usize { arena_st.players[0usize].player_class } else { player_mod.SlugcatClass.Survivor }
         let eff_cycle_len = abeh.GameTypeSetup.rain_cycle_ticks(in setup)
         var save = save_mod.SaveState.new_with_mods(player_mod.slugcat_class_to_u8(cls), String.as_str(lvl_name), in mods)
         if setup.evil_ai {
@@ -3938,17 +4212,15 @@ impl SimWorld {
                 }
             }
         }
-        var arena_st = asess.ArenaSessionState.new(in setup, p_cnt, cls, String.as_str(lvl_name), sandbox_play_mode, seed)
-        let j_opts = jcoop.JollyOptions.default_with_players(if p_cnt == 0u8 { 1u8 } else { p_cnt }, cls)
+        var j_opts = jcoop.JollyOptions.default_with_players(if p_cnt == 0u8 { 1u8 } else { p_cnt }, cls)
+        for pi_c in 0usize..usize.from(p_cnt) {
+            j_opts.players[pi_c].player_class = arena_st.players[pi_c].player_class
+        }
         let colors = jcoop.populate_jolly_colors(cls, in j_opts)
 
-        // Copy sandbox placed icons into editor and spawn them in play mode.
         var next_cid: u32 = 1u32
-        let icon_n = Slice.len(editor_icons)
-        for ii in 0usize..icon_n {
-            asand.SandboxEditorState.add_icon(inout arena_st.sandbox_editor, editor_icons[ii])
-        }
         var exit_tiles = Vec.[rwc.IntVec2].new()
+        Vec.clear(inout arena_st.player_spawn_dens)
         if (Vec.len(rooms) > 0usize) and ((!is_sandbox) or sandbox_play_mode) {
             RoomSim.prewarm_buffers(inout rooms[0usize])
             let rm0 = rooms[0usize].rm
@@ -3957,10 +4229,23 @@ impl SimWorld {
                 let ex = scen.Scenario.exit(in scenario, rm0.exit_first + ei) catch |_| { continue }
                 Vec.push(inout exit_tiles, rwc.IntVec2.{ x: ex.tile_x, y: rwc.pack_y_to_sim_ty(ex.tile_y, rm0.height) })
             }
-            // Spawn Sandbox play items and creatures (5x swarm for Fly/Spider/Leech/SeaLeech, Slugcat -> player_spawn_dens).
+            // Spawn level items (gated on setup.level_items) and competitive wildlife (gated on setup.wildlife_setting).
+            Self.spawn_arena_wildlife_and_items(
+                inout rooms[0usize],
+                in scenario,
+                target_ridx,
+                in setup,
+                cls,
+                Vec.as_slice(exit_tiles),
+                seed,
+                in mods,
+                inout next_cid,
+            )
+            // Spawn Sandbox play items and creatures from arena_st.sandbox_editor.icons (5x swarm for Fly/Spider/Leech/SeaLeech, Slugcat -> player_spawn_dens).
             if is_sandbox and sandbox_play_mode {
+                let icon_n = Vec.len(arena_st.sandbox_editor.icons)
                 for ii in 0usize..icon_n {
-                    let ic = editor_icons[ii]
+                    let ic = arena_st.sandbox_editor.icons[ii]
                     if ic.is_creature {
                         let ck = sw.creature_kind_from_u8(ic.creature_kind)
                         if sw.creature_kind_to_u8(ck) == sw.KID_SLUGCAT {
@@ -4071,7 +4356,7 @@ impl SimWorld {
             }
             w_arena.meta.process_state = ProcessState.Game
         }
-        // Spawn 1..p_cnt players at deterministically assigned arena exits (after Sandbox pre-tick if any).
+        // Spawn 1..p_cnt players with their own per-player classes at deterministically assigned arena exits.
         if (Vec.len(w_arena.rooms) > 0usize) and ((!is_sandbox) or sandbox_play_mode) and (Vec.len(w_arena.meta.arena_state) > 0usize) {
             let (_, assigned_exits) = asess.select_spawn_exits(
                 seed,
@@ -4092,7 +4377,12 @@ impl SimWorld {
                         sy = ep.y
                     }
                 }
-                let pslot = RoomSim.spawn_player(inout w_arena.rooms[0usize], u32.trunc(pi), cls, sx, sy, 0i32)
+                let p_cls = if pi < Vec.len(w_arena.meta.arena_state[0usize].players) {
+                    w_arena.meta.arena_state[0usize].players[pi].player_class
+                } else {
+                    cls
+                }
+                let pslot = RoomSim.spawn_player(inout w_arena.rooms[0usize], u32.trunc(pi), p_cls, sx, sy, 0i32)
                 if pslot < Vec.len(w_arena.rooms[0usize].players.players) {
                     w_arena.rooms[0usize].players.players[pslot].jolly.custom_color_active = true
                     w_arena.rooms[0usize].players.players[pslot].jolly.body_r = colors[pi].body.r
@@ -4102,12 +4392,162 @@ impl SimWorld {
                     w_arena.rooms[0usize].players.players[pslot].jolly.face_g = colors[pi].face.g
                     w_arena.rooms[0usize].players.players[pslot].jolly.face_b = colors[pi].face.b
                 }
-                if pi < Vec.len(w_arena.meta.arena_state[0usize].players) {
-                    w_arena.meta.arena_state[0usize].players[pi].has_entered_game_area = true
+                if pi < 4usize {
+                    w_arena.meta.arena_state[0usize].player_spawn_x[pi] = sx
+                    w_arena.meta.arena_state[0usize].player_spawn_y[pi] = sy
                 }
             }
         }
+        // Apply Challenge Mode timer and objective targets inside load_arena_with_session so retries preserve them!
+        if (Vec.len(w_arena.rooms) > 0usize) and (Vec.len(w_arena.meta.arena_state) > 0usize) and w_arena.meta.arena_state[0usize].challenge_active {
+            let cmeta = w_arena.meta.arena_state[0usize].challenge_meta
+            w_arena.meta.global_rain = env_mod.GlobalRain.new(cmeta.rain_ticks)
+            let sp_c = find_spawn_pos(in scenario, in w_arena.rooms[0usize].rm)
+            match cmeta.win_method {
+                .Kill | .Tame | .Parry => {
+                    let target_ck = sw.creature_kind_from_u8(cmeta.target_creature_kind)
+                    let cnt = if cmeta.kill_target > 1i32 { u32.trunc(cmeta.kill_target) } else { 1u32 }
+                    let ch_r0 = w_arena.rooms[0usize].room_idx
+                    for ci_c in 0u32..cnt {
+                        let _ = Self.spawn_creature_in_room(inout w_arena, ch_r0, target_ck, sp_c.x + 80.0f32 + (f32.from(ci_c) * 24.0f32), sp_c.y + 8.0f32, 0u32)
+                    }
+                }
+                .Bring => {
+                    let target_ik = items_mod.item_kind_from_u8(cmeta.target_item_kind)
+                    let _ = RoomSim.spawn_item(inout w_arena.rooms[0usize], target_ik, sp_c.x + 48.0f32, sp_c.y + 8.0f32)
+                }
+                _ => {},
+            }
+        }
         move w_arena
+    }
+
+    // Cross-region weighted random Expedition start region selection (ExpeditionGame.cs:513-521).
+    pub fn pick_expedition_start_region(
+        in scenario: scen.Scenario,
+        seed: u32,
+        in mods: mods_mod.EnabledMods,
+    ) -> u32 needs Alloc {
+        let rcnt = scen.Scenario.region_count(in scenario)
+        let total_rooms = scen.Scenario.room_count(in scenario)
+        var cand_regions = Vec.[u32].new()
+        var cand_weights = Vec.[u32].new()
+        for ridx in 0u32..rcnt {
+            let rcode = scen.Scenario.region_code(in scenario, ridx) catch |_| String.new()
+            let rcs = String.as_str(rcode)
+            if (Slice.len(rcs) == 0usize) or str_mod.eq_ignore_ascii_case(rcs, "ARENA") {
+                continue
+            }
+            if (!mods.msc) and (str_mod.eq_ignore_ascii_case(rcs, "VS") or str_mod.eq_ignore_ascii_case(rcs, "OE") or str_mod.eq_ignore_ascii_case(rcs, "LC") or str_mod.eq_ignore_ascii_case(rcs, "LM") or str_mod.eq_ignore_ascii_case(rcs, "RM") or str_mod.eq_ignore_ascii_case(rcs, "UG") or str_mod.eq_ignore_ascii_case(rcs, "CL") or str_mod.eq_ignore_ascii_case(rcs, "MS") or str_mod.eq_ignore_ascii_case(rcs, "DM") or str_mod.eq_ignore_ascii_case(rcs, "HR")) {
+                continue
+            }
+            let reg = scen.Scenario.region(in scenario, ridx) catch |_| { continue }
+            var has_sh = false
+            if reg.first_room < total_rooms {
+                let end_u64 = u64.from(reg.first_room) + u64.from(reg.room_count)
+                let end_r = u32.trunc(if end_u64 > u64.from(total_rooms) { u64.from(total_rooms) } else { end_u64 })
+                for ri in reg.first_room..end_r {
+                    let rm = scen.Scenario.room(in scenario, ri) catch |_| { continue }
+                    if pworld.RoomEntry.is_shelter(in rm) {
+                        has_sh = true
+                        break
+                    }
+                }
+            }
+            if has_sh {
+                Vec.push(inout cand_regions, ridx)
+                Vec.push(inout cand_weights, eexp.region_start_weight(rcs))
+            }
+        }
+        if Vec.len(cand_regions) == 0usize {
+            return 0u32
+        }
+        let pick = eexp.pick_weighted_shelter_index(seed, Vec.as_slice(cand_weights))
+        cand_regions[pick]
+    }
+
+    // Reloads the player's last shelter after a non-permadeath Expedition death while preserving active challenges,
+    // challenge progress, earned passages, points, perks, burdens, and decremented karma (ExpeditionGame.cs:275-300).
+    pub fn reload_expedition_after_death(
+        inout world: Self,
+        in scenario: scen.Scenario,
+        cycle_length: i32,
+        in jolly_opts: jcoop.JollyOptions,
+    ) -> Self needs Alloc {
+        var reg_idx = world.meta.loaded_region_idx
+        let den_s = String.as_str(world.meta.save.den_room_name)
+        if Slice.len(den_s) > 0usize {
+            match scen.Scenario.find_room(in scenario, den_s) {
+                .Some(dr_idx) => {
+                    let dr = scen.Scenario.room(in scenario, dr_idx) catch |_| pworld.RoomEntry.{ ..zeroed }
+                    if dr.width > 0u32 {
+                        reg_idx = dr.region_idx
+                    }
+                }
+                .None => {
+                    var uscore: usize = Slice.len(den_s)
+                    for di in 0usize..Slice.len(den_s) {
+                        if den_s[di] == 95u8 {
+                            uscore = di
+                            break
+                        }
+                    }
+                    if uscore > 0usize {
+                        match scen.Scenario.find_region(in scenario, Slice.sub(den_s, 0usize, uscore)) {
+                            .Some(r_found) => { reg_idx = r_found }
+                            .None => {},
+                        }
+                    }
+                }
+            }
+        }
+        let active_mods = world.meta.enabled_mods
+        var prev_exp = world.meta.expedition_state
+        match prev_exp {
+            .Some(ev) => {
+                var em = ev
+                for ci in 0usize..usize.from(em.challenge_count) {
+                    if ci >= echal.MAX_EXPEDITION_CHALLENGES { break }
+                    echal.ExpeditionChallenge.on_shelter_closing(inout em.challenges[ci])
+                }
+                // Reset live-cycle pursuer/hunted/slow-time state so dying never permanently disables BURDEN_PURSUED!
+                em.pursued.spawned = false
+                em.pursued.warning = false
+                em.pursued.pursuer_creature_id = 0xFFFF_FFFFu32
+                em.pursued.pursuer_room_idx = INVALID_ROOM
+                em.pursued.unrealized_counter = 0u32
+                em.hunted_active = false
+                em.slow_time.cooldown = 0.0f32
+                prev_exp = Option.[eexp.ExpeditionSessionState].Some(em)
+            }
+            .None => {},
+        }
+        let saved = core.replace(inout world.meta.save, save_mod.SaveState.new(0u8, ""))
+        var next_w = if active_mods.jolly {
+            Self.load_region_from_save_jolly(in scenario, reg_idx, move saved, cycle_length, in jolly_opts)
+        } else {
+            Self.load_region_from_save(in scenario, reg_idx, move saved, cycle_length)
+        }
+        next_w.meta.session_mode = mods_mod.SessionMode.Expedition
+        next_w.meta.expedition_state = prev_exp
+        next_w.meta.process_state = ProcessState.Game
+        // Re-apply passive PERK_GLOW on reloaded players.
+        match next_w.meta.expedition_state {
+            .Some(e_st) => {
+                if eexp.ExpeditionSessionState.has_perk(in e_st, eexp.PERK_GLOW) {
+                    match Self.room_slot(in next_w, next_w.meta.player_room_idx) {
+                        .Some(psl) => {
+                            for pi in 0usize..Vec.len(next_w.rooms[psl].players.players) {
+                                next_w.rooms[psl].players.players[pi].jolly.has_neuron_glow = true
+                            }
+                        }
+                        .None => {},
+                    }
+                }
+            }
+            .None => {},
+        }
+        move next_w
     }
 
     // Loads an Expedition session (karma=1, karma_cap=4, Mark=true, Moon=5, weighted shelter, perk spawns).
@@ -4476,7 +4916,7 @@ impl SimWorld {
     }
 
     // Commits all deferred RoomCmds strictly in ascending room_idx order so 1-thread and N-thread runs are bit-identical!
-    fn commit_all_room_cmds(inout self: Self, in scenario: scen.Scenario) needs Alloc {
+    pub fn commit_all_room_cmds(inout self: Self, in scenario: scen.Scenario) needs Alloc {
         Self.commit_all_room_cmds_impl(inout self, in scenario, false)
     }
 
@@ -4721,10 +5161,11 @@ impl SimWorld {
                                                 }
                                             }
                                         }
+                                        let cur_msc_pass = snapshot_msc_passages(in self.meta.save)
                                         for ci_eh in 0usize..usize.from(exp.challenge_count) {
                                             if ci_eh >= echal.MAX_EXPEDITION_CHALLENGES { break }
                                             echal.ExpeditionChallenge.on_shelter_closing(inout exp.challenges[ci_eh])
-                                            var done_now = echal.ExpeditionChallenge.check_achievement_passages(inout exp.challenges[ci_eh], in self.meta.save.passages)
+                                            var done_now = echal.ExpeditionChallenge.check_achievement_passages_full(inout exp.challenges[ci_eh], in self.meta.save.passages, in cur_msc_pass)
                                             if echal.ExpeditionChallenge.check_pearl_hoard(inout exp.challenges[ci_eh], true, sh_rcode, common_p, colored_p) {
                                                 done_now = true
                                             }
@@ -4746,6 +5187,8 @@ impl SimWorld {
                                                 eexp.ExpeditionSessionState.on_challenge_completed(inout exp, self.meta.slugcat_class, self.meta.enabled_mods.msc)
                                             }
                                         }
+                                        // Hibernate-to-win: complete Expedition on shelter hibernation once all challenges are fulfilled!
+                                        let _ = eexp.ExpeditionSessionState.finalize_on_hibernate(inout exp, self.meta.slugcat_class, self.meta.enabled_mods.msc)
                                         self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(exp)
                                     }
                                     .None => {},
@@ -4857,6 +5300,58 @@ impl SimWorld {
                                         }
                                     }
                                 }
+                                match self.meta.expedition_state {
+                                    .Some(exp_val) => {
+                                        var exp = exp_val
+                                        let sh_rcode_s = scen.Scenario.region_code(in scenario, self.rooms[sh_slot].rm.region_idx) catch |_| String.from_str("SU")
+                                        let sh_rcode = String.as_str(sh_rcode_s)
+                                        var common_p: i32 = 0i32
+                                        var colored_p: i32 = 0i32
+                                        for ii_eh in 0usize..Vec.len(self.rooms[sh_slot].items.alive) {
+                                            if self.rooms[sh_slot].items.alive[ii_eh] {
+                                                match self.rooms[sh_slot].items.kind[ii_eh] {
+                                                    .Pearl => {
+                                                        if self.rooms[sh_slot].items.pearl_id[ii_eh] == 0u16 {
+                                                            common_p = common_p + 1i32
+                                                        } else {
+                                                            colored_p = colored_p + 1i32
+                                                        }
+                                                    }
+                                                    _ => {},
+                                                }
+                                            }
+                                        }
+                                        let cur_msc_pass = snapshot_msc_passages(in self.meta.save)
+                                        for ci_eh in 0usize..usize.from(exp.challenge_count) {
+                                            if ci_eh >= echal.MAX_EXPEDITION_CHALLENGES { break }
+                                            echal.ExpeditionChallenge.on_shelter_closing(inout exp.challenges[ci_eh])
+                                            var done_now = echal.ExpeditionChallenge.check_achievement_passages_full(inout exp.challenges[ci_eh], in self.meta.save.passages, in cur_msc_pass)
+                                            if echal.ExpeditionChallenge.check_pearl_hoard(inout exp.challenges[ci_eh], true, sh_rcode, common_p, colored_p) {
+                                                done_now = true
+                                            }
+                                            match exp.challenges[ci_eh].kind {
+                                                .ItemHoard => {
+                                                    var match_cnt: i32 = 0i32
+                                                    for ii_ih in 0usize..Vec.len(self.rooms[sh_slot].items.alive) {
+                                                        if self.rooms[sh_slot].items.alive[ii_ih] and (items_mod.item_kind_to_u8(self.rooms[sh_slot].items.kind[ii_ih]) == exp.challenges[ci_eh].target_item_kind) {
+                                                            match_cnt = match_cnt + 1i32
+                                                        }
+                                                    }
+                                                    if echal.ExpeditionChallenge.check_item_hoard(inout exp.challenges[ci_eh], true, match_cnt) {
+                                                        done_now = true
+                                                    }
+                                                }
+                                                _ => {},
+                                            }
+                                            if done_now {
+                                                eexp.ExpeditionSessionState.on_challenge_completed(inout exp, self.meta.slugcat_class, self.meta.enabled_mods.msc)
+                                            }
+                                        }
+                                        let _ = eexp.ExpeditionSessionState.finalize_on_hibernate(inout exp, self.meta.slugcat_class, self.meta.enabled_mods.msc)
+                                        self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(exp)
+                                    }
+                                    .None => {},
+                                }
                                 match self.rooms[sh_slot].shelter {
                                     .Some(d_val) => {
                                         var d = d_val
@@ -4872,7 +5367,15 @@ impl SimWorld {
                         self.meta.last_transition_karma = self.meta.save.karma
                         self.meta.has_last_transition_karma = true
                         self.meta.hibernation_pending = true
-                        self.meta.process_state = ProcessState.StarveScreen
+                        let exp_starve_won = match self.meta.expedition_state {
+                            .Some(e_v) => e_v.expedition_complete,
+                            .None => false,
+                        }
+                        if exp_starve_won {
+                            self.meta.process_state = ProcessState.ExpeditionWin
+                        } else {
+                            self.meta.process_state = ProcessState.StarveScreen
+                        }
                     }
                     .TriggerStarveDeath(c) => {
                         match Self.room_slot(in self, c.shelter_room_idx) {
@@ -4961,9 +5464,6 @@ impl SimWorld {
                                                 eexp.ExpeditionSessionState.on_challenge_completed(inout e_st, self.meta.slugcat_class, self.meta.enabled_mods.msc)
                                             }
                                         }
-                                        if e_st.expedition_complete {
-                                            self.meta.process_state = ProcessState.ExpeditionWin
-                                        }
                                         self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
                                     }
                                     .None => {},
@@ -5021,9 +5521,6 @@ impl SimWorld {
                                             eexp.ExpeditionSessionState.on_challenge_completed(inout e_st, self.meta.slugcat_class, self.meta.enabled_mods.msc)
                                         }
                                     }
-                                    if e_st.expedition_complete {
-                                        self.meta.process_state = ProcessState.ExpeditionWin
-                                    }
                                     self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
                                 }
                                 .None => {},
@@ -5049,9 +5546,6 @@ impl SimWorld {
                                     if echal.ExpeditionChallenge.check_echo_visited(inout e_st.challenges[ci_ec], c.echo_id) {
                                         eexp.ExpeditionSessionState.on_challenge_completed(inout e_st, self.meta.slugcat_class, self.meta.enabled_mods.msc)
                                     }
-                                }
-                                if e_st.expedition_complete {
-                                    self.meta.process_state = ProcessState.ExpeditionWin
                                 }
                                 self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
                             }
@@ -5079,7 +5573,20 @@ impl SimWorld {
                         } else {
                             self.meta.save.campaign_completed = c.ending
                         }
-                        if (rcmd.campaign_ending_to_u8(self.meta.save.campaign_completed) != rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.None)) and (process_state_id(self.meta.process_state) == process_state_id(ProcessState.Game)) {
+                        let is_exp_end = mods_mod.session_mode_to_u8(self.meta.session_mode) == mods_mod.session_mode_to_u8(mods_mod.SessionMode.Expedition)
+                        if is_exp_end and (process_state_id(self.meta.process_state) == process_state_id(ProcessState.Game)) {
+                            // Void Sea finish completes an Expedition when all challenges are fulfilled!
+                            match self.meta.expedition_state {
+                                .Some(ev) => {
+                                    var em = ev
+                                    if eexp.ExpeditionSessionState.finalize_on_hibernate(inout em, self.meta.slugcat_class, self.meta.enabled_mods.msc) {
+                                        self.meta.process_state = ProcessState.ExpeditionWin
+                                    }
+                                    self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(em)
+                                }
+                                .None => {},
+                            }
+                        } else if (rcmd.campaign_ending_to_u8(self.meta.save.campaign_completed) != rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.None)) and (process_state_id(self.meta.process_state) == process_state_id(ProcessState.Game)) {
                             self.meta.process_state = ProcessState.StoryStats
                         }
                     }
@@ -5120,6 +5627,16 @@ impl SimWorld {
                             } else if c.event_kind == rcmd.WATCHER_EVENT_PRINCE_ENCOUNTERED {
                                 self.meta.save.prince_encountered = true
                             }
+                        }
+                    }
+                    .RecordSpearHit(c) => {
+                        if mods_mod.session_mode_is_arena(self.meta.session_mode) and (c.thrower_id < 4u32) and (Vec.len(self.meta.arena_state) > 0usize) {
+                            asess.ArenaSessionState.record_spear_hit(inout self.meta.arena_state[0usize], u8.trunc(c.thrower_id), sw.creature_kind_from_u8(c.victim_kind))
+                        }
+                    }
+                    .RecordParry(c) => {
+                        if mods_mod.session_mode_is_arena(self.meta.session_mode) and (c.player_id == 0u32) and (Vec.len(self.meta.arena_state) > 0usize) {
+                            asess.ArenaSessionState.record_challenge_parry(inout self.meta.arena_state[0usize])
                         }
                     }
                 }
@@ -5685,6 +6202,8 @@ impl SimWorld {
             jolly_friendly_steal: self.meta.jolly_options.friendly_steal,
             jolly_camera_cycling: self.meta.jolly_options.camera_cycling,
             jolly_camera_input_delay: jcoop.jolly_camera_input_delay(self.meta.jolly_options.camera_input_speed),
+            jolly_smart_shortcuts: self.meta.jolly_options.smart_shortcuts,
+            jolly_friendly_lizards: self.meta.jolly_options.friendly_lizards,
             arena_spears_hit_players: arena_spears,
             arena_evil_ai: arena_evil,
             arena_exits_open: arena_exits,
@@ -5924,6 +6443,37 @@ impl SimWorld {
             let tick_a = self.meta.tick
             if Vec.len(self.meta.arena_state) > 0usize {
                 var a_slot = core.replace(inout self.meta.arena_state, Vec.[asess.ArenaSessionState].new())
+                // Honest has_entered_game_area check: mark true once player moves > 28px away from spawn den.
+                for pi_e in 0usize..Vec.len(self.rooms[0usize].players.players) {
+                    let pl_e = self.rooms[0usize].players.players[pi_e]
+                    let pid_e = usize.from(pl_e.player_id)
+                    if pl_e.alive and (!pl_e.dead) and (pid_e < Vec.len(a_slot[0usize].players)) and (pid_e < 4usize) and (!a_slot[0usize].players[pid_e].has_entered_game_area) {
+                        let bi_e = usize.from(pl_e.body_chunk)
+                        if (bi_e < Vec.len(self.rooms[0usize].chunks.alive)) and self.rooms[0usize].chunks.alive[bi_e] {
+                            let dx_e = self.rooms[0usize].chunks.pos_x[bi_e] - a_slot[0usize].player_spawn_x[pid_e]
+                            let dy_e = self.rooms[0usize].chunks.pos_y[bi_e] - a_slot[0usize].player_spawn_y[pid_e]
+                            if ((dx_e * dx_e) + (dy_e * dy_e)) > (28.0f32 * 28.0f32) {
+                                a_slot[0usize].players[pid_e].has_entered_game_area = true
+                            }
+                        }
+                    }
+                }
+                // Arena Challenge TAME win condition: check if any lizard in the room has like >= 0.5 for P0.
+                if a_slot[0usize].challenge_active and (!a_slot[0usize].challenge_won) {
+                    match a_slot[0usize].challenge_meta.win_method {
+                        .Tame => {
+                            for ci_tm in 0usize..Vec.len(self.rooms[0usize].creatures.alive) {
+                                if self.rooms[0usize].creatures.alive[ci_tm] and (!self.rooms[0usize].creatures.slots[ci_tm].health_state.dead) {
+                                    if sw.creature_kind_id_is_lizard(self.rooms[0usize].creatures.slots[ci_tm].kind_id) and (sw.SocialMemory.like_of(in self.rooms[0usize].creatures.slots[ci_tm].social_memory, 0u32) >= 0.5f32) {
+                                        asess.ArenaSessionState.record_challenge_tame(inout a_slot[0usize])
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        _ => {},
+                    }
+                }
                 // Check ExitManager den entry when exits are open and player reaches an exit tile.
                 if a_slot[0usize].exit_manager.show_exits_open {
                     let rm0 = self.rooms[0usize].rm
@@ -5949,6 +6499,15 @@ impl SimWorld {
                                 let dy = p_tile.y - ex_ty
                                 if ((dx * dx) + (dy * dy)) <= 1i32 {
                                     if abeh.ExitManagerState.try_enter_den(inout a_slot[0usize].exit_manager, in a_setup, pid, p_sc, i32.trunc(ei), a_pcnt, a_p0sc, a_erc, tur_a, a_act) {
+                                        // Arena Challenge BRING win condition: check held items when P0 enters den.
+                                        if a_slot[0usize].challenge_active and (pid == 0usize) {
+                                            for gi_b in 0usize..2usize {
+                                                let gh_b = pl.grasps[gi_b]
+                                                if items_mod.ItemStore.is_handle_valid(in self.rooms[0usize].items, gh_b) {
+                                                    asess.ArenaSessionState.record_challenge_bring(inout a_slot[0usize], items_mod.item_kind_to_u8(self.rooms[0usize].items.kind[usize.from(gh_b.idx)]))
+                                                }
+                                            }
+                                        }
                                         // Remove den-entered player from active combat/collisions so they cannot be killed for score (ExitManager.cs:427).
                                         self.rooms[0usize].players.players[pi].alive = false
                                         let hci_d = usize.from(pl.head_chunk)
@@ -5974,11 +6533,14 @@ impl SimWorld {
                 // Sandbox MouseDragger chunk pull in play mode.
                 if a_slot[0usize].sandbox_play_mode and a_slot[0usize].sandbox_editor.drag_active {
                     let dci = usize.from(a_slot[0usize].sandbox_editor.drag_chunk_idx)
-                    if (dci < Vec.len(self.rooms[0usize].chunks.alive)) and self.rooms[0usize].chunks.alive[dci] {
+                    if (dci < Vec.len(self.rooms[0usize].chunks.alive)) and self.rooms[0usize].chunks.alive[dci] and (!self.rooms[0usize].chunks.kinematic[dci]) {
                         let cx = a_slot[0usize].sandbox_editor.cursor_x
                         let cy = a_slot[0usize].sandbox_editor.cursor_y
                         self.rooms[0usize].chunks.vel_x[dci] = (cx - self.rooms[0usize].chunks.pos_x[dci]) * 0.35f32
                         self.rooms[0usize].chunks.vel_y[dci] = (cy - self.rooms[0usize].chunks.pos_y[dci]) * 0.35f32
+                    } else {
+                        a_slot[0usize].sandbox_editor.drag_active = false
+                        a_slot[0usize].sandbox_editor.drag_chunk_idx = 0xFFFF_FFFFu32
                     }
                 }
                 want_spawn_fly = asess.ArenaSessionState.step(
@@ -6149,14 +6711,26 @@ impl SimWorld {
                         .None => {},
                     }
 
-                    // PursuedTracker (bur-pursued, MSC): spawn/relocate rain-immune RedCentipede with real room-exit adjacency.
+                    // PursuedTracker (bur-pursued, MSC): spawn/relocate rain-immune RedCentipede with real room-exit adjacency and shelter closing check.
                     if e_st.pursued.enabled {
                         var pursuer_dead = false
+                        var pursuer_in_closing_sh = false
                         var pursuer_with_player = false
                         var pursuer_adj = false
                         if e_st.pursued.spawned {
                             match Self.room_slot(in self, e_st.pursued.pursuer_room_idx) {
                                 .Some(pr_sl) => {
+                                    if pworld.RoomEntry.is_shelter(in self.rooms[pr_sl].rm) {
+                                        match self.rooms[pr_sl].shelter {
+                                            .Some(sh_d) => {
+                                                pursuer_in_closing_sh = match sh_d.state {
+                                                    .Closing | .Closed => true,
+                                                    _ => sh_d.closed_fac > 0.5f32,
+                                                }
+                                            }
+                                            .None => {},
+                                        }
+                                    }
                                     match creatures_mod.CreatureStore.find_slot_by_id(in self.rooms[pr_sl].creatures, e_st.pursued.pursuer_creature_id) {
                                         .Some(csi) => {
                                             pursuer_dead = self.rooms[pr_sl].creatures.slots[csi].health_state.dead
@@ -6182,7 +6756,7 @@ impl SimWorld {
                             inout e_st.pursued,
                             cyc_prog,
                             pursuer_dead,
-                            false,
+                            pursuer_in_closing_sh,
                             pursuer_with_player,
                             pursuer_adj,
                         )
@@ -6214,9 +6788,7 @@ impl SimWorld {
                         }
                     }
 
-                    if e_st.expedition_complete {
-                        self.meta.process_state = ProcessState.ExpeditionWin
-                    }
+                    // Hibernate-to-win: do not jump to ExpeditionWin mid-room; wait for shelter hibernation or Void Sea ascension.
                     self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
                 }
                 .None => {},

@@ -219,6 +219,8 @@ pub struct ArenaSessionState {
     players: Vec[ArenaPlayerRecord],
     current_level_name: String,
     current_level_idx: u32,
+    round_number: u32,
+    playlist_repeat_counter: i32,
     sandbox_play_mode: bool,
     first_game_after_menu: bool,
     initiated: bool,
@@ -239,8 +241,17 @@ pub struct ArenaSessionState {
     exit_manager: abeh.ExitManagerState,
     sandbox_editor: asand.SandboxEditorState,
     player_spawn_dens: Vec[i32],
+    player_spawn_x: [f32; 4],
+    player_spawn_y: [f32; 4],
     last_round_order: [u8; 4],
     last_round_count: u8,
+    challenge_active: bool,
+    challenge_id: u8,
+    challenge_won: bool,
+    challenge_failed: bool,
+    challenge_kills: i32,
+    challenge_parries: i32,
+    challenge_meta: abeh.ArenaChallengeMeta,
 }
 
 impl ArenaSessionState {
@@ -252,12 +263,28 @@ impl ArenaSessionState {
         sandbox_play_mode: bool,
         seed: u32,
     ) -> Self needs Alloc {
+        let classes: [player_mod.SlugcatClass; 4] = [cls, cls, cls, cls]
+        Self.new_with_classes(in setup, player_count, in classes, level_name, sandbox_play_mode, seed)
+    }
+
+    pub fn new_with_classes(
+        in setup: abeh.GameTypeSetup,
+        player_count: u8,
+        in player_classes: [player_mod.SlugcatClass; 4],
+        level_name: Str,
+        sandbox_play_mode: bool,
+        seed: u32,
+    ) -> Self needs Alloc {
         var st = setup
+        let keep_custom = st.custom_win_condition
         abeh.GameTypeSetup.update_custom_win_condition(inout st)
+        if keep_custom {
+            st.custom_win_condition = true
+        }
         let p_cnt = if player_count > 4u8 { 4u8 } else { player_count }
         var pls = Vec.[ArenaPlayerRecord].with_capacity(usize.from(p_cnt))
         for i in 0u8..p_cnt {
-            var rec = ArenaPlayerRecord.new(i, cls)
+            var rec = ArenaPlayerRecord.new(i, player_classes[usize.from(i)])
             ArenaPlayerRecord.reset_round(inout rec, seed)
             Vec.push(inout pls, move rec)
         }
@@ -273,6 +300,8 @@ impl ArenaSessionState {
             players: move pls,
             current_level_name: String.from_str(level_name),
             current_level_idx: 0u32,
+            round_number: 1u32,
+            playlist_repeat_counter: 0i32,
             sandbox_play_mode: sandbox_play_mode,
             first_game_after_menu: true,
             initiated: true,
@@ -293,8 +322,135 @@ impl ArenaSessionState {
             exit_manager: abeh.ExitManagerState.new(),
             sandbox_editor: asand.SandboxEditorState.new(200.0f32, 200.0f32),
             player_spawn_dens: Vec.[i32].new(),
+            player_spawn_x: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            player_spawn_y: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
             last_round_order: [0u8, 1u8, 2u8, 3u8],
             last_round_count: p_cnt,
+            challenge_active: false,
+            challenge_id: 0u8,
+            challenge_won: false,
+            challenge_failed: false,
+            challenge_kills: 0i32,
+            challenge_parries: 0i32,
+            challenge_meta: abeh.ArenaChallengeMeta.empty(),
+        }
+    }
+
+    pub fn new_challenge(
+        challenge_id: u8,
+        in setup: abeh.GameTypeSetup,
+        level_name: Str,
+        seed: u32,
+    ) -> Self needs Alloc {
+        let meta = abeh.ArenaChallengeMeta.for_id(challenge_id)
+        let cls = player_mod.slugcat_class_from_u8(meta.slugcat_class_u8)
+        let classes: [player_mod.SlugcatClass; 4] = [cls, cls, cls, cls]
+        var st = setup
+        st.game_type = abeh.ArenaGameType.Competitive
+        st.wildlife_setting = meta.wildlife_setting
+        st.repeat_single_level_forever = true
+        match meta.win_method {
+            .Tame => { st.evil_ai = false }
+            .Bring => { st.den_entry_rule = abeh.DenEntryRule.Always }
+            _ => {},
+        }
+        var sess = Self.new_with_classes(in st, 1u8, in classes, level_name, true, seed)
+        sess.challenge_active = true
+        sess.challenge_id = meta.challenge_id
+        sess.challenge_meta = meta
+        move sess
+    }
+
+    // Preserves cumulative wins, deaths, tot_score, all_kills, round_number, playlist index & sandbox icons across ContinueAfterArena.
+    pub fn prepare_next_round(
+        inout self: Self,
+        next_level_name: Str,
+        next_level_idx: u32,
+        seed: u32,
+    ) needs Alloc {
+        self.round_number = self.round_number + 1u32
+        self.current_level_name = String.from_str(next_level_name)
+        self.current_level_idx = next_level_idx
+        self.first_game_after_menu = false
+        self.initiated = true
+        let is_sandbox = abeh.arena_game_type_to_u8(self.setup.game_type) == abeh.arena_game_type_to_u8(abeh.ArenaGameType.Sandbox)
+        let play_active = (!is_sandbox) or self.sandbox_play_mode
+        let p_cnt = u8.trunc(Vec.len(self.players))
+        self.players_spawned = play_active
+        self.session_ended = false
+        self.outside_players_count_as_dead = true
+        self.win_lose_game_over = false
+        self.check_win_lose = is_sandbox and self.sandbox_play_mode and (p_cnt > 0u8) and self.setup.custom_win_condition
+        self.counter = 0i32
+        self.end_session_counter = -1i32
+        self.this_frame_active_players = u32.from(p_cnt)
+        self.sandbox_pretick_remaining = if is_sandbox and self.sandbox_play_mode { 30u16 } else { 0u16 }
+        self.no_rain = abeh.NoRainState.new((!play_active) or abeh.GameTypeSetup.uses_no_rain(in self.setup))
+        self.early_rain = abeh.EarlyRainState.new(play_active and self.setup.rain_when_one_player_left and (p_cnt > 1u8))
+        self.start_bump = abeh.StartBumpState.new(play_active)
+        self.respawn_flies = abeh.RespawnFliesState.new(play_active and self.setup.flies_spawn)
+        self.exit_manager = abeh.ExitManagerState.new()
+        self.sandbox_editor.drag_active = false
+        self.sandbox_editor.drag_chunk_idx = 0xFFFF_FFFFu32
+        self.challenge_won = false
+        self.challenge_failed = false
+        self.challenge_kills = 0i32
+        self.challenge_parries = 0i32
+        for i in 0usize..Vec.len(self.players) {
+            ArenaPlayerRecord.reset_round(inout self.players[i], seed +% self.round_number)
+        }
+    }
+
+    pub fn record_challenge_tame(inout self: Self) {
+        if (!self.challenge_active) or self.session_ended or self.challenge_won {
+            return
+        }
+        match self.challenge_meta.win_method {
+            .Tame => {
+                self.challenge_won = true
+                if Vec.len(self.players) > 0usize {
+                    self.players[0usize].winner = true
+                    self.players[0usize].score = self.players[0usize].score + 100i32
+                }
+            }
+            _ => {},
+        }
+    }
+
+    pub fn record_challenge_bring(inout self: Self, item_kind_u8: u8) {
+        if (!self.challenge_active) or self.session_ended or self.challenge_won {
+            return
+        }
+        match self.challenge_meta.win_method {
+            .Bring => {
+                if item_kind_u8 == self.challenge_meta.target_item_kind {
+                    self.challenge_won = true
+                    if Vec.len(self.players) > 0usize {
+                        self.players[0usize].winner = true
+                        self.players[0usize].score = self.players[0usize].score + 100i32
+                    }
+                }
+            }
+            _ => {},
+        }
+    }
+
+    pub fn record_challenge_parry(inout self: Self) {
+        if (!self.challenge_active) or self.session_ended or self.challenge_won {
+            return
+        }
+        match self.challenge_meta.win_method {
+            .Parry => {
+                self.challenge_parries = self.challenge_parries + 1i32
+                if self.challenge_parries >= self.challenge_meta.parries_target {
+                    self.challenge_won = true
+                    if Vec.len(self.players) > 0usize {
+                        self.players[0usize].winner = true
+                        self.players[0usize].score = self.players[0usize].score + 100i32
+                    }
+                }
+            }
+            _ => {},
         }
     }
 
@@ -336,6 +492,25 @@ impl ArenaSessionState {
         }
         let pts = abeh.creature_kill_score(victim_kind, in self.setup.kill_scores, msc_enabled)
         ArenaPlayerRecord.add_sandbox_score(inout self.players[idx], pts)
+        if self.challenge_active and (!self.challenge_won) and (killer_player_num == 0u8) {
+            let vk = sw.creature_kind_to_u8(victim_kind)
+            match self.challenge_meta.win_method {
+                .Kill => {
+                    if (self.challenge_meta.target_creature_kind == 0u8) or (vk == self.challenge_meta.target_creature_kind) {
+                        self.challenge_kills = self.challenge_kills + 1i32
+                        if self.challenge_kills >= self.challenge_meta.kill_target {
+                            self.challenge_won = true
+                        }
+                    }
+                }
+                .Points => {
+                    if self.players[idx].score >= self.challenge_meta.points_target {
+                        self.challenge_won = true
+                    }
+                }
+                _ => {},
+            }
+        }
     }
 
     pub fn record_spear_hit(inout self: Self, thrower_player_num: u8, victim_kind: sw.CreatureKind) {
@@ -350,6 +525,11 @@ impl ArenaSessionState {
     }
 
     pub fn should_session_end(in self: Self, time_until_rain: i32) -> bool {
+        if self.challenge_active {
+            if self.challenge_won or self.challenge_failed {
+                return true
+            }
+        }
         let is_sandbox = abeh.arena_game_type_to_u8(self.setup.game_type) == abeh.arena_game_type_to_u8(abeh.ArenaGameType.Sandbox)
         if is_sandbox {
             if Vec.len(self.players) == 0usize {
@@ -427,38 +607,44 @@ impl ArenaSessionState {
             self.last_round_order[oi] = u8.trunc(order[oi])
         }
 
-        // Winner assignment matching ArenaSitting.cs:366-403.
-        match self.setup.game_type {
-            .Competitive => {
-                if sorted_n == 1usize {
-                    self.players[order[0usize]].winner = self.players[order[0usize]].alive
-                } else if sorted_n > 1usize {
-                    let i0 = order[0usize]
-                    let i1 = order[1usize]
-                    if self.players[i0].alive and (!self.players[i1].alive) {
-                        self.players[i0].winner = true
-                    } else if self.players[i0].score > self.players[i1].score {
-                        self.players[i0].winner = true
+        // Winner assignment matching ArenaSitting.cs:366-403 (plus Challenge mode win override).
+        if self.challenge_active {
+            if sorted_n > 0usize {
+                self.players[order[0usize]].winner = self.challenge_won
+            }
+        } else {
+            match self.setup.game_type {
+                .Competitive => {
+                    if sorted_n == 1usize {
+                        self.players[order[0usize]].winner = self.players[order[0usize]].alive
+                    } else if sorted_n > 1usize {
+                        let i0 = order[0usize]
+                        let i1 = order[1usize]
+                        if self.players[i0].alive and (!self.players[i1].alive) {
+                            self.players[i0].winner = true
+                        } else if self.players[i0].score > self.players[i1].score {
+                            self.players[i0].winner = true
+                        }
                     }
                 }
-            }
-            .Sandbox => {
-                if sorted_n == 1usize {
-                    let i0 = order[0usize]
-                    self.players[i0].winner = if self.setup.custom_win_condition {
-                        self.players[i0].sandbox_win > 0i32
-                    } else {
-                        self.players[i0].alive
-                    }
-                } else if sorted_n > 1usize {
-                    let i0 = order[0usize]
-                    let i1 = order[1usize]
-                    if self.players[i0].sandbox_win > self.players[i1].sandbox_win {
-                        self.players[i0].winner = true
-                    } else if self.players[i0].score > self.players[i1].score {
-                        self.players[i0].winner = true
-                    } else if self.players[i0].alive and (!self.players[i1].alive) {
-                        self.players[i0].winner = true
+                .Sandbox => {
+                    if sorted_n == 1usize {
+                        let i0 = order[0usize]
+                        self.players[i0].winner = if self.setup.custom_win_condition {
+                            self.players[i0].sandbox_win > 0i32
+                        } else {
+                            self.players[i0].alive
+                        }
+                    } else if sorted_n > 1usize {
+                        let i0 = order[0usize]
+                        let i1 = order[1usize]
+                        if self.players[i0].sandbox_win > self.players[i1].sandbox_win {
+                            self.players[i0].winner = true
+                        } else if self.players[i0].score > self.players[i1].score {
+                            self.players[i0].winner = true
+                        } else if self.players[i0].alive and (!self.players[i1].alive) {
+                            self.players[i0].winner = true
+                        }
                     }
                 }
             }
@@ -525,7 +711,8 @@ impl ArenaSessionState {
 
         for i in 0usize..n {
             let pn = usize.from(self.players[i].player_number)
-            if !self.players[i].has_entered_game_area {
+            // Gate has_entered_game_area on StartBump firing (or prior movement away from spawn den set by SimWorld).
+            if (!self.players[i].has_entered_game_area) and self.start_bump.fired {
                 self.players[i].has_entered_game_area = true
             }
             if !self.players[i].has_entered_game_area {
@@ -547,6 +734,32 @@ impl ArenaSessionState {
             }
         }
         self.this_frame_active_players = active
+
+        // Challenge mode win/fail evaluation (SURVIVE, POINTS, or P1 death).
+        if self.challenge_active and (!self.session_ended) and (n > 0usize) {
+            if !self.challenge_won {
+                match self.challenge_meta.win_method {
+                    .Survive => {
+                        if self.players[0usize].time_alive >= self.challenge_meta.survive_ticks {
+                            self.challenge_won = true
+                            self.outside_players_count_as_dead = false
+                        }
+                    }
+                    .Points => {
+                        if live_scores[0usize] >= self.challenge_meta.points_target {
+                            self.challenge_won = true
+                            self.outside_players_count_as_dead = false
+                        }
+                    }
+                    _ => {},
+                }
+                if (!self.challenge_won) and (!player_alive_live[0usize]) {
+                    self.challenge_failed = true
+                }
+            } else {
+                self.outside_players_count_as_dead = false
+            }
+        }
 
         // Sandbox custom win/lose instant game-over check (SandboxGameSession.cs:225-248).
         if self.check_win_lose and self.players_spawned and (!self.session_ended) {
@@ -622,6 +835,8 @@ impl ArenaSessionState {
             rwc.StateHasher.write_u8(inout h, lvl_bytes[li])
         }
         rwc.StateHasher.write_u32(inout h, self.current_level_idx)
+        rwc.StateHasher.write_u32(inout h, self.round_number)
+        rwc.StateHasher.write_i32(inout h, self.playlist_repeat_counter)
         rwc.StateHasher.write_bool(inout h, self.sandbox_play_mode)
         rwc.StateHasher.write_bool(inout h, self.first_game_after_menu)
         rwc.StateHasher.write_bool(inout h, self.initiated)
@@ -647,8 +862,17 @@ impl ArenaSessionState {
         }
         rwc.StateHasher.write_u8(inout h, self.last_round_count)
         for oi in 0usize..4usize {
+            rwc.StateHasher.write_f32(inout h, self.player_spawn_x[oi])
+            rwc.StateHasher.write_f32(inout h, self.player_spawn_y[oi])
             rwc.StateHasher.write_u8(inout h, self.last_round_order[oi])
         }
+        rwc.StateHasher.write_bool(inout h, self.challenge_active)
+        rwc.StateHasher.write_u8(inout h, self.challenge_id)
+        rwc.StateHasher.write_bool(inout h, self.challenge_won)
+        rwc.StateHasher.write_bool(inout h, self.challenge_failed)
+        rwc.StateHasher.write_i32(inout h, self.challenge_kills)
+        rwc.StateHasher.write_i32(inout h, self.challenge_parries)
+        abeh.ArenaChallengeMeta.hash_into(in self.challenge_meta, inout h)
     }
 }
 
@@ -699,4 +923,51 @@ test "arena session scoring sandboxWin sentinel result sorting and seeded exit s
     assert(sb_sess.players[1usize].winner and (sb_sess.players[1usize].score == 100i32))
     let (final_ord, final_n) = ArenaSessionState.final_sitting_order(in sb_sess)
     assert((final_n == 2usize) and (final_ord[0usize] == 1usize))
+
+    // Multi-round sitting persistence via prepare_next_round + per-player classes + Challenge mode!
+    let classes4: [player_mod.SlugcatClass; 4] = [
+        player_mod.SlugcatClass.Survivor,
+        player_mod.SlugcatClass.Hunter,
+        player_mod.SlugcatClass.Monk,
+        player_mod.SlugcatClass.Survivor,
+    ]
+    var multi = ArenaSessionState.new_with_classes(in setup, 2u8, in classes4, "su_lolipops", true, 55u32)
+    assert(player_mod.slugcat_class_to_u8(multi.players[1usize].player_class) == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Hunter))
+    assert(!multi.players[0usize].has_entered_game_area)
+    ArenaSessionState.record_kill(inout multi, 1u8, sw.CreatureKind.GreenLizard, false)
+    multi.exit_manager.player_den_exit[1usize] = 0i32
+    ArenaSessionState.end_session(inout multi, in both_alive, in zf, in zf)
+    assert((multi.players[1usize].wins == 1i32) and (multi.players[1usize].tot_score == 10i32))
+    ArenaSessionState.prepare_next_round(inout multi, "hi_stovepipes", 1u32, 99u32)
+    assert((multi.round_number == 2u32) and (multi.players[1usize].wins == 1i32) and (multi.players[1usize].tot_score == 10i32) and (multi.players[1usize].score == 0i32))
+    assert((Vec.len(multi.players[1usize].all_kills) == 1usize) and (Vec.len(multi.players[1usize].round_kills) == 0usize))
+
+    // Challenge mode (KILL, POINTS, SURVIVE, TAME, BRING, PARRY).
+    var ch_kill = ArenaSessionState.new_challenge(1u8, in setup, "su_lolipops", 11u32) // Challenge 1 -> KILL PinkLizard x1
+    assert(ch_kill.challenge_active and (!ch_kill.challenge_won))
+    ArenaSessionState.record_kill(inout ch_kill, 0u8, sw.CreatureKind.PinkLizard, true)
+    assert(ch_kill.challenge_won)
+    var ch_parry = ArenaSessionState.new_challenge(6u8, in setup, "su_lolipops", 12u32) // Challenge 6 -> PARRY x2
+    ArenaSessionState.record_challenge_parry(inout ch_parry)
+    assert(!ch_parry.challenge_won)
+    ArenaSessionState.record_challenge_parry(inout ch_parry)
+    assert(ch_parry.challenge_won)
+
+    // Review regressions: Tame disables evil_ai, Bring allows Always den entry, prepare_next_round clears drag state, hash covers player_spawn_x/y.
+    var ev_setup = setup
+    ev_setup.evil_ai = true
+    let ch_tame = ArenaSessionState.new_challenge(4u8, in ev_setup, "su_lolipops", 13u32) // Tame
+    assert((!ch_tame.setup.evil_ai) and ch_tame.setup.repeat_single_level_forever)
+    let ch_bring = ArenaSessionState.new_challenge(5u8, in setup, "su_lolipops", 14u32) // Bring
+    assert(match ch_bring.setup.den_entry_rule { .Always => true, _ => false })
+    multi.sandbox_editor.drag_active = true
+    multi.sandbox_editor.drag_chunk_idx = 7u32
+    ArenaSessionState.prepare_next_round(inout multi, "su_lolipops", 0u32, 101u32)
+    assert((!multi.sandbox_editor.drag_active) and (multi.sandbox_editor.drag_chunk_idx == 0xFFFF_FFFFu32))
+    var ah1 = rwc.StateHasher.new()
+    var ah2 = rwc.StateHasher.new()
+    ArenaSessionState.hash_into(in multi, inout ah1)
+    multi.player_spawn_x[0usize] = 123.0f32
+    ArenaSessionState.hash_into(in multi, inout ah2)
+    assert(rwc.StateHasher.finish(in ah1) != rwc.StateHasher.finish(in ah2))
 }
