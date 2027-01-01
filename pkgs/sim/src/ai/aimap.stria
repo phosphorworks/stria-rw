@@ -339,7 +339,7 @@ impl RoomAImap {
             0.0f32
         }
 
-        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        let is_rot = sw.creature_kind_id_is_rot(tpl.kind_id)
         if TileAccessibility.has(acc, ACC_SHORTCUT) and tpl.can_use_shortcuts and ((!is_rot) or (cell.shortcut_type != pworld.SHORTCUT_NORMAL)) {
             let c = PathCost.allowed(tpl.tile_costs.shortcut_cost)
             if PathCost.is_better(c, best) {
@@ -541,7 +541,7 @@ impl RoomAImap {
             0.0f32
         }
 
-        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        let is_rot = sw.creature_kind_id_is_rot(tpl.kind_id)
         if TileAccessibility.has(acc, ACC_SHORTCUT) and tpl.can_use_shortcuts and ((!is_rot) or (sc_type != pworld.SHORTCUT_NORMAL)) {
             let c = PathCost.allowed(tpl.tile_costs.shortcut_cost)
             if PathCost.is_better(c, best) {
@@ -705,7 +705,7 @@ pub fn movement_profile_key(in tpl: sw.CreatureTemplate) -> u32 {
     let size_bucket: u32 = if tpl.body_chunk_radius >= 14.0f32 { 1u32 << 12u32 } else { 0u32 }
     let jump_bits = u32.from(tpl.tile_costs.max_jump_tiles & 7u8) << 13u32
     let water_pref: u32 = if tpl.tile_costs.water_cost < tpl.tile_costs.floor_cost { 1u32 << 16u32 } else { 0u32 }
-    let rot_no_sc: u32 = if sw.creature_kind_is_rot(tpl.kind) { 1u32 << 17u32 } else { 0u32 }
+    let rot_no_sc: u32 = if sw.creature_kind_id_is_rot(tpl.kind_id) { 1u32 << 17u32 } else { 0u32 }
     flags | size_bucket | jump_bits | water_pref | rot_no_sc
 }
 
@@ -717,6 +717,42 @@ struct ShortcutIndexBuf {
     ex: [i16; 64],
     ey: [i16; 64],
     len: [u16; 64],
+}
+
+// Per-slot LRU metadata packed together for single-line cache lookup and easy slot-count scaling.
+@flat
+struct FlowSlotMeta {
+    valid: bool,
+    complete: bool,
+    exact: bool,
+    pad0: u8,
+    gen: u16,
+    pad1: u16,
+    profile: u32,
+    room_tile_offset: u32,
+    water_tile: i32,
+    dest_x: i32,
+    dest_y: i32,
+    tick: u32,
+}
+
+impl FlowSlotMeta {
+    fn empty() -> Self {
+        Self.{
+            valid: false,
+            complete: false,
+            exact: false,
+            pad0: 0u8,
+            gen: 0u16,
+            pad1: 0u16,
+            profile: 0u32,
+            room_tile_offset: 0u32,
+            water_tile: -100000i32,
+            dest_x: 0i32,
+            dest_y: 0i32,
+            tick: 0u32,
+        }
+    }
 }
 
 pub struct FlowFieldCache {
@@ -732,9 +768,9 @@ pub struct FlowFieldCache {
     prev_next: Vec[u32],
     visited_tiles: Vec[u32],
     visited_len: usize,
-    heap_tile: Vec[u32],
-    heap_res: Vec[f32],
-    heap_leg: Vec[u8],
+    // Packed binary min-heap: each u64 packs (leg: u8 << 48) | (f32_order_key(res): u32 << 16) | (tile: u16).
+    // Comparing (entry >> 16) preserves exact (leg, res) ordering and exact tie-breaking with 1 load per compare.
+    heap: Vec[u64],
     heap_pos: Vec[u32],
     heap_len: usize,
     // Precomputed per-room tile accessibility & shortcut slab (grid_* only used on legacy non-_grid path).
@@ -746,17 +782,8 @@ pub struct FlowFieldCache {
     grid_sc_type: Vec[u8],
     grid_sc_buf: ShortcutIndexBuf,
     grid_sc_cnt: usize,
-    // 4-slot generation-stamped LRU flow-field cache backed by flat contiguous buffers (zero per-query allocs).
-    slot_valid: [bool; 4],
-    slot_complete: [bool; 4],
-    slot_exact: [bool; 4],
-    slot_gen: [u16; 4],
-    slot_profile: [u32; 4],
-    slot_room_tile_offset: [u32; 4],
-    slot_water_tile: [i32; 4],
-    slot_dest_x: [i32; 4],
-    slot_dest_y: [i32; 4],
-    slot_tick: [u32; 4],
+    // Generation-stamped LRU flow-field cache backed by flat contiguous buffers (zero per-query allocs).
+    slots: [FlowSlotMeta; 4],
     cached_gen: Vec[u16],
     cached_dir: Vec[u8],
     cached_kind: Vec[u8],
@@ -768,6 +795,7 @@ pub struct FlowFieldCache {
 }
 
 const HEAP_POS_NONE: u32 = 0xFFFF_FFFFu32
+const HEAP_TILE_MASK: u64 = 0xFFFFu64
 
 // Quantizes water_y on exact half-tile centers (ty * 20 + 10) so cache keys flip on the exact boundary as cy < water_y.
 @no_drop_alloc
@@ -779,11 +807,30 @@ fn water_level_cache_key(water_y: f32) -> i32 {
     }
 }
 
+@no_drop_alloc
 fn heap_entry_better(res_a: f32, leg_a: u8, res_b: f32, leg_b: u8) -> bool {
     if leg_a != leg_b {
         return leg_a < leg_b
     }
     res_a < res_b
+}
+
+// Order-preserving IEEE-754 f32 -> u32 key for all finite floats (canonicalizes -0.0 == +0.0 and maps any NaN to max).
+@no_drop_alloc
+pub fn f32_order_key(v: f32) -> u32 {
+    if v != v {
+        return 0xFFFF_FFFFu32
+    }
+    let b = f32.to_bits(if v == 0.0f32 { 0.0f32 } else { v })
+    let mask: u32 = if (b & 0x8000_0000u32) != 0u32 { 0xFFFF_FFFFu32 } else { 0x8000_0000u32 }
+    b ^ mask
+}
+
+// Packs (leg, res, tile) into a single u64 heap entry; priority key lives in bits 16..55 (tile in 0..15).
+@no_drop_alloc
+pub fn pack_heap_entry(tile: u32, res: f32, leg: u8) -> u64 {
+    assert(tile <= 0xFFFFu32)
+    (u64.from(leg) << 48u64) | (u64.from(f32_order_key(res)) << 16u64) | (u64.from(tile) & HEAP_TILE_MASK)
 }
 
 impl FlowFieldCache {
@@ -801,9 +848,7 @@ impl FlowFieldCache {
             prev_next: Vec.[u32].new(),
             visited_tiles: Vec.[u32].new(),
             visited_len: 0usize,
-            heap_tile: Vec.[u32].new(),
-            heap_res: Vec.[f32].new(),
-            heap_leg: Vec.[u8].new(),
+            heap: Vec.[u64].new(),
             heap_pos: Vec.[u32].new(),
             heap_len: 0usize,
             grid_tile_offset: 0xFFFF_FFFFu32,
@@ -814,16 +859,12 @@ impl FlowFieldCache {
             grid_sc_type: Vec.[u8].new(),
             grid_sc_buf: ShortcutIndexBuf.{ ..zeroed },
             grid_sc_cnt: 0usize,
-            slot_valid: [false, false, false, false],
-            slot_complete: [false, false, false, false],
-            slot_exact: [false, false, false, false],
-            slot_gen: [0u16, 0u16, 0u16, 0u16],
-            slot_profile: [0u32, 0u32, 0u32, 0u32],
-            slot_room_tile_offset: [0u32, 0u32, 0u32, 0u32],
-            slot_water_tile: [-100000i32, -100000i32, -100000i32, -100000i32],
-            slot_dest_x: [0i32, 0i32, 0i32, 0i32],
-            slot_dest_y: [0i32, 0i32, 0i32, 0i32],
-            slot_tick: [0u32, 0u32, 0u32, 0u32],
+            slots: [
+                FlowSlotMeta.empty(),
+                FlowSlotMeta.empty(),
+                FlowSlotMeta.empty(),
+                FlowSlotMeta.empty(),
+            ],
             cached_gen: Vec.[u16].new(),
             cached_dir: Vec.[u8].new(),
             cached_kind: Vec.[u8].new(),
@@ -840,6 +881,7 @@ impl FlowFieldCache {
     }
 
     fn prewarm_impl(inout self: Self, w: u32, h: u32, alloc_legacy_grid: bool) needs Alloc {
+        assert(MAX_FLOW_CELLS <= 65536usize)
         let total = usize.from(w) * usize.from(h)
         if (total == 0usize) or (total > MAX_FLOW_CELLS) {
             return
@@ -869,9 +911,7 @@ impl FlowFieldCache {
         Vec.resize(inout self.prev_next, total, 0u32)
         Vec.resize(inout self.visited_tiles, total, 0u32)
         self.visited_len = 0usize
-        Vec.resize(inout self.heap_tile, total, 0u32)
-        Vec.resize(inout self.heap_res, total, 1.0e9f32)
-        Vec.resize(inout self.heap_leg, total, 3u8)
+        Vec.resize(inout self.heap, total, 0u64)
         Vec.resize(inout self.heap_pos, total, HEAP_POS_NONE)
         for i in 0usize..total {
             self.heap_pos[i] = HEAP_POS_NONE
@@ -902,10 +942,7 @@ impl FlowFieldCache {
         Vec.resize(inout self.cached_res, cache_total, 1.0e9f32)
         Vec.resize(inout self.cached_leg, cache_total, 3u8)
         for s in 0usize..FLOW_CACHE_SLOTS {
-            self.slot_valid[s] = false
-            self.slot_complete[s] = false
-            self.slot_exact[s] = false
-            self.slot_gen[s] = 0u16
+            self.slots[s] = FlowSlotMeta.empty()
         }
         self.last_search_exhausted = false
     }
@@ -948,7 +985,7 @@ impl FlowFieldCache {
     }
 
     fn next_slot_gen(inout self: Self, slot: usize) -> u16 {
-        var g = self.slot_gen[slot] +% 1u16
+        var g = self.slots[slot].gen +% 1u16
         if g == 0u16 {
             g = 1u16
             let base = slot * self.cells
@@ -956,7 +993,7 @@ impl FlowFieldCache {
                 self.cached_gen[base + i] = 0u16
             }
         }
-        self.slot_gen[slot] = g
+        self.slots[slot].gen = g
         g
     }
 
@@ -973,15 +1010,15 @@ impl FlowFieldCache {
         exact: bool,
     ) {
         let sgen = Self.next_slot_gen(inout self, slot)
-        self.slot_valid[slot] = true
-        self.slot_complete[slot] = complete
-        self.slot_exact[slot] = exact
-        self.slot_profile[slot] = profile
-        self.slot_room_tile_offset[slot] = room_key
-        self.slot_water_tile[slot] = water_tile
-        self.slot_dest_x[slot] = dest_x
-        self.slot_dest_y[slot] = dest_y
-        self.slot_tick[slot] = tick
+        self.slots[slot].valid = true
+        self.slots[slot].complete = complete
+        self.slots[slot].exact = exact
+        self.slots[slot].profile = profile
+        self.slots[slot].room_tile_offset = room_key
+        self.slots[slot].water_tile = water_tile
+        self.slots[slot].dest_x = dest_x
+        self.slots[slot].dest_y = dest_y
+        self.slots[slot].tick = tick
         let base = slot * self.cells
         let vlen = self.visited_len
         for vi in 0usize..vlen {
@@ -1001,10 +1038,10 @@ impl FlowFieldCache {
         tick: u32,
         complete: bool,
     ) {
-        let sgen = self.slot_gen[slot]
-        self.slot_tick[slot] = tick
+        let sgen = self.slots[slot].gen
+        self.slots[slot].tick = tick
         if complete {
-            self.slot_complete[slot] = true
+            self.slots[slot].complete = true
         }
         let base = slot * self.cells
         let vlen = self.visited_len
@@ -1037,7 +1074,7 @@ impl FlowFieldCache {
         let rw = i32.trunc(self.width)
         let rh = i32.trunc(self.height)
         let base = slot * self.cells
-        let sgen = self.slot_gen[slot]
+        let sgen = self.slots[slot].gen
         var path_len: u8 = 0u8
         var trace_idx = f_idx
         for k in 0usize..16usize {
@@ -1074,36 +1111,24 @@ impl FlowFieldCache {
         path_len
     }
 
-    fn heap_swap(inout self: Self, a: usize, b: usize) {
-        let ta = self.heap_tile[a]
-        let ra = self.heap_res[a]
-        let la = self.heap_leg[a]
-        let tb = self.heap_tile[b]
-        let rb = self.heap_res[b]
-        let lb = self.heap_leg[b]
-        self.heap_tile[a] = tb
-        self.heap_res[a] = rb
-        self.heap_leg[a] = lb
-        self.heap_tile[b] = ta
-        self.heap_res[b] = ra
-        self.heap_leg[b] = la
-        self.heap_pos[usize.from(tb)] = u32.trunc(a)
-        self.heap_pos[usize.from(ta)] = u32.trunc(b)
-    }
-
-    fn heap_sift_up(inout self: Self, start_idx: usize) {
+    fn heap_sift_up(inout self: Self, start_idx: usize, item: u64) {
+        let item_key = item >> 16u64
         var idx = start_idx
         loop {
             if idx == 0usize {
                 break
             }
-            let parent = (idx - 1usize) / 2usize
-            if !heap_entry_better(self.heap_res[idx], self.heap_leg[idx], self.heap_res[parent], self.heap_leg[parent]) {
+            let parent = (idx - 1usize) >> 1usize
+            let p_entry = self.heap[parent]
+            if item_key >= (p_entry >> 16u64) {
                 break
             }
-            Self.heap_swap(inout self, idx, parent)
+            self.heap[idx] = p_entry
+            self.heap_pos[usize.trunc(p_entry & HEAP_TILE_MASK)] = u32.trunc(idx)
             idx = parent
         }
+        self.heap[idx] = item
+        self.heap_pos[usize.trunc(item & HEAP_TILE_MASK)] = u32.trunc(idx)
     }
 
     fn heap_push_or_decrease(inout self: Self, tile: u32, res: f32, leg: u8, was_visited: bool) {
@@ -1111,63 +1136,65 @@ impl FlowFieldCache {
         if t_idx >= self.cells {
             return
         }
+        let item = pack_heap_entry(tile, res, leg)
         if was_visited {
             let cur_pos_u = self.heap_pos[t_idx]
             if cur_pos_u != HEAP_POS_NONE {
                 let cur_pos = usize.from(cur_pos_u)
-                if (cur_pos < self.heap_len) and (self.heap_tile[cur_pos] == tile) {
-                    self.heap_res[cur_pos] = res
-                    self.heap_leg[cur_pos] = leg
-                    Self.heap_sift_up(inout self, cur_pos)
+                if (cur_pos < self.heap_len) and (u32.trunc(self.heap[cur_pos] & HEAP_TILE_MASK) == tile) {
+                    Self.heap_sift_up(inout self, cur_pos, item)
                     return
                 }
             }
         }
-        let hcap = Vec.len(self.heap_tile)
+        let hcap = Vec.len(self.heap)
         if self.heap_len >= hcap {
             return
         }
         let idx = self.heap_len
         self.heap_len = idx + 1usize
-        self.heap_tile[idx] = tile
-        self.heap_res[idx] = res
-        self.heap_leg[idx] = leg
-        self.heap_pos[t_idx] = u32.trunc(idx)
-        Self.heap_sift_up(inout self, idx)
+        Self.heap_sift_up(inout self, idx, item)
     }
 
-    fn heap_pop(inout self: Self) -> (u32, f32, u8) {
-        let top_t = self.heap_tile[0usize]
-        let top_r = self.heap_res[0usize]
-        let top_l = self.heap_leg[0usize]
+    fn heap_pop(inout self: Self) -> u32 {
+        let top_entry = self.heap[0usize]
+        let top_t = u32.trunc(top_entry & HEAP_TILE_MASK)
         self.heap_pos[usize.from(top_t)] = HEAP_POS_NONE
-        self.heap_len = self.heap_len - 1usize
-        if self.heap_len > 0usize {
-            let last = self.heap_len
-            let move_t = self.heap_tile[last]
-            self.heap_tile[0usize] = move_t
-            self.heap_res[0usize] = self.heap_res[last]
-            self.heap_leg[0usize] = self.heap_leg[last]
-            self.heap_pos[usize.from(move_t)] = 0u32
+        let new_len = self.heap_len - 1usize
+        self.heap_len = new_len
+        if new_len > 0usize {
+            let item = self.heap[new_len]
+            let item_key = item >> 16u64
             var idx: usize = 0usize
             loop {
-                let left = (idx * 2usize) + 1usize
-                if left >= self.heap_len {
+                let left = (idx << 1usize) + 1usize
+                if left >= new_len {
                     break
                 }
-                let right = left + 1usize
                 var best = left
-                if (right < self.heap_len) and heap_entry_better(self.heap_res[right], self.heap_leg[right], self.heap_res[left], self.heap_leg[left]) {
-                    best = right
+                var best_entry = self.heap[left]
+                var best_key = best_entry >> 16u64
+                let right = left + 1usize
+                if right < new_len {
+                    let r_entry = self.heap[right]
+                    let r_key = r_entry >> 16u64
+                    if r_key < best_key {
+                        best = right
+                        best_entry = r_entry
+                        best_key = r_key
+                    }
                 }
-                if !heap_entry_better(self.heap_res[best], self.heap_leg[best], self.heap_res[idx], self.heap_leg[idx]) {
+                if best_key >= item_key {
                     break
                 }
-                Self.heap_swap(inout self, idx, best)
+                self.heap[idx] = best_entry
+                self.heap_pos[usize.trunc(best_entry & HEAP_TILE_MASK)] = u32.trunc(idx)
                 idx = best
             }
+            self.heap[idx] = item
+            self.heap_pos[usize.trunc(item & HEAP_TILE_MASK)] = u32.trunc(idx)
         }
-        (top_t, top_r, top_l)
+        top_t
     }
 
     // Indexes internal SHORTCUT_NORMAL pipes ONCE per room (zero cell copying when borrowing RoomTileGrid directly).
@@ -1385,16 +1412,34 @@ impl FlowFieldCache {
         in tpl: sw.CreatureTemplate,
         is_rot: bool,
     ) -> (PathCost, u8) {
-        let terr = Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, idx)
-        if terr == pworld.TERRAIN_SOLID {
-            return (PathCost.illegal(), MOVE_KIND_NONE)
+        var terr: u8 = 0u8
+        var sc_type: u8 = 0u8
+        var flags: u16 = 0u16
+        var prox: u8 = 0u8
+        if use_ext_grid {
+            let packed = ext_grid.cells[idx]
+            terr = u8.trunc(packed & 0xFFu32)
+            if terr == pworld.TERRAIN_SOLID {
+                return (PathCost.illegal(), MOVE_KIND_NONE)
+            }
+            sc_type = u8.trunc((packed >> 16u32) & 0xFFu32)
+            flags = ext_grid.acc[idx]
+            prox = ext_grid.prox[idx]
+        } else {
+            terr = self.grid_terrain[idx]
+            if terr == pworld.TERRAIN_SOLID {
+                return (PathCost.illegal(), MOVE_KIND_NONE)
+            }
+            sc_type = self.grid_sc_type[idx]
+            flags = self.grid_acc[idx]
+            prox = self.grid_prox[idx]
         }
-        var flags = if use_ext_grid { ext_grid.acc[idx] } else { self.grid_acc[idx] }
-        let cy = (f32.from(ty) * rwc.TILE_SIZE) + rwc.HALF_TILE
-        if cy < water_y {
-            flags = flags | ACC_WATER
+        if water_y > rwc.HALF_TILE {
+            let cy = (f32.from(ty) * rwc.TILE_SIZE) + rwc.HALF_TILE
+            if cy < water_y {
+                flags = flags | ACC_WATER
+            }
         }
-        let prox = if use_ext_grid { ext_grid.prox[idx] } else { self.grid_prox[idx] }
         let min_clearance: u8 = if tpl.body_chunk_radius >= 14.0f32 { 2u8 } else { 1u8 }
         // Fast path: pure open air/water tile far from terrain with no special flags.
         if flags == ACC_AIR {
@@ -1417,134 +1462,85 @@ impl FlowFieldCache {
         } else {
             0.0f32
         }
-        var best = PathCost.illegal()
-        var best_kind = MOVE_KIND_NONE
+        var best_res: f32 = 1.0e9f32
+        var best_leg: u8 = 3u8
+        var best_kind: u8 = MOVE_KIND_NONE
 
-        if ((flags & ACC_SHORTCUT) != 0u16) and tpl.can_use_shortcuts and ((!is_rot) or (Self.cell_sc_type_at(in self, use_ext_grid, in ext_grid, idx) != pworld.SHORTCUT_NORMAL)) {
-            let c = PathCost.allowed(tpl.tile_costs.shortcut_cost)
-            if PathCost.is_better(c, best) {
-                best = c
+        if ((flags & ACC_SHORTCUT) != 0u16) and tpl.can_use_shortcuts and ((!is_rot) or (sc_type != pworld.SHORTCUT_NORMAL)) {
+            let cr = tpl.tile_costs.shortcut_cost
+            if (best_leg > 0u8) or (cr < best_res) {
+                best_res = cr
+                best_leg = 0u8
                 best_kind = MOVE_KIND_SHORTCUT
             }
         }
         if (flags & ACC_WATER) != 0u16 {
-            let c = if tpl.can_swim {
-                PathCost.allowed(tpl.tile_costs.water_cost + tight_pen)
+            if tpl.can_swim {
+                let cr = tpl.tile_costs.water_cost + tight_pen
+                if (best_leg > 0u8) or (cr < best_res) {
+                    best_res = cr
+                    best_leg = 0u8
+                    best_kind = MOVE_KIND_SWIM
+                }
             } else {
-                PathCost.unwanted((tpl.tile_costs.water_cost * 2.5f32) + tight_pen)
-            }
-            if PathCost.is_better(c, best) {
-                best = c
-                best_kind = MOVE_KIND_SWIM
+                let cr = (tpl.tile_costs.water_cost * 2.5f32) + tight_pen
+                if (best_leg > 1u8) or ((best_leg == 1u8) and (cr < best_res)) {
+                    best_res = cr
+                    best_leg = 1u8
+                    best_kind = MOVE_KIND_SWIM
+                }
             }
         }
         if ((flags & ACC_FLOOR) != 0u16) and ((tpl.move_caps & sw.MOVE_WALK) != 0u32) {
             let base = if (flags & ACC_SLOPE) != 0u16 { tpl.tile_costs.slope_cost } else { tpl.tile_costs.floor_cost }
-            let c = PathCost.allowed(base + tight_pen)
-            if PathCost.is_better(c, best) {
-                best = c
+            let cr = base + tight_pen
+            if (best_leg > 0u8) or (cr < best_res) {
+                best_res = cr
+                best_leg = 0u8
                 best_kind = MOVE_KIND_WALK
             }
         }
         if ((flags & ACC_CORRIDOR) != 0u16) and ((tpl.move_caps & sw.MOVE_CORRIDOR) != 0u32) {
-            let c = PathCost.allowed(tpl.tile_costs.corridor_cost)
-            if PathCost.is_better(c, best) {
-                best = c
+            let cr = tpl.tile_costs.corridor_cost
+            if (best_leg > 0u8) or (cr < best_res) {
+                best_res = cr
+                best_leg = 0u8
                 best_kind = MOVE_KIND_CLIMB
             }
         }
         if ((flags & (ACC_VPOLE | ACC_HPOLE)) != 0u16) and tpl.can_climb_poles {
-            let c = PathCost.allowed(tpl.tile_costs.pole_cost + tight_pen)
-            if PathCost.is_better(c, best) {
-                best = c
+            let cr = tpl.tile_costs.pole_cost + tight_pen
+            if (best_leg > 0u8) or (cr < best_res) {
+                best_res = cr
+                best_leg = 0u8
                 best_kind = MOVE_KIND_CLIMB
             }
         }
         if ((flags & ACC_WALL) != 0u16) and tpl.can_climb_walls {
-            let c = PathCost.allowed(tpl.tile_costs.wall_cost + tight_pen)
-            if PathCost.is_better(c, best) {
-                best = c
+            let cr = tpl.tile_costs.wall_cost + tight_pen
+            if (best_leg > 0u8) or (cr < best_res) {
+                best_res = cr
+                best_leg = 0u8
                 best_kind = MOVE_KIND_CLIMB
             }
         }
         if ((flags & ACC_CEILING) != 0u16) and tpl.can_climb_ceilings {
-            let c = PathCost.allowed(tpl.tile_costs.ceiling_cost + tight_pen)
-            if PathCost.is_better(c, best) {
-                best = c
+            let cr = tpl.tile_costs.ceiling_cost + tight_pen
+            if (best_leg > 0u8) or (cr < best_res) {
+                best_res = cr
+                best_leg = 0u8
                 best_kind = MOVE_KIND_CLIMB
             }
         }
         if tpl.can_fly and ((flags & ACC_WATER) == 0u16) {
-            let c = PathCost.allowed(tpl.tile_costs.air_cost + tight_pen)
-            if PathCost.is_better(c, best) {
-                best = c
+            let cr = tpl.tile_costs.air_cost + tight_pen
+            if (best_leg > 0u8) or (cr < best_res) {
+                best_res = cr
+                best_leg = 0u8
                 best_kind = MOVE_KIND_FLY
             }
         }
-        (best, best_kind)
-    }
-
-    // O(1) edge check using borrowed RoomTileGrid or legacy slab (exact parity with RoomAImap.can_step_edge).
-    fn grid_can_step_edge(
-        in self: Self,
-        use_ext_grid: bool,
-        in ext_grid: rwc.RoomTileGrid,
-        fx: i32,
-        fy: i32,
-        tx: i32,
-        ty: i32,
-        t_idx: usize,
-        dest_cost: PathCost,
-        dest_kind: u8,
-        water_y: f32,
-        in tpl: sw.CreatureTemplate,
-        is_rot: bool,
-    ) -> (bool, PathCost, u8) {
-        let dx = tx - fx
-        let dy = ty - fy
-        let adx = if dx < 0i32 { -dx } else { dx }
-        let ady = if dy < 0i32 { -dy } else { dy }
-        let w_us = usize.from(self.width)
-        if (adx == 1i32) and (ady == 1i32) {
-            let c1_idx = (usize.from(u32.trunc(fy)) * w_us) + usize.from(u32.trunc(fx + dx))
-            let c2_idx = (usize.from(u32.trunc(fy + dy)) * w_us) + usize.from(u32.trunc(fx))
-            if (Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, c1_idx) == pworld.TERRAIN_SOLID) and (Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, c2_idx) == pworld.TERRAIN_SOLID) {
-                return (false, PathCost.illegal(), MOVE_KIND_NONE)
-            }
-        }
-        if !PathCost.is_traversable(dest_cost) {
-            if (dx == 0i32) and (dy == -1i32) and ((tpl.move_caps & sw.MOVE_WALK) != 0u32) {
-                if Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, t_idx) != pworld.TERRAIN_SOLID {
-                    for drop_d in 1i32..4i32 {
-                        let ly = ty - drop_d
-                        if ly < 0i32 {
-                            break
-                        }
-                        let l_idx = (usize.from(u32.trunc(ly)) * w_us) + usize.from(u32.trunc(tx))
-                        let (lc, _) = Self.grid_tile_cost(in self, use_ext_grid, in ext_grid, l_idx, ly, water_y, in tpl, is_rot)
-                        if PathCost.is_traversable(lc) {
-                            return (true, PathCost.allowed(tpl.tile_costs.drop_cost), MOVE_KIND_DROP)
-                        }
-                    }
-                }
-            }
-            return (false, PathCost.illegal(), MOVE_KIND_NONE)
-        }
-        let dist_mult: f32 = if (adx == 1i32) and (ady == 1i32) { 1.414f32 } else { 1.0f32 }
-        var step_kind = dest_kind
-        var extra: f32 = 0.0f32
-        if (dy > 0i32) and (dest_kind == MOVE_KIND_WALK) and (!tpl.can_fly) {
-            if tpl.tile_costs.max_jump_tiles == 0u8 {
-                return (false, PathCost.illegal(), MOVE_KIND_NONE)
-            }
-            step_kind = MOVE_KIND_JUMP
-            extra = tpl.tile_costs.jump_cost
-        }
-        let edge_cost = PathCost.{
-            resistance: (dest_cost.resistance * dist_mult) + extra,
-            legality: dest_cost.legality,
-        }
-        (true, edge_cost, step_kind)
+        (PathCost.{ resistance: best_res, legality: path_legality_from_u8(best_leg) }, best_kind)
     }
 
     fn octile_dist(x0: i32, y0: i32, x1: i32, y1: i32) -> f32 {
@@ -1581,7 +1577,7 @@ impl FlowFieldCache {
         let f_idx = (usize.from(u32.trunc(from_y)) * w_us) + usize.from(u32.trunc(from_x))
         let f_u32 = u32.trunc(f_idx)
 
-        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        let is_rot = sw.creature_kind_id_is_rot(tpl.kind_id)
         let can_normal_shortcut = tpl.can_use_shortcuts and (!is_rot)
         let sc_cnt = if can_normal_shortcut { self.grid_sc_cnt } else { 0usize }
         let use_heur = stop_at_from and (heur_weight > 0.0f32)
@@ -1607,6 +1603,11 @@ impl FlowFieldCache {
 
         let n_dx: [i32; 8] = [1i32, -1i32, 0i32, 0i32, 1i32, -1i32, 1i32, -1i32]
         let n_dy: [i32; 8] = [0i32, 0i32, 1i32, -1i32, 1i32, 1i32, -1i32, -1i32]
+        let n_dir: [u8; 8] = [DIR_L, DIR_R, DIR_D, DIR_U, DIR_DL, DIR_DR, DIR_UL, DIR_UR]
+        let can_walk = (tpl.move_caps & sw.MOVE_WALK) != 0u32
+        let can_jump_walk = tpl.tile_costs.max_jump_tiles > 0u8
+        let walk_jump_cost = tpl.tile_costs.jump_cost
+        let walk_drop_cost = tpl.tile_costs.drop_cost
         var expansions: u32 = 0u32
         var stopped_at_from = false
 
@@ -1614,7 +1615,7 @@ impl FlowFieldCache {
             if (self.heap_len == 0usize) or (expansions >= max_exp) {
                 break
             }
-            let (cur_u, _cur_f, _cur_l) = Self.heap_pop(inout self)
+            let cur_u = Self.heap_pop(inout self)
             if stop_at_from and (cur_u == f_u32) {
                 stopped_at_from = true
                 break
@@ -1623,43 +1624,113 @@ impl FlowFieldCache {
             expansions = expansions + 1u32
             let cy = i32.trunc(u32.trunc(cur / w_us))
             let cx = i32.trunc(u32.trunc(cur % w_us))
+            let cur_res = self.cost_res[cur]
+            let cur_leg = self.cost_leg[cur]
             let cur_cost = PathCost.{
-                resistance: self.cost_res[cur],
-                legality: path_legality_from_u8(self.cost_leg[cur]),
+                resistance: cur_res,
+                legality: path_legality_from_u8(cur_leg),
             }
             let (cur_dest_cost, cur_dest_kind) = Self.grid_tile_cost(in self, use_ext_grid, in ext_grid, cur, cy, water_y, in tpl, is_rot)
+            let cur_dest_leg = path_legality_rank(cur_dest_cost.legality)
+            let cur_dest_trav = cur_dest_leg < 2u8
 
             // 1. Expand standard 8-neighbor reverse edges: neighbor (nx, ny) stepping forward into (cx, cy).
-            for ni in 0usize..8usize {
-                let nx = cx + n_dx[ni]
-                let ny = cy + n_dy[ni]
-                if (nx < 0i32) or (ny < 0i32) or (nx >= rw) or (ny >= rh) {
-                    continue
-                }
-                let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(nx))
-                if Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, n_idx) == pworld.TERRAIN_SOLID {
-                    continue
-                }
-                let (ok, edge_c, mkind) = Self.grid_can_step_edge(in self, use_ext_grid, in ext_grid, nx, ny, cx, cy, cur, cur_dest_cost, cur_dest_kind, water_y, in tpl, is_rot)
-                if !ok {
-                    continue
-                }
-                let next_c = PathCost.add(cur_cost, edge_c)
-                let next_l = path_legality_rank(next_c.legality)
-                let visited = self.seen_gen[n_idx] == gen
-                if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
-                    Self.record_first_visit(inout self, n_idx, gen, visited)
-                    self.cost_res[n_idx] = next_c.resistance
-                    self.cost_leg[n_idx] = next_l
-                    self.prev_dir[n_idx] = delta_to_dir(cx - nx, cy - ny)
-                    self.prev_kind[n_idx] = mkind
-                    self.prev_next[n_idx] = cur_u
-                    let prio = if use_heur {
-                        next_c.resistance + (Self.octile_dist(nx, ny, from_x, from_y) * heur_weight)
-                    } else {
-                        next_c.resistance
+            if cur_dest_trav {
+                let card_res = (cur_dest_cost.resistance * 1.0f32) + 0.0f32
+                let diag_res = (cur_dest_cost.resistance * 1.414f32) + 0.0f32
+                let need_jump_up = (cur_dest_kind == MOVE_KIND_WALK) and (!tpl.can_fly)
+                let cur_res_fin = math.is_finite_f32(cur_res)
+                let next_l = if cur_leg >= cur_dest_leg { cur_leg } else { cur_dest_leg }
+                let row_cur = usize.from(u32.trunc(cy)) * w_us
+                for ni in 0usize..8usize {
+                    let nx = cx + n_dx[ni]
+                    let ny = cy + n_dy[ni]
+                    if (nx < 0i32) or (ny < 0i32) or (nx >= rw) or (ny >= rh) {
+                        continue
                     }
-                    Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), prio, next_l, visited)
+                    let row_n = usize.from(u32.trunc(ny)) * w_us
+                    let n_idx = row_n + usize.from(u32.trunc(nx))
+                    if Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, n_idx) == pworld.TERRAIN_SOLID {
+                        continue
+                    }
+                    let is_diag = ni >= 4usize
+                    if is_diag {
+                        let c1_idx = row_n + usize.from(u32.trunc(cx))
+                        let c2_idx = row_cur + usize.from(u32.trunc(nx))
+                        if (Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, c1_idx) == pworld.TERRAIN_SOLID) and (Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, c2_idx) == pworld.TERRAIN_SOLID) {
+                            continue
+                        }
+                    }
+                    var edge_res = if is_diag { diag_res } else { card_res }
+                    var mkind = cur_dest_kind
+                    if (ny < cy) and need_jump_up {
+                        if !can_jump_walk {
+                            continue
+                        }
+                        mkind = MOVE_KIND_JUMP
+                        edge_res = (cur_dest_cost.resistance * (if is_diag { 1.414f32 } else { 1.0f32 })) + walk_jump_cost
+                    }
+                    let next_r = if next_l == 3u8 {
+                        1.0e9f32
+                    } else if cur_res_fin and math.is_finite_f32(edge_res) {
+                        math.min_f32(cur_res + edge_res, 1.0e9f32)
+                    } else {
+                        1.0e9f32
+                    }
+                    let visited = self.seen_gen[n_idx] == gen
+                    if (!visited) or heap_entry_better(next_r, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
+                        Self.record_first_visit(inout self, n_idx, gen, visited)
+                        self.cost_res[n_idx] = next_r
+                        self.cost_leg[n_idx] = next_l
+                        self.prev_dir[n_idx] = n_dir[ni]
+                        self.prev_kind[n_idx] = mkind
+                        self.prev_next[n_idx] = cur_u
+                        let prio = if use_heur {
+                            next_r + (Self.octile_dist(nx, ny, from_x, from_y) * heur_weight)
+                        } else {
+                            next_r
+                        }
+                        Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), prio, next_l, visited)
+                    }
+                }
+            } else if can_walk and ((cy + 1i32) < rh) {
+                // Non-traversable cur: only a 1-tile gravity drop from (cx, cy + 1) into (cx, cy) can succeed.
+                let ny = cy + 1i32
+                let n_idx = (usize.from(u32.trunc(ny)) * w_us) + usize.from(u32.trunc(cx))
+                if (Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, n_idx) != pworld.TERRAIN_SOLID) and
+                    (Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, cur) != pworld.TERRAIN_SOLID) {
+                    var can_land = false
+                    for drop_d in 1i32..4i32 {
+                        let ly = cy - drop_d
+                        if ly < 0i32 {
+                            break
+                        }
+                        let l_idx = (usize.from(u32.trunc(ly)) * w_us) + usize.from(u32.trunc(cx))
+                        let (lc, _) = Self.grid_tile_cost(in self, use_ext_grid, in ext_grid, l_idx, ly, water_y, in tpl, is_rot)
+                        if PathCost.is_traversable(lc) {
+                            can_land = true
+                            break
+                        }
+                    }
+                    if can_land {
+                        let next_c = PathCost.add(cur_cost, PathCost.allowed(walk_drop_cost))
+                        let next_l = path_legality_rank(next_c.legality)
+                        let visited = self.seen_gen[n_idx] == gen
+                        if (!visited) or heap_entry_better(next_c.resistance, next_l, self.cost_res[n_idx], self.cost_leg[n_idx]) {
+                            Self.record_first_visit(inout self, n_idx, gen, visited)
+                            self.cost_res[n_idx] = next_c.resistance
+                            self.cost_leg[n_idx] = next_l
+                            self.prev_dir[n_idx] = DIR_D
+                            self.prev_kind[n_idx] = MOVE_KIND_DROP
+                            self.prev_next[n_idx] = cur_u
+                            let prio = if use_heur {
+                                next_c.resistance + (Self.octile_dist(cx, ny, from_x, from_y) * heur_weight)
+                            } else {
+                                next_c.resistance
+                            }
+                            Self.heap_push_or_decrease(inout self, u32.trunc(n_idx), prio, next_l, visited)
+                        }
+                    }
                 }
             }
 
@@ -2069,13 +2140,13 @@ impl FlowFieldCache {
         var oldest_tick: u32 = 0xFFFF_FFFFu32
         var found_empty = false
         for s in 0usize..FLOW_CACHE_SLOTS {
-            if self.slot_valid[s] {
-                if (self.slot_profile[s] == profile) and (self.slot_room_tile_offset[s] == room_key) and (self.slot_water_tile[s] == water_tile) and (self.slot_dest_x[s] == dest_x) and (self.slot_dest_y[s] == dest_y) {
+            if self.slots[s].valid {
+                if (self.slots[s].profile == profile) and (self.slots[s].room_tile_offset == room_key) and (self.slots[s].water_tile == water_tile) and (self.slots[s].dest_x == dest_x) and (self.slots[s].dest_y == dest_y) {
                     match_slot = s
                     break
                 }
-                if (!found_empty) and (self.slot_tick[s] < oldest_tick) {
-                    oldest_tick = self.slot_tick[s]
+                if (!found_empty) and (self.slots[s].tick < oldest_tick) {
+                    oldest_tick = self.slots[s].tick
                     oldest_slot = s
                 }
             } else if !found_empty {
@@ -2086,12 +2157,12 @@ impl FlowFieldCache {
         }
 
         let f_idx = (usize.from(u32.trunc(from_y)) * w_us) + usize.from(u32.trunc(from_x))
-        if (match_slot < FLOW_CACHE_SLOTS) and self.slot_complete[match_slot] and self.slot_exact[match_slot] {
-            self.slot_tick[match_slot] = tick
+        if (match_slot < FLOW_CACHE_SLOTS) and self.slots[match_slot].complete and self.slots[match_slot].exact {
+            self.slots[match_slot].tick = tick
             self.cache_hits = self.cache_hits + 1u64
             let base = match_slot * self.cells
             let ci = base + f_idx
-            if self.cached_gen[ci] != self.slot_gen[match_slot] {
+            if self.cached_gen[ci] != self.slots[match_slot].gen {
                 return FlowStep.none()
             }
             let d = self.cached_dir[ci]
@@ -2124,7 +2195,7 @@ impl FlowFieldCache {
 
         let base = slot * self.cells
         let ci = base + f_idx
-        if self.cached_gen[ci] != self.slot_gen[slot] {
+        if self.cached_gen[ci] != self.slots[slot].gen {
             return FlowStep.none()
         }
         let d = self.cached_dir[ci]
@@ -2201,7 +2272,7 @@ impl FlowFieldCache {
         }
 
         // O(1) non-traversable destination early-out (skip search when dest cannot be entered at all).
-        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        let is_rot = sw.creature_kind_id_is_rot(tpl.kind_id)
         let (dcost, _) = Self.grid_tile_cost(in self, use_ext_grid, in ext_grid, d_idx, dest_y, water_y, in tpl, is_rot)
         if !PathCost.is_traversable(dcost) {
             var drop_ok = false
@@ -2232,13 +2303,13 @@ impl FlowFieldCache {
         var oldest_tick: u32 = 0xFFFF_FFFFu32
         var found_empty = false
         for s in 0usize..FLOW_CACHE_SLOTS {
-            if self.slot_valid[s] {
-                if (self.slot_profile[s] == profile) and (self.slot_room_tile_offset[s] == room_key) and (self.slot_water_tile[s] == water_tile) and (self.slot_dest_x[s] == dest_x) and (self.slot_dest_y[s] == dest_y) {
+            if self.slots[s].valid {
+                if (self.slots[s].profile == profile) and (self.slots[s].room_tile_offset == room_key) and (self.slots[s].water_tile == water_tile) and (self.slots[s].dest_x == dest_x) and (self.slots[s].dest_y == dest_y) {
                     match_slot = s
                     break
                 }
-                if (!found_empty) and (self.slot_tick[s] < oldest_tick) {
-                    oldest_tick = self.slot_tick[s]
+                if (!found_empty) and (self.slots[s].tick < oldest_tick) {
+                    oldest_tick = self.slots[s].tick
                     oldest_slot = s
                 }
             } else if !found_empty {
@@ -2251,12 +2322,12 @@ impl FlowFieldCache {
         if match_slot < FLOW_CACHE_SLOTS {
             let base = match_slot * self.cells
             let ci = base + f_idx
-            if self.cached_gen[ci] == self.slot_gen[match_slot] {
-                self.slot_tick[match_slot] = tick
+            if self.cached_gen[ci] == self.slots[match_slot].gen {
+                self.slots[match_slot].tick = tick
                 self.cache_hits = self.cache_hits + 1u64
                 let d = self.cached_dir[ci]
                 if d == DIR_NONE {
-                    self.last_search_exhausted = self.slot_complete[match_slot]
+                    self.last_search_exhausted = self.slots[match_slot].complete
                     return (FlowStep.none(), 0u8)
                 }
                 let plen = Self.trace_slot_path(in self, match_slot, f_idx, d_idx, inout out_x, inout out_y, inout out_dir, inout out_kind)
@@ -2275,8 +2346,8 @@ impl FlowFieldCache {
                     },
                     }, plen)
             }
-            if self.slot_complete[match_slot] {
-                self.slot_tick[match_slot] = tick
+            if self.slots[match_slot].complete {
+                self.slots[match_slot].tick = tick
                 self.cache_hits = self.cache_hits + 1u64
                 self.last_search_exhausted = true
                 return (FlowStep.none(), 0u8)
@@ -2433,7 +2504,7 @@ impl FlowFieldCache {
         if (Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, d_idx) == pworld.TERRAIN_SOLID) or (Self.cell_terrain_at(in self, use_ext_grid, in ext_grid, f_idx) == pworld.TERRAIN_SOLID) {
             return false
         }
-        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        let is_rot = sw.creature_kind_id_is_rot(tpl.kind_id)
         let (dcost, _) = Self.grid_tile_cost(in self, use_ext_grid, in ext_grid, d_idx, dest_y, water_y, in tpl, is_rot)
         if !PathCost.is_traversable(dcost) {
             var drop_ok = false
@@ -2458,13 +2529,13 @@ impl FlowFieldCache {
         let room_key = rm.tile_offset
         let water_tile = water_level_cache_key(water_y)
         for s in 0usize..FLOW_CACHE_SLOTS {
-            if self.slot_valid[s] and (self.slot_profile[s] == profile) and (self.slot_room_tile_offset[s] == room_key) and (self.slot_water_tile[s] == water_tile) and (self.slot_dest_x[s] == dest_x) and (self.slot_dest_y[s] == dest_y) {
+            if self.slots[s].valid and (self.slots[s].profile == profile) and (self.slots[s].room_tile_offset == room_key) and (self.slots[s].water_tile == water_tile) and (self.slots[s].dest_x == dest_x) and (self.slots[s].dest_y == dest_y) {
                 let ci = (s * self.cells) + f_idx
-                if self.cached_gen[ci] == self.slot_gen[s] {
+                if self.cached_gen[ci] == self.slots[s].gen {
                     self.cache_hits = self.cache_hits + 1u64
                     return self.cached_dir[ci] != DIR_NONE
                 }
-                if self.slot_complete[s] {
+                if self.slots[s].complete {
                     self.cache_hits = self.cache_hits + 1u64
                     return false
                 }
@@ -2681,7 +2752,7 @@ impl QuickConnectivity {
         var used_shortcut = fill_u8_96(0u8)
         var closed = fill_u8_96(0u8)
 
-        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        let is_rot = sw.creature_kind_id_is_rot(tpl.kind_id)
         let can_normal_shortcut = tpl.can_use_shortcuts and (!is_rot)
         let use_dijkstra = can_normal_shortcut and (rm.shortcut_count > 0u32)
 
@@ -3014,7 +3085,7 @@ impl QuickConnectivity {
         var used_shortcut = fill_u8_96(0u8)
         var closed = fill_u8_96(0u8)
 
-        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        let is_rot = sw.creature_kind_id_is_rot(tpl.kind_id)
         let can_normal_shortcut = tpl.can_use_shortcuts and (!is_rot)
         let use_dijkstra = can_normal_shortcut and (rm.shortcut_count > 0u32)
 
@@ -5195,6 +5266,120 @@ test "pass 4 FlowFieldCache LRU hits on query_path_fast_grid zero grid duplicati
     assert((st1_a.alloc_count == st2_a.alloc_count) and (st2_a.live_allocs == 0usize))
     let _ = (mem.TestingAllocator.check_leaks(in ta1) catch |_| assert(false))
     let _ = (mem.TestingAllocator.check_leaks(in ta2) catch |_| assert(false))
+
+    scen.Scenario.close(inout sc)
+}
+
+test "pass 5 packed u64 heap ordering tie-breaking and FlowFieldCache LRU eviction" {
+    // 1. Order-preserving f32 key covers -Inf, negative, -0.0 == +0.0, positive, +Inf, and +/-NaN (worst key).
+    assert(f32_order_key(-math.infinity_f32()) < f32_order_key(-100.0f32))
+    assert(f32_order_key(-100.0f32) < f32_order_key(-1.0f32))
+    assert(f32_order_key(-1.0f32) < f32_order_key(-0.0f32))
+    assert(f32_order_key(-0.0f32) == f32_order_key(0.0f32))
+    assert(f32_order_key(0.0f32) < f32_order_key(0.25f32))
+    assert(f32_order_key(0.25f32) < f32_order_key(1.0f32))
+    assert(f32_order_key(1.0f32) < f32_order_key(1.0e9f32))
+    assert(f32_order_key(1.0e9f32) < f32_order_key(math.infinity_f32()))
+    let pos_nan = f32.from_bits(0x7FC0_0000u32)
+    let neg_nan = f32.from_bits(0xFFC0_0000u32)
+    assert(f32_order_key(math.infinity_f32()) < f32_order_key(pos_nan))
+    assert(f32_order_key(pos_nan) == 0xFFFF_FFFFu32)
+    assert(f32_order_key(neg_nan) == 0xFFFF_FFFFu32)
+    assert(f32_order_key(-math.infinity_f32()) < f32_order_key(neg_nan))
+
+    // Priority key in bits 16..55 ranks legality first, then resistance, and ignores tile ID on exact ties.
+    let e_leg0 = pack_heap_entry(100u32, 99.0f32, 0u8)
+    let e_leg1 = pack_heap_entry(1u32, 0.5f32, 1u8)
+    assert((e_leg0 >> 16u64) < (e_leg1 >> 16u64))
+    let e_tie_a = pack_heap_entry(5u32, 4.0f32, 0u8)
+    let e_tie_b = pack_heap_entry(40000u32, 4.0f32, 0u8)
+    assert((e_tie_a >> 16u64) == (e_tie_b >> 16u64))
+
+    // 2. Binary min-heap push, decrease-key, tie stability, and pop order.
+    var fc_h = FlowFieldCache.empty()
+    FlowFieldCache.prewarm_grid(inout fc_h, 16u32, 16u32)
+    let _ = FlowFieldCache.next_generation(inout fc_h)
+    FlowFieldCache.heap_push_or_decrease(inout fc_h, 10u32, 5.0f32, 1u8, false)
+    FlowFieldCache.heap_push_or_decrease(inout fc_h, 11u32, 8.0f32, 0u8, false)
+    FlowFieldCache.heap_push_or_decrease(inout fc_h, 12u32, 2.0f32, 0u8, false)
+    FlowFieldCache.heap_push_or_decrease(inout fc_h, 13u32, 2.0f32, 0u8, false)
+    // Decrease-key on tile 11 from 8.0 -> 1.0 must promote it to the root!
+    // Resulting heap: [11:(0,1), left=13:(0,2), right=12:(0,2), 10:(1,5)].
+    FlowFieldCache.heap_push_or_decrease(inout fc_h, 11u32, 1.0f32, 0u8, true)
+    assert(FlowFieldCache.heap_pop(inout fc_h) == 11u32)
+    // Exact tie between left=13 and right=12 at (0, 2.0): sift-down keeps left (13) without tie-swapping to right (12)!
+    assert(FlowFieldCache.heap_pop(inout fc_h) == 13u32)
+    assert(FlowFieldCache.heap_pop(inout fc_h) == 12u32)
+    assert(FlowFieldCache.heap_pop(inout fc_h) == 10u32)
+    assert(fc_h.heap_len == 0usize)
+
+    // 3. FlowFieldCache 4-slot LRU eviction: touch slot 0 so slot 1 is evicted when a 5th destination arrives.
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 24u32
+    let h: u32 = 8u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var c = pworld.TileCell.air()
+            if (x == 0u32) or (x == (w - 1u32)) or (sy == 0i32) or (py == 0u32) {
+                c.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, c)
+            Vec.push(inout wb.terrain_prox, if c.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "P5_LRU", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    var sc = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_ai(), empty_audio_ai(), empty_images_ai(), empty_screens_ai(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    let grid = rwc.RoomTileGrid.from_room(in sc, in rm)
+    let pink = sw.StaticWorld.template(sw.CreatureKind.PinkLizard)
+    var fc = FlowFieldCache.empty()
+    FlowFieldCache.prewarm_grid(inout fc, w, h)
+    var ox: [i16; 16] = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+    var oy: [i16; 16] = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+    var od: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var ok: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+    // Fill 4 slots at ticks 1, 2, 3, 4 with distinct destinations x=18, 19, 20, 21.
+    let _ = FlowFieldCache.query_path_fast_grid(inout fc, in grid, in sc, in rm, -1000.0f32, in pink, 2i32, 1i32, 18i32, 1i32, 1u32, inout ox, inout oy, inout od, inout ok)
+    let _ = FlowFieldCache.query_path_fast_grid(inout fc, in grid, in sc, in rm, -1000.0f32, in pink, 2i32, 1i32, 19i32, 1i32, 2u32, inout ox, inout oy, inout od, inout ok)
+    let _ = FlowFieldCache.query_path_fast_grid(inout fc, in grid, in sc, in rm, -1000.0f32, in pink, 2i32, 1i32, 20i32, 1i32, 3u32, inout ox, inout oy, inout od, inout ok)
+    let _ = FlowFieldCache.query_path_fast_grid(inout fc, in grid, in sc, in rm, -1000.0f32, in pink, 2i32, 1i32, 21i32, 1i32, 4u32, inout ox, inout oy, inout od, inout ok)
+    assert((fc.cache_misses == 4u64) and (fc.cache_hits == 0u64))
+
+    // Touch dest x=18 at tick 10 -> cache hit, refreshes slot 0 timestamp so slot 1 (dest x=19, tick=2) is oldest!
+    let (h18, _) = FlowFieldCache.query_path_fast_grid(inout fc, in grid, in sc, in rm, -1000.0f32, in pink, 4i32, 1i32, 18i32, 1i32, 10u32, inout ox, inout oy, inout od, inout ok)
+    assert(h18.valid and (fc.cache_hits == 1u64) and (fc.cache_misses == 4u64))
+
+    // Insert 5th dest x=22 at tick 11 -> evicts slot 1 (x=19), keeping slot 0 (x=18) hot!
+    let (m22, _) = FlowFieldCache.query_path_fast_grid(inout fc, in grid, in sc, in rm, -1000.0f32, in pink, 2i32, 1i32, 22i32, 1i32, 11u32, inout ox, inout oy, inout od, inout ok)
+    assert(m22.valid and (fc.cache_misses == 5u64))
+    let (h18_again, _) = FlowFieldCache.query_path_fast_grid(inout fc, in grid, in sc, in rm, -1000.0f32, in pink, 6i32, 1i32, 18i32, 1i32, 12u32, inout ox, inout oy, inout od, inout ok)
+    assert(h18_again.valid and (fc.cache_hits == 2u64) and (fc.cache_misses == 5u64))
+    // Querying evicted dest x=19 must miss!
+    let (m19, _) = FlowFieldCache.query_path_fast_grid(inout fc, in grid, in sc, in rm, -1000.0f32, in pink, 2i32, 1i32, 19i32, 1i32, 13u32, inout ox, inout oy, inout od, inout ok)
+    assert(m19.valid and (fc.cache_misses == 6u64))
 
     scen.Scenario.close(inout sc)
 }
