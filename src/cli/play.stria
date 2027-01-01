@@ -73,6 +73,8 @@ struct ViewCliOptions {
     height: u32,
     frames: u32,
     frames_set: bool,
+    warmup: u32,
+    warmup_set: bool,
     out_png: String,
     verify_determinism: bool,
     bench: bool,
@@ -104,6 +106,8 @@ impl ViewCliOptions {
             height: 768u32,
             frames: 1u32,
             frames_set: false,
+            warmup: 0u32,
+            warmup_set: false,
             out_png: String.new(),
             verify_determinism: false,
             bench: false,
@@ -439,6 +443,17 @@ fn parse_args_slice(argv: view [String]) -> ViewCliOptions needs Alloc fails Cli
                 .None => { fail CliParseError.InvalidValue(String.from_str(val)) }
             }
             i = i + 1usize
+        } else if arg == "--warmup" {
+            if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--warmup")) }
+            let val = String.as_str(argv[i + 1usize])
+            match parse_u32_range(val, 0u32, 100000u32) {
+                .Some(v) => {
+                    opts.warmup = v
+                    opts.warmup_set = true
+                }
+                .None => { fail CliParseError.InvalidValue(String.from_str(val)) }
+            }
+            i = i + 1usize
         } else if arg == "--dlc" {
             if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--dlc")) }
             let val = String.as_str(argv[i + 1usize])
@@ -531,6 +546,9 @@ fn parse_args_slice(argv: view [String]) -> ViewCliOptions needs Alloc fails Cli
     if (!is_arena_mode) and (opts.players > 1u8) and (!opts.enabled_mods.jolly) {
         fail CliParseError.InvalidValue(String.from_str("Multiplayer Story or Expedition mode requires --dlc jolly"))
     }
+    if opts.bench and (!opts.warmup_set) {
+        opts.warmup = 1u32
+    }
     if (!opts.live) and (!opts.headless) {
         opts.headless = true
     }
@@ -543,7 +561,7 @@ pub fn print_help() {
     std_io.write_line("Usage:")
     std_io.write_line("  stria-rw [play] [--pack-dir <dir>] [--region <XX>] [--room <name>] [--dlc <name>] [--slugcat <name>]")
     std_io.write_line("                  [--screen <mode>] [--headless | --live] [--backend <auto|wayland|x11>] [--shm] [--gpu-water] [--showcase]")
-    std_io.write_line("                  [--width <px>] [--height <px>] [--frames <N>] [--out-png <path>] [--verify-determinism] [--bench] [--help]")
+    std_io.write_line("                  [--width <px>] [--height <px>] [--frames <N>] [--warmup <N>] [--out-png <path>] [--verify-determinism] [--bench] [--help]")
     std_io.write_line("")
     std_io.write_line("Options:")
     std_io.write_line("  --pack-dir <dir>       Directory with compiled binary pack files (optional, synthetic demo if omitted)")
@@ -567,6 +585,7 @@ pub fn print_help() {
     std_io.write_line("  --width <px>           Viewport width in [64..4096] (default: 1366)")
     std_io.write_line("  --height <px>          Viewport height in [64..4096] (default: 768)")
     std_io.write_line("  --frames <N>           Render N frames and exit cleanly (default: 1 in headless, unlimited in live)")
+    std_io.write_line("  --warmup <N>           Run N unmeasured warmup frames before timing (default: 1 with --bench, 0 otherwise)")
     std_io.write_line("  --out-png <path>       Write final RGBA8 framebuffer atomically as PNG")
     std_io.write_line("  --verify-determinism   Render twice headlessly and assert bit-exact RGBA8 FNV-1a64 frame hash")
     std_io.write_line("  --bench                Benchmark 12-layer Stage batching + Vulkan SPIR-V frame throughput")
@@ -1472,7 +1491,107 @@ fn try_push_offline_audio(inout slot: Vec[rwa.RwAudioSystem], cfg: rwa.RwAudioCo
     Vec.push(inout slot, move sys_val)
 }
 
-fn run_headless_once(in opts: ViewCliOptions) -> (Vec[u8], u64, f64, u64, String) needs Alloc fails rwren.RenderError {
+@flat
+struct HeadlessTimingStats {
+    warmup_ms: f64,
+    sim_ms: f64,
+    stage_ms: f64,
+    gpu_ms: f64,
+    total_ms: f64,
+}
+
+fn step_headless_frame(
+    in sc: scen.Scenario,
+    in opts: ViewCliOptions,
+    inout world: rwsim.SimWorld,
+    inout cam: rwren.RoomCamera,
+    inout hud: rwren.HudState,
+    inout menus: rwren.MenuManager,
+    inout stage: rwren.Stage,
+    inout renderer: rwren.VulkanStageRenderer,
+    in gpu: pgpu.GpuDevice,
+    inout audio_sys_slot: Vec[rwa.RwAudioSystem],
+    inout sim_ns: u64,
+    inout stage_ns: u64,
+    inout gpu_ns: u64,
+    measure: bool,
+) needs Alloc fails rwren.RenderError {
+    let t_sim0 = if measure { Option.[instant.Instant].Some(instant.Instant.now()) } else { Option.[instant.Instant].None }
+    let prev_r = world.meta.player_room_idx
+    rwsim.SimWorld.step_sequential(inout world, in sc, in rwsim.PlayerInput.neutral())
+    if world.meta.player_room_idx != prev_r {
+        sync_active_rooms(inout world, in sc, false)
+    }
+    rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
+    if !Vec.is_empty(audio_sys_slot) {
+        let _ = rwa.RwAudioSystem.step_from_sim_full(
+            inout audio_sys_slot[0usize],
+            in world,
+            in sc,
+            cam.cam_x,
+            cam.cam_y,
+            cam.cam_x + 683.0f32,
+            cam.cam_y + 384.0f32,
+        ) catch |_| 0u32
+        let _ = rwa.RwAudioSystem.render_tick_f32(inout audio_sys_slot[0usize]) catch |_| Vec.[f32].new()
+    }
+    match t_sim0 {
+        .Some(t0) => {
+            sim_ns = sim_ns + u64.trunc(dur.Duration.as_nanos(instant.Instant.duration_since(instant.Instant.now(), t0)))
+        }
+        .None => {},
+    }
+
+    let t_gpu0 = if measure { Option.[instant.Instant].Some(instant.Instant.now()) } else { Option.[instant.Instant].None }
+    rwren.RoomCamera.sync_gpu_assets(inout cam, in sc, inout renderer, in gpu)?
+    rwren.MenuManager.sync_gpu_assets(inout menus, in sc, inout renderer, in gpu, inout stage)
+    match t_gpu0 {
+        .Some(t0) => {
+            gpu_ns = gpu_ns + u64.trunc(dur.Duration.as_nanos(instant.Instant.duration_since(instant.Instant.now(), t0)))
+        }
+        .None => {},
+    }
+
+    let t_hud0 = if measure { Option.[instant.Instant].Some(instant.Instant.now()) } else { Option.[instant.Instant].None }
+    rwren.HudState.sync_scenario(inout hud, in world, in sc)
+    rwren.HudState.update(inout hud, in world, false, 1u32)
+    let _ = rwren.MenuManager.update(inout menus, in rwren.MenuInput.neutral(), 0.025f32)
+    match t_hud0 {
+        .Some(t0) => {
+            sim_ns = sim_ns + u64.trunc(dur.Duration.as_nanos(instant.Instant.duration_since(instant.Instant.now(), t0)))
+        }
+        .None => {},
+    }
+
+    let t_stg0 = if measure { Option.[instant.Instant].Some(instant.Instant.now()) } else { Option.[instant.Instant].None }
+    compose_frame(in sc, in world, inout cam, in hud, in menus, inout stage, opts.screen)
+    var u = rwren.RoomCamera.build_uniforms(in cam, in world)
+    match opts.screen {
+        .Game | .Pause => {},
+        _ => {
+            let (mcx, mcy) = rwren.MenuManager.scene_cam_pos(in menus)
+            u.screen_offset_x = mcx
+            u.screen_offset_y = mcy
+        }
+    }
+    match t_stg0 {
+        .Some(t0) => {
+            stage_ns = stage_ns + u64.trunc(dur.Duration.as_nanos(instant.Instant.duration_since(instant.Instant.now(), t0)))
+        }
+        .None => {},
+    }
+
+    let t_ren0 = if measure { Option.[instant.Instant].Some(instant.Instant.now()) } else { Option.[instant.Instant].None }
+    rwren.VulkanStageRenderer.render_to_texture(inout renderer, in gpu, in stage, in u)?
+    match t_ren0 {
+        .Some(t0) => {
+            gpu_ns = gpu_ns + u64.trunc(dur.Duration.as_nanos(instant.Instant.duration_since(instant.Instant.now(), t0)))
+        }
+        .None => {},
+    }
+}
+
+fn run_headless_once(in opts: ViewCliOptions) -> (Vec[u8], u64, HeadlessTimingStats, u64, String) needs Alloc fails rwren.RenderError {
     let (sc_in, is_real) = load_scenario_for_opts(in opts)?
     var sc = move sc_in
     defer scen.Scenario.close(inout sc)
@@ -1538,50 +1657,77 @@ fn run_headless_once(in opts: ViewCliOptions) -> (Vec[u8], u64, f64, u64, String
         }
     }
 
-    let t0 = instant.Instant.now()
-    for fi in 0u32..frames {
-        let prev_r = world.meta.player_room_idx
-        rwsim.SimWorld.step_sequential(inout world, in sc, in rwsim.PlayerInput.neutral())
-        if world.meta.player_room_idx != prev_r {
-            sync_active_rooms(inout world, in sc, false)
-        }
-        rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
-        if !Vec.is_empty(audio_sys_slot) {
-            let _ = rwa.RwAudioSystem.step_from_sim_full(
-                inout audio_sys_slot[0usize],
-                in world,
+    var dummy_sim_ns: u64 = 0u64
+    var dummy_stage_ns: u64 = 0u64
+    var dummy_gpu_ns: u64 = 0u64
+    var warmup_ms: f64 = 0.0
+    if opts.warmup > 0u32 {
+        let tw0 = instant.Instant.now()
+        for _ in 0u32..opts.warmup {
+            step_headless_frame(
                 in sc,
-                cam.cam_x,
-                cam.cam_y,
-                cam.cam_x + 683.0f32,
-                cam.cam_y + 384.0f32,
-            ) catch |_| 0u32
-            let _ = rwa.RwAudioSystem.render_tick_f32(inout audio_sys_slot[0usize]) catch |_| Vec.[f32].new()
+                in opts,
+                inout world,
+                inout cam,
+                inout hud,
+                inout menus,
+                inout stage,
+                inout renderer,
+                in plat.gpu,
+                inout audio_sys_slot,
+                inout dummy_sim_ns,
+                inout dummy_stage_ns,
+                inout dummy_gpu_ns,
+                false,
+            )?
         }
-        rwren.RoomCamera.sync_gpu_assets(inout cam, in sc, inout renderer, in plat.gpu)?
-        rwren.MenuManager.sync_gpu_assets(inout menus, in sc, inout renderer, in plat.gpu, inout stage)
-        rwren.HudState.sync_scenario(inout hud, in world, in sc)
-        rwren.HudState.update(inout hud, in world, false, 1u32)
-        let _ = rwren.MenuManager.update(inout menus, in rwren.MenuInput.neutral(), 0.025f32)
-        compose_frame(in sc, in world, inout cam, in hud, in menus, inout stage, opts.screen)
-        var u = rwren.RoomCamera.build_uniforms(in cam, in world)
-        match opts.screen {
-            .Game | .Pause => {},
-            _ => {
-                let (mcx, mcy) = rwren.MenuManager.scene_cam_pos(in menus)
-                u.screen_offset_x = mcx
-                u.screen_offset_y = mcy
-            }
-        }
-        rwren.VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u)?
-        let _ = fi
+        rwren.VulkanStageRenderer.finish_frame(inout renderer, in plat.gpu)?
+        let warmup_ns = dur.Duration.as_nanos(instant.Instant.duration_since(instant.Instant.now(), tw0))
+        warmup_ms = f64.from(warmup_ns) / 1_000_000.0
     }
-    let elapsed_ns = dur.Duration.as_nanos(instant.Instant.duration_since(instant.Instant.now(), t0))
-    let avg_ms = (f64.from(elapsed_ns) / 1_000_000.0) / f64.from(frames)
+
+    let grabs_before = rwren.VulkanStageRenderer.grab_copy_count(in renderer)
+    var sim_ns: u64 = 0u64
+    var stage_ns: u64 = 0u64
+    var gpu_ns: u64 = 0u64
+    let t0 = instant.Instant.now()
+    for _ in 0u32..frames {
+        step_headless_frame(
+            in sc,
+            in opts,
+            inout world,
+            inout cam,
+            inout hud,
+            inout menus,
+            inout stage,
+            inout renderer,
+            in plat.gpu,
+            inout audio_sys_slot,
+            inout sim_ns,
+            inout stage_ns,
+            inout gpu_ns,
+            opts.bench,
+        )?
+    }
+    let t_fin0 = instant.Instant.now()
+    rwren.VulkanStageRenderer.finish_frame(inout renderer, in plat.gpu)?
+    let t_end = instant.Instant.now()
+    if opts.bench {
+        gpu_ns = gpu_ns + u64.trunc(dur.Duration.as_nanos(instant.Instant.duration_since(t_end, t_fin0)))
+    }
+    let elapsed_ns = dur.Duration.as_nanos(instant.Instant.duration_since(t_end, t0))
+    let inv_f = 1.0 / (1_000_000.0 * f64.from(frames))
+    let stats = HeadlessTimingStats.{
+        warmup_ms: warmup_ms,
+        sim_ms: f64.from(sim_ns) * inv_f,
+        stage_ms: f64.from(stage_ns) * inv_f,
+        gpu_ms: f64.from(gpu_ns) * inv_f,
+        total_ms: f64.from(elapsed_ns) * inv_f,
+    }
     let rgba = rwren.VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu)?
     let hash = rwren.framebuffer_hash_fnv1a64(Vec.as_slice(rgba))
-    let grabs = rwren.VulkanStageRenderer.grab_copy_count(in renderer)
-    (move rgba, hash, avg_ms, grabs, move gpu_name)
+    let grabs = rwren.VulkanStageRenderer.grab_copy_count(in renderer) - grabs_before
+    (move rgba, hash, stats, grabs, move gpu_name)
 }
 
 fn run_benchmark(in opts: ViewCliOptions) -> i32 needs Alloc {
@@ -1600,6 +1746,8 @@ fn run_benchmark(in opts: ViewCliOptions) -> i32 needs Alloc {
         height: opts.height,
         frames: bench_frames,
         frames_set: true,
+        warmup: opts.warmup,
+        warmup_set: opts.warmup_set,
         out_png: String.new(),
         verify_determinism: false,
         bench: true,
@@ -1614,23 +1762,32 @@ fn run_benchmark(in opts: ViewCliOptions) -> i32 needs Alloc {
         perks_mask: opts.perks_mask,
         burdens_mask: opts.burdens_mask,
     }
-    let (_, hash, avg_ms, grabs, gpu_name) = run_headless_once(in bopts) catch |e| {
+    let (_, hash, stats, grabs, gpu_name) = run_headless_once(in bopts) catch |e| {
         let msg = rwren.RenderError.describe(move e)
         io.eprintln(String.as_str(String.fmt("stria-rw play: bench failed: {}", String.as_str(msg))))
         return 1
     }
-    let fps = if avg_ms > 0.0001 { 1000.0 / avg_ms } else { 0.0 }
+    let fps = if stats.total_ms > 0.0001 { 1000.0 / stats.total_ms } else { 0.0 }
     let fps_s = fmt_f64_2(fps)
-    let ms_s = fmt_f64_2(avg_ms)
+    let total_s = fmt_f64_2(stats.total_ms)
+    let warmup_s = fmt_f64_2(stats.warmup_ms)
+    let sim_s = fmt_f64_2(stats.sim_ms)
+    let stage_s = fmt_f64_2(stats.stage_ms)
+    let gpu_s = fmt_f64_2(stats.gpu_ms)
     let hash_s = fmt_hex64(hash)
     io.println(String.as_str(String.fmt(
-        "stria-rw play bench: gpu={} res={}x{} frames={} fps={} avg_ms={} grabs={} hash={}",
+        "stria-rw play bench: gpu={} res={}x{} warmup={} frames={} fps={} total_ms={} warmup_ms={} sim_ms={} stage_ms={} gpu_ms={} grabs={} hash={}",
         String.as_str(gpu_name),
         opts.width,
         opts.height,
+        opts.warmup,
         bench_frames,
         String.as_str(fps_s),
-        String.as_str(ms_s),
+        String.as_str(total_s),
+        String.as_str(warmup_s),
+        String.as_str(sim_s),
+        String.as_str(stage_s),
+        String.as_str(gpu_s),
         grabs,
         String.as_str(hash_s),
     )))
@@ -2109,7 +2266,7 @@ pub fn dispatch_args(in argv: Vec[String]) -> i32 needs Alloc, Threads {
         return run_benchmark(in opts)
     }
     if opts.verify_determinism {
-        let (_, h1, avg1, grabs, gpu_name) = run_headless_once(in opts) catch |e| {
+        let (_, h1, stats1, grabs, gpu_name) = run_headless_once(in opts) catch |e| {
             let msg = rwren.RenderError.describe(move e)
             io.eprintln(String.as_str(String.fmt("stria-rw play: determinism pass 1 failed: {}", String.as_str(msg))))
             return 1
@@ -2124,7 +2281,7 @@ pub fn dispatch_args(in argv: Vec[String]) -> i32 needs Alloc, Threads {
             return 1
         }
         let h_s = fmt_hex64(h1)
-        let ms_s = fmt_f64_2(avg1)
+        let ms_s = fmt_f64_2(stats1.total_ms)
         io.println(String.as_str(String.fmt(
             "stria-rw play determinism OK: gpu={} res={}x{} frames={} grabs={} avg_ms={} hash={}",
             String.as_str(gpu_name),
@@ -2142,7 +2299,7 @@ pub fn dispatch_args(in argv: Vec[String]) -> i32 needs Alloc, Threads {
     }
 
     // Default headless render + optional PNG export.
-    let (rgba, hash, avg_ms, grabs, gpu_name) = run_headless_once(in opts) catch |e| {
+    let (rgba, hash, stats, grabs, gpu_name) = run_headless_once(in opts) catch |e| {
         let msg = rwren.RenderError.describe(move e)
         io.eprintln(String.as_str(String.fmt("stria-rw play: headless render failed: {}", String.as_str(msg))))
         return 1
@@ -2154,9 +2311,9 @@ pub fn dispatch_args(in argv: Vec[String]) -> i32 needs Alloc, Threads {
             return 1
         }
     }
-    let fps = if avg_ms > 0.0001 { 1000.0 / avg_ms } else { 0.0 }
+    let fps = if stats.total_ms > 0.0001 { 1000.0 / stats.total_ms } else { 0.0 }
     let fps_s = fmt_f64_2(fps)
-    let ms_s = fmt_f64_2(avg_ms)
+    let ms_s = fmt_f64_2(stats.total_ms)
     let h_s = fmt_hex64(hash)
     io.println(String.as_str(String.fmt(
         "stria-rw play: gpu={} res={}x{} frames={} fps={} avg_ms={} grabs={} hash={}",
@@ -2562,6 +2719,61 @@ test "rwview cli parsing validation esc menu state machine and headless render s
         ViewCliOptions.default_opts()
     }
     assert(bad_b_rej)
+
+    // --warmup parsing: defaults to 0 normally, defaults to 1 with --bench, accepts explicit 0..=100000 in any flag order, rejects invalid values!
+    assert((opts.warmup == 0u32) and (!opts.warmup_set))
+    var bench_def_argv = Vec.[String].new()
+    Vec.push(inout bench_def_argv, String.from_str("stria-rw"))
+    Vec.push(inout bench_def_argv, String.from_str("--bench"))
+    let bench_def_opts = parse_args_slice(Vec.as_slice(bench_def_argv)) catch |_| {
+        assert(false)
+        ViewCliOptions.default_opts()
+    }
+    assert(bench_def_opts.bench and (bench_def_opts.warmup == 1u32) and (!bench_def_opts.warmup_set))
+
+    var bench_w0_argv = Vec.[String].new()
+    Vec.push(inout bench_w0_argv, String.from_str("stria-rw"))
+    Vec.push(inout bench_w0_argv, String.from_str("--warmup"))
+    Vec.push(inout bench_w0_argv, String.from_str("0"))
+    Vec.push(inout bench_w0_argv, String.from_str("--bench"))
+    let bench_w0_opts = parse_args_slice(Vec.as_slice(bench_w0_argv)) catch |_| {
+        assert(false)
+        ViewCliOptions.default_opts()
+    }
+    assert(bench_w0_opts.bench and (bench_w0_opts.warmup == 0u32) and bench_w0_opts.warmup_set)
+
+    var bench_w5_argv = Vec.[String].new()
+    Vec.push(inout bench_w5_argv, String.from_str("stria-rw"))
+    Vec.push(inout bench_w5_argv, String.from_str("--bench"))
+    Vec.push(inout bench_w5_argv, String.from_str("--warmup"))
+    Vec.push(inout bench_w5_argv, String.from_str("5"))
+    let bench_w5_opts = parse_args_slice(Vec.as_slice(bench_w5_argv)) catch |_| {
+        assert(false)
+        ViewCliOptions.default_opts()
+    }
+    assert(bench_w5_opts.bench and (bench_w5_opts.warmup == 5u32) and bench_w5_opts.warmup_set)
+
+    var bad_w_argv = Vec.[String].new()
+    Vec.push(inout bad_w_argv, String.from_str("stria-rw"))
+    Vec.push(inout bad_w_argv, String.from_str("--warmup"))
+    Vec.push(inout bad_w_argv, String.from_str("notanumber"))
+    var bad_w_rej = false
+    let _ = parse_args_slice(Vec.as_slice(bad_w_argv)) catch |_| {
+        bad_w_rej = true
+        ViewCliOptions.default_opts()
+    }
+    assert(bad_w_rej)
+
+    var bad_w_range = Vec.[String].new()
+    Vec.push(inout bad_w_range, String.from_str("stria-rw"))
+    Vec.push(inout bad_w_range, String.from_str("--warmup"))
+    Vec.push(inout bad_w_range, String.from_str("200000"))
+    var bad_w_range_rej = false
+    let _ = parse_args_slice(Vec.as_slice(bad_w_range)) catch |_| {
+        bad_w_range_rej = true
+        ViewCliOptions.default_opts()
+    }
+    assert(bad_w_range_rej)
 
     // Headless render smoke test (gracefully skips if Vulkan unavailable).
     let (rgba, hash, _, _, _) = run_headless_once(in opts) catch |e| {

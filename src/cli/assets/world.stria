@@ -11,6 +11,7 @@ import pack/io as pio
 import pack/mmap/blob as mblob
 import pack/world as pw
 import std/collections/str_map as strmap
+import std/core as std_core
 import std/fs/ops as fs_ops
 import std/fs/path as fs_path
 import std/math/scalar as math
@@ -899,11 +900,11 @@ fn valid_border_tile(in geom: ParsedRoomGeom, x: u32, y: u32, node_kind: u8) -> 
 }
 
 // Walks the room perimeter matching ShortcutMapper.MapRoomBorders() (ShortcutMapper.cs:130-269)
-// and emits NODE_SIDE_EXIT, NODE_SKY_EXIT, and NODE_SEA_EXIT border exit nodes.
-fn map_room_borders(
+// and emits NODE_SIDE_EXIT, NODE_SKY_EXIT, and NODE_SEA_EXIT border exit nodes into out_nodes.
+fn map_room_borders_local(
     in geom: ParsedRoomGeom,
     room_flags: u32,
-    inout wb: pw.WorldPackBuilder,
+    inout out_nodes: Vec[pw.AbstractNode],
 ) needs Alloc {
     if ((room_flags & (pw.ROOM_FLAG_IS_SHELTER | pw.ROOM_FLAG_IS_GATE)) != 0u32) or
         (geom.width < 2u32) or
@@ -964,7 +965,7 @@ fn map_room_borders(
         if start_idx == plen {
             // Entire perimeter is valid for this kind -> single node covering all tiles.
             let mid = plen / 2usize
-            Vec.push(inout wb.nodes, pw.AbstractNode.{
+            Vec.push(inout out_nodes, pw.AbstractNode.{
                 node_type: kind,
                 pad0: 0u8,
                 pad1: 0u16,
@@ -988,7 +989,7 @@ fn map_room_borders(
             } else if Vec.len(run_x) > 0usize {
                 let rlen = Vec.len(run_x)
                 let mid = rlen / 2usize
-                Vec.push(inout wb.nodes, pw.AbstractNode.{
+                Vec.push(inout out_nodes, pw.AbstractNode.{
                     node_type: kind,
                     pad0: 0u8,
                     pad1: 0u16,
@@ -1004,7 +1005,7 @@ fn map_room_borders(
         if Vec.len(run_x) > 0usize {
             let rlen = Vec.len(run_x)
             let mid = rlen / 2usize
-            Vec.push(inout wb.nodes, pw.AbstractNode.{
+            Vec.push(inout out_nodes, pw.AbstractNode.{
                 node_type: kind,
                 pad0: 0u8,
                 pad1: 0u16,
@@ -1058,12 +1059,14 @@ fn next_shortcut_position(
     (nx, ny)
 }
 
-// Traces all shortcuts from TERRAIN_SHORTCUT_ENTRANCE via exact ShortcutMapper.MapShortcut (ShortcutMapper.cs:76-119),
-// classifies shortcut types, and extracts AbstractNodes in exact ShortcutMapper order (ShortcutMapper.cs:27-55 + MapRoomBorders).
-pub fn trace_shortcuts_and_nodes(
+// Traces all shortcuts from TERRAIN_SHORTCUT_ENTRANCE via exact ShortcutMapper.MapShortcut (ShortcutMapper.cs:76-119)
+// into room-local buffers (dest_node_idx and path_first are 0-based relative to the room).
+fn trace_shortcuts_and_nodes_local(
     inout geom: ParsedRoomGeom,
     room_flags: u32,
-    inout wb: pw.WorldPackBuilder,
+    inout out_nodes: Vec[pw.AbstractNode],
+    inout out_shortcuts: Vec[pw.ShortcutPath],
+    inout out_coords: Vec[pw.TileCoord],
 ) needs Alloc {
     let w = geom.width
     let h = geom.height
@@ -1096,7 +1099,7 @@ pub fn trace_shortcuts_and_nodes(
             for x in 0u32..w {
                 let idx = tile_idx(x, y, h)
                 if geom.sc_code[idx] == want_code {
-                    let gnode_idx = i32.trunc(Vec.len(wb.nodes))
+                    let local_node_idx = i32.trunc(Vec.len(out_nodes))
                     let conn = if round == 0u32 {
                         let c = exit_conn
                         exit_conn = exit_conn + 1i32
@@ -1108,7 +1111,7 @@ pub fn trace_shortcuts_and_nodes(
                     } else {
                         -1i32
                     }
-                    Vec.push(inout wb.nodes, pw.AbstractNode.{
+                    Vec.push(inout out_nodes, pw.AbstractNode.{
                         node_type: ntype,
                         pad0: 0u8,
                         pad1: 0u16,
@@ -1117,7 +1120,7 @@ pub fn trace_shortcuts_and_nodes(
                         entrance_width: 1i32,
                         connection_idx: conn,
                     })
-                    dmut[idx] = gnode_idx
+                    dmut[idx] = local_node_idx
                 }
             }
         }
@@ -1143,8 +1146,8 @@ pub fn trace_shortcuts_and_nodes(
             var cur_y = i32.trunc(y)
             var last_x = cur_x
             var last_y = cur_y
-            let path_first = u32.trunc(Vec.len(wb.shortcut_coords))
-            Vec.push(inout wb.shortcut_coords, pw.TileCoord.{
+            let path_first = u32.trunc(Vec.len(out_coords))
+            Vec.push(inout out_coords, pw.TileCoord.{
                 x: i16.trunc(cur_x),
                 y: i16.trunc(cur_y),
             })
@@ -1163,7 +1166,7 @@ pub fn trace_shortcuts_and_nodes(
                 let (nx, ny) = next_shortcut_position(cur_x, cur_y, last_x, last_y, in geom)
                 cur_x = nx
                 cur_y = ny
-                Vec.push(inout wb.shortcut_coords, pw.TileCoord.{
+                Vec.push(inout out_coords, pw.TileCoord.{
                     x: i16.trunc(cur_x),
                     y: i16.trunc(cur_y),
                 })
@@ -1214,13 +1217,13 @@ pub fn trace_shortcuts_and_nodes(
             {
                 node_idx = dest_to_node[usize.from(found_dest)]
                 if node_idx >= 0i32 {
-                    var nmut = Vec.as_mut_slice(inout wb.nodes)
+                    var nmut = Vec.as_mut_slice(inout out_nodes)
                     nmut[usize.from(node_idx)].tile_x = i32.trunc(x)
                     nmut[usize.from(node_idx)].tile_y = i32.trunc(y)
                 }
             }
 
-            Vec.push(inout wb.shortcuts, pw.ShortcutPath.{
+            Vec.push(inout out_shortcuts, pw.ShortcutPath.{
                 start_x: i32.trunc(x),
                 start_y: i32.trunc(y),
                 dest_x: cur_x,
@@ -1236,7 +1239,7 @@ pub fn trace_shortcuts_and_nodes(
     }
 
     // Pass 3: Border exit nodes (SideExit, SkyExit, SeaExit) matching ShortcutMapper.MapRoomBorders().
-    map_room_borders(in geom, room_flags, inout wb)
+    map_room_borders_local(in geom, room_flags, inout out_nodes)
 
     // Pass 4: Extract tile-based AbstractNodes (BatHive, GarbageHoles) and room-tag nodes.
     var has_hive = false
@@ -1261,7 +1264,7 @@ pub fn trace_shortcuts_and_nodes(
         }
     }
     if has_hive {
-        Vec.push(inout wb.nodes, pw.AbstractNode.{
+        Vec.push(inout out_nodes, pw.AbstractNode.{
             node_type: pw.NODE_BAT_HIVE,
             pad0: 0u8,
             pad1: 0u16,
@@ -1272,7 +1275,7 @@ pub fn trace_shortcuts_and_nodes(
         })
     }
     if has_garbage {
-        Vec.push(inout wb.nodes, pw.AbstractNode.{
+        Vec.push(inout out_nodes, pw.AbstractNode.{
             node_type: pw.NODE_GARBAGE_HOLES,
             pad0: 0u8,
             pad1: 0u16,
@@ -1283,7 +1286,7 @@ pub fn trace_shortcuts_and_nodes(
         })
     }
     if (room_flags & pw.ROOM_FLAG_IS_SHELTER) != 0u32 {
-        Vec.push(inout wb.nodes, pw.AbstractNode.{
+        Vec.push(inout out_nodes, pw.AbstractNode.{
             node_type: pw.NODE_SHELTER,
             pad0: 0u8,
             pad1: 0u16,
@@ -1294,7 +1297,7 @@ pub fn trace_shortcuts_and_nodes(
         })
     }
     if (room_flags & pw.ROOM_FLAG_IS_SWARM) != 0u32 {
-        Vec.push(inout wb.nodes, pw.AbstractNode.{
+        Vec.push(inout out_nodes, pw.AbstractNode.{
             node_type: pw.NODE_SWARM_ROOM,
             pad0: 0u8,
             pad1: 0u16,
@@ -1305,7 +1308,7 @@ pub fn trace_shortcuts_and_nodes(
         })
     }
     if (room_flags & pw.ROOM_FLAG_IS_SCAV_OUTPOST) != 0u32 {
-        Vec.push(inout wb.nodes, pw.AbstractNode.{
+        Vec.push(inout out_nodes, pw.AbstractNode.{
             node_type: pw.NODE_SCAV_OUTPOST,
             pad0: 0u8,
             pad1: 0u16,
@@ -1316,7 +1319,7 @@ pub fn trace_shortcuts_and_nodes(
         })
     }
     if (room_flags & pw.ROOM_FLAG_IS_SCAV_TRADER) != 0u32 {
-        Vec.push(inout wb.nodes, pw.AbstractNode.{
+        Vec.push(inout out_nodes, pw.AbstractNode.{
             node_type: pw.NODE_SCAV_TRADER,
             pad0: 0u8,
             pad1: 0u16,
@@ -1328,27 +1331,64 @@ pub fn trace_shortcuts_and_nodes(
     }
 }
 
-// Computes multi-source BFS Chebyshev TerrainProximity (0..255) and AImap accessibility flags for a room.
-pub fn compute_terrain_prox_and_aimap(
-    in geom: ParsedRoomGeom,
+fn append_local_shortcuts_and_nodes(
+    in nodes: Vec[pw.AbstractNode],
+    in shortcuts: Vec[pw.ShortcutPath],
+    in coords: Vec[pw.TileCoord],
     inout wb: pw.WorldPackBuilder,
+) needs Alloc {
+    let node_base = i32.trunc(Vec.len(wb.nodes))
+    let coord_base = u32.trunc(Vec.len(wb.shortcut_coords))
+    for i in 0usize..Vec.len(nodes) {
+        Vec.push(inout wb.nodes, nodes[i])
+    }
+    for i in 0usize..Vec.len(coords) {
+        Vec.push(inout wb.shortcut_coords, coords[i])
+    }
+    for i in 0usize..Vec.len(shortcuts) {
+        var sc = shortcuts[i]
+        sc.path_first = sc.path_first + coord_base
+        if sc.dest_node_idx >= 0i32 {
+            sc.dest_node_idx = sc.dest_node_idx + node_base
+        }
+        Vec.push(inout wb.shortcuts, sc)
+    }
+}
+
+// Traces all shortcuts from TERRAIN_SHORTCUT_ENTRANCE via exact ShortcutMapper.MapShortcut (ShortcutMapper.cs:76-119),
+// classifies shortcut types, and extracts AbstractNodes in exact ShortcutMapper order (ShortcutMapper.cs:27-55 + MapRoomBorders).
+pub fn trace_shortcuts_and_nodes(
+    inout geom: ParsedRoomGeom,
+    room_flags: u32,
+    inout wb: pw.WorldPackBuilder,
+) needs Alloc {
+    var nodes = Vec.[pw.AbstractNode].new()
+    var shortcuts = Vec.[pw.ShortcutPath].new()
+    var coords = Vec.[pw.TileCoord].new()
+    trace_shortcuts_and_nodes_local(inout geom, room_flags, inout nodes, inout shortcuts, inout coords)
+    append_local_shortcuts_and_nodes(in nodes, in shortcuts, in coords, inout wb)
+}
+
+// Computes multi-source BFS Chebyshev TerrainProximity (0..255) and AImap accessibility flags into local buffers.
+fn compute_terrain_prox_and_aimap_local(
+    in geom: ParsedRoomGeom,
+    inout out_prox: Vec[u8],
+    inout out_aimap: Vec[u8],
 ) needs Alloc {
     let w = geom.width
     let h = geom.height
     let n = usize.from(w) * usize.from(h)
-    let prox_base = Vec.len(wb.terrain_prox)
-    let ai_base = Vec.len(wb.aimap)
-    Vec.resize(inout wb.terrain_prox, prox_base + n, 255u8)
-    Vec.resize(inout wb.aimap, ai_base + n, 0u8)
+    Vec.resize(inout out_prox, n, 255u8)
+    Vec.resize(inout out_aimap, n, 0u8)
 
     var queue = Vec.[u32].with_capacity(n)
-    var pm = Vec.as_mut_slice(inout wb.terrain_prox)
+    var pm = Vec.as_mut_slice(inout out_prox)
     for x in 0u32..w {
         for y in 0u32..h {
             let idx = tile_idx(x, y, h)
             let ter = geom.tiles[idx].terrain
             if (ter == pw.TERRAIN_SOLID) or (ter == pw.TERRAIN_SLOPE) or (ter == pw.TERRAIN_FLOOR) {
-                pm[prox_base + idx] = 0u8
+                pm[idx] = 0u8
                 Vec.push(inout queue, u32.trunc(idx))
             }
         }
@@ -1366,7 +1406,7 @@ pub fn compute_terrain_prox_and_aimap(
         }
         let cur = queue[head]
         head = head + 1usize
-        let cur_dist = pm[prox_base + usize.from(cur)]
+        let cur_dist = pm[usize.from(cur)]
         if cur_dist >= 254u8 {
             continue
         }
@@ -1380,22 +1420,22 @@ pub fn compute_terrain_prox_and_aimap(
                 continue
             }
             let nidx = tile_idx(u32.trunc(nx), u32.trunc(ny), h)
-            if pm[prox_base + nidx] > next_dist {
-                pm[prox_base + nidx] = next_dist
+            if pm[nidx] > next_dist {
+                pm[nidx] = next_dist
                 Vec.push(inout queue, u32.trunc(nidx))
             }
         }
     }
 
     // Precompute AImap accessibility flags per tile.
-    var am = Vec.as_mut_slice(inout wb.aimap)
-    let pv = Vec.as_slice(wb.terrain_prox)
+    var am = Vec.as_mut_slice(inout out_aimap)
+    let pv = Vec.as_slice(out_prox)
     for x in 0u32..w {
         for y in 0u32..h {
             let idx = tile_idx(x, y, h)
             let t = geom.tiles[idx]
             if t.terrain == pw.TERRAIN_SOLID {
-                am[ai_base + idx] = 0u8
+                am[idx] = 0u8
                 continue
             }
             var mask: u8 = 0u8
@@ -1426,12 +1466,24 @@ pub fn compute_terrain_prox_and_aimap(
             if t.terrain == pw.TERRAIN_SHORTCUT_ENTRANCE {
                 mask = mask | pw.AIMAP_SHORTCUT_ENTRANCE
             }
-            if pv[prox_base + idx] >= 2u8 {
+            if pv[idx] >= 2u8 {
                 mask = mask | pw.AIMAP_AIR_OPEN
             }
-            am[ai_base + idx] = mask
+            am[idx] = mask
         }
     }
+}
+
+// Computes multi-source BFS Chebyshev TerrainProximity (0..255) and AImap accessibility flags for a room.
+pub fn compute_terrain_prox_and_aimap(
+    in geom: ParsedRoomGeom,
+    inout wb: pw.WorldPackBuilder,
+) needs Alloc {
+    var prox = Vec.[u8].new()
+    var aimap = Vec.[u8].new()
+    compute_terrain_prox_and_aimap_local(in geom, inout prox, inout aimap)
+    Vec.extend_from_slice(inout wb.terrain_prox, Vec.as_slice(prox))
+    Vec.extend_from_slice(inout wb.aimap, Vec.as_slice(aimap))
 }
 
 const TPL_REF_ABSENT: u8 = 0u8
@@ -2330,10 +2382,10 @@ fn compile_gates(in vfs: vfs_mod.LayeredVfs, inout wb: pw.WorldPackBuilder) need
 
 // Compiles StreamingAssets/text/text_<lang>/**/*.txt into WorldPackBuilder.dialogues.
 fn compile_dialogues(in vfs: vfs_mod.LayeredVfs, inout wb: pw.WorldPackBuilder) needs Alloc fails perr.PackError {
-    let files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, "text", ".txt")
+    let files = vfs_mod.LayeredVfs.collect_resolved_files(in vfs, "text", ".txt")
     var seen = strmap.StrMap.[bool].new()
     for i in 0usize..Vec.len(files) {
-        let rel = String.as_str(files[i])
+        let rel = String.as_str(files[i].rel_path)
         // Expect text/text_<lang>/<subpath>.txt (case-insensitive text_ prefix).
         let parts = str_mod.split(rel, "/")
         if Vec.len(parts) < 3usize {
@@ -2364,11 +2416,7 @@ fn compile_dialogues(in vfs: vfs_mod.LayeredVfs, inout wb: pw.WorldPackBuilder) 
         }
         let _ = strmap.StrMap.insert(inout seen, String.as_str(dkey), true)
 
-        let abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, rel) {
-            .Some(p) => move p,
-            .None => { continue }
-        }
-        let raw_bytes = fs_ops.read_file(String.as_str(abs)) catch |_| { continue }
+        let raw_bytes = fs_ops.read_file(String.as_str(files[i].abs_path)) catch |_| { continue }
         var start: usize = 0usize
         let n = Vec.len(raw_bytes)
         let s = Vec.as_slice(raw_bytes)
@@ -2554,13 +2602,176 @@ fn is_arena_level_geom_file(rel_path: Str) -> bool needs Alloc {
     true
 }
 
+struct RoomWorkItem {
+    name: String,
+    reg_lower: String,
+    base_flags: u32,
+    direct_geom_abs: String,
+    is_arena: bool,
+}
+
+struct CompiledRoomData {
+    valid: bool,
+    geom: ParsedRoomGeom,
+    flags: u32,
+    nodes: Vec[pw.AbstractNode],
+    shortcuts: Vec[pw.ShortcutPath],
+    shortcut_coords: Vec[pw.TileCoord],
+    terrain_prox: Vec[u8],
+    aimap: Vec[u8],
+    settings_txt: Option[String],
+}
+
+fn empty_parsed_room_geom() -> ParsedRoomGeom {
+    ParsedRoomGeom.{
+        width: 0u32,
+        height: 0u32,
+        water_level: -1i32,
+        default_water: 0i32,
+        border_solid: true,
+        cameras: Vec.[pw.CameraPos].new(),
+        tiles: Vec.[pw.TileCell].new(),
+        sc_code: Vec.[u8].new(),
+    }
+}
+
+fn compile_one_room(in item: RoomWorkItem, in vfs: vfs_mod.LayeredVfs) -> CompiledRoomData needs Alloc {
+    let rname = String.as_str(item.name)
+    let reg_lower = String.as_str(item.reg_lower)
+    var geom = empty_parsed_room_geom()
+
+    if item.is_arena {
+        let gtxt = fs_ops.read_to_string(String.as_str(item.direct_geom_abs)) catch |_| String.new()
+        if String.len(gtxt) == 0usize {
+            return CompiledRoomData.{
+                valid: false,
+                geom: move geom,
+                flags: 0u32,
+                nodes: Vec.[pw.AbstractNode].new(),
+                shortcuts: Vec.[pw.ShortcutPath].new(),
+                shortcut_coords: Vec.[pw.TileCoord].new(),
+                terrain_prox: Vec.[u8].new(),
+                aimap: Vec.[u8].new(),
+                settings_txt: Option.[String].None,
+            }
+        }
+        var parsed_ok = true
+        geom = parse_room_geometry(String.as_str(gtxt)) catch |_| {
+            parsed_ok = false
+            empty_parsed_room_geom()
+        }
+        if !parsed_ok or (geom.width == 0u32) or (geom.height == 0u32) {
+            return CompiledRoomData.{
+                valid: false,
+                geom: move geom,
+                flags: 0u32,
+                nodes: Vec.[pw.AbstractNode].new(),
+                shortcuts: Vec.[pw.ShortcutPath].new(),
+                shortcut_coords: Vec.[pw.TileCoord].new(),
+                terrain_prox: Vec.[u8].new(),
+                aimap: Vec.[u8].new(),
+                settings_txt: Option.[String].None,
+            }
+        }
+    } else {
+        match find_room_geom_file(in vfs, reg_lower, rname) {
+            .Some(gpath) => {
+                let gtxt = fs_ops.read_to_string(String.as_str(gpath)) catch |_| String.new()
+                if String.len(gtxt) > 0usize {
+                    geom = parse_room_geometry(String.as_str(gtxt)) catch |_| move geom
+                }
+            }
+            .None => {},
+        }
+    }
+
+    var flags = item.base_flags
+    if geom.water_level >= 0i32 {
+        flags = flags | pw.ROOM_FLAG_HAS_WATER
+    }
+    if geom.border_solid {
+        flags = flags | pw.ROOM_FLAG_BORDER_SOLID
+    }
+
+    var nodes = Vec.[pw.AbstractNode].new()
+    var shortcuts = Vec.[pw.ShortcutPath].new()
+    var shortcut_coords = Vec.[pw.TileCoord].new()
+    var terrain_prox = Vec.[u8].new()
+    var aimap = Vec.[u8].new()
+    if (geom.width > 0u32) and (geom.height > 0u32) {
+        trace_shortcuts_and_nodes_local(inout geom, flags, inout nodes, inout shortcuts, inout shortcut_coords)
+        compute_terrain_prox_and_aimap_local(in geom, inout terrain_prox, inout aimap)
+    }
+
+    let settings_txt = if item.is_arena {
+        var settings_rel = String.from_str("levels/")
+        String.push_str(inout settings_rel, rname)
+        String.push_str(inout settings_rel, "_settings.txt")
+        match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(settings_rel)) {
+            .Some(sp_abs) => {
+                let st_raw = fs_ops.read_to_string(String.as_str(sp_abs)) catch |_| String.new()
+                if String.len(st_raw) > 0usize {
+                    Option.[String].Some(move st_raw)
+                } else {
+                    Option.[String].None
+                }
+            }
+            .None => Option.[String].None,
+        }
+    } else {
+        find_room_settings_file(in vfs, reg_lower, rname)
+    }
+
+    CompiledRoomData.{
+        valid: true,
+        geom: move geom,
+        flags: flags,
+        nodes: move nodes,
+        shortcuts: move shortcuts,
+        shortcut_coords: move shortcut_coords,
+        terrain_prox: move terrain_prox,
+        aimap: move aimap,
+        settings_txt: move settings_txt,
+    }
+}
+
+fn compile_rooms_par(
+    jobs: view [RoomWorkItem],
+    move out: view mut [Option[CompiledRoomData]],
+    in vfs: vfs_mod.LayeredVfs,
+    task_budget: u32,
+) needs Alloc, Tasks {
+    var o = move out
+    let n = Slice.len(jobs)
+    if (n == 0usize) or (task_budget <= 1u32) or (n <= 1usize) {
+        for i in 0usize..n {
+            o[i] = Option.[CompiledRoomData].Some(compile_one_room(in jobs[i], in vfs))
+        }
+        return
+    }
+    let mid = n / 2usize
+    let left_budget = task_budget / 2u32
+    let right_budget = task_budget - left_budget
+    let left_jobs = Slice.sub(jobs, 0usize, mid)
+    let right_jobs = Slice.sub(jobs, mid, n)
+    let (left_out, right_out) = Slice.split_at_mut(inout o, mid)
+    scope |s| {
+        let t_right = Scope.spawn(inout s, par || needs Alloc, Tasks {
+            compile_rooms_par(right_jobs, move right_out, in vfs, right_budget)
+        })
+        compile_rooms_par(left_jobs, move left_out, in vfs, left_budget)
+        Task.join(move t_right)
+    }
+}
+
 fn compile_arena_levels_region(
     in vfs: vfs_mod.LayeredVfs,
+    threads: u32,
     inout wb: pw.WorldPackBuilder,
     inout compiled_rooms: Vec[CompiledRoomRef],
     inout room_name_to_idx: strmap.StrMap[u32],
-) needs Alloc fails cerr.CompilerError {
-    let level_files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, "levels", ".txt")
+) needs Alloc, Tasks fails cerr.CompilerError {
+    let level_files = vfs_mod.LayeredVfs.collect_resolved_files(in vfs, "levels", ".txt")
     if Vec.len(level_files) == 0usize {
         return
     }
@@ -2570,8 +2781,11 @@ fn compile_arena_levels_region(
     let empty_tpl_map = strmap.StrMap.[usize].new()
     let empty_tpls = Vec.[CompiledTemplate].new()
 
+    var work_items = Vec.[RoomWorkItem].new()
+    var work_lows = Vec.[String].new()
+    var seen_arena = strmap.StrMap.[bool].new()
     for fi in 0usize..Vec.len(level_files) {
-        let rel = String.as_str(level_files[fi])
+        let rel = String.as_str(level_files[fi].rel_path)
         // Only direct children of levels/ (rejects challenges/ and any other nested directory, MultiplayerMenu.cs:265-279).
         let is_direct_level = match fs_path.parent(rel) {
             .Some(parent_dir) => str_mod.eq_ignore_ascii_case(parent_dir, "levels"),
@@ -2588,44 +2802,72 @@ fn compile_arena_levels_region(
             .None => { continue }
         }
         let rlow = str_mod.to_ascii_lower(stem)
-        if strmap.StrMap.contains(in room_name_to_idx, String.as_str(rlow)) {
+        if strmap.StrMap.contains(in room_name_to_idx, String.as_str(rlow)) or
+            strmap.StrMap.contains(in seen_arena, String.as_str(rlow))
+        {
             continue
         }
-        let abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, rel) {
-            .Some(p) => move p,
+        let _ = strmap.StrMap.insert(inout seen_arena, String.as_str(rlow), true)
+        Vec.push(inout work_lows, move rlow)
+        Vec.push(inout work_items, RoomWorkItem.{
+            name: String.from_str(stem),
+            reg_lower: String.from_str("arena"),
+            base_flags: 0u32,
+            direct_geom_abs: String.from_str(String.as_str(level_files[fi].abs_path)),
+            is_arena: true,
+        })
+    }
+
+    let n_work = Vec.len(work_items)
+    var results = Vec.[Option[CompiledRoomData]].with_capacity(n_work)
+    for _ in 0usize..n_work {
+        Vec.push(inout results, Option.[CompiledRoomData].None)
+    }
+    compile_rooms_par(Vec.as_slice(work_items), Vec.as_mut_slice(inout results), in vfs, threads)
+
+    for wi in 0usize..n_work {
+        var rmut = Vec.as_mut_slice(inout results)
+        let data = match std_core.take_option(inout rmut[wi]) {
+            .Some(d) => move d,
             .None => { continue }
         }
-        let gtxt = fs_ops.read_to_string(String.as_str(abs)) catch |_| String.new()
-        if String.len(gtxt) == 0usize {
+        let CompiledRoomData {
+            valid: data_valid,
+            geom: data_geom,
+            flags: data_flags,
+            nodes: data_nodes,
+            shortcuts: data_shortcuts,
+            shortcut_coords: data_coords,
+            terrain_prox: data_prox,
+            aimap: data_aimap,
+            settings_txt: data_settings_txt,
+        } = move data
+        if !data_valid {
             continue
         }
-        var geom = parse_room_geometry(String.as_str(gtxt)) catch |_| { continue }
-        if (geom.width == 0u32) or (geom.height == 0u32) {
-            continue
-        }
-        var flags: u32 = 0u32
-        if geom.water_level >= 0i32 { flags = flags | pw.ROOM_FLAG_HAS_WATER }
-        if geom.border_solid { flags = flags | pw.ROOM_FLAG_BORDER_SOLID }
+        let stem = String.as_str(work_items[wi].name)
+        let rlow = String.as_str(work_lows[wi])
 
         let sc_first = u32.trunc(Vec.len(wb.shortcuts))
         let node_first = u32.trunc(Vec.len(wb.nodes))
-        trace_shortcuts_and_nodes(inout geom, flags, inout wb)
+        append_local_shortcuts_and_nodes(in data_nodes, in data_shortcuts, in data_coords, inout wb)
         let sc_count = u32.trunc(Vec.len(wb.shortcuts)) - sc_first
         let node_count = u32.trunc(Vec.len(wb.nodes)) - node_first
 
         let prox_off = u32.trunc(Vec.len(wb.terrain_prox))
         let ai_off = u32.trunc(Vec.len(wb.aimap))
-        compute_terrain_prox_and_aimap(in geom, inout wb)
+        Vec.extend_from_slice(inout wb.terrain_prox, Vec.as_slice(data_prox))
+        Vec.extend_from_slice(inout wb.aimap, Vec.as_slice(data_aimap))
 
         let cam_first = u32.trunc(Vec.len(wb.cameras))
-        let cam_count = u32.trunc(Vec.len(geom.cameras))
-        for ci in 0usize..Vec.len(geom.cameras) {
-            Vec.push(inout wb.cameras, geom.cameras[ci])
+        let cam_count = u32.trunc(Vec.len(data_geom.cameras))
+        for ci in 0usize..Vec.len(data_geom.cameras) {
+            Vec.push(inout wb.cameras, data_geom.cameras[ci])
         }
         let tile_off = u32.trunc(Vec.len(wb.tiles))
-        let tile_len = u32.trunc(Vec.len(geom.tiles))
-        for ti in 0usize..Vec.len(geom.tiles) {
-            Vec.push(inout wb.tiles, geom.tiles[ti])
+        let tile_len = u32.trunc(Vec.len(data_geom.tiles))
+        for ti in 0usize..Vec.len(data_geom.tiles) {
+            Vec.push(inout wb.tiles, data_geom.tiles[ti])
         }
 
         // Emit RoomExit entries for each NODE_EXIT in the arena room so ArenaGameSession spawn/den logic finds them!
@@ -2659,17 +2901,7 @@ fn compile_arena_levels_region(
         var settings_idx = perr.INVALID_INDEX
         var room_effects = Vec.[ParsedEffectRec].new()
         var room_ambients = Vec.[ParsedAmbientRec].new()
-        var settings_rel = String.from_str("levels/")
-        String.push_str(inout settings_rel, stem)
-        String.push_str(inout settings_rel, "_settings.txt")
-        let arena_settings_txt = match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(settings_rel)) {
-            .Some(sp_abs) => {
-                let st_raw = fs_ops.read_to_string(String.as_str(sp_abs)) catch |_| String.new()
-                if String.len(st_raw) > 0usize { Option.[String].Some(move st_raw) } else { Option.[String].None }
-            }
-            .None => Option.[String].None,
-        }
-        match move arena_settings_txt {
+        match move data_settings_txt {
             .Some(stxt) => {
                 let base_st = pw.RoomSettingsEntry.default_entry()
                 var st = parse_settings_into(
@@ -2709,11 +2941,11 @@ fn compile_arena_levels_region(
             name_len: 0u32,
             region_idx: next_reg_idx,
             subregion_idx: perr.INVALID_INDEX,
-            width: geom.width,
-            height: geom.height,
-            water_level: geom.water_level,
-            default_water: geom.default_water,
-            flags: flags,
+            width: data_geom.width,
+            height: data_geom.height,
+            water_level: data_geom.water_level,
+            default_water: data_geom.default_water,
+            flags: data_flags,
             camera_first: cam_first,
             camera_count: cam_count,
             tile_offset: tile_off,
@@ -2738,7 +2970,7 @@ fn compile_arena_levels_region(
             aimap_offset: ai_off,
             reserved: 0u32,
         }) catch |_| { fail cerr.CompilerError.PackError }
-        let _ = strmap.StrMap.insert(inout room_name_to_idx, String.as_str(rlow), added_idx)
+        let _ = strmap.StrMap.insert(inout room_name_to_idx, rlow, added_idx)
         Vec.push(inout compiled_rooms, CompiledRoomRef.{
             name: String.from_str(stem),
             region_code: String.from_str("arena"),
@@ -2778,8 +3010,14 @@ pub fn compile_world(
     in vfs: vfs_mod.LayeredVfs,
     in region_filter: Vec[String],
     inout wb: pw.WorldPackBuilder,
-) -> Vec[CompiledRoomRef] needs Alloc fails cerr.CompilerError {
-    compile_world_with_arenas(in vfs, in region_filter, region_filter_contains_arena(in region_filter), inout wb)?
+) -> Vec[CompiledRoomRef] needs Alloc, Tasks fails cerr.CompilerError {
+    compile_world_with_arenas_par(
+        in vfs,
+        in region_filter,
+        region_filter_contains_arena(in region_filter),
+        1u32,
+        inout wb,
+    )?
 }
 
 pub fn compile_world_with_arenas(
@@ -2787,7 +3025,17 @@ pub fn compile_world_with_arenas(
     in region_filter: Vec[String],
     include_arenas: bool,
     inout wb: pw.WorldPackBuilder,
-) -> Vec[CompiledRoomRef] needs Alloc fails cerr.CompilerError {
+) -> Vec[CompiledRoomRef] needs Alloc, Tasks fails cerr.CompilerError {
+    compile_world_with_arenas_par(in vfs, in region_filter, include_arenas, 1u32, inout wb)?
+}
+
+pub fn compile_world_with_arenas_par(
+    in vfs: vfs_mod.LayeredVfs,
+    in region_filter: Vec[String],
+    include_arenas: bool,
+    threads: u32,
+    inout wb: pw.WorldPackBuilder,
+) -> Vec[CompiledRoomRef] needs Alloc, Tasks fails cerr.CompilerError {
     pw.WorldPackBuilder.populate_default_static_world(inout wb) catch |_| { fail cerr.CompilerError.PackError }
     compile_gates(in vfs, inout wb) catch |_| { fail cerr.CompilerError.PackError }
     compile_dialogues(in vfs, inout wb) catch |_| { fail cerr.CompilerError.PackError }
@@ -3052,8 +3300,44 @@ pub fn compile_world_with_arenas(
         let first_shelter = u32.trunc(Vec.len(wb.shelters))
         var shelter_count: u32 = 0u32
 
-        // Compile every room declared in world_<reg>.txt.
-        for rmi in 0usize..Vec.len(parsed_world.rooms) {
+        // Pre-compile all new rooms in this region in parallel (deterministic order preserved on commit).
+        let n_reg_rooms = Vec.len(parsed_world.rooms)
+        var room_work_items = Vec.[RoomWorkItem].new()
+        var room_work_slot = Vec.[usize].with_capacity(n_reg_rooms)
+        var batch_seen = strmap.StrMap.[bool].new()
+        for rmi in 0usize..n_reg_rooms {
+            let rname = String.as_str(parsed_world.rooms[rmi].name)
+            let rlow = str_mod.to_ascii_lower(rname)
+            if strmap.StrMap.contains(in room_name_to_idx, String.as_str(rlow)) or
+                strmap.StrMap.contains(in batch_seen, String.as_str(rlow))
+            {
+                Vec.push(inout room_work_slot, usize.MAX)
+            } else {
+                let _ = strmap.StrMap.insert(inout batch_seen, String.as_str(rlow), true)
+                Vec.push(inout room_work_slot, Vec.len(room_work_items))
+                Vec.push(inout room_work_items, RoomWorkItem.{
+                    name: String.from_str(rname),
+                    reg_lower: String.from_str(String.as_str(reg_lower)),
+                    base_flags: parsed_world.rooms[rmi].flags,
+                    direct_geom_abs: String.new(),
+                    is_arena: false,
+                })
+            }
+        }
+        let n_work = Vec.len(room_work_items)
+        var compiled_room_data = Vec.[Option[CompiledRoomData]].with_capacity(n_work)
+        for _ in 0usize..n_work {
+            Vec.push(inout compiled_room_data, Option.[CompiledRoomData].None)
+        }
+        compile_rooms_par(
+            Vec.as_slice(room_work_items),
+            Vec.as_mut_slice(inout compiled_room_data),
+            in vfs,
+            threads,
+        )
+
+        // Commit every room declared in world_<reg>.txt sequentially in exact deterministic order.
+        for rmi in 0usize..n_reg_rooms {
             let rname = String.as_str(parsed_world.rooms[rmi].name)
             let rlow = str_mod.to_ascii_lower(rname)
             // Merge inter-region gate rooms (e.g. GATE_SU_HI declared in both SU and HI) into existing room slots.
@@ -3204,58 +3488,55 @@ pub fn compile_world_with_arenas(
                 .None => {},
             }
 
-            var geom = ParsedRoomGeom.{
-                width: 0u32,
-                height: 0u32,
-                water_level: -1i32,
-                default_water: 0i32,
-                border_solid: true,
-                cameras: Vec.[pw.CameraPos].new(),
-                tiles: Vec.[pw.TileCell].new(),
-                sc_code: Vec.[u8].new(),
+            var cdata_mut = Vec.as_mut_slice(inout compiled_room_data)
+            let work_slot = room_work_slot[rmi]
+            let data = match std_core.take_option(inout cdata_mut[work_slot]) {
+                .Some(d) => move d,
+                .None => CompiledRoomData.{
+                    valid: true,
+                    geom: empty_parsed_room_geom(),
+                    flags: parsed_world.rooms[rmi].flags,
+                    nodes: Vec.[pw.AbstractNode].new(),
+                    shortcuts: Vec.[pw.ShortcutPath].new(),
+                    shortcut_coords: Vec.[pw.TileCoord].new(),
+                    terrain_prox: Vec.[u8].new(),
+                    aimap: Vec.[u8].new(),
+                    settings_txt: Option.[String].None,
+                },
             }
-            match find_room_geom_file(in vfs, String.as_str(reg_lower), rname) {
-                .Some(gpath) => {
-                    let gtxt = fs_ops.read_to_string(String.as_str(gpath)) catch |_| String.new()
-                    if String.len(gtxt) > 0usize {
-                        geom = parse_room_geometry(String.as_str(gtxt)) catch |_| move geom
-                    }
-                }
-                .None => {},
-            }
-
-            var flags = parsed_world.rooms[rmi].flags
-            if geom.water_level >= 0i32 {
-                flags = flags | pw.ROOM_FLAG_HAS_WATER
-            }
-            if geom.border_solid {
-                flags = flags | pw.ROOM_FLAG_BORDER_SOLID
-            }
+            let CompiledRoomData {
+                valid: _data_valid,
+                geom: data_geom,
+                flags: flags,
+                nodes: data_nodes,
+                shortcuts: data_shortcuts,
+                shortcut_coords: data_coords,
+                terrain_prox: data_prox,
+                aimap: data_aimap,
+                settings_txt: data_settings_txt,
+            } = move data
 
             let sc_first = u32.trunc(Vec.len(wb.shortcuts))
             let node_first = u32.trunc(Vec.len(wb.nodes))
-            if (geom.width > 0u32) and (geom.height > 0u32) {
-                trace_shortcuts_and_nodes(inout geom, flags, inout wb)
-            }
+            append_local_shortcuts_and_nodes(in data_nodes, in data_shortcuts, in data_coords, inout wb)
             let sc_count = u32.trunc(Vec.len(wb.shortcuts)) - sc_first
             let node_count = u32.trunc(Vec.len(wb.nodes)) - node_first
 
             let prox_off = u32.trunc(Vec.len(wb.terrain_prox))
             let ai_off = u32.trunc(Vec.len(wb.aimap))
-            if (geom.width > 0u32) and (geom.height > 0u32) {
-                compute_terrain_prox_and_aimap(in geom, inout wb)
-            }
+            Vec.extend_from_slice(inout wb.terrain_prox, Vec.as_slice(data_prox))
+            Vec.extend_from_slice(inout wb.aimap, Vec.as_slice(data_aimap))
 
             let cam_first = u32.trunc(Vec.len(wb.cameras))
-            let cam_count = u32.trunc(Vec.len(geom.cameras))
-            for ci in 0usize..Vec.len(geom.cameras) {
-                Vec.push(inout wb.cameras, geom.cameras[ci])
+            let cam_count = u32.trunc(Vec.len(data_geom.cameras))
+            for ci in 0usize..Vec.len(data_geom.cameras) {
+                Vec.push(inout wb.cameras, data_geom.cameras[ci])
             }
 
             let tile_off = u32.trunc(Vec.len(wb.tiles))
-            let tile_len = u32.trunc(Vec.len(geom.tiles))
-            for ti in 0usize..Vec.len(geom.tiles) {
-                Vec.push(inout wb.tiles, geom.tiles[ti])
+            let tile_len = u32.trunc(Vec.len(data_geom.tiles))
+            for ti in 0usize..Vec.len(data_geom.tiles) {
+                Vec.push(inout wb.tiles, data_geom.tiles[ti])
             }
 
             // Room settings + effects + placed objects + ambient sounds + triggers.
@@ -3270,7 +3551,7 @@ pub fn compile_world_with_arenas(
             var settings_tpl_idx = perr.INVALID_INDEX
             var room_effects = Vec.[ParsedEffectRec].new()
             var room_ambients = Vec.[ParsedAmbientRec].new()
-            match find_room_settings_file(in vfs, String.as_str(reg_lower), rname) {
+            match move data_settings_txt {
                 .Some(stxt) => {
                     var base_st = pw.RoomSettingsEntry.default_entry()
                     base_st.palette = default_palette
@@ -3551,10 +3832,10 @@ pub fn compile_world_with_arenas(
                 name_len: 0u32,
                 region_idx: next_reg_idx,
                 subregion_idx: room_subreg_idx,
-                width: geom.width,
-                height: geom.height,
-                water_level: geom.water_level,
-                default_water: geom.default_water,
+                width: data_geom.width,
+                height: data_geom.height,
+                water_level: data_geom.water_level,
+                default_water: data_geom.default_water,
                 flags: flags,
                 camera_first: cam_first,
                 camera_count: cam_count,
@@ -3758,7 +4039,7 @@ pub fn compile_world_with_arenas(
     }
 
     if include_arenas {
-        compile_arena_levels_region(in vfs, inout wb, inout compiled_rooms, inout room_name_to_idx)?
+        compile_arena_levels_region(in vfs, threads, inout wb, inout compiled_rooms, inout room_name_to_idx)?
     }
 
     move compiled_rooms

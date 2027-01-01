@@ -6,9 +6,11 @@
 module cli/assets/vfs
 
 import cli/assets/error as cerr
+import std/algo as algo
 import std/collections/str_map as strmap
 import std/fs/ops as fs_ops
 import std/fs/path as fs_path
+import std/mem as mem
 import std/strconv as strconv
 import std/text/str as str_mod
 
@@ -1345,19 +1347,246 @@ pub fn apply_modify_directives(base_text: Str, patch_text: Str) -> String needs 
     apply_modify_directives_for_path(base_text, patch_text, "")
 }
 
+// One resolved file entry returned by pre-indexed LayeredVfs directory queries.
+pub struct ResolvedFile {
+    rel_path: String,
+    abs_path: String,
+}
+
+struct LayerFile {
+    rel_path: String,
+    rel_lower: String,
+    abs_path: String,
+}
+
+struct LayerIndex {
+    root: String,
+    has_modify: bool,
+    file_map: strmap.StrMap[usize],
+    files: Vec[LayerFile],
+}
+
+fn cmp_string_bytes(in a: String, in b: String) -> i32 {
+    mem.compare_bytes(String.as_str(a), String.as_str(b))
+}
+
+fn cmp_layer_file_lower(in a: LayerFile, in b: LayerFile) -> i32 {
+    mem.compare_bytes(String.as_str(a.rel_lower), String.as_str(b.rel_lower))
+}
+
+// Normalizes a relative path (backslash -> '/', collapses '.' and duplicate '/'),
+// rejecting absolute paths, Windows drive prefixes, and parent ("..") traversal.
+// Returns (original-case normalized path, ASCII-lowercased normalized path).
+fn normalize_rel_parts(rel_path: Str) -> Option[(String, String)] needs Alloc {
+    if fs_path.is_absolute(rel_path) or fs_path.has_windows_drive(rel_path) {
+        return Option.[(String, String)].None
+    }
+    let norm_owned = str_mod.replace(rel_path, "\\", "/")
+    let norm = String.as_str(norm_owned)
+    if (Slice.len(norm) > 0usize) and (norm[0usize] == 47u8) {
+        return Option.[(String, String)].None
+    }
+    var orig = String.with_capacity(Slice.len(norm))
+    let spans = str_mod.split(norm, "/")
+    for i in 0usize..Vec.len(spans) {
+        let comp = str_mod.span_slice(norm, spans[i])
+        if (Slice.len(comp) == 0usize) or (comp == ".") {
+            continue
+        }
+        if comp == ".." {
+            return Option.[(String, String)].None
+        }
+        if String.len(orig) > 0usize {
+            String.push_str(inout orig, "/")
+        }
+        String.push_str(inout orig, comp)
+    }
+    let low = str_mod.to_ascii_lower(String.as_str(orig))
+    Option.[(String, String)].Some((move orig, move low))
+}
+
+fn normalize_rel_lower(rel_path: Str) -> Option[String] needs Alloc {
+    match normalize_rel_parts(rel_path) {
+        .Some((_, low)) => Option.[String].Some(move low),
+        .None => Option.[String].None,
+    }
+}
+
+fn empty_layer_index() -> LayerIndex {
+    LayerIndex.{
+        root: String.new(),
+        has_modify: false,
+        file_map: strmap.StrMap.[usize].new(),
+        files: Vec.[LayerFile].new(),
+    }
+}
+
+fn index_layer_walk(
+    cur_abs: Str,
+    cur_rel: Str,
+    cur_rel_lower: Str,
+    depth: usize,
+    skip_sa_special: bool,
+    skip_mod_v1: Str,
+    skip_mod_v2: Str,
+    inout idx: LayerIndex,
+) needs Alloc {
+    if depth >= MAX_WALK_DEPTH {
+        return
+    }
+    var entries = fs_ops.read_dir(cur_abs) catch |_| {
+        return
+    }
+    algo.sort_vec_by(inout entries, cmp_string_bytes)
+    for i in 0usize..Vec.len(entries) {
+        let name = String.as_str(entries[i])
+        let name_low_owned = str_mod.to_ascii_lower(name)
+        let nlow = String.as_str(name_low_owned)
+        if depth == 0usize {
+            if skip_sa_special and ((nlow == "mods") or (nlow == "consolefiles") or (nlow == "mergedmods")) {
+                continue
+            }
+            if (Slice.len(skip_mod_v1) > 0usize) and (nlow == skip_mod_v1) {
+                continue
+            }
+            if (Slice.len(skip_mod_v2) > 0usize) and (nlow == skip_mod_v2) {
+                continue
+            }
+        }
+        let child_abs = fs_path.join(cur_abs, name)
+        let lmeta = fs_ops.lstat(String.as_str(child_abs)) catch |_| { continue }
+        let kind_code: u8 = match lmeta.kind {
+            .Directory => 1u8,
+            .Regular => 2u8,
+            _ => 0u8,
+        }
+        if kind_code == 0u8 {
+            continue
+        }
+        var child_rel = String.with_capacity(Slice.len(cur_rel) + Slice.len(name) + 1usize)
+        var child_rel_low = String.with_capacity(Slice.len(cur_rel_lower) + Slice.len(nlow) + 1usize)
+        if Slice.len(cur_rel) > 0usize {
+            String.push_str(inout child_rel, cur_rel)
+            String.push_str(inout child_rel, "/")
+            String.push_str(inout child_rel_low, cur_rel_lower)
+            String.push_str(inout child_rel_low, "/")
+        }
+        String.push_str(inout child_rel, name)
+        String.push_str(inout child_rel_low, nlow)
+
+        if kind_code == 1u8 {
+            if (depth == 0usize) and (nlow == "modify") {
+                idx.has_modify = true
+            }
+            index_layer_walk(
+                String.as_str(child_abs),
+                String.as_str(child_rel),
+                String.as_str(child_rel_low),
+                depth + 1usize,
+                false,
+                "",
+                "",
+                inout idx,
+            )
+        } else {
+            if !strmap.StrMap.contains(in idx.file_map, String.as_str(child_rel_low)) {
+                let fidx = Vec.len(idx.files)
+                let _ = strmap.StrMap.insert(inout idx.file_map, String.as_str(child_rel_low), fidx)
+                Vec.push(inout idx.files, LayerFile.{
+                    rel_path: move child_rel,
+                    rel_lower: move child_rel_low,
+                    abs_path: move child_abs,
+                })
+            }
+        }
+    }
+}
+
+fn index_layer_root(
+    root: Str,
+    skip_sa_special: bool,
+    skip_mod_v1: Str,
+    skip_mod_v2: Str,
+) -> LayerIndex needs Alloc {
+    var idx = LayerIndex.{
+        root: String.from_str(root),
+        has_modify: false,
+        file_map: strmap.StrMap.[usize].new(),
+        files: Vec.[LayerFile].new(),
+    }
+    if Slice.len(root) > 0usize {
+        index_layer_walk(root, "", "", 0usize, skip_sa_special, skip_mod_v1, skip_mod_v2, inout idx)
+    }
+    move idx
+}
+
+fn layer_lookup_abs(in layer: LayerIndex, rel_lower: Str) -> Option[Str] {
+    match strmap.StrMap.get(in layer.file_map, rel_lower) {
+        .Some(idx) => Option.[Str].Some(String.as_str(layer.files[idx].abs_path)),
+        .None => Option.[Str].None,
+    }
+}
+
+fn merge_layer_into_resolved(
+    in layer: LayerIndex,
+    inout seen: strmap.StrMap[bool],
+    inout out: Vec[LayerFile],
+) needs Alloc {
+    for i in 0usize..Vec.len(layer.files) {
+        let rlow = String.as_str(layer.files[i].rel_lower)
+        if !strmap.StrMap.contains(in seen, rlow) {
+            let _ = strmap.StrMap.insert(inout seen, rlow, true)
+            Vec.push(inout out, LayerFile.{
+                rel_path: String.from_str(String.as_str(layer.files[i].rel_path)),
+                rel_lower: String.from_str(rlow),
+                abs_path: String.from_str(String.as_str(layer.files[i].abs_path)),
+            })
+        }
+    }
+}
+
+fn lower_bound_resolved(in files: Vec[LayerFile], prefix: Str) -> usize {
+    var lo: usize = 0usize
+    var hi: usize = Vec.len(files)
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2usize)
+        if mem.compare_bytes(String.as_str(files[mid].rel_lower), prefix) < 0i32 {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn path_basename_slice(p: Str) -> Str {
+    match str_mod.rfind(p, "/") {
+        .Some(pos) => Slice.sub(p, pos + 1usize, Slice.len(p)),
+        .None => p,
+    }
+}
+
 // One enabled mod's folder tiers ordered highest-to-lowest priority:
 // [mods/<mod>/<game_version>/, mods/<mod>/newest/, mods/<mod>/].
 struct ModLayer {
-    tiers: Vec[String],
+    tiers: Vec[LayerIndex],
 }
 
 pub struct LayeredVfs {
     data_dir: String,
     streaming_dir: String,
-    console_dir: String,
-    merged_dir: String,
+    streaming_index: LayerIndex,
+    console_index: LayerIndex,
+    merged_index: LayerIndex,
     // Ordered lowest-to-highest mod priority across enabled mods.
     mod_layers: Vec[ModLayer],
+    any_mod_has_modify: bool,
+    // Pre-merged highest-priority files across all layers, sorted ascending by rel_lower.
+    resolved_files: Vec[LayerFile],
+    resolved_map: strmap.StrMap[usize],
 }
 
 impl LayeredVfs {
@@ -1390,10 +1619,12 @@ impl LayeredVfs {
             }
             .None => {},
         }
+        let game_version_low = str_mod.to_ascii_lower(String.as_str(game_version))
 
         // Resolve consolefiles/<dlc>/ subfolder matching AssetManager.GetConsoleFilesSubfolder().
         var has_msc = false
         var has_watcher = false
+        var any_mod_has_modify = false
         var mod_layers = Vec.[ModLayer].new()
         for i in 0usize..Vec.len(mods) {
             let mname = str_mod.trim(String.as_str(mods[i]))
@@ -1410,13 +1641,18 @@ impl LayeredVfs {
                 .Some(mpath) => {
                     if fs_ops.is_dir(String.as_str(mpath)) {
                         let mp_str = String.as_str(mpath)
-                        var tiers = Vec.[String].new()
+                        var tiers = Vec.[LayerIndex].new()
+                        var skip_v1 = String.new()
+                        var skip_v2 = String.new()
                         // Highest-to-lowest priority within this mod: <game_version> -> newest -> root.
                         if String.len(game_version) > 0usize {
                             match resolve_case_insensitive(mp_str, String.as_str(game_version)) {
                                 .Some(vpath) => {
                                     if fs_ops.is_dir(String.as_str(vpath)) {
-                                        Vec.push(inout tiers, move vpath)
+                                        let tidx = index_layer_root(String.as_str(vpath), false, "", "")
+                                        if tidx.has_modify { any_mod_has_modify = true }
+                                        Vec.push(inout tiers, move tidx)
+                                        skip_v1 = String.from_str(String.as_str(game_version_low))
                                     }
                                 }
                                 .None => {},
@@ -1425,12 +1661,22 @@ impl LayeredVfs {
                         match resolve_case_insensitive(mp_str, "newest") {
                             .Some(npath) => {
                                 if fs_ops.is_dir(String.as_str(npath)) {
-                                    Vec.push(inout tiers, move npath)
+                                    let tidx = index_layer_root(String.as_str(npath), false, "", "")
+                                    if tidx.has_modify { any_mod_has_modify = true }
+                                    Vec.push(inout tiers, move tidx)
+                                    skip_v2 = String.from_str("newest")
                                 }
                             }
                             .None => {},
                         }
-                        Vec.push(inout tiers, String.from_str(mp_str))
+                        let root_idx = index_layer_root(
+                            mp_str,
+                            false,
+                            String.as_str(skip_v1),
+                            String.as_str(skip_v2),
+                        )
+                        if root_idx.has_modify { any_mod_has_modify = true }
+                        Vec.push(inout tiers, move root_idx)
                         Vec.push(inout mod_layers, ModLayer.{ tiers: move tiers })
                     }
                 }
@@ -1438,7 +1684,7 @@ impl LayeredVfs {
             }
         }
 
-        var console_dir = String.new()
+        var console_index = empty_layer_index()
         let dlc_sub = if has_msc and has_watcher {
             "consolefiles/moreslugcatswatcher"
         } else if has_watcher {
@@ -1452,29 +1698,63 @@ impl LayeredVfs {
             match resolve_case_insensitive(sa_str, dlc_sub) {
                 .Some(cpath) => {
                     if fs_ops.is_dir(String.as_str(cpath)) {
-                        console_dir = move cpath
+                        console_index = index_layer_root(String.as_str(cpath), false, "", "")
                     }
                 }
                 .None => {},
             }
         }
 
-        var merged_dir = String.new()
+        var merged_index = empty_layer_index()
         match resolve_case_insensitive(sa_str, "mergedmods") {
             .Some(mpath) => {
                 if fs_ops.is_dir(String.as_str(mpath)) {
-                    merged_dir = move mpath
+                    merged_index = index_layer_root(String.as_str(mpath), false, "", "")
                 }
             }
             .None => {},
         }
 
+        let streaming_index = index_layer_root(sa_str, true, "", "")
+
+        // Pre-merge winning file paths in exact Rain World AssetManager priority order, then sort by rel_lower.
+        var seen = strmap.StrMap.[bool].new()
+        var resolved_files = Vec.[LayerFile].new()
+        if String.len(merged_index.root) > 0usize {
+            merge_layer_into_resolved(in merged_index, inout seen, inout resolved_files)
+        }
+        var mi = Vec.len(mod_layers)
+        loop {
+            if mi == 0usize {
+                break
+            }
+            mi = mi - 1usize
+            for ti in 0usize..Vec.len(mod_layers[mi].tiers) {
+                merge_layer_into_resolved(in mod_layers[mi].tiers[ti], inout seen, inout resolved_files)
+            }
+        }
+        if String.len(console_index.root) > 0usize {
+            merge_layer_into_resolved(in console_index, inout seen, inout resolved_files)
+        }
+        merge_layer_into_resolved(in streaming_index, inout seen, inout resolved_files)
+
+        algo.sort_vec_by(inout resolved_files, cmp_layer_file_lower)
+        var resolved_map = strmap.StrMap.[usize].new()
+        strmap.StrMap.reserve(inout resolved_map, Vec.len(resolved_files))
+        for i in 0usize..Vec.len(resolved_files) {
+            let _ = strmap.StrMap.insert(inout resolved_map, String.as_str(resolved_files[i].rel_lower), i)
+        }
+
         Self.{
             data_dir: move data_dir,
             streaming_dir: move sa_dir,
-            console_dir: move console_dir,
-            merged_dir: move merged_dir,
+            streaming_index: move streaming_index,
+            console_index: move console_index,
+            merged_index: move merged_index,
             mod_layers: move mod_layers,
+            any_mod_has_modify: any_mod_has_modify,
+            resolved_files: move resolved_files,
+            resolved_map: move resolved_map,
         }
     }
 
@@ -1490,69 +1770,42 @@ impl LayeredVfs {
         Vec.len(self.mod_layers)
     }
 
+    // Returns true when rel_path exists as a regular file in any active layer (O(1), zero syscalls).
+    pub fn exists(in self: Self, rel_path: Str) -> bool needs Alloc {
+        match normalize_rel_lower(rel_path) {
+            .Some(low) => strmap.StrMap.contains(in self.resolved_map, String.as_str(low)),
+            .None => false,
+        }
+    }
+
     // Resolves the highest-priority concrete file path in Rain World AssetManager order:
     // mergedmods/ -> mods/<mod>/<version>/ -> mods/<mod>/newest/ -> mods/<mod>/ -> consolefiles/<dlc>/ -> StreamingAssets/.
     pub fn resolve_file(in self: Self, rel_path: Str) -> Option[String] needs Alloc {
-        if String.len(self.merged_dir) > 0usize {
-            match resolve_case_insensitive(String.as_str(self.merged_dir), rel_path) {
-                .Some(p) => {
-                    if fs_ops.is_file(String.as_str(p)) {
-                        return Option.[String].Some(move p)
-                    }
-                }
-                .None => {},
-            }
+        let low = match normalize_rel_lower(rel_path) {
+            .Some(s) => move s,
+            .None => { return Option.[String].None }
         }
-        var i = Vec.len(self.mod_layers)
-        loop {
-            if i == 0usize {
-                break
-            }
-            i = i - 1usize
-            let tlen = Vec.len(self.mod_layers[i].tiers)
-            for ti in 0usize..tlen {
-                match resolve_case_insensitive(String.as_str(self.mod_layers[i].tiers[ti]), rel_path) {
-                    .Some(p) => {
-                        if fs_ops.is_file(String.as_str(p)) {
-                            return Option.[String].Some(move p)
-                        }
-                    }
-                    .None => {},
-                }
-            }
+        match strmap.StrMap.get(in self.resolved_map, String.as_str(low)) {
+            .Some(idx) => Option.[String].Some(String.from_str(String.as_str(self.resolved_files[idx].abs_path))),
+            .None => Option.[String].None,
         }
-        if String.len(self.console_dir) > 0usize {
-            match resolve_case_insensitive(String.as_str(self.console_dir), rel_path) {
-                .Some(p) => {
-                    if fs_ops.is_file(String.as_str(p)) {
-                        return Option.[String].Some(move p)
-                    }
-                }
-                .None => {},
-            }
-        }
-        match resolve_case_insensitive(String.as_str(self.streaming_dir), rel_path) {
-            .Some(p) => {
-                if fs_ops.is_file(String.as_str(p)) {
-                    return Option.[String].Some(move p)
-                }
-            }
-            .None => {},
-        }
-        Option.[String].None
     }
 
     // Reads a text file with full layered replacement + per-mod shadowed modify/ directive merging
-    // (ModManager.cs:4262-4306).
+    // (ModManager.cs:4262-4306) using pre-indexed layer maps (zero read_dir / stat syscalls).
     pub fn read_merged_text(in self: Self, rel_path: Str) -> Option[String] needs Alloc {
+        let rel_low_owned = match normalize_rel_lower(rel_path) {
+            .Some(s) => move s,
+            .None => { return Option.[String].None }
+        }
+        let rel_low = String.as_str(rel_low_owned)
+
         // mergedmods/ holds pre-merged highest-priority files when present (AssetManager.ResolveFilePath).
-        if String.len(self.merged_dir) > 0usize {
-            match resolve_case_insensitive(String.as_str(self.merged_dir), rel_path) {
+        if String.len(self.merged_index.root) > 0usize {
+            match layer_lookup_abs(in self.merged_index, rel_low) {
                 .Some(p) => {
-                    if fs_ops.is_file(String.as_str(p)) {
-                        let s = fs_ops.read_to_string(String.as_str(p)) catch |_| String.new()
-                        return Option.[String].Some(move s)
-                    }
+                    let s = fs_ops.read_to_string(p) catch |_| String.new()
+                    return Option.[String].Some(move s)
                 }
                 .None => {},
             }
@@ -1560,54 +1813,53 @@ impl LayeredVfs {
 
         var content = String.new()
         var found = false
-        match resolve_case_insensitive(String.as_str(self.streaming_dir), rel_path) {
+        match layer_lookup_abs(in self.streaming_index, rel_low) {
             .Some(p) => {
-                if fs_ops.is_file(String.as_str(p)) {
-                    let s = fs_ops.read_to_string(String.as_str(p)) catch |_| String.new()
-                    content = move s
-                    found = true
-                }
+                let s = fs_ops.read_to_string(p) catch |_| String.new()
+                content = move s
+                found = true
             }
             .None => {},
         }
-        if String.len(self.console_dir) > 0usize {
-            match resolve_case_insensitive(String.as_str(self.console_dir), rel_path) {
+        if String.len(self.console_index.root) > 0usize {
+            match layer_lookup_abs(in self.console_index, rel_low) {
                 .Some(p) => {
-                    if fs_ops.is_file(String.as_str(p)) {
-                        let s = fs_ops.read_to_string(String.as_str(p)) catch |_| String.new()
-                        content = move s
-                        found = true
-                    }
+                    let s = fs_ops.read_to_string(p) catch |_| String.new()
+                    content = move s
+                    found = true
                 }
                 .None => {},
             }
         }
-        let mod_rel = fs_path.join("modify", rel_path)
+        var mod_rel_low = String.new()
+        if self.any_mod_has_modify and (Slice.len(rel_low) > 0usize) {
+            mod_rel_low = String.with_capacity(Slice.len(rel_low) + 7usize)
+            String.push_str(inout mod_rel_low, "modify/")
+            String.push_str(inout mod_rel_low, rel_low)
+        }
+        let mod_rel_s = String.as_str(mod_rel_low)
         for i in 0usize..Vec.len(self.mod_layers) {
             // Within one mod, check versioned -> newest -> root and apply ONLY the highest-priority
             // direct override or modify/ patch found for that mod (ModManager.cs:4274-4306).
             let tlen = Vec.len(self.mod_layers[i].tiers)
             for ti in 0usize..tlen {
-                let mroot = String.as_str(self.mod_layers[i].tiers[ti])
                 var matched_tier = false
-                match resolve_case_insensitive(mroot, rel_path) {
+                match layer_lookup_abs(in self.mod_layers[i].tiers[ti], rel_low) {
                     .Some(p) => {
-                        if fs_ops.is_file(String.as_str(p)) {
-                            let s = fs_ops.read_to_string(String.as_str(p)) catch |_| String.new()
-                            content = move s
-                            found = true
-                            matched_tier = true
-                        }
+                        let s = fs_ops.read_to_string(p) catch |_| String.new()
+                        content = move s
+                        found = true
+                        matched_tier = true
                     }
                     .None => {},
                 }
                 if matched_tier {
                     break
                 }
-                match resolve_case_insensitive(mroot, String.as_str(mod_rel)) {
-                    .Some(mp) => {
-                        if fs_ops.is_file(String.as_str(mp)) {
-                            let patch = fs_ops.read_to_string(String.as_str(mp)) catch |_| String.new()
+                if self.mod_layers[i].tiers[ti].has_modify and (Slice.len(mod_rel_s) > 0usize) {
+                    match layer_lookup_abs(in self.mod_layers[i].tiers[ti], mod_rel_s) {
+                        .Some(mp) => {
+                            let patch = fs_ops.read_to_string(mp) catch |_| String.new()
                             content = apply_modify_directives_for_path(
                                 String.as_str(content),
                                 String.as_str(patch),
@@ -1616,8 +1868,8 @@ impl LayeredVfs {
                             found = true
                             matched_tier = true
                         }
+                        .None => {},
                     }
-                    .None => {},
                 }
                 if matched_tier {
                     break
@@ -1630,88 +1882,81 @@ impl LayeredVfs {
         Option.[String].Some(move content)
     }
 
-    // Lists all unique relative file paths under rel_dir across base, consolefiles, mods, and mergedmods (recursive).
-    pub fn collect_files_recursive(in self: Self, rel_dir: Str, ext_filter: Str) -> Vec[String] needs Alloc {
-        var seen = strmap.StrMap.[bool].new()
-        var out = Vec.[String].new()
-        if String.len(self.merged_dir) > 0usize {
-            collect_dir_into(String.as_str(self.merged_dir), rel_dir, ext_filter, 0usize, inout seen, inout out)
+    // Lists all resolved (rel_path, abs_path) files under rel_dir matching optional filename prefix
+    // (matched ASCII case-insensitively) and extension filter, in deterministic sorted order with zero syscalls.
+    pub fn collect_resolved_files_with_name_prefix(
+        in self: Self,
+        rel_dir: Str,
+        name_prefix: Str,
+        ext_filter: Str,
+    ) -> Vec[ResolvedFile] needs Alloc {
+        let (norm_dir, dir_low) = match normalize_rel_parts(rel_dir) {
+            .Some(pair) => move pair,
+            .None => { return Vec.[ResolvedFile].new() }
         }
-        var i = Vec.len(self.mod_layers)
-        loop {
-            if i == 0usize {
+        let dir_s = String.as_str(norm_dir)
+        let dir_low_s = String.as_str(dir_low)
+        var prefix = String.with_capacity(Slice.len(dir_low_s) + 1usize)
+        if Slice.len(dir_low_s) > 0usize {
+            String.push_str(inout prefix, dir_low_s)
+            String.push_str(inout prefix, "/")
+        }
+        let prefix_s = String.as_str(prefix)
+        let ext_low_owned = str_mod.to_ascii_lower(ext_filter)
+        let ext_low = String.as_str(ext_low_owned)
+        let name_pfx_owned = str_mod.to_ascii_lower(name_prefix)
+        let name_pfx = String.as_str(name_pfx_owned)
+
+        var out = Vec.[ResolvedFile].new()
+        let start = if Slice.len(prefix_s) > 0usize {
+            lower_bound_resolved(in self.resolved_files, prefix_s)
+        } else {
+            0usize
+        }
+        let total = Vec.len(self.resolved_files)
+        for i in start..total {
+            let rlow = String.as_str(self.resolved_files[i].rel_lower)
+            if (Slice.len(prefix_s) > 0usize) and (!str_mod.starts_with(rlow, prefix_s)) {
                 break
             }
-            i = i - 1usize
-            let tlen = Vec.len(self.mod_layers[i].tiers)
-            for ti in 0usize..tlen {
-                collect_dir_into(
-                    String.as_str(self.mod_layers[i].tiers[ti]),
-                    rel_dir,
-                    ext_filter,
-                    0usize,
-                    inout seen,
-                    inout out,
-                )
-            }
-        }
-        if String.len(self.console_dir) > 0usize {
-            collect_dir_into(String.as_str(self.console_dir), rel_dir, ext_filter, 0usize, inout seen, inout out)
-        }
-        collect_dir_into(String.as_str(self.streaming_dir), rel_dir, ext_filter, 0usize, inout seen, inout out)
-        move out
-    }
-}
-
-fn collect_dir_into(
-    root: Str,
-    rel_dir: Str,
-    ext_filter: Str,
-    depth: usize,
-    inout seen: strmap.StrMap[bool],
-    inout out: Vec[String],
-) needs Alloc {
-    if depth >= MAX_WALK_DEPTH {
-        return
-    }
-    let resolved = match resolve_case_insensitive(root, rel_dir) {
-        .Some(p) => move p,
-        .None => { return }
-    }
-    if !fs_ops.is_dir(String.as_str(resolved)) {
-        return
-    }
-    let entries = fs_ops.read_dir(String.as_str(resolved)) catch |_| {
-        return
-    }
-    for i in 0usize..Vec.len(entries) {
-        let name = String.as_str(entries[i])
-        let child_abs = fs_path.join(String.as_str(resolved), name)
-        let child_rel = fs_path.join(rel_dir, name)
-        let lmeta = fs_ops.lstat(String.as_str(child_abs)) catch |_| { continue }
-        let is_symlink = match lmeta.kind {
-            .Symlink => true,
-            _ => false,
-        }
-        if is_symlink {
-            continue
-        }
-        let is_real_dir = match lmeta.kind {
-            .Directory => true,
-            _ => false,
-        }
-        if is_real_dir {
-            collect_dir_into(root, String.as_str(child_rel), ext_filter, depth + 1usize, inout seen, inout out)
-        } else if fs_ops.is_file(String.as_str(child_abs)) {
-            let low = str_mod.to_ascii_lower(String.as_str(child_rel))
-            if (Slice.len(ext_filter) > 0usize) and !str_mod.ends_with(String.as_str(low), ext_filter) {
+            if (Slice.len(ext_low) > 0usize) and (!str_mod.ends_with(rlow, ext_low)) {
                 continue
             }
-            if !strmap.StrMap.contains(in seen, String.as_str(low)) {
-                let _ = strmap.StrMap.insert(inout seen, String.as_str(low), true)
-                Vec.push(inout out, move child_rel)
+            if Slice.len(name_pfx) > 0usize {
+                let base_low = path_basename_slice(rlow)
+                if !str_mod.starts_with(base_low, name_pfx) {
+                    continue
+                }
             }
+            let orig = String.as_str(self.resolved_files[i].rel_path)
+            var out_rel = String.with_capacity(Slice.len(orig))
+            if (Slice.len(dir_s) > 0usize) and (Slice.len(orig) >= Slice.len(dir_s)) {
+                String.push_str(inout out_rel, dir_s)
+                String.push_str(inout out_rel, Slice.sub(orig, Slice.len(dir_s), Slice.len(orig)))
+            } else {
+                String.push_str(inout out_rel, orig)
+            }
+            Vec.push(inout out, ResolvedFile.{
+                rel_path: move out_rel,
+                abs_path: String.from_str(String.as_str(self.resolved_files[i].abs_path)),
+            })
         }
+        move out
+    }
+
+    // Lists all resolved (rel_path, abs_path) files under rel_dir in deterministic sorted order with zero syscalls.
+    pub fn collect_resolved_files(in self: Self, rel_dir: Str, ext_filter: Str) -> Vec[ResolvedFile] needs Alloc {
+        Self.collect_resolved_files_with_name_prefix(in self, rel_dir, "", ext_filter)
+    }
+
+    // Lists all unique relative file paths under rel_dir across all layers in deterministic sorted order.
+    pub fn collect_files_recursive(in self: Self, rel_dir: Str, ext_filter: Str) -> Vec[String] needs Alloc {
+        let resolved = Self.collect_resolved_files(in self, rel_dir, ext_filter)
+        var out = Vec.[String].with_capacity(Vec.len(resolved))
+        for i in 0usize..Vec.len(resolved) {
+            Vec.push(inout out, String.from_str(String.as_str(resolved[i].rel_path)))
+        }
+        move out
     }
 }
 
@@ -1861,11 +2106,18 @@ test "vfs path traversal rejection backslash normalization and symlink loop safe
         .None => assert(false),
     }
 
-    let loop_link = fs_path.join(String.as_str(sub), "loop")
+    let sa = fs_path.join(base, "StreamingAssets")
+    let sa_sub = fs_path.join(String.as_str(sa), "sub")
+    let _ = fs_ops.mkdir_all(String.as_str(sa_sub)) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa_sub), "file.txt")), "ok") catch |_| assert(false)
+    let loop_link = fs_path.join(String.as_str(sa_sub), "loop")
     let _ = fs_ops.symlink(".", String.as_str(loop_link)) catch |_| {}
-    var seen = strmap.StrMap.[bool].new()
-    var found = Vec.[String].new()
-    collect_dir_into(base, "sub", ".txt", 0usize, inout seen, inout found)
+    let empty_mods = Vec.[String].new()
+    let vfs = LayeredVfs.open(base, in empty_mods) catch |_| {
+        assert(false)
+        return
+    }
+    let found = LayeredVfs.collect_resolved_files(in vfs, "sub", ".txt")
     assert(Vec.len(found) == 1usize)
     let _ = fs_ops.remove_dir_all(base) catch |_| {}
 }
@@ -1923,5 +2175,84 @@ test "vfs review regressions per-mod shadowing single-item settings merge lazy g
     let b_got = match LayeredVfs.read_merged_text(in vfs, "world/b.txt") { .Some(s) => move s, .None => String.new() }
     assert(String.as_str(a_got) == "base\nfrom_newest")
     assert(String.as_str(b_got) == "version_override")
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
+}
+
+test "pre-indexed vfs case-insensitive resolution exists override precedence modify merge and sorted collect_resolved_files" {
+    let root = "/tmp/stria_rw_vfs_preindex_test"
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
+    let sa = fs_path.join(root, "StreamingAssets")
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "World/SU"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "World/SU-Rooms"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "mods/mod_a/world/su"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "mods/mod_b/modify/world/su"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "mods/disabled_mod/world/su"))) catch |_| assert(false)
+
+    // Base files with mixed case.
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "World/SU/Map_SU.PNG")), "base_map") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "World/SU-Rooms/SU_A01_1.png")), "screen1") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "World/SU/World_SU.txt")), "ROOMS\nSU_A01 : SU_A02\nEND ROOMS") catch |_| assert(false)
+    // Mod A overrides Map_SU.png and adds Map_ZZ.png.
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/mod_a/world/su/map_su.png")), "mod_a_map") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/mod_a/world/su/map_zz.png")), "mod_a_zz") catch |_| assert(false)
+    // Mod B patches world_su.txt via modify/.
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/mod_b/modify/world/su/world_su.txt")), "[MERGE]\nROOMS\nSU_MOD : SU_A01\nEND ROOMS\n[ENDMERGE]") catch |_| assert(false)
+    // Disabled mod must NOT leak into index!
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "mods/disabled_mod/world/su/map_bad.png")), "nope") catch |_| assert(false)
+
+    var mods = Vec.[String].new()
+    Vec.push(inout mods, String.from_str("mod_a"))
+    Vec.push(inout mods, String.from_str("mod_b"))
+    let vfs = LayeredVfs.open(root, in mods) catch |_| {
+        assert(false)
+        return
+    }
+
+    // O(1) case-insensitive exists & resolve_file with backslash normalization and traversal rejection.
+    assert(LayeredVfs.exists(in vfs, "world/su/map_su.png"))
+    assert(LayeredVfs.exists(in vfs, "WORLD\\SU/./MAP_SU.PNG"))
+    assert(!LayeredVfs.exists(in vfs, "world/su/map_bad.png"))
+    assert(!LayeredVfs.exists(in vfs, "../outside.txt"))
+    assert(!LayeredVfs.exists(in vfs, "world/su"))
+
+    match LayeredVfs.resolve_file(in vfs, "WORLD\\SU/Map_SU.png") {
+        .Some(p) => {
+            let content = fs_ops.read_to_string(String.as_str(p)) catch |_| String.new()
+            assert(String.as_str(content) == "mod_a_map")
+        }
+        .None => assert(false),
+    }
+
+    // Layered modify/ patch merge without read_dir.
+    match LayeredVfs.read_merged_text(in vfs, "world/su/WORLD_SU.TXT") {
+        .Some(txt) => {
+            assert(str_mod.contains(String.as_str(txt), "SU_A01 : SU_A02"))
+            assert(str_mod.contains(String.as_str(txt), "SU_MOD : SU_A01"))
+        }
+        .None => assert(false),
+    }
+
+    // collect_resolved_files returns deterministic sorted (rel_path, abs_path) matching resolve_file.
+    let all_world_pngs = LayeredVfs.collect_resolved_files(in vfs, "world", ".png")
+    assert(Vec.len(all_world_pngs) == 3usize)
+    assert(str_mod.eq_ignore_ascii_case(String.as_str(all_world_pngs[0usize].rel_path), "world/su-rooms/su_a01_1.png"))
+    assert(str_mod.eq_ignore_ascii_case(String.as_str(all_world_pngs[1usize].rel_path), "world/su/map_su.png"))
+    assert(str_mod.eq_ignore_ascii_case(String.as_str(all_world_pngs[2usize].rel_path), "world/su/map_zz.png"))
+    let map_resolved_content = fs_ops.read_to_string(String.as_str(all_world_pngs[1usize].abs_path)) catch |_| String.new()
+    assert(String.as_str(map_resolved_content) == "mod_a_map")
+
+    // collect_resolved_files_with_name_prefix filters directly to map_*.png (case-insensitively) without scanning room screens!
+    let map_pngs = LayeredVfs.collect_resolved_files_with_name_prefix(in vfs, "world", "Map_", ".png")
+    assert(Vec.len(map_pngs) == 2usize)
+    assert(str_mod.eq_ignore_ascii_case(String.as_str(map_pngs[0usize].rel_path), "world/su/map_su.png"))
+    assert(str_mod.eq_ignore_ascii_case(String.as_str(map_pngs[1usize].rel_path), "world/su/map_zz.png"))
+
+    // Parity with collect_files_recursive.
+    let rec = LayeredVfs.collect_files_recursive(in vfs, "world", ".png")
+    assert(Vec.len(rec) == Vec.len(all_world_pngs))
+    for i in 0usize..Vec.len(rec) {
+        assert(String.as_str(rec[i]) == String.as_str(all_world_pngs[i].rel_path))
+    }
+
     let _ = fs_ops.remove_dir_all(root) catch |_| {}
 }

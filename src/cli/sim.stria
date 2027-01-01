@@ -23,7 +23,9 @@ struct SimOptions {
     level_name: String,
     whole_world: bool,
     ticks: u32,
+    warmup: u32,
     threads: u32,
+    lod: bool,
     verify_determinism: bool,
     print_hash: bool,
     profile: bool,
@@ -210,7 +212,9 @@ pub fn print_help() {
     print_line("  --region <code>           Load and simulate all rooms of one region live (e.g. su)")
     print_line("  --whole-world             Load and simulate ALL rooms across ALL regions simultaneously")
     print_line("  --ticks <N>               Number of 40 Hz simulation ticks to execute (default: 200)")
+    print_line("  --warmup <N>              Number of untimed warmup ticks before measuring (default: 0)")
     print_line("  --threads <T>             Worker thread count for parallel room stepping (default: 1)")
+    print_line("  --lod                     Activate only player room(s) and direct neighbors, stepping distant rooms abstractly")
     print_line("  --dlc <name>              Enable DLC ruleset: vanilla, msc, watcher, jolly, expedition, all (repeatable or csv)")
     print_line("  --slugcat <name>          Slugcat class: survivor, monk, hunter, gourmand, artificer, rivulet, spearmaster, saint, inv, watcher")
     print_line("  --mode <name>             Session mode: story, arena, sandbox, expedition (default: story)")
@@ -347,6 +351,10 @@ fn tick_inputs_for(in opts: SimOptions, t: u32) -> [rwsim.PlayerInput; 4] {
     }
 }
 
+fn player_rooms_sig_changed(a: [u32; 4], b: [u32; 4]) -> bool {
+    (a[0usize] != b[0usize]) or (a[1usize] != b[1usize]) or (a[2usize] != b[2usize]) or (a[3usize] != b[3usize])
+}
+
 fn run_once(
     in sc: scen.Scenario,
     in opts: SimOptions,
@@ -357,12 +365,34 @@ fn run_once(
         .Some(w) => move w,
         .None => { return (0u64, 0u64, 0usize, 0u32, 0u32) }
     }
+    if opts.lod {
+        rwsim.SimWorld.sync_active_rooms(inout world, in sc, true)
+    }
+    var last_player_rooms = rwsim.SimWorld.player_rooms_signature(in world)
     let loaded = rwsim.SimWorld.loaded_room_count(in world)
     let init_creatures = rwsim.SimWorld.total_alive_creatures(in world)
+    for wt in 0u32..opts.warmup {
+        let inps = tick_inputs_for(in opts, wt)
+        rwsim.SimWorld.step_parallel_multi(inout world, in sc, in inps, threads)
+        if opts.lod {
+            let cur_rooms = rwsim.SimWorld.player_rooms_signature(in world)
+            if player_rooms_sig_changed(cur_rooms, last_player_rooms) {
+                rwsim.SimWorld.sync_active_rooms(inout world, in sc, true)
+                last_player_rooms = cur_rooms
+            }
+        }
+    }
     let t0 = instant.Instant.now()
     for t in 0u32..opts.ticks {
-        let inps = tick_inputs_for(in opts, t)
+        let inps = tick_inputs_for(in opts, opts.warmup +% t)
         rwsim.SimWorld.step_parallel_multi(inout world, in sc, in inps, threads)
+        if opts.lod {
+            let cur_rooms = rwsim.SimWorld.player_rooms_signature(in world)
+            if player_rooms_sig_changed(cur_rooms, last_player_rooms) {
+                rwsim.SimWorld.sync_active_rooms(inout world, in sc, true)
+                last_player_rooms = cur_rooms
+            }
+        }
     }
     let elapsed_us = dur.Duration.as_micros(instant.Instant.elapsed(t0))
     let h = rwsim.SimWorld.state_hash(in world)
@@ -379,14 +409,45 @@ fn run_profiled(
         .Some(w) => move w,
         .None => { return (0u64, 0u64, 0usize, 0u32, 0u32) }
     }
+    if opts.lod {
+        rwsim.SimWorld.sync_active_rooms(inout world, in sc, true)
+    }
+    var last_player_rooms = rwsim.SimWorld.player_rooms_signature(in world)
     let loaded = rwsim.SimWorld.loaded_room_count(in world)
     let init_creatures = rwsim.SimWorld.total_alive_creatures(in world)
+    for wt in 0u32..opts.warmup {
+        let inps = tick_inputs_for(in opts, wt)
+        let ctx = rwsim.SimWorld.begin_tick_multi(inout world, in inps)
+        for s in 0usize..loaded {
+            rwsim.SimWorld.step_room_slot(inout world, s, in sc, in ctx)
+        }
+        rwsim.SimWorld.end_tick_multi(inout world, in sc, in inps)
+        if opts.lod {
+            let cur_rooms = rwsim.SimWorld.player_rooms_signature(in world)
+            if player_rooms_sig_changed(cur_rooms, last_player_rooms) {
+                rwsim.SimWorld.sync_active_rooms(inout world, in sc, true)
+                last_player_rooms = cur_rooms
+            }
+        }
+    }
+    var base_fh = Vec.[u64].with_capacity(loaded)
+    var base_fm = Vec.[u64].with_capacity(loaded)
+    var base_ps = Vec.[u64].with_capacity(loaded)
+    Vec.resize(inout base_fh, loaded, 0u64)
+    Vec.resize(inout base_fm, loaded, 0u64)
+    Vec.resize(inout base_ps, loaded, 0u64)
+    for s in 0usize..loaded {
+        let (fh0, fm0, ps0, _, _, _) = rwsim.SimWorld.room_profile_stats(in world, s)
+        base_fh[s] = fh0
+        base_fm[s] = fm0
+        base_ps[s] = ps0
+    }
     var room_us = Vec.[u64].with_capacity(loaded)
     Vec.resize(inout room_us, loaded, 0u64)
     var commit_us: u64 = 0u64
     let t0 = instant.Instant.now()
     for t in 0u32..opts.ticks {
-        let inps = tick_inputs_for(in opts, t)
+        let inps = tick_inputs_for(in opts, opts.warmup +% t)
         let ctx = rwsim.SimWorld.begin_tick_multi(inout world, in inps)
         for s in 0usize..loaded {
             let tr0 = instant.Instant.now()
@@ -396,6 +457,13 @@ fn run_profiled(
         let tc0 = instant.Instant.now()
         rwsim.SimWorld.end_tick_multi(inout world, in sc, in inps)
         commit_us = commit_us + dur.Duration.as_micros(instant.Instant.elapsed(tc0))
+        if opts.lod {
+            let cur_rooms = rwsim.SimWorld.player_rooms_signature(in world)
+            if player_rooms_sig_changed(cur_rooms, last_player_rooms) {
+                rwsim.SimWorld.sync_active_rooms(inout world, in sc, true)
+                last_player_rooms = cur_rooms
+            }
+        }
     }
     let elapsed_us = dur.Duration.as_micros(instant.Instant.elapsed(t0))
     let h = rwsim.SimWorld.state_hash(in world)
@@ -408,11 +476,17 @@ fn run_profiled(
     for s in 0usize..loaded {
         total_room_us = total_room_us + room_us[s]
         let (fh, fm, ps, _, _, _) = rwsim.SimWorld.room_profile_stats(in world, s)
-        total_hits = total_hits + fh
-        total_misses = total_misses + fm
-        total_pskips = total_pskips + ps
+        total_hits = total_hits + (if fh >= base_fh[s] { fh - base_fh[s] } else { fh })
+        total_misses = total_misses + (if fm >= base_fm[s] { fm - base_fm[s] } else { fm })
+        total_pskips = total_pskips + (if ps >= base_ps[s] { ps - base_ps[s] } else { ps })
     }
     print_line("--- Profile Summary ---")
+    if opts.lod {
+        let active_cnt = rwsim.SimWorld.active_room_count(in world)
+        let abstract_cnt = if loaded >= active_cnt { loaded - active_cnt } else { 0usize }
+        print_kv_u64("  active_rooms:  ", u64.from(active_cnt))
+        print_kv_u64("  abstract_rooms:", u64.from(abstract_cnt))
+    }
     print_kv_u64("  rooms_sum_us:  ", total_room_us)
     print_kv_u64("  commit_sum_us: ", commit_us)
     print_kv_u64("  flow_hits:     ", total_hits)
@@ -437,7 +511,9 @@ fn run_profiled(
             break
         }
         picked[best_s] = true
-        let (fh, fm, _ps, cr_cnt, ch_cnt, ridx) = rwsim.SimWorld.room_profile_stats(in world, best_s)
+        let (fh_all, fm_all, _ps, cr_cnt, ch_cnt, ridx) = rwsim.SimWorld.room_profile_stats(in world, best_s)
+        let fh = if fh_all >= base_fh[best_s] { fh_all - base_fh[best_s] } else { fh_all }
+        let fm = if fm_all >= base_fm[best_s] { fm_all - base_fm[best_s] } else { fm_all }
         let rname = scen.Scenario.room_name(in sc, ridx) catch |_| String.from_str("?")
         let pct = if total_room_us > 0u64 { (best_u * 1000u64) / total_room_us } else { 0u64 }
         var line = String.from_str("    #")
@@ -560,7 +636,9 @@ fn parse_sim_args(in args: Vec[String]) -> SimParseResult needs Alloc {
         level_name: String.new(),
         whole_world: false,
         ticks: 200u32,
+        warmup: 0u32,
         threads: 1u32,
+        lod: false,
         verify_determinism: false,
         print_hash: false,
         profile: false,
@@ -611,6 +689,20 @@ fn parse_sim_args(in args: Vec[String]) -> SimParseResult needs Alloc {
                 }
             }
             i = i + 2usize
+        } else if arg == "--warmup" {
+            if (i + 1usize) >= argc {
+                return SimParseResult.Err(String.from_str("Missing value for --warmup"))
+            }
+            match parse_u32_decimal(String.as_str(args[i + 1usize])) {
+                .Some(v) => { opts.warmup = v },
+                .None => {
+                    return SimParseResult.Err(String.from_str("Invalid --warmup value"))
+                }
+            }
+            i = i + 2usize
+        } else if arg == "--lod" {
+            opts.lod = true
+            i = i + 1usize
         } else if arg == "--threads" {
             if (i + 1usize) >= argc {
                 return SimParseResult.Err(String.from_str("Missing value for --threads"))
@@ -1070,4 +1162,37 @@ test "rwsim cli argument parsing and help dispatch" {
     Vec.push(inout bad_pv, String.from_str("--profile"))
     Vec.push(inout bad_pv, String.from_str("--verify-determinism"))
     match parse_sim_args(in bad_pv) { .Err(_) => {}, _ => assert(false) }
+
+    // Pass 4 CLI flags: --lod and --warmup <N> parsing + invalid warmup rejection.
+    var ok_lod_warm = Vec.[String].new()
+    Vec.push(inout ok_lod_warm, String.from_str("rwsim"))
+    Vec.push(inout ok_lod_warm, String.from_str("--pack-dir"))
+    Vec.push(inout ok_lod_warm, String.from_str("/tmp/fake"))
+    Vec.push(inout ok_lod_warm, String.from_str("--whole-world"))
+    Vec.push(inout ok_lod_warm, String.from_str("--lod"))
+    Vec.push(inout ok_lod_warm, String.from_str("--warmup"))
+    Vec.push(inout ok_lod_warm, String.from_str("25"))
+    Vec.push(inout ok_lod_warm, String.from_str("--ticks"))
+    Vec.push(inout ok_lod_warm, String.from_str("40"))
+    match parse_sim_args(in ok_lod_warm) {
+        .Parsed(o) => assert(o.lod and (o.warmup == 25u32) and (o.ticks == 40u32) and o.whole_world),
+        _ => assert(false),
+    }
+
+    var bad_warm = Vec.[String].new()
+    Vec.push(inout bad_warm, String.from_str("rwsim"))
+    Vec.push(inout bad_warm, String.from_str("--warmup"))
+    Vec.push(inout bad_warm, String.from_str("notanumber"))
+    match parse_sim_args(in bad_warm) { .Err(_) => {}, _ => assert(false) }
+
+    var missing_warm = Vec.[String].new()
+    Vec.push(inout missing_warm, String.from_str("rwsim"))
+    Vec.push(inout missing_warm, String.from_str("--warmup"))
+    match parse_sim_args(in missing_warm) { .Err(_) => {}, _ => assert(false) }
+
+    // Multiplayer LOD signature change helper detects P2-P4 transitions even when P1 stays in room 0.
+    let s0: [u32; 4] = [0u32, 0u32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32]
+    let s1: [u32; 4] = [0u32, 1u32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32]
+    assert(!player_rooms_sig_changed(s0, s0))
+    assert(player_rooms_sig_changed(s0, s1))
 }

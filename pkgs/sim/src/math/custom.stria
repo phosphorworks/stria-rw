@@ -12,6 +12,7 @@ import pack/screens as pscr_rwc
 import pack/world as pworld
 import scenario as scen
 import std/math as math
+import std/sys/mmap as mmap
 
 pub const TILE_SIZE: f32 = 20.0f32
 pub const HALF_TILE: f32 = 10.0f32
@@ -401,56 +402,195 @@ impl RoomTileGrid {
         Vec.resize(inout self.acc, total, 0u16)
 
         let w_us = usize.from(rm.width)
-        // Pass 1: pack TileCell into u32, store terrain proximity and static aimap accessibility flags.
-        for ty in 0i32..rh {
-            let row_off = usize.from(u32.trunc(ty)) * w_us
+        let h_us = usize.from(rm.height)
+        // Pass 1: column-major direct bounds-checked reads matching WorldPack layout (x * height + pack_y)
+        // to stream sequentially and eliminate 3x per-cell PackError handling.
+        let total_u64 = u64.from(rm.width) * u64.from(rm.height)
+        let t_dir = scenario.world.dirs[pworld.SEC_TILES]
+        let p_dir = scenario.world.dirs[pworld.SEC_TERRAIN_PROX]
+        let a_dir = scenario.world.dirs[pworld.SEC_AIMAP]
+        let blen_u64 = u64.from(scenario.world.blob.byte_len)
+        let tile_end_idx = u64.from(rm.tile_offset) + total_u64
+        let prox_end_idx = u64.from(rm.terrain_prox_offset) + total_u64
+        let aim_end_idx = u64.from(rm.aimap_offset) + total_u64
+        let t_bytes_ok = (t_dir.offset <= blen_u64) and ((tile_end_idx * 4u64) <= (blen_u64 - t_dir.offset))
+        let p_bytes_ok = (p_dir.offset <= blen_u64) and (prox_end_idx <= (blen_u64 - p_dir.offset))
+        let a_bytes_ok = (a_dir.offset <= blen_u64) and (aim_end_idx <= (blen_u64 - a_dir.offset))
+        let can_fast = (total_u64 <= u64.from(rm.tile_len)) and
+            (tile_end_idx <= u64.from(t_dir.count)) and
+            (prox_end_idx <= u64.from(p_dir.count)) and
+            (aim_end_idx <= u64.from(a_dir.count)) and
+            t_bytes_ok and
+            p_bytes_ok and
+            a_bytes_ok and
+            (scenario.world.blob.is_mapped or (Vec.len(scenario.world.blob.owned) == scenario.world.blob.byte_len))
+
+        if can_fast {
+            let tile_base = usize.trunc(t_dir.offset) + (usize.from(rm.tile_offset) * pworld.TILE_CELL_SIZE)
+            let prox_base = usize.trunc(p_dir.offset) + usize.from(rm.terrain_prox_offset)
+            let aim_base = usize.trunc(a_dir.offset) + usize.from(rm.aimap_offset)
+            if scenario.world.blob.is_mapped {
+                for tx in 0usize..w_us {
+                    let col_local = tx * h_us
+                    for pack_y in 0usize..h_us {
+                        let local = col_local + pack_y
+                        let sim_ty = (h_us - 1usize) - pack_y
+                        let idx = (sim_ty * w_us) + tx
+                        let packed = mmap.Mapping.read_u32(in scenario.world.blob.mapping, tile_base + (local * 4usize))
+                        self.cells[idx] = packed
+                        let pr = mmap.Mapping.read_byte(in scenario.world.blob.mapping, prox_base + local)
+                        self.prox[idx] = pr
+                        let terr = u8.trunc(packed & 0xFFu32)
+                        if terr == pworld.TERRAIN_SOLID {
+                            self.acc[idx] = 0u16
+                            continue
+                        }
+                        let cflags = u8.trunc((packed >> 8u32) & 0xFFu32)
+                        let aim = mmap.Mapping.read_byte(in scenario.world.blob.mapping, aim_base + local)
+                        var flags: u16 = ACC_AIR
+                        if ((cflags & pworld.TILE_FLAG_WATER) != 0u8) or ((aim & pworld.AIMAP_WATER) != 0u8) {
+                            flags = flags | ACC_WATER
+                        }
+                        if ((cflags & pworld.TILE_FLAG_VERTICAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_VERTICAL_POLE) != 0u8) {
+                            flags = flags | ACC_VPOLE
+                        }
+                        if ((cflags & pworld.TILE_FLAG_HORIZONTAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_HORIZONTAL_POLE) != 0u8) {
+                            flags = flags | ACC_HPOLE
+                        }
+                        if (terr == pworld.TERRAIN_SHORTCUT_ENTRANCE) or ((aim & pworld.AIMAP_SHORTCUT_ENTRANCE) != 0u8) {
+                            flags = flags | ACC_SHORTCUT
+                        }
+                        if (cflags & pworld.TILE_FLAG_HIVE) != 0u8 {
+                            flags = flags | ACC_HIVE
+                        }
+                        if terr == pworld.TERRAIN_SLOPE {
+                            flags = flags | ACC_SLOPE | ACC_FLOOR
+                        }
+                        if terr == pworld.TERRAIN_FLOOR {
+                            flags = flags | ACC_FLOOR
+                        }
+                        if (aim & pworld.AIMAP_FLOOR) != 0u8 {
+                            flags = flags | ACC_FLOOR
+                        }
+                        if (aim & pworld.AIMAP_CORRIDOR) != 0u8 {
+                            flags = flags | ACC_CORRIDOR
+                        }
+                        if ((cflags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8) or ((aim & pworld.AIMAP_CLIMB) != 0u8) {
+                            flags = flags | ACC_WALL
+                        }
+                        self.acc[idx] = flags
+                    }
+                }
+            } else {
+                let raw = Vec.as_slice(scenario.world.blob.owned)
+                for tx in 0usize..w_us {
+                    let col_local = tx * h_us
+                    for pack_y in 0usize..h_us {
+                        let local = col_local + pack_y
+                        let sim_ty = (h_us - 1usize) - pack_y
+                        let idx = (sim_ty * w_us) + tx
+                        let toff = tile_base + (local * 4usize)
+                        let terr = raw[toff]
+                        let cflags = raw[toff + 1usize]
+                        let packed = u32.from(terr) |
+                        (u32.from(cflags) << 8u32) |
+                        (u32.from(raw[toff + 2usize]) << 16u32) |
+                        (u32.from(raw[toff + 3usize]) << 24u32)
+                        self.cells[idx] = packed
+                        let pr = raw[prox_base + local]
+                        self.prox[idx] = pr
+                        if terr == pworld.TERRAIN_SOLID {
+                            self.acc[idx] = 0u16
+                            continue
+                        }
+                        let aim = raw[aim_base + local]
+                        var flags: u16 = ACC_AIR
+                        if ((cflags & pworld.TILE_FLAG_WATER) != 0u8) or ((aim & pworld.AIMAP_WATER) != 0u8) {
+                            flags = flags | ACC_WATER
+                        }
+                        if ((cflags & pworld.TILE_FLAG_VERTICAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_VERTICAL_POLE) != 0u8) {
+                            flags = flags | ACC_VPOLE
+                        }
+                        if ((cflags & pworld.TILE_FLAG_HORIZONTAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_HORIZONTAL_POLE) != 0u8) {
+                            flags = flags | ACC_HPOLE
+                        }
+                        if (terr == pworld.TERRAIN_SHORTCUT_ENTRANCE) or ((aim & pworld.AIMAP_SHORTCUT_ENTRANCE) != 0u8) {
+                            flags = flags | ACC_SHORTCUT
+                        }
+                        if (cflags & pworld.TILE_FLAG_HIVE) != 0u8 {
+                            flags = flags | ACC_HIVE
+                        }
+                        if terr == pworld.TERRAIN_SLOPE {
+                            flags = flags | ACC_SLOPE | ACC_FLOOR
+                        }
+                        if terr == pworld.TERRAIN_FLOOR {
+                            flags = flags | ACC_FLOOR
+                        }
+                        if (aim & pworld.AIMAP_FLOOR) != 0u8 {
+                            flags = flags | ACC_FLOOR
+                        }
+                        if (aim & pworld.AIMAP_CORRIDOR) != 0u8 {
+                            flags = flags | ACC_CORRIDOR
+                        }
+                        if ((cflags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8) or ((aim & pworld.AIMAP_CLIMB) != 0u8) {
+                            flags = flags | ACC_WALL
+                        }
+                        self.acc[idx] = flags
+                    }
+                }
+            }
+        } else {
+            // Safe column-major fallback for truncated or partial synthetic rooms.
             for tx in 0i32..rw {
-                let idx = row_off + usize.from(u32.trunc(tx))
-                let cell = query_room_tile(in scenario, in rm, tx, ty)
-                let packed = u32.from(cell.terrain) |
-                (u32.from(cell.flags) << 8u32) |
-                (u32.from(cell.shortcut_type) << 16u32) |
-                (u32.from(cell.slope_dir) << 24u32)
-                self.cells[idx] = packed
-                let pr = query_room_terrain_prox(in scenario, in rm, tx, ty)
-                self.prox[idx] = pr
-                if cell.terrain == pworld.TERRAIN_SOLID {
-                    self.acc[idx] = 0u16
-                    continue
+                let tx_us = usize.from(u32.trunc(tx))
+                for ty in 0i32..rh {
+                    let idx = (usize.from(u32.trunc(ty)) * w_us) + tx_us
+                    let cell = query_room_tile(in scenario, in rm, tx, ty)
+                    let packed = u32.from(cell.terrain) |
+                    (u32.from(cell.flags) << 8u32) |
+                    (u32.from(cell.shortcut_type) << 16u32) |
+                    (u32.from(cell.slope_dir) << 24u32)
+                    self.cells[idx] = packed
+                    let pr = query_room_terrain_prox(in scenario, in rm, tx, ty)
+                    self.prox[idx] = pr
+                    if cell.terrain == pworld.TERRAIN_SOLID {
+                        self.acc[idx] = 0u16
+                        continue
+                    }
+                    let aim = query_room_aimap(in scenario, in rm, tx, ty)
+                    var flags: u16 = ACC_AIR
+                    if ((cell.flags & pworld.TILE_FLAG_WATER) != 0u8) or ((aim & pworld.AIMAP_WATER) != 0u8) {
+                        flags = flags | ACC_WATER
+                    }
+                    if ((cell.flags & pworld.TILE_FLAG_VERTICAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_VERTICAL_POLE) != 0u8) {
+                        flags = flags | ACC_VPOLE
+                    }
+                    if ((cell.flags & pworld.TILE_FLAG_HORIZONTAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_HORIZONTAL_POLE) != 0u8) {
+                        flags = flags | ACC_HPOLE
+                    }
+                    if (cell.terrain == pworld.TERRAIN_SHORTCUT_ENTRANCE) or ((aim & pworld.AIMAP_SHORTCUT_ENTRANCE) != 0u8) {
+                        flags = flags | ACC_SHORTCUT
+                    }
+                    if (cell.flags & pworld.TILE_FLAG_HIVE) != 0u8 {
+                        flags = flags | ACC_HIVE
+                    }
+                    if cell.terrain == pworld.TERRAIN_SLOPE {
+                        flags = flags | ACC_SLOPE | ACC_FLOOR
+                    }
+                    if cell.terrain == pworld.TERRAIN_FLOOR {
+                        flags = flags | ACC_FLOOR
+                    }
+                    if (aim & pworld.AIMAP_FLOOR) != 0u8 {
+                        flags = flags | ACC_FLOOR
+                    }
+                    if (aim & pworld.AIMAP_CORRIDOR) != 0u8 {
+                        flags = flags | ACC_CORRIDOR
+                    }
+                    if ((cell.flags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8) or ((aim & pworld.AIMAP_CLIMB) != 0u8) {
+                        flags = flags | ACC_WALL
+                    }
+                    self.acc[idx] = flags
                 }
-                let aim = query_room_aimap(in scenario, in rm, tx, ty)
-                var flags: u16 = ACC_AIR
-                if ((cell.flags & pworld.TILE_FLAG_WATER) != 0u8) or ((aim & pworld.AIMAP_WATER) != 0u8) {
-                    flags = flags | ACC_WATER
-                }
-                if ((cell.flags & pworld.TILE_FLAG_VERTICAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_VERTICAL_POLE) != 0u8) {
-                    flags = flags | ACC_VPOLE
-                }
-                if ((cell.flags & pworld.TILE_FLAG_HORIZONTAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_HORIZONTAL_POLE) != 0u8) {
-                    flags = flags | ACC_HPOLE
-                }
-                if (cell.terrain == pworld.TERRAIN_SHORTCUT_ENTRANCE) or ((aim & pworld.AIMAP_SHORTCUT_ENTRANCE) != 0u8) {
-                    flags = flags | ACC_SHORTCUT
-                }
-                if (cell.flags & pworld.TILE_FLAG_HIVE) != 0u8 {
-                    flags = flags | ACC_HIVE
-                }
-                if cell.terrain == pworld.TERRAIN_SLOPE {
-                    flags = flags | ACC_SLOPE | ACC_FLOOR
-                }
-                if cell.terrain == pworld.TERRAIN_FLOOR {
-                    flags = flags | ACC_FLOOR
-                }
-                if (aim & pworld.AIMAP_FLOOR) != 0u8 {
-                    flags = flags | ACC_FLOOR
-                }
-                if (aim & pworld.AIMAP_CORRIDOR) != 0u8 {
-                    flags = flags | ACC_CORRIDOR
-                }
-                if ((cell.flags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8) or ((aim & pworld.AIMAP_CLIMB) != 0u8) {
-                    flags = flags | ACC_WALL
-                }
-                self.acc[idx] = flags
             }
         }
         // Pass 2: resolve neighbor-dependent FLOOR/CEILING/WALL/CORRIDOR bits from packed cells.

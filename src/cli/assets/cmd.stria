@@ -7,6 +7,9 @@ module cli/assets/cmd
 
 import cli/assets/error as cerr
 import cli/assets/media as media
+import cli/assets/vfs as vfs_mod
+import cli/assets/world as wparse
+import codecs as codecs
 import pack/atlases as patlas
 import pack/audio as paudio
 import pack/images as pimg
@@ -16,12 +19,15 @@ import scenario as scen
 import std/fs/ops as fs_ops
 import std/fs/path as fs_path
 import std/io as std_io
+import std/mem as mem
 import std/strconv as strconv
+import std/sys/cpu as cpu
 import std/text/str as str_mod
 import std/time/duration as dur
 import std/time/instant as instant
-import cli/assets/vfs as vfs_mod
-import cli/assets/world as wparse
+
+const MAX_AUTO_THREADS: u32 = 16u32
+const MAX_CLI_THREADS: u64 = 256u64
 
 struct PackOptions {
     game_dir: String,
@@ -32,6 +38,7 @@ struct PackOptions {
     skip_screens: bool,
     skip_audio: bool,
     verify: bool,
+    threads: u32,
 }
 
 struct InspectOptions {
@@ -67,7 +74,290 @@ pub fn print_help() {
     print_line("  --include-arenas          Also pack levels/*.txt into the ARENA region")
     print_line("  --skip-screens            Skip M77 room screen encoding (writes empty screens.m77pack)")
     print_line("  --skip-audio              Skip AssetBundle audio payloads (still compiles sounds.txt + music defs)")
+    print_line("  --threads <N>             Worker thread count (default: auto; 1 for sequential)")
     print_line("  --verify                  Re-open output via Scenario.open_dir and verify all CRC32 checksums")
+}
+
+fn parse_threads_arg(s: Str) -> Option[u32] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return Option.[u32].None
+    }
+    for i in 0usize..n {
+        if (s[i] < 48u8) or (s[i] > 57u8) {
+            return Option.[u32].None
+        }
+    }
+    let v = strconv.parse_u64_radix(s, 10u32) catch |_| {
+        return Option.[u32].None
+    }
+    if (v == 0u64) or (v > MAX_CLI_THREADS) {
+        return Option.[u32].None
+    }
+    Option.[u32].Some(u32.trunc(v))
+}
+
+fn resolve_thread_count(requested: u32) -> u32 needs Alloc {
+    if requested > 0u32 {
+        return requested
+    }
+    let cores = cpu.detect().logical_cores
+    if cores <= 1u32 {
+        1u32
+    } else if cores > MAX_AUTO_THREADS {
+        MAX_AUTO_THREADS
+    } else {
+        cores
+    }
+}
+
+struct StageOutcome {
+    count: u64,
+    ms: u64,
+    failure: Option[cerr.CompilerError],
+}
+
+fn empty_stage_outcome() -> StageOutcome {
+    StageOutcome.{
+        count: 0u64,
+        ms: 0u64,
+        failure: Option.[cerr.CompilerError].None,
+    }
+}
+
+fn run_world_stage_inner(
+    in vfs: vfs_mod.LayeredVfs,
+    in opts: PackOptions,
+    threads: u32,
+    inout world_out: StageOutcome,
+) -> Option[Vec[wparse.CompiledRoomRef]] needs Alloc, Tasks {
+    let tw0 = instant.Instant.now()
+    var wb = pworld.WorldPackBuilder.new()
+    var world_err = Option.[cerr.CompilerError].None
+    let compiled_rooms = wparse.compile_world_with_arenas_par(
+        in vfs,
+        in opts.regions,
+        opts.include_arenas or wparse.region_filter_contains_arena(in opts.regions),
+        threads,
+        inout wb,
+    ) catch |e| {
+        world_err = Option.[cerr.CompilerError].Some(e)
+        Vec.[wparse.CompiledRoomRef].new()
+    }
+    match world_err {
+        .Some(e) => {
+            world_out = StageOutcome.{
+                count: 0u64,
+                ms: dur.Duration.as_millis(instant.Instant.elapsed(tw0)),
+                failure: Option.[cerr.CompilerError].Some(e),
+            }
+            return Option.[Vec[wparse.CompiledRoomRef]].None
+        }
+        .None => {},
+    }
+    let world_path = fs_path.join(String.as_str(opts.out_dir), scen.WORLD_FILE_NAME)
+    var write_ok = true
+    pworld.WorldPackBuilder.write_to_file(in wb, String.as_str(world_path)) catch |_| {
+        write_ok = false
+    }
+    if !write_ok {
+        world_out = StageOutcome.{
+            count: 0u64,
+            ms: dur.Duration.as_millis(instant.Instant.elapsed(tw0)),
+            failure: Option.[cerr.CompilerError].Some(cerr.CompilerError.PackError),
+        }
+        return Option.[Vec[wparse.CompiledRoomRef]].None
+    }
+    world_out = StageOutcome.{
+        count: u64.from(Vec.len(wb.rooms)),
+        ms: dur.Duration.as_millis(instant.Instant.elapsed(tw0)),
+        failure: Option.[cerr.CompilerError].None,
+    }
+    Option.[Vec[wparse.CompiledRoomRef]].Some(move compiled_rooms)
+}
+
+fn run_world_and_screens_stage(
+    in vfs: vfs_mod.LayeredVfs,
+    in opts: PackOptions,
+    threads: u32,
+    move out: view mut [StageOutcome],
+) needs Alloc, Tasks {
+    var o = move out
+    // Drop WorldPackBuilder before compile_screens_par runs so room buffers are freed first.
+    let compiled_rooms = match run_world_stage_inner(in vfs, in opts, threads, inout o[0usize]) {
+        .Some(rooms) => move rooms,
+        .None => { return }
+    }
+
+    let ts0 = instant.Instant.now()
+    var sb = pscr.ScreenPackBuilder.new()
+    var scr_err = Option.[cerr.CompilerError].None
+    media.compile_screens_par(in vfs, in compiled_rooms, opts.skip_screens, threads, inout sb) catch |e| {
+        scr_err = Option.[cerr.CompilerError].Some(e)
+    }
+    match scr_err {
+        .Some(e) => {
+            o[1usize] = StageOutcome.{
+                count: 0u64,
+                ms: dur.Duration.as_millis(instant.Instant.elapsed(ts0)),
+                failure: Option.[cerr.CompilerError].Some(e),
+            }
+            return
+        }
+        .None => {},
+    }
+    let scr_path = fs_path.join(String.as_str(opts.out_dir), scen.SCREENS_FILE_NAME)
+    var scr_write_ok = true
+    pscr.ScreenPackBuilder.write_to_file(in sb, String.as_str(scr_path)) catch |_| {
+        scr_write_ok = false
+    }
+    if !scr_write_ok {
+        o[1usize] = StageOutcome.{
+            count: 0u64,
+            ms: dur.Duration.as_millis(instant.Instant.elapsed(ts0)),
+            failure: Option.[cerr.CompilerError].Some(cerr.CompilerError.PackError),
+        }
+        return
+    }
+    o[1usize] = StageOutcome.{
+        count: u64.from(pscr.ScreenPackBuilder.count(in sb)),
+        ms: dur.Duration.as_millis(instant.Instant.elapsed(ts0)),
+        failure: Option.[cerr.CompilerError].None,
+    }
+}
+
+fn run_atlases_stage(
+    in vfs: vfs_mod.LayeredVfs,
+    in res_ctx: media.ResourcesContext,
+    in opts: PackOptions,
+    threads: u32,
+    move out: view mut [StageOutcome],
+) needs Alloc, Tasks {
+    var o = move out
+    let ta0 = instant.Instant.now()
+    var ab = patlas.AtlasPackBuilder.new()
+    var atlas_err = Option.[cerr.CompilerError].None
+    media.compile_atlases_par(in vfs, in res_ctx, threads, inout ab) catch |e| {
+        atlas_err = Option.[cerr.CompilerError].Some(e)
+    }
+    match atlas_err {
+        .Some(e) => {
+            o[0usize] = StageOutcome.{
+                count: 0u64,
+                ms: dur.Duration.as_millis(instant.Instant.elapsed(ta0)),
+                failure: Option.[cerr.CompilerError].Some(e),
+            }
+            return
+        }
+        .None => {},
+    }
+    let atlas_path = fs_path.join(String.as_str(opts.out_dir), scen.ATLASES_FILE_NAME)
+    var write_ok = true
+    patlas.AtlasPackBuilder.write_to_file(in ab, String.as_str(atlas_path)) catch |_| {
+        write_ok = false
+    }
+    if !write_ok {
+        o[0usize] = StageOutcome.{
+            count: 0u64,
+            ms: dur.Duration.as_millis(instant.Instant.elapsed(ta0)),
+            failure: Option.[cerr.CompilerError].Some(cerr.CompilerError.PackError),
+        }
+        return
+    }
+    o[0usize] = StageOutcome.{
+        count: u64.from(patlas.AtlasPackBuilder.element_count(in ab)),
+        ms: dur.Duration.as_millis(instant.Instant.elapsed(ta0)),
+        failure: Option.[cerr.CompilerError].None,
+    }
+}
+
+fn run_audio_stage(
+    in vfs: vfs_mod.LayeredVfs,
+    in opts: PackOptions,
+    threads: u32,
+    move out: view mut [StageOutcome],
+) needs Alloc, Tasks {
+    var o = move out
+    let tau0 = instant.Instant.now()
+    var aub = paudio.AudioPackBuilder.new()
+    var audio_err = Option.[cerr.CompilerError].None
+    media.compile_audio_par(in vfs, opts.skip_audio, threads, inout aub) catch |e| {
+        audio_err = Option.[cerr.CompilerError].Some(e)
+    }
+    match audio_err {
+        .Some(e) => {
+            o[0usize] = StageOutcome.{
+                count: 0u64,
+                ms: dur.Duration.as_millis(instant.Instant.elapsed(tau0)),
+                failure: Option.[cerr.CompilerError].Some(e),
+            }
+            return
+        }
+        .None => {},
+    }
+    let audio_path = fs_path.join(String.as_str(opts.out_dir), scen.AUDIO_FILE_NAME)
+    var write_ok = true
+    paudio.AudioPackBuilder.write_to_file(in aub, String.as_str(audio_path)) catch |_| {
+        write_ok = false
+    }
+    if !write_ok {
+        o[0usize] = StageOutcome.{
+            count: 0u64,
+            ms: dur.Duration.as_millis(instant.Instant.elapsed(tau0)),
+            failure: Option.[cerr.CompilerError].Some(cerr.CompilerError.PackError),
+        }
+        return
+    }
+    o[0usize] = StageOutcome.{
+        count: u64.from(paudio.AudioPackBuilder.clip_count(in aub)),
+        ms: dur.Duration.as_millis(instant.Instant.elapsed(tau0)),
+        failure: Option.[cerr.CompilerError].None,
+    }
+}
+
+fn run_images_stage(
+    in vfs: vfs_mod.LayeredVfs,
+    in res_ctx: media.ResourcesContext,
+    in opts: PackOptions,
+    threads: u32,
+    move out: view mut [StageOutcome],
+) needs Alloc, Tasks {
+    var o = move out
+    let ti0 = instant.Instant.now()
+    var ib = pimg.ImagePackBuilder.new()
+    var img_err = Option.[cerr.CompilerError].None
+    media.compile_images_par(in vfs, in res_ctx, threads, inout ib) catch |e| {
+        img_err = Option.[cerr.CompilerError].Some(e)
+    }
+    match img_err {
+        .Some(e) => {
+            o[0usize] = StageOutcome.{
+                count: 0u64,
+                ms: dur.Duration.as_millis(instant.Instant.elapsed(ti0)),
+                failure: Option.[cerr.CompilerError].Some(e),
+            }
+            return
+        }
+        .None => {},
+    }
+    let img_path = fs_path.join(String.as_str(opts.out_dir), scen.IMAGES_FILE_NAME)
+    var write_ok = true
+    pimg.ImagePackBuilder.write_to_file(in ib, String.as_str(img_path)) catch |_| {
+        write_ok = false
+    }
+    if !write_ok {
+        o[0usize] = StageOutcome.{
+            count: 0u64,
+            ms: dur.Duration.as_millis(instant.Instant.elapsed(ti0)),
+            failure: Option.[cerr.CompilerError].Some(cerr.CompilerError.PackError),
+        }
+        return
+    }
+    o[0usize] = StageOutcome.{
+        count: u64.from(pimg.ImagePackBuilder.count(in ib)),
+        ms: dur.Duration.as_millis(instant.Instant.elapsed(ti0)),
+        failure: Option.[cerr.CompilerError].None,
+    }
 }
 
 fn split_csv(csv: Str) -> Vec[String] needs Alloc {
@@ -82,7 +372,7 @@ fn split_csv(csv: Str) -> Vec[String] needs Alloc {
     move out
 }
 
-fn run_pack(in opts: PackOptions) needs Alloc fails cerr.CompilerError {
+fn run_pack(in opts: PackOptions) needs Alloc, Tasks fails cerr.CompilerError {
     if String.len(opts.game_dir) == 0usize {
         fail cerr.CompilerError.MissingGameDir
     }
@@ -92,56 +382,65 @@ fn run_pack(in opts: PackOptions) needs Alloc fails cerr.CompilerError {
     let t0 = instant.Instant.now()
     let vfs = vfs_mod.LayeredVfs.open(String.as_str(opts.game_dir), in opts.mods)?
     fs_ops.mkdir_all(String.as_str(opts.out_dir)) catch |_| { fail cerr.CompilerError.IoError }
+    let res_ctx = media.ResourcesContext.load(in vfs)?
+    let threads = resolve_thread_count(opts.threads)
 
-    // 1. Compile world.rwbin
-    let tw0 = instant.Instant.now()
-    var wb = pworld.WorldPackBuilder.new()
-    let compiled_rooms = wparse.compile_world_with_arenas(in vfs, in opts.regions, opts.include_arenas or wparse.region_filter_contains_arena(in opts.regions), inout wb)?
-    let world_path = fs_path.join(String.as_str(opts.out_dir), scen.WORLD_FILE_NAME)
-    pworld.WorldPackBuilder.write_to_file(in wb, String.as_str(world_path)) catch |_| { fail cerr.CompilerError.PackError }
-    let tw_ms = dur.Duration.as_millis(instant.Instant.elapsed(tw0))
-    print_kv_u64("  [world.rwbin]    rooms=", u64.from(Vec.len(wb.rooms)))
-    print_kv_u64("                   ms=", tw_ms)
+    // Stage outcomes: [0]=world, [1]=screens, [2]=atlases, [3]=audio, [4]=images.
+    var stages = Vec.[StageOutcome].with_capacity(5usize)
+    for _ in 0usize..5usize {
+        Vec.push(inout stages, empty_stage_outcome())
+    }
+    {
+        var sm = Vec.as_mut_slice(inout stages)
+        let (ws_out, rest1) = Slice.split_at_mut(inout sm, 2usize)
+        var r1 = move rest1
+        let (atlas_out, rest2) = Slice.split_at_mut(inout r1, 1usize)
+        var r2 = move rest2
+        let (audio_out, img_out) = Slice.split_at_mut(inout r2, 1usize)
 
-    // 2. Compile atlases.rwbin
-    let ta0 = instant.Instant.now()
-    var ab = patlas.AtlasPackBuilder.new()
-    media.compile_atlases(in vfs, inout ab)?
-    let atlas_path = fs_path.join(String.as_str(opts.out_dir), scen.ATLASES_FILE_NAME)
-    patlas.AtlasPackBuilder.write_to_file(in ab, String.as_str(atlas_path)) catch |_| { fail cerr.CompilerError.PackError }
-    let ta_ms = dur.Duration.as_millis(instant.Instant.elapsed(ta0))
-    print_kv_u64("  [atlases.rwbin]  sprites=", u64.from(patlas.AtlasPackBuilder.element_count(in ab)))
-    print_kv_u64("                   ms=", ta_ms)
+        if threads <= 1u32 {
+            run_world_and_screens_stage(in vfs, in opts, 1u32, move ws_out)
+            run_atlases_stage(in vfs, in res_ctx, in opts, 1u32, move atlas_out)
+            run_audio_stage(in vfs, in opts, 1u32, move audio_out)
+            run_images_stage(in vfs, in res_ctx, in opts, 1u32, move img_out)
+        } else {
+            scope |s| {
+                let t_atlas = Scope.spawn(inout s, par || needs Alloc, Tasks {
+                    run_atlases_stage(in vfs, in res_ctx, in opts, threads, move atlas_out)
+                })
+                let t_audio = Scope.spawn(inout s, par || needs Alloc, Tasks {
+                    run_audio_stage(in vfs, in opts, threads, move audio_out)
+                })
+                let t_img = Scope.spawn(inout s, par || needs Alloc, Tasks {
+                    run_images_stage(in vfs, in res_ctx, in opts, threads, move img_out)
+                })
+                run_world_and_screens_stage(in vfs, in opts, threads, move ws_out)
+                Task.join(move t_atlas)
+                Task.join(move t_audio)
+                Task.join(move t_img)
+            }
+        }
+    }
 
-    // 3. Compile audio.rwbin
-    let tau0 = instant.Instant.now()
-    var aub = paudio.AudioPackBuilder.new()
-    media.compile_audio(in vfs, opts.skip_audio, inout aub)?
-    let audio_path = fs_path.join(String.as_str(opts.out_dir), scen.AUDIO_FILE_NAME)
-    paudio.AudioPackBuilder.write_to_file(in aub, String.as_str(audio_path)) catch |_| { fail cerr.CompilerError.PackError }
-    let tau_ms = dur.Duration.as_millis(instant.Instant.elapsed(tau0))
-    print_kv_u64("  [audio.rwbin]    clips=", u64.from(paudio.AudioPackBuilder.clip_count(in aub)))
-    print_kv_u64("                   ms=", tau_ms)
+    // Propagate first stage error in deterministic order: world, atlases, audio, images, screens.
+    let err_order: [usize; 5] = [0usize, 2usize, 3usize, 4usize, 1usize]
+    for ei in 0usize..5usize {
+        match stages[err_order[ei]].failure {
+            .Some(e) => { fail e }
+            .None => {},
+        }
+    }
 
-    // 4. Compile images.pngpack
-    let ti0 = instant.Instant.now()
-    var ib = pimg.ImagePackBuilder.new()
-    media.compile_images(in vfs, inout ib)?
-    let img_path = fs_path.join(String.as_str(opts.out_dir), scen.IMAGES_FILE_NAME)
-    pimg.ImagePackBuilder.write_to_file(in ib, String.as_str(img_path)) catch |_| { fail cerr.CompilerError.PackError }
-    let ti_ms = dur.Duration.as_millis(instant.Instant.elapsed(ti0))
-    print_kv_u64("  [images.pngpack] images=", u64.from(pimg.ImagePackBuilder.count(in ib)))
-    print_kv_u64("                   ms=", ti_ms)
-
-    // 5. Compile screens.m77pack
-    let ts0 = instant.Instant.now()
-    var sb = pscr.ScreenPackBuilder.new()
-    media.compile_screens(in vfs, in compiled_rooms, opts.skip_screens, inout sb)?
-    let scr_path = fs_path.join(String.as_str(opts.out_dir), scen.SCREENS_FILE_NAME)
-    pscr.ScreenPackBuilder.write_to_file(in sb, String.as_str(scr_path)) catch |_| { fail cerr.CompilerError.PackError }
-    let ts_ms = dur.Duration.as_millis(instant.Instant.elapsed(ts0))
-    print_kv_u64("  [screens.m77pack] screens=", u64.from(pscr.ScreenPackBuilder.count(in sb)))
-    print_kv_u64("                    ms=", ts_ms)
+    print_kv_u64("  [world.rwbin]    rooms=", stages[0usize].count)
+    print_kv_u64("                   ms=", stages[0usize].ms)
+    print_kv_u64("  [atlases.rwbin]  sprites=", stages[2usize].count)
+    print_kv_u64("                   ms=", stages[2usize].ms)
+    print_kv_u64("  [audio.rwbin]    clips=", stages[3usize].count)
+    print_kv_u64("                   ms=", stages[3usize].ms)
+    print_kv_u64("  [images.pngpack] images=", stages[4usize].count)
+    print_kv_u64("                   ms=", stages[4usize].ms)
+    print_kv_u64("  [screens.m77pack] screens=", stages[1usize].count)
+    print_kv_u64("                    ms=", stages[1usize].ms)
 
     let total_ms = dur.Duration.as_millis(instant.Instant.elapsed(t0))
     print_kv_u64("Pack complete! Total compile time (ms): ", total_ms)
@@ -268,7 +567,7 @@ fn run_inspect(in opts: InspectOptions) needs Alloc fails cerr.CompilerError {
     scen.Scenario.close(inout sc)
 }
 
-pub fn dispatch_args(in args: Vec[String]) -> i32 needs Alloc {
+pub fn dispatch_args(in args: Vec[String]) -> i32 needs Alloc, Tasks {
     let argc = Vec.len(args)
     if argc < 2usize {
         print_help()
@@ -289,6 +588,7 @@ pub fn dispatch_args(in args: Vec[String]) -> i32 needs Alloc {
             skip_screens: false,
             skip_audio: false,
             verify: false,
+            threads: 0u32,
         }
         var i: usize = 2usize
         loop {
@@ -336,6 +636,19 @@ pub fn dispatch_args(in args: Vec[String]) -> i32 needs Alloc {
             } else if arg == "--skip-audio" {
                 opts.skip_audio = true
                 i = i + 1usize
+            } else if arg == "--threads" {
+                if (i + 1usize) >= argc {
+                    print_line("Missing value for --threads")
+                    return 2i32
+                }
+                match parse_threads_arg(String.as_str(args[i + 1usize])) {
+                    .Some(t) => { opts.threads = t }
+                    .None => {
+                        print_line("Invalid value for --threads (expected integer 1..256)")
+                        return 2i32
+                    }
+                }
+                i = i + 2usize
             } else if arg == "--verify" {
                 opts.verify = true
                 i = i + 1usize
@@ -442,4 +755,195 @@ test "cli csv parsing and help dispatch" {
     Vec.push(inout imiss, String.from_str("inspect"))
     Vec.push(inout imiss, String.from_str("--pack-dir"))
     assert(dispatch_args(in imiss) == 2i32)
+
+    // --threads argument parsing and validation.
+    assert(match parse_threads_arg("1") { .Some(v) => v == 1u32, .None => false })
+    assert(match parse_threads_arg("4") { .Some(v) => v == 4u32, .None => false })
+    assert(match parse_threads_arg("256") { .Some(v) => v == 256u32, .None => false })
+    assert(match parse_threads_arg("0") { .None => true, .Some(_) => false })
+    assert(match parse_threads_arg("-2") { .None => true, .Some(_) => false })
+    assert(match parse_threads_arg("abc") { .None => true, .Some(_) => false })
+    assert(match parse_threads_arg("") { .None => true, .Some(_) => false })
+    assert(match parse_threads_arg("257") { .None => true, .Some(_) => false })
+
+    var tmiss = Vec.[String].new()
+    Vec.push(inout tmiss, String.from_str("rwassets"))
+    Vec.push(inout tmiss, String.from_str("pack"))
+    Vec.push(inout tmiss, String.from_str("--threads"))
+    assert(dispatch_args(in tmiss) == 2i32)
+
+    var tzero = Vec.[String].new()
+    Vec.push(inout tzero, String.from_str("rwassets"))
+    Vec.push(inout tzero, String.from_str("pack"))
+    Vec.push(inout tzero, String.from_str("--threads"))
+    Vec.push(inout tzero, String.from_str("0"))
+    assert(dispatch_args(in tzero) == 2i32)
+
+    var tbogus = Vec.[String].new()
+    Vec.push(inout tbogus, String.from_str("rwassets"))
+    Vec.push(inout tbogus, String.from_str("pack"))
+    Vec.push(inout tbogus, String.from_str("--threads"))
+    Vec.push(inout tbogus, String.from_str("bogus"))
+    assert(dispatch_args(in tbogus) == 2i32)
+}
+
+fn make_test_png(w: u32, h: u32, seed: u8) -> Vec[u8] needs Alloc {
+    let n = usize.from(w) * usize.from(h) * 4usize
+    var px = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout px, seed +% u8.trunc(i & 0xFFusize))
+    }
+    codecs.encode_png_rgba8(w, h, Vec.as_slice(px)) catch |_| Vec.[u8].new()
+}
+
+test "parallel pack determinism threads=1 vs threads=4 byte-for-byte identical across all 5 packs" {
+    let root = "/tmp/stria_rw_par_pack_det_test"
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
+    let game = fs_path.join(root, "game")
+    let sa = fs_path.join(String.as_str(game), "StreamingAssets")
+    let out1 = fs_path.join(root, "out_t1")
+    let out4 = fs_path.join(root, "out_t4")
+
+    let dirs: [Str; 14] = [
+        "world/su",
+        "world/su-rooms",
+        "world/hi",
+        "world/hi-rooms",
+        "world/gates",
+        "atlases",
+        "palettes",
+        "decals",
+        "scenes/main menu",
+        "soundeffects",
+        "loadedsoundeffects",
+        "music/procedural",
+        "text/text_eng",
+        "mods/testmod/modify/world/su-rooms",
+    ]
+    for di in 0usize..14usize {
+        let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), dirs[di]))) catch |_| assert(false)
+    }
+
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/regions.txt")), "SU\nHI\n") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/su/displayname.txt")), "Outskirts\n") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/hi/displayname.txt")), "Industrial\n") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/gates/locks.txt")), "GATE_SU_HI : 2 : 1\n") catch |_| assert(false)
+
+    let su_world = "ROOMS\nSU_A01 : SU_A02, SU_A03\nSU_A02 : SU_A01, GATE_SU_HI\nSU_A03 : SU_A01 : SHELTER\nGATE_SU_HI : SU_A02, DISCONNECTED : GATE\nEND ROOMS\nCREATURES\nSU_A01 : 1-Pink\nSU_A02 : 2-Green\nEND CREATURES\n"
+    let hi_world = "ROOMS\nHI_A01 : GATE_SU_HI, HI_A02\nHI_A02 : HI_A01, HI_A03\nHI_A03 : HI_A02 : SHELTER\nGATE_SU_HI : DISCONNECTED, HI_A01 : GATE\nEND ROOMS\n"
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/su/world_su.txt")), su_world) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/hi/world_hi.txt")), hi_world) catch |_| assert(false)
+
+    let room_geom = "ROOM\n5*4|-1|0\n0*0|0|0\n0,0|400,0\nBorder: Solid\n\n\n\n\n\n\n1|1|1|1|1|0,1|0|1|1|0|4|1|1|0,3|0,3|1|1|1|1,4|1|\n"
+    let su_rooms: [Str; 3] = ["SU_A01", "SU_A02", "SU_A03"]
+    for i in 0usize..3usize {
+        var rrel = String.from_str("world/su-rooms/")
+        String.push_str(inout rrel, su_rooms[i])
+        String.push_str(inout rrel, ".txt")
+        let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), String.as_str(rrel))), room_geom) catch |_| assert(false)
+
+        var srel = String.from_str("world/su-rooms/")
+        String.push_str(inout srel, su_rooms[i])
+        String.push_str(inout srel, "_settings.txt")
+        let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), String.as_str(srel))), "Palette: 2\nEffects: Flies-0.2-10-10, \n") catch |_| assert(false)
+
+        let scr_png = make_test_png(16u32, 12u32, 30u8 +% u8.trunc(i * 17usize))
+        var prel = String.from_str("world/su-rooms/")
+        String.push_str(inout prel, su_rooms[i])
+        String.push_str(inout prel, "_1.png")
+        let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), String.as_str(prel))), Vec.as_slice(scr_png)) catch |_| assert(false)
+    }
+    let _ = fs_ops.write_file(
+        String.as_str(fs_path.join(String.as_str(sa), "mods/testmod/modify/world/su-rooms/SU_A01_settings.txt")),
+        "[MERGE]\nPalette: 9\n[ENDMERGE]\n",
+    ) catch |_| assert(false)
+
+    let hi_rooms: [Str; 3] = ["HI_A01", "HI_A02", "HI_A03"]
+    for i in 0usize..3usize {
+        var rrel = String.from_str("world/hi-rooms/")
+        String.push_str(inout rrel, hi_rooms[i])
+        String.push_str(inout rrel, ".txt")
+        let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), String.as_str(rrel))), room_geom) catch |_| assert(false)
+
+        let scr_png = make_test_png(16u32, 12u32, 90u8 +% u8.trunc(i * 23usize))
+        var prel = String.from_str("world/hi-rooms/")
+        String.push_str(inout prel, hi_rooms[i])
+        String.push_str(inout prel, "_1.png")
+        let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), String.as_str(prel))), Vec.as_slice(scr_png)) catch |_| assert(false)
+    }
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/gates/GATE_SU_HI.txt")), room_geom) catch |_| assert(false)
+
+    // Loose PNG images + map PNG + scene positions + loose atlases + audio + dialogues.
+    let p_a = make_test_png(8u32, 8u32, 11u8)
+    let p_b = make_test_png(8u32, 8u32, 44u8)
+    let p_c = make_test_png(12u32, 12u32, 77u8)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "palettes/palette0.png")), Vec.as_slice(p_a)) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "palettes/palette1.png")), Vec.as_slice(p_b)) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "decals/crackA.png")), Vec.as_slice(p_c)) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/su/map_su.png")), Vec.as_slice(p_a)) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "world/hi/map_hi.png")), Vec.as_slice(p_b)) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "scenes/main menu/positions.txt")), "10, 20\n30, 40\n") catch |_| assert(false)
+
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "atlases/aTest.png")), Vec.as_slice(p_c)) catch |_| assert(false)
+    let _ = fs_ops.write_file(
+        String.as_str(fs_path.join(String.as_str(sa), "atlases/aTest.txt")),
+        "{\"frames\":{\"S1.png\":{\"frame\":{\"x\":0,\"y\":0,\"w\":6,\"h\":6}},\"S2.png\":{\"frame\":{\"x\":6,\"y\":6,\"w\":6,\"h\":6}}}}",
+    ) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "atlases/soloA.png")), Vec.as_slice(p_a)) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "atlases/soloB.png")), Vec.as_slice(p_b)) catch |_| assert(false)
+
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "loadedsoundeffects/stepA.wav")), "RIFFstepA") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "soundeffects/sounds.txt")), "Volume: 6.0\nStep_A : stepA/vol=0.5\n") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "music/procedural/su.txt")), "TH_SU - KICK : NEUTRAL\nLayer : TH_SU - KICK\n") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "text/text_eng/01.txt")), "0Hello world\n") catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "text/text_eng/02.txt")), "0Second dialogue\n") catch |_| assert(false)
+
+    var mods1 = Vec.[String].new()
+    Vec.push(inout mods1, String.from_str("testmod"))
+    let opts1 = PackOptions.{
+        game_dir: String.from_str(String.as_str(game)),
+        out_dir: String.from_str(String.as_str(out1)),
+        mods: move mods1,
+        regions: Vec.[String].new(),
+        include_arenas: false,
+        skip_screens: false,
+        skip_audio: false,
+        verify: true,
+        threads: 1u32,
+    }
+    let _ = run_pack(in opts1) catch |_| assert(false)
+
+    var mods4 = Vec.[String].new()
+    Vec.push(inout mods4, String.from_str("testmod"))
+    let opts4 = PackOptions.{
+        game_dir: String.from_str(String.as_str(game)),
+        out_dir: String.from_str(String.as_str(out4)),
+        mods: move mods4,
+        regions: Vec.[String].new(),
+        include_arenas: false,
+        skip_screens: false,
+        skip_audio: false,
+        verify: true,
+        threads: 4u32,
+    }
+    let _ = run_pack(in opts4) catch |_| assert(false)
+
+    let packs: [Str; 5] = [
+        scen.WORLD_FILE_NAME,
+        scen.ATLASES_FILE_NAME,
+        scen.AUDIO_FILE_NAME,
+        scen.IMAGES_FILE_NAME,
+        scen.SCREENS_FILE_NAME,
+    ]
+    for pi in 0usize..5usize {
+        let p1 = fs_path.join(String.as_str(out1), packs[pi])
+        let p4 = fs_path.join(String.as_str(out4), packs[pi])
+        let b1 = fs_ops.read_file(String.as_str(p1)) catch |_| Vec.[u8].new()
+        let b4 = fs_ops.read_file(String.as_str(p4)) catch |_| Vec.[u8].new()
+        assert(Vec.len(b1) > 0usize)
+        assert(Vec.len(b1) == Vec.len(b4))
+        assert(mem.eq_bytes(Vec.as_slice(b1), Vec.as_slice(b4)))
+    }
+
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
 }
