@@ -1,0 +1,598 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Expedition quest loader (std/json + 24 deterministic milestone fallbacks),
+// quest progression evaluator, and AudioPack-backed Jukebox catalog builder.
+
+module dlc/expedition/quests
+
+import dlc/expedition/core as ecore
+import dlc/expedition/expedition as eexp
+import pack/audio as paudio
+import pack/error as perr
+import pack/mmap/blob as mblob
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/json as json
+import std/mem as mem
+import std/strconv as strconv
+import std/text/str as str_mod
+
+pub const MAX_QUEST_DEFS: usize = 64usize
+pub const MAX_QUEST_FILE_BYTES: usize = 65536usize
+
+@flat
+pub enum QuestRewardKind {
+    None,
+    Perk,
+    Burden,
+    Song,
+    PerkSlot,
+}
+
+pub struct QuestDef {
+    id: String,
+    title: String,
+    description: String,
+    required_wins: i32,
+    required_level: i32,
+    required_challenges: i32,
+    required_hidden_challenges: i32,
+    required_points: i32,
+    required_slug_idx: i8,
+    required_slug_wins: i32,
+    reward_kind: QuestRewardKind,
+    reward_mask: u32,
+    reward_song_idx: u16,
+    reward_label: String,
+}
+
+pub struct JukeboxTrack {
+    clip_name: String,
+    display_name: String,
+    song_idx: u16,
+    length_ms: u32,
+}
+
+pub fn is_song_unlocked(in core: ecore.ExpeditionCoreFile, song_idx: u16, unlock_all: bool) -> bool {
+    if unlock_all {
+        return true
+    }
+    let idx = usize.from(song_idx)
+    if idx < 64usize {
+        return (core.unlocked_songs_mask_lo & (1u64 << u64.from(u32.trunc(idx)))) != 0u64
+    }
+    if idx < 128usize {
+        let hi_bit = idx - 64usize
+        return (core.unlocked_songs_mask_hi & (1u64 << u64.from(u32.trunc(hi_bit)))) != 0u64
+    }
+    false
+}
+
+pub fn unlock_song(inout core: ecore.ExpeditionCoreFile, song_idx: u16) {
+    let idx = usize.from(song_idx)
+    if idx < 64usize {
+        core.unlocked_songs_mask_lo = core.unlocked_songs_mask_lo | (1u64 << u64.from(u32.trunc(idx)))
+    } else if idx < 128usize {
+        let hi_bit = idx - 64usize
+        core.unlocked_songs_mask_hi = core.unlocked_songs_mask_hi | (1u64 << u64.from(u32.trunc(hi_bit)))
+    }
+}
+
+fn make_milestone_quest(
+    id: Str,
+    title: Str,
+    description: Str,
+    req_wins: i32,
+    req_level: i32,
+    req_challenges: i32,
+    req_hidden: i32,
+    req_points: i32,
+    req_slug_idx: i8,
+    req_slug_wins: i32,
+    reward_kind: QuestRewardKind,
+    reward_mask: u32,
+    reward_song_idx: u16,
+    reward_label: Str,
+) -> QuestDef needs Alloc {
+    QuestDef.{
+        id: String.from_str(id),
+        title: String.from_str(title),
+        description: String.from_str(description),
+        required_wins: req_wins,
+        required_level: req_level,
+        required_challenges: req_challenges,
+        required_hidden_challenges: req_hidden,
+        required_points: req_points,
+        required_slug_idx: req_slug_idx,
+        required_slug_wins: req_slug_wins,
+        reward_kind: reward_kind,
+        reward_mask: reward_mask,
+        reward_song_idx: reward_song_idx,
+        reward_label: String.from_str(reward_label),
+    }
+}
+
+// 24 deterministic milestone fallback quests (Q01..Q24) with clean original labels.
+pub fn default_milestone_quests() -> Vec[QuestDef] needs Alloc {
+    var out = Vec.[QuestDef].with_capacity(24usize)
+    Vec.push(inout out, make_milestone_quest("Q01", "FIRST RUN", "Complete 1 expedition.", 1i32, 0i32, 0i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.Perk, eexp.PERK_GLOW, 0u16, "PERK: GLOW"))
+    Vec.push(inout out, make_milestone_quest("Q02", "PACK CARRIER", "Complete 2 expeditions.", 2i32, 0i32, 0i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.Perk, eexp.PERK_BACKSPEAR, 0u16, "PERK: BACK SPEAR"))
+    Vec.push(inout out, make_milestone_quest("Q03", "STEADY PACE", "Reach level 2.", 0i32, 2i32, 0i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.Perk, eexp.PERK_SLOW, 0u16, "PERK: SLOW TIME"))
+    Vec.push(inout out, make_milestone_quest("Q04", "DARK TRAIL", "Complete 5 challenges.", 0i32, 0i32, 5i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.Perk, eexp.PERK_LANTERN, 0u16, "PERK: LANTERN"))
+    Vec.push(inout out, make_milestone_quest("Q05", "MASK BEARER", "Complete 3 expeditions.", 3i32, 0i32, 0i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.Perk, eexp.PERK_VULTURE, 0u16, "PERK: VULTURE MASK"))
+    Vec.push(inout out, make_milestone_quest("Q06", "IGNITION", "Earn 500 total points.", 0i32, 0i32, 0i32, 0i32, 500i32, -1i8, 0i32, QuestRewardKind.Perk, eexp.PERK_BOMB, 0u16, "PERK: EXPLOSIVE SPEAR"))
+    Vec.push(inout out, make_milestone_quest("Q07", "WAYFARER", "Complete 10 challenges.", 0i32, 0i32, 10i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.Perk, eexp.PERK_PASSAGE, 0u16, "PERK: PASSAGE"))
+    Vec.push(inout out, make_milestone_quest("Q08", "CYCLE WARD", "Reach level 4.", 0i32, 4i32, 0i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.Perk, eexp.PERK_KARMA, 0u16, "PERK: KARMA FLOWER"))
+    Vec.push(inout out, make_milestone_quest("Q09", "EXTRA SLOT I", "Reach level 3.", 0i32, 3i32, 0i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.PerkSlot, 1u32, 0u16, "+1 PERK SLOT"))
+    Vec.push(inout out, make_milestone_quest("Q10", "DIMMED SIGHT", "Complete 4 expeditions.", 4i32, 0i32, 0i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.Burden, u32.from(eexp.BURDEN_BLINDED), 0u16, "BURDEN: BLINDED"))
+    Vec.push(inout out, make_milestone_quest("Q11", "SINGLE CHANCE", "Complete 6 expeditions.", 6i32, 0i32, 0i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.Burden, u32.from(eexp.BURDEN_DOOMED), 0u16, "BURDEN: DOOMED"))
+    Vec.push(inout out, make_milestone_quest("Q12", "MARKED PREY", "Complete 2 hidden challenges.", 0i32, 0i32, 0i32, 2i32, 0i32, -1i8, 0i32, QuestRewardKind.Burden, u32.from(eexp.BURDEN_HUNTED), 0u16, "BURDEN: HUNTED"))
+    Vec.push(inout out, make_milestone_quest("Q13", "RELENTLESS", "Complete 4 hidden challenges.", 0i32, 0i32, 0i32, 4i32, 0i32, -1i8, 0i32, QuestRewardKind.Burden, u32.from(eexp.BURDEN_PURSUED), 0u16, "BURDEN: PURSUED"))
+    Vec.push(inout out, make_milestone_quest("Q14", "SWIFT STEP", "Win 1 run as Rivulet.", 0i32, 0i32, 0i32, 0i32, 0i32, 5i8, 1i32, QuestRewardKind.Perk, eexp.PERK_AGILITY, 0u16, "PERK: AGILITY"))
+    Vec.push(inout out, make_milestone_quest("Q15", "BLAST SHIELD", "Win 1 run as Artificer.", 0i32, 0i32, 0i32, 0i32, 0i32, 4i8, 1i32, QuestRewardKind.Perk, eexp.PERK_EXPLOSION_IMMUNITY, 0u16, "PERK: BLAST RESIST"))
+    Vec.push(inout out, make_milestone_quest("Q16", "CONCUSSIVE LEAP", "Reach level 6.", 0i32, 6i32, 0i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.Perk, eexp.PERK_EXPLOSIVE_JUMP, 0u16, "PERK: EXPLOSIVE JUMP"))
+    Vec.push(inout out, make_milestone_quest("Q17", "TWIN SPEARS", "Win 1 run as Spearmaster.", 0i32, 0i32, 0i32, 0i32, 0i32, 6i8, 1i32, QuestRewardKind.Perk, eexp.PERK_DUAL_WIELD, 0u16, "PERK: DUAL WIELD"))
+    Vec.push(inout out, make_milestone_quest("Q18", "FIELD CRAFT", "Win 1 run as Gourmand.", 0i32, 0i32, 0i32, 0i32, 0i32, 3i8, 1i32, QuestRewardKind.Perk, eexp.PERK_CRAFTING, 0u16, "PERK: CRAFTING"))
+    Vec.push(inout out, make_milestone_quest("Q19", "HIGH VOLTAGE", "Earn 1500 total points.", 0i32, 0i32, 0i32, 0i32, 1500i32, -1i8, 0i32, QuestRewardKind.Perk, eexp.PERK_ELECTRIC, 0u16, "PERK: ELECTRIC SPEAR"))
+    Vec.push(inout out, make_milestone_quest("Q20", "COLLAPSE", "Complete 25 challenges.", 0i32, 0i32, 25i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.Perk, eexp.PERK_SING, 0u16, "PERK: SINGULARITY"))
+    Vec.push(inout out, make_milestone_quest("Q21", "EXTRA SLOT II", "Reach level 8.", 0i32, 8i32, 0i32, 0i32, 0i32, -1i8, 0i32, QuestRewardKind.PerkSlot, 1u32, 0u16, "+1 PERK SLOT"))
+    Vec.push(inout out, make_milestone_quest("Q22", "ARCHIVE TRACK I", "Win 1 run as Survivor.", 0i32, 0i32, 0i32, 0i32, 0i32, 0i8, 1i32, QuestRewardKind.Song, 0u32, 0u16, "JUKEBOX TRACK 1"))
+    Vec.push(inout out, make_milestone_quest("Q23", "ARCHIVE TRACK II", "Win 1 run as Monk.", 0i32, 0i32, 0i32, 0i32, 0i32, 1i8, 1i32, QuestRewardKind.Song, 0u32, 1u16, "JUKEBOX TRACK 2"))
+    Vec.push(inout out, make_milestone_quest("Q24", "ARCHIVE TRACK III", "Win 1 run as Hunter.", 0i32, 0i32, 0i32, 0i32, 0i32, 2i8, 1i32, QuestRewardKind.Song, 0u32, 2u16, "JUKEBOX TRACK 3"))
+    move out
+}
+
+fn parse_slugcat_index(s: Str) -> i8 {
+    let t = str_mod.trim(s)
+    if str_mod.eq_ignore_ascii_case(t, "white") or str_mod.eq_ignore_ascii_case(t, "survivor") { return 0i8 }
+    if str_mod.eq_ignore_ascii_case(t, "yellow") or str_mod.eq_ignore_ascii_case(t, "monk") { return 1i8 }
+    if str_mod.eq_ignore_ascii_case(t, "red") or str_mod.eq_ignore_ascii_case(t, "hunter") { return 2i8 }
+    if str_mod.eq_ignore_ascii_case(t, "gourmand") { return 3i8 }
+    if str_mod.eq_ignore_ascii_case(t, "artificer") { return 4i8 }
+    if str_mod.eq_ignore_ascii_case(t, "rivulet") { return 5i8 }
+    if str_mod.eq_ignore_ascii_case(t, "spear") or str_mod.eq_ignore_ascii_case(t, "spearmaster") { return 6i8 }
+    if str_mod.eq_ignore_ascii_case(t, "saint") { return 7i8 }
+    if str_mod.eq_ignore_ascii_case(t, "inv") { return 8i8 }
+    if str_mod.eq_ignore_ascii_case(t, "watcher") { return 9i8 }
+    -1i8
+}
+
+fn parse_reward_token(tok: Str) -> (QuestRewardKind, u32, u16) {
+    let t = str_mod.trim(tok)
+    match eexp.parse_perk_id(t) {
+        .Some(pm) => { return (QuestRewardKind.Perk, pm, 0u16) }
+        .None => {},
+    }
+    match eexp.parse_burden_id(t) {
+        .Some(bm) => { return (QuestRewardKind.Burden, u32.from(bm), 0u16) }
+        .None => {},
+    }
+    if (Slice.len(t) > 4usize) and str_mod.eq_ignore_ascii_case(Slice.sub(t, 0usize, 4usize), "mus-") {
+        let rest = Slice.sub(t, 4usize, Slice.len(t))
+        var parsed_ok = true
+        let idx = strconv.parse_u64_radix(rest, 10u32) catch |_| {
+            parsed_ok = false
+            0u64
+        }
+        if !parsed_ok {
+            return (QuestRewardKind.None, 0u32, 0u16)
+        }
+        let clamped = if idx > 127u64 { 127u16 } else { u16.trunc(idx) }
+        return (QuestRewardKind.Song, 0u32, clamped)
+    }
+    if str_mod.eq_ignore_ascii_case(t, "slot") or str_mod.eq_ignore_ascii_case(t, "perkslot") {
+        return (QuestRewardKind.PerkSlot, 1u32, 0u16)
+    }
+    (QuestRewardKind.None, 0u32, 0u16)
+}
+
+pub fn parse_quest_json(src_in: Str) -> Option[QuestDef] needs Alloc {
+    var src = src_in
+    let n = Slice.len(src)
+    if (n == 0usize) or (n > MAX_QUEST_FILE_BYTES) {
+        return Option.[QuestDef].None
+    }
+    if (n >= 3usize) and (src[0usize] == 0xEFu8) and (src[1usize] == 0xBBu8) and (src[2usize] == 0xBFu8) {
+        src = Slice.sub(src, 3usize, n)
+    }
+    let doc = json.parse(src) catch |_| {
+        return Option.[QuestDef].None
+    }
+    let root = json.JsonDoc.root(in doc)
+    match json.JsonDoc.node_kind(in doc, root) {
+        .Object => {},
+        _ => { return Option.[QuestDef].None }
+    }
+
+    var id = String.new()
+    var title = String.new()
+    var desc = String.new()
+    var req_wins: i32 = 0i32
+    var req_level: i32 = 0i32
+    var req_challenges: i32 = 0i32
+    var req_hidden: i32 = 0i32
+    var req_points: i32 = 0i32
+    var req_slug: i8 = -1i8
+    var req_slug_wins: i32 = 0i32
+    var r_kind = QuestRewardKind.None
+    var r_mask: u32 = 0u32
+    var r_song: u16 = 0u16
+    var r_label = String.new()
+
+    var cur = json.JsonDoc.object_head(in doc, root)
+    loop {
+        if cur == json.JSON_NONE {
+            break
+        }
+        let ks = json.JsonDoc.object_entry_key(in doc, cur)
+        let vid = json.JsonDoc.object_entry_val(in doc, cur)
+        match json.JsonDoc.as_str(in doc, vid) {
+            .Some(vs) => {
+                if str_mod.eq_ignore_ascii_case(ks, "key") or str_mod.eq_ignore_ascii_case(ks, "id") {
+                    id = String.from_str(str_mod.trim(vs))
+                } else if str_mod.eq_ignore_ascii_case(ks, "title") or str_mod.eq_ignore_ascii_case(ks, "name") {
+                    title = String.from_str(str_mod.trim(vs))
+                } else if str_mod.eq_ignore_ascii_case(ks, "description") {
+                    desc = String.from_str(str_mod.trim(vs))
+                } else if str_mod.eq_ignore_ascii_case(ks, "slugcat") {
+                    req_slug = parse_slugcat_index(vs)
+                    if req_slug >= 0i8 and req_slug_wins <= 0i32 {
+                        req_slug_wins = 1i32
+                    }
+                } else if str_mod.eq_ignore_ascii_case(ks, "reward") {
+                    let (rk, rm, rs) = parse_reward_token(vs)
+                    r_kind = rk
+                    r_mask = rm
+                    r_song = rs
+                    r_label = String.from_str(str_mod.trim(vs))
+                }
+            }
+            .None => {},
+        }
+        match json.JsonDoc.as_i64(in doc, vid) {
+            .Some(vi) => {
+                let clamped = if vi < 0i64 { 0i32 } else if vi > 1_000_000i64 { 1_000_000i32 } else { i32.trunc(vi) }
+                if str_mod.eq_ignore_ascii_case(ks, "wins") or str_mod.eq_ignore_ascii_case(ks, "required_wins") {
+                    req_wins = clamped
+                } else if str_mod.eq_ignore_ascii_case(ks, "level") or str_mod.eq_ignore_ascii_case(ks, "required_level") {
+                    req_level = clamped
+                } else if str_mod.eq_ignore_ascii_case(ks, "challenges") or str_mod.eq_ignore_ascii_case(ks, "required_challenges") {
+                    req_challenges = clamped
+                } else if str_mod.eq_ignore_ascii_case(ks, "hidden") or str_mod.eq_ignore_ascii_case(ks, "required_hidden_challenges") {
+                    req_hidden = clamped
+                } else if str_mod.eq_ignore_ascii_case(ks, "points") or str_mod.eq_ignore_ascii_case(ks, "required_points") {
+                    req_points = clamped
+                } else if str_mod.eq_ignore_ascii_case(ks, "slug_wins") {
+                    req_slug_wins = clamped
+                }
+            }
+            .None => {},
+        }
+        match json.JsonDoc.node_kind(in doc, vid) {
+            .Array => {
+                if str_mod.eq_ignore_ascii_case(ks, "reward") {
+                    let head = json.JsonDoc.array_head(in doc, vid)
+                    if head != json.JSON_NONE {
+                        let elem = json.JsonDoc.array_item_val(in doc, head)
+                        match json.JsonDoc.as_str(in doc, elem) {
+                            .Some(vs) => {
+                                let (rk, rm, rs) = parse_reward_token(vs)
+                                r_kind = rk
+                                r_mask = rm
+                                r_song = rs
+                                r_label = String.from_str(str_mod.trim(vs))
+                            }
+                            .None => {},
+                        }
+                    }
+                }
+            }
+            _ => {},
+        }
+        cur = json.JsonDoc.object_entry_next(in doc, cur)
+    }
+
+    if String.len(id) == 0usize {
+        return Option.[QuestDef].None
+    }
+    let eff_title = if String.len(title) > 0usize { move title } else { String.from_str(String.as_str(id)) }
+    let eff_desc = if String.len(desc) > 0usize { move desc } else { String.from_str("Complete quest objective.") }
+    let eff_rlabel = if String.len(r_label) > 0usize { move r_label } else { String.from_str("REWARD") }
+    Option.[QuestDef].Some(QuestDef.{
+        id: move id,
+        title: move eff_title,
+        description: move eff_desc,
+        required_wins: req_wins,
+        required_level: req_level,
+        required_challenges: req_challenges,
+        required_hidden_challenges: req_hidden,
+        required_points: req_points,
+        required_slug_idx: req_slug,
+        required_slug_wins: req_slug_wins,
+        reward_kind: r_kind,
+        reward_mask: r_mask,
+        reward_song_idx: r_song,
+        reward_label: move eff_rlabel,
+    })
+}
+
+// Loads JSON quest definitions from quests_dir (sorted deterministically); falls back to 24 milestone quests if absent/empty.
+pub fn load_quests_from_dir(quests_dir: Str) -> Vec[QuestDef] needs Alloc {
+    if Slice.len(quests_dir) == 0usize {
+        return default_milestone_quests()
+    }
+    let entries = fs_ops.read_dir(quests_dir) catch |_| {
+        return default_milestone_quests()
+    }
+    let n = Vec.len(entries)
+    if n == 0usize {
+        return default_milestone_quests()
+    }
+    var order = Vec.[usize].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout order, i)
+    }
+    for i in 1usize..n {
+        let key_idx = order[i]
+        var j = i
+        loop {
+            if j == 0usize { break }
+            let prev_idx = order[j - 1usize]
+            if mem.compare_bytes(String.as_str(entries[prev_idx]), String.as_str(entries[key_idx])) <= 0i32 {
+                break
+            }
+            order[j] = prev_idx
+            j = j - 1usize
+        }
+        order[j] = key_idx
+    }
+
+    var out = Vec.[QuestDef].new()
+    for oi in 0usize..n {
+        if Vec.len(out) >= MAX_QUEST_DEFS {
+            break
+        }
+        let name = String.as_str(entries[order[oi]])
+        let nlen = Slice.len(name)
+        if nlen < 6usize {
+            continue
+        }
+        if !str_mod.eq_ignore_ascii_case(Slice.sub(name, nlen - 5usize, nlen), ".json") {
+            continue
+        }
+        let full = fs_path.join(quests_dir, name)
+        let raw = fs_ops.read_file_bounded(String.as_str(full), MAX_QUEST_FILE_BYTES) catch |_| {
+            continue
+        }
+        match parse_quest_json(Vec.as_slice(raw)) {
+            .Some(q) => { Vec.push(inout out, move q) }
+            .None => {},
+        }
+    }
+    if Vec.len(out) == 0usize {
+        return default_milestone_quests()
+    }
+    move out
+}
+
+fn quest_satisfied(in q: QuestDef, in core: ecore.ExpeditionCoreFile) -> bool {
+    if core.wins < q.required_wins { return false }
+    if core.level < q.required_level { return false }
+    if core.total_challenges < q.required_challenges { return false }
+    if core.total_hidden_challenges < q.required_hidden_challenges { return false }
+    if core.total_points < q.required_points { return false }
+    if (q.required_slug_idx >= 0i8) and (usize.trunc(q.required_slug_idx) < 10usize) {
+        let sw = core.slug_wins[usize.trunc(q.required_slug_idx)]
+        if sw < q.required_slug_wins {
+            return false
+        }
+    }
+    true
+}
+
+// Evaluates quests against ExpeditionCoreFile, unlocking rewards for newly completed quests and returning count unlocked.
+pub fn evaluate_quests(in defs: Vec[QuestDef], inout core: ecore.ExpeditionCoreFile) -> u32 {
+    let n = if Vec.len(defs) > MAX_QUEST_DEFS { MAX_QUEST_DEFS } else { Vec.len(defs) }
+    var newly_completed: u32 = 0u32
+    for i in 0usize..n {
+        let bit = 1u64 << u64.from(u32.trunc(i))
+        if (core.completed_quests_mask & bit) != 0u64 {
+            continue
+        }
+        if !quest_satisfied(in defs[i], in core) {
+            continue
+        }
+        core.completed_quests_mask = core.completed_quests_mask | bit
+        newly_completed = newly_completed + 1u32
+        match defs[i].reward_kind {
+            .Perk => {
+                core.unlocked_perks_mask = core.unlocked_perks_mask | (defs[i].reward_mask & eexp.PERK_ALL_MASK)
+            }
+            .Burden => {
+                core.unlocked_burdens_mask = core.unlocked_burdens_mask | (u8.trunc(defs[i].reward_mask) & eexp.BURDEN_ALL_MASK)
+            }
+            .Song => {
+                unlock_song(inout core, defs[i].reward_song_idx)
+            }
+            .PerkSlot => {
+                let inc = if defs[i].reward_mask == 0u32 { 1i32 } else { i32.trunc(defs[i].reward_mask) }
+                let nl = core.perk_limit + inc
+                core.perk_limit = if nl > 16i32 { 16i32 } else { nl }
+            }
+            .None => {},
+        }
+    }
+    newly_completed
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    (b >= 48u8) and (b <= 57u8)
+}
+
+// Formats an AudioPack song clip name by stripping "RW_NN - " / "NA_NN - " prefixes and replacing '_' with ' '.
+pub fn format_jukebox_display_name(raw_name: Str) -> String needs Alloc {
+    let trimmed = str_mod.trim(raw_name)
+    let n = Slice.len(trimmed)
+    var start: usize = 0usize
+    if n >= 6usize {
+        let is_rw = ((trimmed[0usize] == 82u8) or (trimmed[0usize] == 114u8)) and ((trimmed[1usize] == 87u8) or (trimmed[1usize] == 119u8))
+        let is_na = ((trimmed[0usize] == 78u8) or (trimmed[0usize] == 110u8)) and ((trimmed[1usize] == 65u8) or (trimmed[1usize] == 97u8))
+        if (is_rw or is_na) and (trimmed[2usize] == 95u8) {
+            var p: usize = 3usize
+            var digits: usize = 0usize
+            loop {
+                if (p < n) and is_ascii_digit(trimmed[p]) {
+                    p = p + 1usize
+                    digits = digits + 1usize
+                } else {
+                    break
+                }
+            }
+            if digits > 0usize {
+                loop {
+                    if (p < n) and (trimmed[p] == 32u8) { p = p + 1usize } else { break }
+                }
+                if (p < n) and (trimmed[p] == 45u8) {
+                    p = p + 1usize
+                    loop {
+                        if (p < n) and (trimmed[p] == 32u8) { p = p + 1usize } else { break }
+                    }
+                    if p < n {
+                        start = p
+                    }
+                }
+            }
+        }
+    }
+    let slice = Slice.sub(trimmed, start, n)
+    var out = String.with_capacity(Slice.len(slice))
+    for i in 0usize..Slice.len(slice) {
+        let b = slice[i]
+        if b == 95u8 {
+            String.push_str(inout out, " ")
+        } else {
+            String.push_str(inout out, Slice.sub(slice, i, i + 1usize))
+        }
+    }
+    move out
+}
+
+// Builds JukeboxTrack catalog from all AUDIO_CAT_MUSIC_SONG clips in an AudioPack.
+pub fn build_jukebox_catalog(in pack: paudio.AudioPack) -> Vec[JukeboxTrack] needs Alloc {
+    let cnt = paudio.AudioPack.clip_count(in pack)
+    var out = Vec.[JukeboxTrack].new()
+    var song_idx: u16 = 0u16
+    for ci in 0u32..cnt {
+        let clip = paudio.AudioPack.clip(in pack, ci) catch |_| { continue }
+        if clip.category != paudio.AUDIO_CAT_MUSIC_SONG {
+            continue
+        }
+        let cname = paudio.AudioPack.clip_name(in pack, ci) catch |_| { continue }
+        let dname = format_jukebox_display_name(String.as_str(cname))
+        Vec.push(inout out, JukeboxTrack.{
+            clip_name: move cname,
+            display_name: move dname,
+            song_idx: song_idx,
+            length_ms: clip.length_ms,
+        })
+        song_idx = song_idx + 1u16
+        if song_idx >= 128u16 {
+            break
+        }
+    }
+    move out
+}
+
+test "expedition quests json loader fallback evaluation and jukebox catalog formatting" {
+    // 1. Default 24 milestone fallback quests.
+    let fallbacks = load_quests_from_dir("/nonexistent/stria_rw_quests_missing_dir")
+    assert(Vec.len(fallbacks) == 24usize)
+    assert(Str.eq(String.as_str(fallbacks[0usize].id), "Q01"))
+    assert(Str.eq(String.as_str(fallbacks[23usize].id), "Q24"))
+
+    // 2. Quest evaluation updates masks, perk_limit, and unlocked songs cleanly without double-counting.
+    var cf = ecore.ExpeditionCoreFile.new()
+    cf.wins = 2i32
+    cf.level = 3i32
+    cf.total_challenges = 5i32
+    cf.slug_wins[0usize] = 1i32
+    let newly = evaluate_quests(in fallbacks, inout cf)
+    assert(newly >= 6u32)
+    assert((cf.unlocked_perks_mask & eexp.PERK_GLOW) != 0u32)
+    assert((cf.unlocked_perks_mask & eexp.PERK_BACKSPEAR) != 0u32)
+    assert((cf.unlocked_perks_mask & eexp.PERK_SLOW) != 0u32)
+    assert((cf.unlocked_perks_mask & eexp.PERK_LANTERN) != 0u32)
+    assert(cf.perk_limit == 2i32)
+    assert(is_song_unlocked(in cf, 0u16, false))
+    assert(!is_song_unlocked(in cf, 1u16, false))
+    assert(is_song_unlocked(in cf, 1u16, true))
+    // Re-evaluating with same stats unlocks 0 new quests (idempotent!).
+    assert(evaluate_quests(in fallbacks, inout cf) == 0u32)
+
+    // 3. std/json quest parser.
+    let qjson = "{\"key\": \"Q99\", \"title\": \"CUSTOM\", \"wins\": 3, \"reward\": [\"bur-doomed\"]}"
+    match parse_quest_json(qjson) {
+        .Some(q) => {
+            assert(Str.eq(String.as_str(q.id), "Q99"))
+            assert(q.required_wins == 3i32)
+            assert(q.reward_mask == u32.from(eexp.BURDEN_DOOMED))
+        }
+        .None => assert(false),
+    }
+    assert(match parse_quest_json("{invalid") { .None => true, .Some(_) => false })
+
+    // Regression: mixed-case "Mus-7" parses cleanly while malformed "mus-abc" yields QuestRewardKind.None!
+    match parse_quest_json("{\"key\": \"QM1\", \"reward\": \"Mus-7\"}") {
+        .Some(q) => {
+            match q.reward_kind { .Song => {}, _ => assert(false) }
+            assert(q.reward_song_idx == 7u16)
+        }
+        .None => assert(false),
+    }
+    match parse_quest_json("{\"key\": \"QM2\", \"reward\": \"mus-abc\"}") {
+        .Some(q) => {
+            match q.reward_kind { .None => {}, _ => assert(false) }
+            assert(q.reward_song_idx == 0u16)
+        }
+        .None => assert(false),
+    }
+
+    // 4. Jukebox display name stripping (RW_NN - / NA_NN - prefixes).
+    let d1 = format_jukebox_display_name("RW_95 - Reflection")
+    assert(Str.eq(String.as_str(d1), "Reflection"))
+    let d2 = format_jukebox_display_name("NA_12 - Deep_Light")
+    assert(Str.eq(String.as_str(d2), "Deep Light"))
+    let d3 = format_jukebox_display_name("Passages")
+    assert(Str.eq(String.as_str(d3), "Passages"))
+
+    // 5. AudioPack jukebox catalog builder filters only AUDIO_CAT_MUSIC_SONG clips.
+    var pb = paudio.AudioPackBuilder.new()
+    let dummy_wav: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    var v1 = Vec.[u8].new()
+    Vec.extend_from_slice(inout v1, Slice.as_view(dummy_wav))
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "sfx_hit", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 50u32, move v1) catch |_| 0u32
+    var v2 = Vec.[u8].new()
+    Vec.extend_from_slice(inout v2, Slice.as_view(dummy_wav))
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "RW_22 - Sundown", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_MUSIC_SONG, 2u8, 16u8, 48000u32, 120000u32, move v2) catch |_| 0u32
+    var v3 = Vec.[u8].new()
+    Vec.extend_from_slice(inout v3, Slice.as_view(dummy_wav))
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "NA_04 - Pulse_Echo", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_MUSIC_SONG, 2u8, 16u8, 48000u32, 95000u32, move v3) catch |_| 0u32
+    let pbytes = paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
+    let lim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move pbytes, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    var ap = paudio.AudioPack.open_blob(move blob, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    defer paudio.AudioPack.close(inout ap)
+    let tracks = build_jukebox_catalog(in ap)
+    assert(Vec.len(tracks) == 2usize)
+    assert(Str.eq(String.as_str(tracks[0usize].clip_name), "RW_22 - Sundown"))
+    assert(Str.eq(String.as_str(tracks[0usize].display_name), "Sundown"))
+    assert(Str.eq(String.as_str(tracks[1usize].display_name), "Pulse Echo"))
+    assert((tracks[0usize].song_idx == 0u16) and (tracks[1usize].song_idx == 1u16))
+}

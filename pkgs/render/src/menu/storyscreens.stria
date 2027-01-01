@@ -1,0 +1,782 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Rain World DreamScreen, GhostEncounterScreen, CustomEndGameScreen, and StoryGameStatisticsScreen
+// (exact v1.11.8 kill score table, total score formula, rolling ticker, and cylindrical KarmaLadder).
+
+module menu/storyscreens
+
+import core/types as ct
+import menu/scene as mscene
+import menu/sleep as msleep
+import menu/types as mtypes
+import menu/widgets as mwidgets
+import sim/ai/world as rw_sw
+import sim/entities/player as rw_player
+import sim/session/save as rw_save
+import sim/story/dreams as rw_dreams
+import sim/world/cmd as rw_rcmd
+import stage/stage as stg
+import std/math as math
+import std/strconv as strconv
+import stria2d/core/math as m2
+
+// ---- DreamScreen ----
+
+pub const DREAM_INTRO_DURATION_SEC: f32 = 0.875f32
+pub const DREAM_FADE_DURATION_SEC: f32 = 0.45f32
+
+@flat
+pub enum DreamPhase {
+    SleepIntro,
+    FadeToDream,
+    DreamReveal,
+}
+
+pub fn scene_from_dream(id: rw_dreams.DreamId) -> mscene.MenuSceneId {
+    match id {
+        .MoonFriend => mscene.MenuSceneId.DreamMoonFriend,
+        .MoonThief => mscene.MenuSceneId.DreamMoonBetrayal,
+        .Pebbles => mscene.MenuSceneId.DreamPebbles,
+        .GuideA => mscene.MenuSceneId.DreamIggy,
+        .GuideB => mscene.MenuSceneId.DreamIggyImage,
+        .GuideC => mscene.MenuSceneId.DreamIggyDoubt,
+        .FamilyA => mscene.MenuSceneId.DreamSleep,
+        .FamilyB => mscene.MenuSceneId.DreamSleepFade,
+        .FamilyC => mscene.MenuSceneId.DreamAcceptance,
+        .VoidDreamSlugcatUp => mscene.MenuSceneId.VoidSlugcatUpright,
+        .VoidDreamSlugcatDown => mscene.MenuSceneId.VoidSlugcatDown,
+        .SaintKarma => mscene.MenuSceneId.SlugcatSaintMax,
+        .ArtificerFamilyA | .ArtificerFamilyB | .ArtificerFamilyC | .ArtificerFamilyD | .ArtificerFamilyE | .ArtificerFamilyF => mscene.MenuSceneId.DreamAcceptance,
+        .ArtificerNightmare => mscene.MenuSceneId.DeathScreen,
+        .Gourmand1 | .Gourmand2 | .Gourmand3 | .Gourmand4 | .Gourmand5 => mscene.MenuSceneId.DreamSleep,
+        .None => mscene.MenuSceneId.DreamSleep,
+    }
+}
+
+@flat
+pub struct DreamScreenState {
+    dream_id: rw_dreams.DreamId,
+    phase: DreamPhase,
+    elapsed_sec: f32,
+    phase_timer: f32,
+    fade_alpha: f32,
+    switch_sound_pending: bool,
+    stop_music_pending: bool,
+    can_continue: bool,
+}
+
+impl DreamScreenState {
+    @no_drop_alloc
+    pub fn new() -> Self {
+        Self.{
+            dream_id: rw_dreams.DreamId.FamilyA,
+            phase: DreamPhase.SleepIntro,
+            elapsed_sec: 0.0f32,
+            phase_timer: 0.0f32,
+            fade_alpha: 0.0f32,
+            switch_sound_pending: false,
+            stop_music_pending: false,
+            can_continue: false,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn reset(inout self: Self, id: rw_dreams.DreamId) {
+        self.dream_id = id
+        self.phase = DreamPhase.SleepIntro
+        self.elapsed_sec = 0.0f32
+        self.phase_timer = 0.0f32
+        self.fade_alpha = 0.0f32
+        self.switch_sound_pending = false
+        self.stop_music_pending = false
+        self.can_continue = false
+    }
+
+    pub fn active_scene_id(in self: Self) -> mscene.MenuSceneId {
+        match self.phase {
+            .SleepIntro => mscene.MenuSceneId.DreamSleep,
+            .FadeToDream | .DreamReveal => scene_from_dream(self.dream_id),
+        }
+    }
+
+    pub fn is_saint_karma(in self: Self) -> bool {
+        rw_dreams.dream_id_to_u8(self.dream_id) == rw_dreams.dream_id_to_u8(rw_dreams.DreamId.SaintKarma)
+    }
+
+    pub fn update(inout self: Self, dt_sec: f32) {
+        let dt = if math.is_finite_f32(dt_sec) and (dt_sec >= 0.0f32) { math.min_f32(dt_sec, 0.25f32) } else { 0.0f32 }
+        self.elapsed_sec = self.elapsed_sec + dt
+        self.phase_timer = self.phase_timer + dt
+
+        match self.phase {
+            .SleepIntro => {
+                let ramp = if self.phase_timer > 0.65f32 {
+                    m2.clamp01_f32((self.phase_timer - 0.65f32) / 0.225f32)
+                } else {
+                    0.0f32
+                }
+                self.fade_alpha = ramp
+                if self.phase_timer >= DREAM_INTRO_DURATION_SEC {
+                    self.phase = DreamPhase.FadeToDream
+                    self.phase_timer = 0.0f32
+                    self.fade_alpha = 1.0f32
+                    self.switch_sound_pending = true
+                    self.stop_music_pending = true
+                }
+            }
+            .FadeToDream => {
+                self.fade_alpha = 1.0f32 - m2.clamp01_f32(self.phase_timer / DREAM_FADE_DURATION_SEC)
+                if self.phase_timer >= DREAM_FADE_DURATION_SEC {
+                    self.phase = DreamPhase.DreamReveal
+                    self.phase_timer = 0.0f32
+                    self.fade_alpha = 0.0f32
+                    self.can_continue = true
+                }
+            }
+            .DreamReveal => {
+                self.fade_alpha = 0.0f32
+                self.can_continue = true
+            }
+        }
+    }
+}
+
+pub fn draw_dream_screen(in state: DreamScreenState, in scene: mscene.MenuScene, focus_idx: usize, anim_time: f32, inout stage: stg.Stage) needs Alloc {
+    mwidgets.draw_scene_or_backdrop(in scene, inout stage)
+    if state.fade_alpha > 0.005f32 {
+        stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 0.0f32, 0.0f32, ct.CANONICAL_WIDTH, ct.CANONICAL_HEIGHT, ct.Color4.rgba(0.0f32, 0.0f32, 0.0f32, state.fade_alpha))
+    }
+    if state.can_continue {
+        mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.DreamScreen, 0usize), "CONTINUE", focus_idx == 0usize, anim_time * 4.0f32)
+    }
+}
+
+// ---- GhostEncounterScreen ----
+
+@flat
+pub enum GhostEncounterMode {
+    IncreaseKarmaCap,
+    KarmaToMax,
+    KarmaToMin,
+    VengeanceGhost,
+}
+
+// Exact Rain World GhostScreen pre_cap rule: when post_cap == 5 (or first Echo jump), pre_cap is 4.
+@no_drop_alloc
+pub fn ghost_pre_cap(mode: GhostEncounterMode, post_cap: i32) -> i32 {
+    match mode {
+        .IncreaseKarmaCap => {
+            if post_cap <= 4i32 { return 4i32 }
+            if post_cap == 5i32 { return 4i32 }
+            if post_cap == 6i32 { return 4i32 }
+            post_cap - 1i32
+        }
+        _ => if post_cap < 4i32 { 4i32 } else if post_cap > 9i32 { 9i32 } else { post_cap },
+    }
+}
+
+@flat
+pub struct GhostEncounterState {
+    mode: GhostEncounterMode,
+    pre_cap: i32,
+    post_cap: i32,
+    elapsed_sec: f32,
+    aura_alpha: f32,
+    ladder: msleep.KarmaLadderState,
+    can_continue: bool,
+}
+
+impl GhostEncounterState {
+    @no_drop_alloc
+    pub fn new() -> Self {
+        Self.{
+            mode: GhostEncounterMode.IncreaseKarmaCap,
+            pre_cap: 4i32,
+            post_cap: 6i32,
+            elapsed_sec: 0.0f32,
+            aura_alpha: 0.0f32,
+            ladder: msleep.KarmaLadderState.new(),
+            can_continue: false,
+        }
+    }
+
+    pub fn configure(inout self: Self, mode: GhostEncounterMode, post_cap: i32, current_karma: i32, inout summary: mtypes.SleepDeathSummary) {
+        let clamped_cap = if post_cap < 4i32 { 4i32 } else if post_cap > 9i32 { 9i32 } else { post_cap }
+        self.mode = mode
+        self.post_cap = clamped_cap
+        self.pre_cap = ghost_pre_cap(mode, clamped_cap)
+        self.elapsed_sec = 0.0f32
+        self.aura_alpha = 0.0f32
+        self.can_continue = false
+
+        let start_k = if current_karma < 0i32 { 0i32 } else if current_karma > clamped_cap { clamped_cap } else { current_karma }
+        let target_k = match mode {
+            .IncreaseKarmaCap | .KarmaToMax | .VengeanceGhost => clamped_cap,
+            .KarmaToMin => 0i32,
+        }
+        summary.karma_cap = clamped_cap
+        summary.karma_before = start_k
+        summary.karma_after = target_k
+        msleep.KarmaLadderState.reset(inout self.ladder, in summary, match mode { .KarmaToMin => true, _ => false })
+    }
+
+    pub fn update(inout self: Self, dt_sec: f32) {
+        let dt = if math.is_finite_f32(dt_sec) and (dt_sec >= 0.0f32) { math.min_f32(dt_sec, 0.25f32) } else { 0.0f32 }
+        self.elapsed_sec = self.elapsed_sec + dt
+        self.aura_alpha = m2.clamp01_f32(self.elapsed_sec / 1.1f32)
+        msleep.KarmaLadderState.update(inout self.ladder, dt)
+        if self.ladder.movement_done or (self.elapsed_sec >= 1.5f32) {
+            self.can_continue = true
+        }
+    }
+}
+
+pub fn draw_ghost_encounter(
+    in state: GhostEncounterState,
+    in summary: mtypes.SleepDeathSummary,
+    in scene: mscene.MenuScene,
+    focus_idx: usize,
+    anim_time: f32,
+    inout stage: stg.Stage,
+) needs Alloc {
+    mwidgets.draw_scene_or_backdrop(in scene, inout stage)
+    mwidgets.draw_dark_scrim(inout stage, 0.68f32)
+
+    // Golden-gold Echo aura behind the centered KarmaLadder (cx = 683.0).
+    let cx = 683.0f32
+    let cy = 384.0f32
+    let pulse = 0.78f32 + (0.22f32 * math.sin_f32(anim_time * 2.2f32))
+    let aura_col = ct.Color4.rgba(0.95f32, 0.84f32, 0.52f32, 0.22f32 * state.aura_alpha * pulse)
+    let _ = stg.Stage.add_bound_atlas_sprite(inout stage, "Futile_White", ct.ContainerLayer.Hud, ct.ShaderId.FlatLight, cx, cy, 380.0f32, 380.0f32, 0.5f32, 0.5f32, aura_col)
+
+    msleep.draw_cylindrical_karma_ladder(in state.ladder, in summary, cx, cy, anim_time, inout stage)
+
+    var cap_lbl = String.from_str("MAX KARMA ")
+    strconv.append_u64_radix(inout cap_lbl, u64.from(u32.trunc(state.pre_cap + 1i32)), 10u32, false)
+    String.push_str(inout cap_lbl, " -> ")
+    strconv.append_u64_radix(inout cap_lbl, u64.from(u32.trunc(state.post_cap + 1i32)), 10u32, false)
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.MenuText, cx, 78.0f32, 22.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.96f32, 0.88f32, 0.62f32, state.aura_alpha), String.as_str(cap_lbl))
+
+    if state.can_continue {
+        mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.GhostEncounter, 0usize), "CONTINUE", focus_idx == 0usize, anim_time * 4.0f32)
+    }
+}
+
+// ---- CustomEndGameScreen (Passage Showcase) ----
+
+pub fn endgame_scene_folder(passage_idx: usize) -> Str {
+    if passage_idx == rw_save.PASSAGE_SURVIVOR { return "scenes/endgame - survivor" }
+    if passage_idx == rw_save.PASSAGE_HUNTER { return "scenes/endgame - hunter" }
+    if passage_idx == rw_save.PASSAGE_SAINT { return "scenes/endgame - saint" }
+    if passage_idx == rw_save.PASSAGE_TRAVELLER { return "scenes/endgame - traveller" }
+    if passage_idx == rw_save.PASSAGE_CHIEFTAIN { return "scenes/endgame - chieftain" }
+    if passage_idx == rw_save.PASSAGE_MONK { return "scenes/endgame - monk" }
+    if passage_idx == rw_save.PASSAGE_OUTLAW { return "scenes/endgame - outlaw" }
+    if passage_idx == rw_save.PASSAGE_DRAGON_SLAYER { return "scenes/endgame - dragonslayer" }
+    if passage_idx == rw_save.PASSAGE_SCHOLAR { return "scenes/endgame - scholar" }
+    if passage_idx == rw_save.PASSAGE_FRIEND { return "scenes/endgame - friend" }
+    if passage_idx == mwidgets.PASSAGE_NOMAD { return "scenes/endgame - nomad" }
+    if passage_idx == mwidgets.PASSAGE_MARTYR { return "scenes/endgame - martyr" }
+    if passage_idx == mwidgets.PASSAGE_PILGRIM { return "scenes/endgame - pilgrim" }
+    "scenes/endgame - mother"
+}
+
+@flat
+pub struct CustomEndGameState {
+    passage_idx: usize,
+    elapsed_sec: f32,
+    veil_alpha: f32,
+    bloom_alpha: f32,
+    music_started: bool,
+    can_continue: bool,
+}
+
+impl CustomEndGameState {
+    @no_drop_alloc
+    pub fn new() -> Self {
+        Self.{
+            passage_idx: rw_save.PASSAGE_SURVIVOR,
+            elapsed_sec: 0.0f32,
+            veil_alpha: 1.0f32,
+            bloom_alpha: 0.0f32,
+            music_started: false,
+            can_continue: false,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn reset(inout self: Self, passage_idx: usize) {
+        self.passage_idx = if passage_idx < mwidgets.PASSAGE_TOTAL_MSC { passage_idx } else { rw_save.PASSAGE_SURVIVOR }
+        self.elapsed_sec = 0.0f32
+        self.veil_alpha = 1.0f32
+        self.bloom_alpha = 0.0f32
+        self.music_started = false
+        self.can_continue = false
+    }
+
+    pub fn update(inout self: Self, dt_sec: f32) {
+        let dt = if math.is_finite_f32(dt_sec) and (dt_sec >= 0.0f32) { math.min_f32(dt_sec, 0.25f32) } else { 0.0f32 }
+        self.elapsed_sec = self.elapsed_sec + dt
+        self.veil_alpha = 1.0f32 - m2.clamp01_f32(self.elapsed_sec / 1.2f32)
+        self.bloom_alpha = m2.clamp01_f32((self.elapsed_sec - 0.35f32) / 1.0f32)
+        if self.elapsed_sec >= 0.8f32 {
+            self.can_continue = true
+        }
+    }
+}
+
+pub fn draw_custom_endgame(in state: CustomEndGameState, in scene: mscene.MenuScene, focus_idx: usize, anim_time: f32, inout stage: stg.Stage) needs Alloc {
+    mwidgets.draw_scene_or_backdrop(in scene, inout stage)
+
+    let cx = ct.CANONICAL_WIDTH * 0.5f32
+    let cy = 360.0f32
+    let pulse = 0.82f32 + (0.18f32 * math.sin_f32(anim_time * 2.8f32))
+    let bloom_col = ct.Color4.rgba(0.96f32, 0.90f32, 0.68f32, 0.34f32 * state.bloom_alpha * pulse)
+    let _ = stg.Stage.add_bound_atlas_sprite(inout stage, "Futile_White", ct.ContainerLayer.Hud, ct.ShaderId.FlatLight, cx, cy, 420.0f32, 420.0f32, 0.5f32, 0.5f32, bloom_col)
+
+    // Passage glyph emblem + display name.
+    let emblem_col = ct.Color4.rgba(0.98f32, 0.94f32, 0.78f32, state.bloom_alpha)
+    stg.Stage.add_circle(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cx, cy, 48.0f32, 32u32, ct.Color4.rgba(0.05f32, 0.06f32, 0.09f32, 0.82f32 * state.bloom_alpha))
+    stg.Stage.add_ring(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cx, cy, 45.0f32, 48.0f32, 32u32, emblem_col)
+    let _ = stg.Stage.add_bound_atlas_sprite(inout stage, mwidgets.passage_sprite_name(state.passage_idx, true), ct.ContainerLayer.Hud, ct.ShaderId.Basic, cx, cy, 44.0f32, 44.0f32, 0.5f32, 0.5f32, emblem_col)
+
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.MenuText, cx, 466.0f32, 32.0f32, 0.0f32, stg.LabelAlign.Center, emblem_col, mwidgets.passage_name(state.passage_idx))
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cx, 514.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.80f32, 0.84f32, 0.90f32, state.bloom_alpha), "PASSAGE UNLOCKED")
+
+    if state.veil_alpha > 0.005f32 {
+        stg.Stage.add_rect(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 0.0f32, 0.0f32, ct.CANONICAL_WIDTH, ct.CANONICAL_HEIGHT, ct.Color4.rgba(0.0f32, 0.0f32, 0.0f32, state.veil_alpha))
+    }
+    if state.can_continue {
+        mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.CustomEndGame, 0usize), "CONTINUE", focus_idx == 0usize, anim_time * 4.0f32)
+    }
+}
+
+// ---- StoryGameStatisticsScreen (Exact v1.11.8 Kill Score Table & Rolling Ticker) ----
+
+// Exact Rain World v1.11.8 SandboxSettingsInterface / StoryGameStatisticsScreen species kill values.
+@no_drop_alloc
+pub fn species_kill_score(kind_u8: u8, msc_enabled: bool) -> i32 {
+    let k = rw_sw.creature_kind_from_u8(kind_u8)
+    match k {
+        .PinkLizard => 7i32,
+        .GreenLizard => 10i32,
+        .BlueLizard => 6i32,
+        .WhiteLizard => 8i32,
+        .YellowLizard => 6i32,
+        .BlackLizard => 7i32,
+        .Salamander => 7i32,
+        .RedLizard => 25i32,
+        .CyanLizard => 9i32,
+        .SmallCentipede => 4i32,
+        .Centipede => 7i32,
+        .RedCentipede => 19i32,
+        .Centiwing => 5i32,
+        .SmallNeedleWorm => 1i32,
+        .BigNeedleWorm => 5i32,
+        .CicadaA | .CicadaB => 2i32,
+        .Fly => 1i32,
+        .Leech | .SeaLeech => 1i32,
+        .DropBug => 5i32,
+        .DaddyLongLegs => 25i32,
+        .BrotherLongLegs => 14i32,
+        .PoleMimic => 2i32,
+        .TentaclePlant => 7i32,
+        .JetFish => 4i32,
+        .LanternMouse => 2i32,
+        .Snail => 2i32,
+        .Spider => 1i32,
+        .BigSpider => 4i32,
+        .SpitterSpider => 5i32,
+        .TubeWorm => 1i32,
+        .EggBug => 2i32,
+        .Hazer => 1i32,
+        .VultureGrub => 1i32,
+        .Scavenger => 6i32,
+        .Vulture => 15i32,
+        .KingVulture => 25i32,
+        .MirosBird => 16i32,
+        .Deer => 10i32,
+        .BigEel => 25i32,
+        .Overseer => 5i32,
+        // MSC / Downpour species
+        .EelLizard => if msc_enabled { 8i32 } else { 0i32 },
+        .SpitLizard => if msc_enabled { 12i32 } else { 0i32 },
+        .ZoopLizard => if msc_enabled { 8i32 } else { 0i32 },
+        .TrainLizard => if msc_enabled { 30i32 } else { 0i32 },
+        .Aquapede => if msc_enabled { 18i32 } else { 0i32 },
+        .TerrorLongLegs => if msc_enabled { 35i32 } else { 0i32 },
+        .Inspector => if msc_enabled { 20i32 } else { 0i32 },
+        .MirosVulture => if msc_enabled { 30i32 } else { 0i32 },
+        .ScavengerElite => if msc_enabled { 12i32 } else { 0i32 },
+        .ScavengerKing => if msc_enabled { 40i32 } else { 0i32 },
+        .Yeek => if msc_enabled { 2i32 } else { 0i32 },
+        .FireBug => if msc_enabled { 5i32 } else { 0i32 },
+        .StowawayBug => if msc_enabled { 14i32 } else { 0i32 },
+        _ => 0i32,
+    }
+}
+
+@flat
+pub struct StoryScoreBreakdown {
+    food_score: i32,
+    survives_score: i32,
+    deaths_score: i32,
+    quits_score: i32,
+    time_penalty: i32,
+    friends_score: i32,
+    hunter_bonus: i32,
+    msc_bonus: i32,
+    kills_score: i32,
+    base_score: i32,
+    completed_passages: i32,
+    final_score: i32,
+}
+
+@no_drop_alloc
+fn clamp_i64_to_i32(v: i64) -> i32 {
+    if v > 2147483647i64 { return 2147483647i32 }
+    if v < -2147483647i64 { return -2147483647i32 }
+    i32.trunc(v)
+}
+
+pub fn compute_story_score(in save: rw_save.SaveState, msc_enabled: bool) -> StoryScoreBreakdown {
+    let food_64 = i64.from(save.tot_food) * 1i64
+    let survives_64 = i64.from(save.survives) * 10i64
+    let deaths_64 = i64.from(save.deaths) * -3i64
+    let quits_64 = i64.from(save.quits) * -3i64
+    let time_64 = -(i64.from(save.tot_time_sec / 60u32))
+    let friends_64 = i64.from(save.friends_saved) * 20i64
+
+    var hunter_64: i64 = 0i64
+    if save.slugcat_class == 2u8 {
+        if save.revived_by_hunter { hunter_64 = hunter_64 + 100i64 }
+        if save.pebbles_seen_green_neuron { hunter_64 = hunter_64 + 40i64 }
+        if rw_rcmd.campaign_ending_to_u8(save.campaign_completed) == rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.Ascended) {
+            hunter_64 = hunter_64 + 300i64
+        }
+    }
+
+    var msc_64: i64 = 0i64
+    if msc_enabled {
+        if (save.gourmand_food_quest_mask & rw_save.GOURMAND_FOOD_QUEST_FULL_MASK) == rw_save.GOURMAND_FOOD_QUEST_FULL_MASK {
+            msc_64 = msc_64 + 300i64
+        }
+        if save.moon_heart_restored { msc_64 = msc_64 + 200i64 }
+        if save.spearmaster_broadcast_sent { msc_64 = msc_64 + 200i64 }
+        if save.chieftain_defeated { msc_64 = msc_64 + 200i64 }
+        if save.saint_attuned { msc_64 = msc_64 + 200i64 }
+    }
+
+    var kills_64: i64 = 0i64
+    let kn = if Vec.len(save.total_kills_kinds) < Vec.len(save.total_kills_counts) {
+        Vec.len(save.total_kills_kinds)
+    } else {
+        Vec.len(save.total_kills_counts)
+    }
+    for ki in 0usize..kn {
+        let pts = species_kill_score(save.total_kills_kinds[ki], msc_enabled)
+        kills_64 = kills_64 + (i64.from(pts) * i64.from(save.total_kills_counts[ki]))
+    }
+
+    var completed_passages: i32 = 0i32
+    for pi in 0usize..rw_save.PASSAGE_COUNT {
+        if save.passages[pi] >= mwidgets.passage_goal(pi) {
+            completed_passages = completed_passages + 1i32
+        }
+    }
+    if msc_enabled {
+        let nomad = if Vec.len(save.regions) > 4usize { 4i32 } else { i32.trunc(Vec.len(save.regions)) }
+        let martyr = if save.malnourished { 1i32 } else { 0i32 }
+        let pilgrim = if Vec.len(save.visited_echoes) > 4usize { 4i32 } else { i32.trunc(Vec.len(save.visited_echoes)) }
+        let mother = if save.slugpups_unlocked { 5i32 } else { 0i32 }
+        if nomad >= mwidgets.passage_goal(mwidgets.PASSAGE_NOMAD) { completed_passages = completed_passages + 1i32 }
+        if martyr >= mwidgets.passage_goal(mwidgets.PASSAGE_MARTYR) { completed_passages = completed_passages + 1i32 }
+        if pilgrim >= mwidgets.passage_goal(mwidgets.PASSAGE_PILGRIM) { completed_passages = completed_passages + 1i32 }
+        if mother >= mwidgets.passage_goal(mwidgets.PASSAGE_MOTHER) { completed_passages = completed_passages + 1i32 }
+    }
+
+    let base_64 = food_64 + survives_64 + deaths_64 + quits_64 + time_64 + friends_64 + hunter_64 + msc_64 + kills_64
+    let final_64 = base_64 * (1i64 + i64.from(completed_passages))
+
+    StoryScoreBreakdown.{
+        food_score: clamp_i64_to_i32(food_64),
+        survives_score: clamp_i64_to_i32(survives_64),
+        deaths_score: clamp_i64_to_i32(deaths_64),
+        quits_score: clamp_i64_to_i32(quits_64),
+        time_penalty: clamp_i64_to_i32(time_64),
+        friends_score: clamp_i64_to_i32(friends_64),
+        hunter_bonus: clamp_i64_to_i32(hunter_64),
+        msc_bonus: clamp_i64_to_i32(msc_64),
+        kills_score: clamp_i64_to_i32(kills_64),
+        base_score: clamp_i64_to_i32(base_64),
+        completed_passages: completed_passages,
+        final_score: clamp_i64_to_i32(final_64),
+    }
+}
+
+@flat
+pub enum StatsTickerPhase {
+    WaitingLadder,
+    TickingRows,
+    TickingKills,
+    BumpingMultipliers,
+    Done,
+}
+
+impl StatsTickerPhase {
+    @no_drop_alloc
+    pub fn id(p: StatsTickerPhase) -> u8 {
+        match p {
+            .WaitingLadder => 0u8,
+            .TickingRows => 1u8,
+            .TickingKills => 2u8,
+            .BumpingMultipliers => 3u8,
+            .Done => 4u8,
+        }
+    }
+}
+
+pub struct StoryStatsState {
+    slugcat_class: rw_player.SlugcatClass,
+    breakdown: StoryScoreBreakdown,
+    phase: StatsTickerPhase,
+    phase_timer: f32,
+    displayed_rows: usize,
+    displayed_kills: usize,
+    displayed_mult: i32,
+    displayed_score: i32,
+    kill_kinds: Vec[u8],
+    kill_counts: Vec[u16],
+    msc_enabled: bool,
+    campaign_beaten: bool,
+    recorded_completion: bool,
+}
+
+impl StoryStatsState {
+    pub fn new() -> Self {
+        Self.{
+            slugcat_class: rw_player.SlugcatClass.Survivor,
+            breakdown: StoryScoreBreakdown.{
+                food_score: 0i32,
+                survives_score: 0i32,
+                deaths_score: 0i32,
+                quits_score: 0i32,
+                time_penalty: 0i32,
+                friends_score: 0i32,
+                hunter_bonus: 0i32,
+                msc_bonus: 0i32,
+                kills_score: 0i32,
+                base_score: 0i32,
+                completed_passages: 0i32,
+                final_score: 0i32,
+            },
+            phase: StatsTickerPhase.WaitingLadder,
+            phase_timer: 0.0f32,
+            displayed_rows: 0usize,
+            displayed_kills: 0usize,
+            displayed_mult: 1i32,
+            displayed_score: 0i32,
+            kill_kinds: Vec.[u8].new(),
+            kill_counts: Vec.[u16].new(),
+            msc_enabled: false,
+            campaign_beaten: false,
+            recorded_completion: false,
+        }
+    }
+
+    pub fn configure_from_save(inout self: Self, in save: rw_save.SaveState, msc_enabled: bool) needs Alloc {
+        self.slugcat_class = rw_player.slugcat_class_from_u8(save.slugcat_class)
+        self.msc_enabled = msc_enabled
+        let end_u8 = rw_rcmd.campaign_ending_to_u8(save.campaign_completed)
+        let none_u8 = rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.None)
+        let perma_u8 = rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.HunterPermadeath)
+        self.campaign_beaten = (end_u8 != none_u8) and (end_u8 != perma_u8)
+        self.breakdown = compute_story_score(in save, msc_enabled)
+        self.phase = StatsTickerPhase.WaitingLadder
+        self.phase_timer = 0.0f32
+        self.displayed_rows = 0usize
+        self.displayed_kills = 0usize
+        self.displayed_mult = 1i32
+        self.displayed_score = 0i32
+        self.recorded_completion = false
+        Vec.clear(inout self.kill_kinds)
+        Vec.clear(inout self.kill_counts)
+        let kn = if Vec.len(save.total_kills_kinds) < Vec.len(save.total_kills_counts) {
+            Vec.len(save.total_kills_kinds)
+        } else {
+            Vec.len(save.total_kills_counts)
+        }
+        for i in 0usize..kn {
+            Vec.push(inout self.kill_kinds, save.total_kills_kinds[i])
+            Vec.push(inout self.kill_counts, save.total_kills_counts[i])
+        }
+    }
+
+    pub fn update(inout self: Self, confirm_held: bool, dt_sec: f32) {
+        let base_dt = if math.is_finite_f32(dt_sec) and (dt_sec >= 0.0f32) { math.min_f32(dt_sec, 0.25f32) } else { 0.0f32 }
+        let dt = if confirm_held { base_dt * 4.0f32 } else { base_dt }
+        self.phase_timer = self.phase_timer + dt
+
+        match self.phase {
+            .WaitingLadder => {
+                if self.phase_timer >= 0.45f32 {
+                    self.phase = StatsTickerPhase.TickingRows
+                    self.phase_timer = 0.0f32
+                }
+            }
+            .TickingRows => {
+                if self.phase_timer >= 0.18f32 {
+                    self.phase_timer = self.phase_timer - 0.18f32
+                    if self.displayed_rows < 8usize {
+                        self.displayed_rows = self.displayed_rows + 1usize
+                        self.displayed_score = clamp_i64_to_i32(Self.row_partial_sum_i64(in self))
+                    } else {
+                        self.phase = StatsTickerPhase.TickingKills
+                        self.phase_timer = 0.0f32
+                    }
+                }
+            }
+            .TickingKills => {
+                let kn = Vec.len(self.kill_kinds)
+                if kn == 0usize {
+                    self.phase = StatsTickerPhase.BumpingMultipliers
+                    self.phase_timer = 0.0f32
+                    self.displayed_score = self.breakdown.base_score
+                } else if self.phase_timer >= 0.14f32 {
+                    self.phase_timer = self.phase_timer - 0.14f32
+                    if self.displayed_kills < kn {
+                        self.displayed_kills = self.displayed_kills + 1usize
+                        self.displayed_score = clamp_i64_to_i32(Self.row_partial_sum_i64(in self) + Self.kill_partial_sum_i64(in self))
+                    } else {
+                        self.phase = StatsTickerPhase.BumpingMultipliers
+                        self.phase_timer = 0.0f32
+                        self.displayed_score = self.breakdown.base_score
+                    }
+                }
+            }
+            .BumpingMultipliers => {
+                let target_m = 1i32 + self.breakdown.completed_passages
+                if self.displayed_mult >= target_m {
+                    self.displayed_mult = target_m
+                    self.displayed_score = self.breakdown.final_score
+                    self.phase = StatsTickerPhase.Done
+                    self.phase_timer = 0.0f32
+                } else if self.phase_timer >= 0.25f32 {
+                    self.phase_timer = self.phase_timer - 0.25f32
+                    self.displayed_mult = self.displayed_mult + 1i32
+                    self.displayed_score = clamp_i64_to_i32(i64.from(self.breakdown.base_score) * i64.from(self.displayed_mult))
+                }
+            }
+            .Done => {
+                self.displayed_score = self.breakdown.final_score
+            }
+        }
+    }
+
+    fn row_partial_sum_i64(in self: Self) -> i64 {
+        var s: i64 = 0i64
+        if self.displayed_rows >= 1usize { s = s + i64.from(self.breakdown.food_score) }
+        if self.displayed_rows >= 2usize { s = s + i64.from(self.breakdown.survives_score) }
+        if self.displayed_rows >= 3usize { s = s + i64.from(self.breakdown.deaths_score) }
+        if self.displayed_rows >= 4usize { s = s + i64.from(self.breakdown.quits_score) }
+        if self.displayed_rows >= 5usize { s = s + i64.from(self.breakdown.time_penalty) }
+        if self.displayed_rows >= 6usize { s = s + i64.from(self.breakdown.friends_score) }
+        if self.displayed_rows >= 7usize { s = s + i64.from(self.breakdown.hunter_bonus) }
+        if self.displayed_rows >= 8usize { s = s + i64.from(self.breakdown.msc_bonus) }
+        s
+    }
+
+    fn kill_partial_sum_i64(in self: Self) -> i64 {
+        var s: i64 = 0i64
+        let lim = if self.displayed_kills < Vec.len(self.kill_kinds) { self.displayed_kills } else { Vec.len(self.kill_kinds) }
+        for i in 0usize..lim {
+            s = s + (i64.from(species_kill_score(self.kill_kinds[i], self.msc_enabled)) * i64.from(self.kill_counts[i]))
+        }
+        s
+    }
+}
+
+pub fn format_signed_i32(v: i32) -> String needs Alloc {
+    var s = String.new()
+    if v < 0i32 {
+        String.push_str(inout s, "-")
+        let mag = u64.trunc(-i64.from(v))
+        strconv.append_u64_radix(inout s, mag, 10u32, false)
+    } else {
+        if v > 0i32 {
+            String.push_str(inout s, "+")
+        }
+        strconv.append_u64_radix(inout s, u64.trunc(v), 10u32, false)
+    }
+    move s
+}
+
+pub fn draw_story_stats(in state: StoryStatsState, in scene: mscene.MenuScene, focus_idx: usize, anim_time: f32, inout stage: stg.Stage) needs Alloc {
+    mwidgets.draw_scene_or_backdrop(in scene, inout stage)
+    mwidgets.draw_dark_scrim(inout stage, 0.80f32)
+
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.MenuText, ct.CANONICAL_WIDTH * 0.5f32, 46.0f32, 32.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.white(), "STORY STATISTICS")
+
+    let panel = ct.RectF.new(120.0f32, 108.0f32, 540.0f32, 480.0f32)
+    stg.Stage.add_rounded_box(inout stage, ct.ContainerLayer.Hud, panel, 1.5f32, ct.Color4.rgba(0.03f32, 0.04f32, 0.06f32, 0.86f32), ct.Color4.rgba(0.54f32, 0.58f32, 0.66f32, 0.72f32))
+
+    let labels: [Str; 8] = [
+        "FOOD CONSUMED",
+        "SUCCESSFUL CYCLES",
+        "DEATHS",
+        "QUITS",
+        "TIME ELAPSED",
+        "FRIENDS SAVED",
+        "HUNTER BONUS",
+        "CAMPAIGN BONUS",
+    ]
+    let vals: [i32; 8] = [
+        state.breakdown.food_score,
+        state.breakdown.survives_score,
+        state.breakdown.deaths_score,
+        state.breakdown.quits_score,
+        state.breakdown.time_penalty,
+        state.breakdown.friends_score,
+        state.breakdown.hunter_bonus,
+        state.breakdown.msc_bonus,
+    ]
+    let show_rows = if state.displayed_rows > 8usize { 8usize } else { state.displayed_rows }
+    for ri in 0usize..show_rows {
+        let ry = 138.0f32 + (f32.from(ri) * 44.0f32)
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 148.0f32, ry, 15.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.86f32, 0.88f32, 0.92f32, 0.94f32), labels[ri])
+        let vs = format_signed_i32(vals[ri])
+        let vc = if vals[ri] < 0i32 { ct.Color4.rgba(0.94f32, 0.46f32, 0.44f32, 0.96f32) } else { ct.Color4.rgba(0.94f32, 0.90f32, 0.66f32, 0.96f32) }
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 630.0f32, ry, 15.0f32, 0.0f32, stg.LabelAlign.Right, vc, String.as_str(vs))
+    }
+
+    // Right panel: kills breakdown + passage multiplier + total score.
+    let rpanel = ct.RectF.new(700.0f32, 108.0f32, 546.0f32, 480.0f32)
+    stg.Stage.add_rounded_box(inout stage, ct.ContainerLayer.Hud, rpanel, 1.5f32, ct.Color4.rgba(0.03f32, 0.04f32, 0.06f32, 0.86f32), ct.Color4.rgba(0.76f32, 0.68f32, 0.44f32, 0.72f32))
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 728.0f32, 128.0f32, 16.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.94f32, 0.88f32, 0.64f32, 0.96f32), "CREATURE TALLY")
+
+    let kn = if state.displayed_kills < Vec.len(state.kill_kinds) { state.displayed_kills } else { Vec.len(state.kill_kinds) }
+    let vis_k = if kn > 8usize { 8usize } else { kn }
+    for ki in 0usize..vis_k {
+        let ky = 166.0f32 + (f32.from(ki) * 34.0f32)
+        let pts = species_kill_score(state.kill_kinds[ki], state.msc_enabled) * i32.from(state.kill_counts[ki])
+        var kl = String.from_str("SPECIES #")
+        strconv.append_u64_radix(inout kl, u64.from(state.kill_kinds[ki]), 10u32, false)
+        String.push_str(inout kl, "  X")
+        strconv.append_u64_radix(inout kl, u64.from(state.kill_counts[ki]), 10u32, false)
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 728.0f32, ky, 14.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.86f32, 0.88f32, 0.92f32, 0.92f32), String.as_str(kl))
+        let kps = format_signed_i32(pts)
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 1216.0f32, ky, 14.0f32, 0.0f32, stg.LabelAlign.Right, ct.Color4.rgba(0.94f32, 0.90f32, 0.66f32, 0.94f32), String.as_str(kps))
+    }
+
+    var mline = String.from_str("PASSAGE MULTIPLIER: X")
+    strconv.append_u64_radix(inout mline, u64.trunc(state.displayed_mult), 10u32, false)
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 728.0f32, 470.0f32, 16.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.82f32, 0.92f32, 0.98f32, 0.96f32), String.as_str(mline))
+
+    var tline = String.from_str("TOTAL SCORE: ")
+    let tot_s = format_signed_i32(state.displayed_score)
+    String.push_str(inout tline, String.as_str(tot_s))
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.MenuText, 728.0f32, 518.0f32, 26.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.white(), String.as_str(tline))
+
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.StoryStats, 0usize), "CONTINUE", focus_idx == 0usize, anim_time * 4.0f32)
+}

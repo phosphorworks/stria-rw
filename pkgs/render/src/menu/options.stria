@@ -15,6 +15,7 @@ import platform/gpu/types as pgt
 import rwaudio/mic/modifiers as rw_mods
 import sim/dlc/jolly/coop as rw_jolly
 import sim/entities/player as rw_player
+import sim/session/save as rw_save
 import stage/stage as stg
 import std/encoding/bin as bin
 import std/fs/ops as fs_ops
@@ -24,8 +25,14 @@ import std/sys/dirs as dirs
 
 pub const OPTIONS_MAGIC: u32 = 0x504F_5752u32 // "RWOP" LE
 pub const OPTIONS_VERSION_V1: u32 = 1u32
-pub const OPTIONS_VERSION: u32 = 2u32
-pub const OPTIONS_FILE_BYTES: usize = 56usize
+pub const OPTIONS_VERSION_V2: u32 = 2u32
+pub const OPTIONS_VERSION: u32 = 3u32
+pub const OPTIONS_FILE_BYTES_V12: usize = 56usize
+pub const OPTIONS_FILE_BYTES: usize = 64usize
+
+pub const PROGRESSION_MAGIC: u32 = 0x5250_5752u32 // "RWPR" LE
+pub const PROGRESSION_VERSION: u32 = 1u32
+pub const PROGRESSION_FILE_BYTES: usize = 32usize
 
 pub const JOLLY_MAGIC: u32 = 0x4F4A_5752u32 // "RWJO" LE
 pub const JOLLY_VERSION: u32 = 1u32
@@ -42,7 +49,12 @@ pub struct EngineOptions {
     resolution_idx: u8,
     quality: u8,
     save_slot: u8,
-    pad0: u16,
+    title_bg_scene: u8,
+    sub_bg_scene: u8,
+    unlock_all_campaigns: bool,
+    show_tips: bool,
+    inv_unlocked: bool,
+    pad0: u8,
 }
 
 impl EngineOptions {
@@ -56,7 +68,12 @@ impl EngineOptions {
             resolution_idx: 0u8, // 0=1366x768, 1=1920x1080, 2=1280x720
             quality: 2u8, // 0=Low, 1=Medium, 2=High
             save_slot: 0u8, // 0..2 -> Save Slots 1/2/3
-            pad0: 0u16,
+            title_bg_scene: 0u8, // 0=Auto
+            sub_bg_scene: 0u8, // 0=Auto
+            unlock_all_campaigns: false,
+            show_tips: true,
+            inv_unlocked: false,
+            pad0: 0u8,
         }
     }
 
@@ -84,6 +101,8 @@ impl EngineOptions {
         if self.resolution_idx > 2u8 { self.resolution_idx = 0u8 }
         if self.quality > 2u8 { self.quality = 2u8 }
         if self.save_slot > 2u8 { self.save_slot = 0u8 }
+        if self.title_bg_scene > 89u8 { self.title_bg_scene = 0u8 }
+        if self.sub_bg_scene > 89u8 { self.sub_bg_scene = 0u8 }
     }
 
     pub fn encode(in self: Self) -> Vec[u8] needs Alloc {
@@ -107,28 +126,44 @@ impl EngineOptions {
         m[43usize] = opt.save_slot
         m[44usize] = if opt.vsync { 1u8 } else { 0u8 }
         m[45usize] = opt.quality
-        m[46usize] = 0u8
-        m[47usize] = 0u8
+        m[46usize] = opt.title_bg_scene
+        m[47usize] = opt.sub_bg_scene
         bin.write_f32_le(inout m, 48usize, opt.arena_music)
+        var flags: u8 = 0u8
+        if opt.unlock_all_campaigns { flags = flags | 1u8 }
+        if opt.show_tips { flags = flags | 2u8 }
+        if opt.inv_unlocked { flags = flags | 4u8 }
+        m[52usize] = flags
         let crc = crc32.ieee(Slice.sub(Vec.as_slice(buf), 16usize, OPTIONS_FILE_BYTES))
         var m2 = Vec.as_mut_slice(inout buf)
         bin.write_u32_le(inout m2, 12usize, crc)
         move buf
     }
 
-    // Backward-compatible binary decoder supporting both v1 and v2 56-byte files.
+    // Backward-compatible binary decoder supporting v1 (56B), v2 (56B), and v3 (64B) files.
     pub fn decode(data: view [u8]) -> Self fails rerr.RenderError {
-        if Slice.len(data) != OPTIONS_FILE_BYTES {
+        let total = Slice.len(data)
+        if (total != OPTIONS_FILE_BYTES_V12) and (total != OPTIONS_FILE_BYTES) {
             fail rerr.RenderError.IoError
         }
         let magic = bin.read_u32_le(data, 0usize)
         let ver = bin.read_u32_le(data, 4usize)
         let sz = bin.read_u32_le(data, 8usize)
         let expected_crc = bin.read_u32_le(data, 12usize)
-        if (magic != OPTIONS_MAGIC) or ((ver != OPTIONS_VERSION_V1) and (ver != OPTIONS_VERSION)) or (usize.from(sz) != OPTIONS_FILE_BYTES) {
+        if magic != OPTIONS_MAGIC {
             fail rerr.RenderError.IoError
         }
-        let actual_crc = crc32.ieee(Slice.sub(data, 16usize, OPTIONS_FILE_BYTES))
+        let expected_sz = if (ver == OPTIONS_VERSION_V1) or (ver == OPTIONS_VERSION_V2) {
+            OPTIONS_FILE_BYTES_V12
+        } else if ver == OPTIONS_VERSION {
+            OPTIONS_FILE_BYTES
+        } else {
+            fail rerr.RenderError.IoError
+        }
+        if (total != expected_sz) or (usize.from(sz) != expected_sz) {
+            fail rerr.RenderError.IoError
+        }
+        let actual_crc = crc32.ieee(Slice.sub(data, 16usize, expected_sz))
         if actual_crc != expected_crc {
             fail rerr.RenderError.IoError
         }
@@ -153,7 +188,12 @@ impl EngineOptions {
         var vsync = pm_byte == 0u8
         var quality: u8 = 2u8
         var arena_music = 1.0f32
-        if ver == OPTIONS_VERSION {
+        var title_bg_scene: u8 = 0u8
+        var sub_bg_scene: u8 = 0u8
+        var unlock_all_campaigns = false
+        var show_tips = true
+        var inv_unlocked = false
+        if ver >= OPTIONS_VERSION_V2 {
             let slot_b = data[43usize]
             let vs_b = data[44usize]
             let qual_b = data[45usize]
@@ -165,6 +205,19 @@ impl EngineOptions {
             vsync = vs_b != 0u8
             quality = qual_b
             arena_music = am
+        }
+        if ver >= OPTIONS_VERSION {
+            let tbg = data[46usize]
+            let sbg = data[47usize]
+            let flags = data[52usize]
+            if (tbg > 89u8) or (sbg > 89u8) or ((flags & (~0x07u8)) != 0u8) {
+                fail rerr.RenderError.IoError
+            }
+            title_bg_scene = tbg
+            sub_bg_scene = sbg
+            unlock_all_campaigns = (flags & 1u8) != 0u8
+            show_tips = (flags & 2u8) != 0u8
+            inv_unlocked = (flags & 4u8) != 0u8
         }
         Self.{
             volumes: rw_mods.BusVolumes.{
@@ -182,7 +235,12 @@ impl EngineOptions {
             resolution_idx: res_byte,
             quality: quality,
             save_slot: save_slot,
-            pad0: 0u16,
+            title_bg_scene: title_bg_scene,
+            sub_bg_scene: sub_bg_scene,
+            unlock_all_campaigns: unlock_all_campaigns,
+            show_tips: show_tips,
+            inv_unlocked: inv_unlocked,
+            pad0: 0u8,
         }
     }
 
@@ -260,6 +318,71 @@ pub fn default_options_path() -> String needs Alloc {
 
 pub fn default_jolly_options_path() -> String needs Alloc {
     default_config_path_for("jolly.bin")
+}
+
+// ---- Atomic ProgressionMeta Persistence (32-byte CRC32-checked RWPR v1) ----
+
+pub fn default_progression_path() -> String needs Alloc {
+    let dir = rw_save.default_save_dir()
+    fs_path.join(String.as_str(dir), "progression.bin")
+}
+
+pub fn encode_progression_meta(in prog: mtypes.ProgressionMeta) -> Vec[u8] needs Alloc {
+    var buf = Vec.[u8].new()
+    Vec.resize(inout buf, PROGRESSION_FILE_BYTES, 0u8)
+    var m = Vec.as_mut_slice(inout buf)
+    bin.write_u32_le(inout m, 0usize, PROGRESSION_MAGIC)
+    bin.write_u32_le(inout m, 4usize, PROGRESSION_VERSION)
+    bin.write_u32_le(inout m, 8usize, u32.trunc(PROGRESSION_FILE_BYTES))
+    bin.write_u16_le(inout m, 16usize, prog.beaten_mask & 0x03FFu16)
+    var flags: u8 = 0u8
+    if prog.hunter_unlocked { flags = flags | 1u8 }
+    if prog.inv_unlocked { flags = flags | 2u8 }
+    m[18usize] = flags
+    let crc = crc32.ieee(Slice.sub(Vec.as_slice(buf), 16usize, PROGRESSION_FILE_BYTES))
+    var m2 = Vec.as_mut_slice(inout buf)
+    bin.write_u32_le(inout m2, 12usize, crc)
+    move buf
+}
+
+pub fn decode_progression_meta(data: view [u8]) -> mtypes.ProgressionMeta fails rerr.RenderError {
+    if Slice.len(data) != PROGRESSION_FILE_BYTES {
+        fail rerr.RenderError.IoError
+    }
+    let magic = bin.read_u32_le(data, 0usize)
+    let ver = bin.read_u32_le(data, 4usize)
+    let sz = bin.read_u32_le(data, 8usize)
+    let expected_crc = bin.read_u32_le(data, 12usize)
+    if (magic != PROGRESSION_MAGIC) or (ver != PROGRESSION_VERSION) or (usize.from(sz) != PROGRESSION_FILE_BYTES) {
+        fail rerr.RenderError.IoError
+    }
+    if crc32.ieee(Slice.sub(data, 16usize, PROGRESSION_FILE_BYTES)) != expected_crc {
+        fail rerr.RenderError.IoError
+    }
+    let mask = bin.read_u16_le(data, 16usize)
+    let flags = data[18usize]
+    if ((mask & (~0x03FFu16)) != 0u16) or ((flags & (~0x03u8)) != 0u8) {
+        fail rerr.RenderError.IoError
+    }
+    mtypes.ProgressionMeta.{
+        beaten_mask: mask,
+        hunter_unlocked: (flags & 1u8) != 0u8,
+        inv_unlocked: (flags & 2u8) != 0u8,
+    }
+}
+
+pub fn save_progression_to_file(in prog: mtypes.ProgressionMeta, path: Str) needs Alloc fails rerr.RenderError {
+    validate_options_path(path)?
+    let enc = encode_progression_meta(in prog)
+    write_bytes_atomic(path, Vec.as_slice(enc))?
+}
+
+pub fn load_progression_from_file(path: Str) -> mtypes.ProgressionMeta needs Alloc fails rerr.RenderError {
+    validate_options_path(path)?
+    let raw = fs_ops.read_file_bounded(path, 4096usize) catch |_| {
+        fail rerr.RenderError.IoError
+    }
+    decode_progression_meta(Vec.as_slice(raw))?
 }
 
 // ---- Atomic JollyCoop Options Persistence ----
@@ -407,8 +530,12 @@ pub fn draw_options_menu(
     mwidgets.draw_hold_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 14usize), "RESET PROGRESS", in reset_h, focus_idx == 14usize, anim_time)
     mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 15usize), "INPUT SETTINGS", focus_idx == 15usize, anim_time * 4.0f32)
     mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 16usize), "CREDITS", focus_idx == 16usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 17usize), "BACKUPS", focus_idx == 17usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 18usize), "BACKGROUNDS", focus_idx == 18usize, anim_time * 4.0f32)
+    let ua_lbl = if options.unlock_all_campaigns { "ON" } else { "OFF" }
+    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 19usize), "UNLOCK ALL CAMPAIGNS", ua_lbl, focus_idx == 19usize)
 
-    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 776.0f32, 422.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.84f32, 0.88f32, 0.94f32, 0.94f32), "DEFAULT CONTROLS")
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 776.0f32, 454.0f32, 13.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.84f32, 0.88f32, 0.94f32, 0.94f32), "DEFAULT CONTROLS")
     let lines: [Str; 5] = [
         "ARROWS / WASD : MOVE",
         "Z / SPACE     : JUMP",
@@ -417,10 +544,10 @@ pub fn draw_options_menu(
         "M / TAB / ESC : MAP / PAUSE",
     ]
     for li in 0usize..5usize {
-        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 776.0f32, 456.0f32 + (f32.from(li) * 30.0f32), 13.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.76f32, 0.82f32, 0.88f32, 0.90f32), lines[li])
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 776.0f32, 482.0f32 + (f32.from(li) * 26.0f32), 12.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.76f32, 0.82f32, 0.88f32, 0.90f32), lines[li])
     }
 
-    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 17usize), "SAVE & BACK", focus_idx == 17usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 20usize), "SAVE & BACK", focus_idx == 20usize, anim_time * 4.0f32)
 
     // Version footer.
     stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 54.0f32, 732.0f32, 12.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.60f32, 0.64f32, 0.70f32, 0.85f32), "stria-rw v0.1.0   Rain World v1.11.8")

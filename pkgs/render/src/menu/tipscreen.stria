@@ -1,0 +1,222 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Rain World data-driven TipScreen loader (<game_data>/Tips/tips.txt parser, deterministic shuffle,
+// animated atlas stepping, and generic fallback with zero copyrighted text).
+
+module menu/tipscreen
+
+import core/types as ct
+import menu/scene as mscene
+import menu/types as mtypes
+import menu/widgets as mwidgets
+import stage/stage as stg
+import std/fs/ops as fs_ops
+import std/math as math
+import std/rand as rand
+import std/strconv as strconv
+import std/text/str as str_mod
+
+pub const TIP_FRAME_COUNT: u32 = 16u32
+pub const TIP_FRAME_STEP_TICKS: u32 = 3u32
+const MAX_TIPS_BYTES: usize = 262144usize
+
+pub struct TipEntry {
+    tag: String,
+    image_key: String,
+    text: String,
+}
+
+pub struct TipScreenState {
+    entries: Vec[TipEntry],
+    current_idx: usize,
+    tip_seed: u32,
+    anim_tick: u32,
+    anim_accum: f32,
+    atlas_frame: u32,
+    return_action: mtypes.MenuAction,
+}
+
+fn expand_line_tokens(raw: Str) -> String needs Alloc {
+    let n = Slice.len(raw)
+    var out = String.with_capacity(n)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        if ((i + 6usize) <= n) and str_mod.eq_ignore_ascii_case(Slice.sub(raw, i, i + 6usize), "<LINE>") {
+            String.push_str(inout out, "\n")
+            i = i + 6usize
+        } else {
+            String.push_str(inout out, Slice.sub(raw, i, i + 1usize))
+            i = i + 1usize
+        }
+    }
+    move out
+}
+
+// Parses TAG~TEXT or TAG~IMAGE~TEXT lines from tips.txt, filters by tag/ALL, and shuffles deterministically.
+pub fn parse_tips_text(text_in: Str, slugcat_tag: Str, tip_seed: u32) -> Vec[TipEntry] needs Alloc {
+    let clean = match str_mod.strip_prefix(text_in, "\xEF\xBB\xBF") {
+        .Some(rest) => rest,
+        .None => text_in,
+    }
+    var out = Vec.[TipEntry].new()
+    let lines = str_mod.split_lines(clean)
+    for i in 0usize..Vec.len(lines) {
+        let ln = str_mod.trim(str_mod.span_slice(clean, lines[i]))
+        if (Slice.len(ln) == 0usize) or str_mod.starts_with(ln, "//") {
+            continue
+        }
+        let t1 = match str_mod.find(ln, "~") {
+            .Some(p) => p,
+            .None => { continue }
+        }
+        let tag = str_mod.trim(Slice.sub(ln, 0usize, t1))
+        let rest = Slice.sub(ln, t1 + 1usize, Slice.len(ln))
+        var img: Str = ""
+        var body: Str = rest
+        match str_mod.find(rest, "~") {
+            .Some(t2) => {
+                img = str_mod.trim(Slice.sub(rest, 0usize, t2))
+                body = str_mod.trim(Slice.sub(rest, t2 + 1usize, Slice.len(rest)))
+            }
+            .None => {
+                body = str_mod.trim(rest)
+            }
+        }
+        if Slice.len(body) == 0usize {
+            continue
+        }
+        let tag_match = (Slice.len(slugcat_tag) == 0usize) or
+            str_mod.eq_ignore_ascii_case(tag, "ALL") or
+            str_mod.eq_ignore_ascii_case(tag, slugcat_tag)
+        if !tag_match {
+            continue
+        }
+        let expanded = expand_line_tokens(body)
+        Vec.push(inout out, TipEntry.{
+            tag: String.from_str(tag),
+            image_key: String.from_str(img),
+            text: move expanded,
+        })
+    }
+
+    // Deterministic Fisher-Yates shuffle by index table using std/rand.Pcg32.
+    let cnt = Vec.len(out)
+    if cnt > 1usize {
+        var rng = rand.Pcg32.new(u64.from(tip_seed) ^ 0x5449_5053_0001u64, 1u64)
+        var order = Vec.[usize].with_capacity(cnt)
+        for i in 0usize..cnt { Vec.push(inout order, i) }
+        var j = cnt - 1usize
+        loop {
+            if j == 0usize { break }
+            let k = usize.trunc(rand.range_u64(inout rng, u64.from(j + 1usize)))
+            let tmp = order[j]
+            order[j] = order[k]
+            order[k] = tmp
+            j = j - 1usize
+        }
+        var shuffled = Vec.[TipEntry].with_capacity(cnt)
+        for oi in 0usize..cnt {
+            let idx = order[oi]
+            Vec.push(inout shuffled, TipEntry.{
+                tag: String.from_str(String.as_str(out[idx].tag)),
+                image_key: String.from_str(String.as_str(out[idx].image_key)),
+                text: String.from_str(String.as_str(out[idx].text)),
+            })
+        }
+        return move shuffled
+    }
+    move out
+}
+
+impl TipScreenState {
+    pub fn new() -> Self {
+        Self.{
+            entries: Vec.[TipEntry].new(),
+            current_idx: 0usize,
+            tip_seed: 1u32,
+            anim_tick: 0u32,
+            anim_accum: 0.0f32,
+            atlas_frame: 1u32,
+            return_action: mtypes.MenuAction.ContinueAfterSleep,
+        }
+    }
+
+    pub fn load_tips_from_file(inout self: Self, path: Str, slugcat_tag: Str, tip_seed: u32) needs Alloc {
+        self.tip_seed = tip_seed
+        self.current_idx = 0usize
+        self.anim_tick = 0u32
+        self.anim_accum = 0.0f32
+        self.atlas_frame = 1u32
+        Vec.clear(inout self.entries)
+        if Slice.len(path) == 0usize {
+            return
+        }
+        let raw = fs_ops.read_file_bounded(path, MAX_TIPS_BYTES) catch |_| {
+            return
+        }
+        self.entries = parse_tips_text(Vec.as_slice(raw), slugcat_tag, tip_seed)
+    }
+
+    pub fn active_tip_text(in self: Self) -> Str {
+        if self.current_idx < Vec.len(self.entries) {
+            return String.as_str(self.entries[self.current_idx].text)
+        }
+        "LOADING NEXT CYCLE..."
+    }
+
+    pub fn active_atlas_sprite_name(in self: Self) -> String needs Alloc {
+        var name = String.from_str("tipframe")
+        if self.atlas_frame < 10u32 {
+            String.push_str(inout name, "00")
+        } else if self.atlas_frame < 100u32 {
+            String.push_str(inout name, "0")
+        }
+        strconv.append_u64_radix(inout name, u64.from(self.atlas_frame), 10u32, false)
+        move name
+    }
+
+    pub fn update(inout self: Self, dt_sec: f32) {
+        let dt = if math.is_finite_f32(dt_sec) and (dt_sec >= 0.0f32) { math.min_f32(dt_sec, 0.25f32) } else { 0.0f32 }
+        self.anim_accum = self.anim_accum + dt
+        loop {
+            if self.anim_accum < 0.025f32 {
+                break
+            }
+            self.anim_accum = self.anim_accum - 0.025f32
+            self.anim_tick = self.anim_tick + 1u32
+            if (self.anim_tick % TIP_FRAME_STEP_TICKS) == 0u32 {
+                self.atlas_frame = (self.atlas_frame % TIP_FRAME_COUNT) + 1u32
+            }
+        }
+    }
+}
+
+pub fn draw_tip_screen(in state: TipScreenState, in scene: mscene.MenuScene, focus_idx: usize, anim_time: f32, inout stage: stg.Stage) needs Alloc {
+    mwidgets.draw_scene_or_backdrop(in scene, inout stage)
+    mwidgets.draw_dark_scrim(inout stage, 0.86f32)
+
+    let cx = ct.CANONICAL_WIDTH * 0.5f32
+    let cy = 280.0f32
+
+    // Animated tipframe001..N atlas sprite (graceful rotating geometric ring fallback if atlas absent).
+    let frame_name = TipScreenState.active_atlas_sprite_name(in state)
+    let drew_atlas = stg.Stage.add_bound_atlas_sprite(inout stage, String.as_str(frame_name), ct.ContainerLayer.Hud, ct.ShaderId.Basic, cx, cy, 96.0f32, 96.0f32, 0.5f32, 0.5f32, ct.Color4.white())
+    if !drew_atlas {
+        let ang = (f32.from(state.atlas_frame) / f32.from(TIP_FRAME_COUNT)) * math.TAU_F32
+        stg.Stage.add_arc(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cx, cy, 31.0f32, 34.0f32, ang, math.PI_F32 * 1.25f32, 24u32, ct.Color4.rgba(0.88f32, 0.90f32, 0.96f32, 0.90f32))
+    }
+
+    let tip = TipScreenState.active_tip_text(in state)
+    let lines = str_mod.split_lines(tip)
+    let line_cnt = if Vec.len(lines) > 6usize { 6usize } else { Vec.len(lines) }
+    for li in 0usize..line_cnt {
+        let ls = str_mod.span_slice(tip, lines[li])
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, cx, 396.0f32 + (f32.from(li) * 28.0f32), 18.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.92f32, 0.94f32, 0.96f32, 0.96f32), ls)
+    }
+
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.TipScreen, 0usize), "CONTINUE", focus_idx == 0usize, anim_time * 4.0f32)
+}

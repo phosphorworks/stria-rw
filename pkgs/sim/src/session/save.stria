@@ -19,6 +19,7 @@ import std/strconv as strconv
 import std/sys/dirs as dirs
 import std/text/str as str_mod
 import std/time/instant as instant
+import story/dreams as dreams_mod
 import story/echo as echo_mod
 import world/cmd as rcmd
 
@@ -29,9 +30,12 @@ pub const SAVE_VERSION_V3: u32 = 3u32
 pub const SAVE_VERSION_V4: u32 = 4u32
 pub const SAVE_VERSION_V5: u32 = 5u32
 pub const SAVE_VERSION_V6: u32 = 6u32
-pub const SAVE_VERSION: u32 = 7u32
+pub const SAVE_VERSION_V7: u32 = 7u32
+pub const SAVE_VERSION: u32 = 8u32
 pub const SAVE_HEADER_SIZE: usize = 20usize
 pub const MAX_ECHO_SLOTS: usize = 16usize
+pub const MAX_TOTAL_KILL_SPECIES: usize = 128usize
+pub const EMPTY_V8_TRAIL_BYTES: usize = 60usize
 pub const MOON_MAX_SAVED_NEURONS: u8 = 10u8
 pub const GOURMAND_FOOD_QUEST_FULL_MASK: u32 = 0x003F_FFFFu32 // 22 items (bits 0..21)
 pub const SPINNING_TOP_VALID_MASK: u32 = 0x0000_FFFFu32 // 16 Spinning Top encounters (bits 0..15)
@@ -60,6 +64,7 @@ const WIRE_COMM_REGIONAL: usize = 8usize
 const WIRE_ECHO_STR_MIN: usize = 4usize
 const WIRE_READ_PEARL: usize = 2usize
 const WIRE_TOLL_PAID: usize = 4usize
+const WIRE_TOTAL_KILL: usize = 4usize
 
 // Passage indices (Rain World's 10 classic passages).
 pub const PASSAGE_SURVIVOR: usize = 0usize
@@ -345,6 +350,19 @@ pub struct SaveState {
     spinning_top_mask: u32,
     warps_opened: u16,
     prince_encountered: bool,
+    // SaveState v8 story statistics, oracle encounter flags, dreams, and total kills SoA:
+    tot_food: u32,
+    survives: u32,
+    deaths: u32,
+    quits: u32,
+    tot_time_sec: u32,
+    friends_saved: u32,
+    pebbles_seen_green_neuron: bool,
+    met_pebbles: bool,
+    met_moon: bool,
+    dreams: dreams_mod.DreamsState,
+    total_kills_kinds: Vec[u8],
+    total_kills_counts: Vec[u16],
 }
 
 fn check_vec_count(
@@ -442,6 +460,18 @@ impl SaveState {
             spinning_top_mask: 0u32,
             warps_opened: 0u16,
             prince_encountered: false,
+            tot_food: 0u32,
+            survives: 0u32,
+            deaths: 0u32,
+            quits: 0u32,
+            tot_time_sec: 0u32,
+            friends_saved: 0u32,
+            pebbles_seen_green_neuron: false,
+            met_pebbles: false,
+            met_moon: false,
+            dreams: dreams_mod.DreamsState.new(),
+            total_kills_kinds: Vec.[u8].new(),
+            total_kills_counts: Vec.[u16].new(),
         }
     }
 
@@ -682,6 +712,7 @@ impl SaveState {
     }
 
     pub fn on_death(inout self: Self) {
+        self.deaths = self.deaths + 1u32
         if self.karma_reinforced {
             self.karma_reinforced = false
         } else if self.karma > 0i32 {
@@ -694,8 +725,62 @@ impl SaveState {
         }
     }
 
+    // Pause menu karma-loss quit: increments quits (not deaths) and applies karma/permadeath penalty.
+    pub fn on_quit_karma_loss(inout self: Self) {
+        self.quits = self.quits + 1u32
+        if self.karma_reinforced {
+            self.karma_reinforced = false
+        } else if self.karma > 0i32 {
+            self.karma = self.karma - 1i32
+        }
+        if (self.slugcat_class == 2u8) and (self.hunter_cycles_remaining <= 0i32) {
+            if rcmd.campaign_ending_to_u8(self.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.None) {
+                self.campaign_completed = rcmd.CampaignEnding.HunterPermadeath
+            }
+        }
+    }
+
+    pub fn record_total_kill(inout self: Self, kind: u8, count: u16) needs Alloc {
+        if count == 0u16 {
+            return
+        }
+        let n = Vec.len(self.total_kills_kinds)
+        for i in 0usize..n {
+            if self.total_kills_kinds[i] == kind {
+                let sum = u32.from(self.total_kills_counts[i]) + u32.from(count)
+                self.total_kills_counts[i] = if sum > 65535u32 { 65535u16 } else { u16.trunc(sum) }
+                return
+            }
+        }
+        if n < MAX_TOTAL_KILL_SPECIES {
+            Vec.push(inout self.total_kills_kinds, kind)
+            Vec.push(inout self.total_kills_counts, count)
+        }
+    }
+
+    pub fn merge_cycle_kills(inout self: Self, kills: view [u8]) needs Alloc {
+        for i in 0usize..Slice.len(kills) {
+            Self.record_total_kill(inout self, kills[i], 1u16)
+        }
+    }
+
+    pub fn on_hibernate_with_stats(
+        inout self: Self,
+        den_room: Str,
+        remaining_food: i32,
+        eaten_food: u32,
+        cycle_sec: u32,
+        cycle_kills: view [u8],
+    ) needs Alloc {
+        Self.on_hibernate(inout self, den_room, remaining_food)
+        self.tot_food = self.tot_food + eaten_food
+        self.tot_time_sec = self.tot_time_sec + cycle_sec
+        Self.merge_cycle_kills(inout self, cycle_kills)
+    }
+
     pub fn on_hibernate(inout self: Self, den_room: Str, remaining_food: i32) needs Alloc {
         self.cycle_number = self.cycle_number + 1u32
+        self.survives = self.survives + 1u32
         if self.slugcat_class == 2u8 {
             if self.hunter_cycles_remaining > -100i32 {
                 self.hunter_cycles_remaining = self.hunter_cycles_remaining - 1i32
@@ -909,6 +994,29 @@ impl SaveState {
         if (self.spinning_top_mask & (~SPINNING_TOP_VALID_MASK)) != 0u32 {
             fail SaveError.InvalidData
         }
+        if (self.dreams.cycles_since_last_dream < 0i32) or
+            (self.dreams.cycles_since_last_family_dream < 0i32) or
+            (self.dreams.cycles_since_last_guide_dream < 0i32) or
+            (self.dreams.family_thread < 0i32) or
+            (self.dreams.guide_thread < 0i32) or
+            (self.dreams.in_gw_or_sh_counter < 0i32) {
+            fail SaveError.InvalidData
+        }
+        if (Vec.len(self.total_kills_kinds) != Vec.len(self.total_kills_counts)) or
+            (Vec.len(self.total_kills_kinds) > MAX_TOTAL_KILL_SPECIES) {
+            fail SaveError.LimitExceeded
+        }
+        let kn = Vec.len(self.total_kills_kinds)
+        for ki in 0usize..kn {
+            if self.total_kills_counts[ki] == 0u16 {
+                fail SaveError.InvalidData
+            }
+            for kj in 0usize..ki {
+                if self.total_kills_kinds[kj] == self.total_kills_kinds[ki] {
+                    fail SaveError.InvalidData
+                }
+            }
+        }
     }
 
     pub fn encode(in self: Self) -> Vec[u8] needs Alloc {
@@ -1057,6 +1165,51 @@ impl SaveState {
         Vec.push(inout out, if self.prince_encountered { 1u8 } else { 0u8 })
         Vec.push(inout out, 0u8)
 
+        // Version 8 trailing story statistics, oracle flags, dreams, and total kills SoA (60 bytes + 4 bytes per species):
+        bin.push_u32_le(inout out, self.tot_food)
+        bin.push_u32_le(inout out, self.survives)
+        bin.push_u32_le(inout out, self.deaths)
+        bin.push_u32_le(inout out, self.quits)
+        bin.push_u32_le(inout out, self.tot_time_sec)
+        bin.push_u32_le(inout out, self.friends_saved)
+        var sflags: u8 = 0u8
+        if self.pebbles_seen_green_neuron { sflags = sflags | 1u8 }
+        if self.met_pebbles { sflags = sflags | 2u8 }
+        if self.met_moon { sflags = sflags | 4u8 }
+        Vec.push(inout out, sflags)
+        Vec.push(inout out, 0u8)
+        bin.push_u16_le(inout out, 0u16)
+
+        bin.push_i32_le(inout out, self.dreams.cycles_since_last_dream)
+        bin.push_i32_le(inout out, self.dreams.cycles_since_last_family_dream)
+        bin.push_i32_le(inout out, self.dreams.cycles_since_last_guide_dream)
+        bin.push_i32_le(inout out, self.dreams.family_thread)
+        bin.push_i32_le(inout out, self.dreams.guide_thread)
+        bin.push_i32_le(inout out, self.dreams.in_gw_or_sh_counter)
+        var dflags: u8 = 0u8
+        if self.dreams.ever_slept_in_sb { dflags = dflags | 1u8 }
+        if self.dreams.ever_slept_in_sb_s01 { dflags = dflags | 2u8 }
+        if self.dreams.ever_ate_moon_neuron { dflags = dflags | 4u8 }
+        if self.dreams.guide_shown_player { dflags = dflags | 8u8 }
+        if self.dreams.guide_shown_moon { dflags = dflags | 16u8 }
+        Vec.push(inout out, dflags)
+        Vec.push(inout out, dreams_mod.dream_id_to_u8(self.dreams.event_dream))
+        Vec.push(inout out, dreams_mod.dream_id_to_u8(self.dreams.upcoming_dream))
+        Vec.push(inout out, 0u8)
+
+        let k_len = if Vec.len(self.total_kills_kinds) < Vec.len(self.total_kills_counts) {
+            Vec.len(self.total_kills_kinds)
+        } else {
+            Vec.len(self.total_kills_counts)
+        }
+        let k_cnt = if k_len > MAX_TOTAL_KILL_SPECIES { MAX_TOTAL_KILL_SPECIES } else { k_len }
+        bin.push_u32_le(inout out, u32.trunc(k_cnt))
+        for ki in 0usize..k_cnt {
+            Vec.push(inout out, self.total_kills_kinds[ki])
+            Vec.push(inout out, 0u8)
+            bin.push_u16_le(inout out, self.total_kills_counts[ki])
+        }
+
         let total = Vec.len(out)
         let body_crc = crc32.ieee(Slice.sub(Vec.as_slice(out), SAVE_HEADER_SIZE, total))
         var hdr = Vec.as_mut_slice(inout out)
@@ -1091,7 +1244,7 @@ impl SaveState {
             fail SaveError.InvalidMagic
         }
         let ver = read_u32(inout r)?
-        if (ver != SAVE_VERSION_V1) and (ver != SAVE_VERSION_V2) and (ver != SAVE_VERSION_V3) and (ver != SAVE_VERSION_V4) and (ver != SAVE_VERSION_V5) and (ver != SAVE_VERSION_V6) and (ver != SAVE_VERSION) {
+        if (ver != SAVE_VERSION_V1) and (ver != SAVE_VERSION_V2) and (ver != SAVE_VERSION_V3) and (ver != SAVE_VERSION_V4) and (ver != SAVE_VERSION_V5) and (ver != SAVE_VERSION_V6) and (ver != SAVE_VERSION_V7) and (ver != SAVE_VERSION) {
             fail SaveError.UnsupportedVersion
         }
         let declared_len = read_u32(inout r)?
@@ -1113,7 +1266,7 @@ impl SaveState {
             fail SaveError.InvalidData
         }
         let slug_cls = read_u8(inout r)?
-        let max_cls: u8 = if ver >= SAVE_VERSION { 9u8 } else if ver >= SAVE_VERSION_V4 { 8u8 } else { 2u8 }
+        let max_cls: u8 = if ver >= SAVE_VERSION_V7 { 9u8 } else if ver >= SAVE_VERSION_V4 { 8u8 } else { 2u8 }
         if slug_cls > max_cls {
             fail SaveError.InvalidData
         }
@@ -1145,7 +1298,7 @@ impl SaveState {
             passages[i] = read_i32(inout r)?
         }
 
-        let max_item_kind: u8 = if ver >= SAVE_VERSION { 26u8 } else { 24u8 }
+        let max_item_kind: u8 = if ver >= SAVE_VERSION_V7 { 26u8 } else { 24u8 }
         let item_cnt = usize.from(read_u32(inout r)?)
         check_vec_count(total, bin.BinReader.pos(inout r), item_cnt, WIRE_STORED_ITEM, MAX_ITEMS_COUNT)?
         var shelter_items = Vec.[StoredItem].with_capacity(item_cnt)
@@ -1284,7 +1437,7 @@ impl SaveState {
             if rev_b > 1u8 { fail SaveError.InvalidData }
             revived_hunter = rev_b != 0u8
             let end_b = read_u8(inout r)?
-            let max_end: u8 = if ver >= SAVE_VERSION { 9u8 } else if ver >= SAVE_VERSION_V4 { 7u8 } else { 2u8 }
+            let max_end: u8 = if ver >= SAVE_VERSION_V7 { 9u8 } else if ver >= SAVE_VERSION_V4 { 7u8 } else { 2u8 }
             if end_b > max_end { fail SaveError.InvalidData }
             ending = rcmd.campaign_ending_from_u8(end_b)
             hunter_cycles = read_i32(inout r)?
@@ -1434,7 +1587,7 @@ impl SaveState {
             }
         }
 
-        if ver >= SAVE_VERSION {
+        if ver >= SAVE_VERSION_V7 {
             ripple_level = read_f32(inout r)?
             max_ripple_level = read_f32(inout r)?
             if !math.is_finite_f32(ripple_level) or !math.is_finite_f32(max_ripple_level) {
@@ -1453,6 +1606,86 @@ impl SaveState {
             if pr_b > 1u8 { fail SaveError.InvalidData }
             prince_encountered = pr_b != 0u8
             let _v7_pad = read_u8(inout r)?
+        }
+
+        var tot_food: u32 = 0u32
+        var survives: u32 = 0u32
+        var deaths: u32 = 0u32
+        var quits: u32 = 0u32
+        var tot_time_sec: u32 = 0u32
+        var friends_saved: u32 = 0u32
+        var pebbles_seen_green_neuron = false
+        var met_pebbles = false
+        var met_moon = false
+        var dreams = dreams_mod.DreamsState.new()
+        var total_kills_kinds = Vec.[u8].new()
+        var total_kills_counts = Vec.[u16].new()
+
+        if ver >= SAVE_VERSION {
+            tot_food = read_u32(inout r)?
+            survives = read_u32(inout r)?
+            deaths = read_u32(inout r)?
+            quits = read_u32(inout r)?
+            tot_time_sec = read_u32(inout r)?
+            friends_saved = read_u32(inout r)?
+            let sflags = read_u8(inout r)?
+            if (sflags & (~0x07u8)) != 0u8 { fail SaveError.InvalidData }
+            pebbles_seen_green_neuron = (sflags & 1u8) != 0u8
+            met_pebbles = (sflags & 2u8) != 0u8
+            met_moon = (sflags & 4u8) != 0u8
+            let _sp0 = read_u8(inout r)?
+            let _sp1 = read_u16(inout r)?
+
+            dreams.cycles_since_last_dream = read_i32(inout r)?
+            dreams.cycles_since_last_family_dream = read_i32(inout r)?
+            dreams.cycles_since_last_guide_dream = read_i32(inout r)?
+            dreams.family_thread = read_i32(inout r)?
+            dreams.guide_thread = read_i32(inout r)?
+            dreams.in_gw_or_sh_counter = read_i32(inout r)?
+            if (dreams.cycles_since_last_dream < 0i32) or
+                (dreams.cycles_since_last_family_dream < 0i32) or
+                (dreams.cycles_since_last_guide_dream < 0i32) or
+                (dreams.family_thread < 0i32) or
+                (dreams.guide_thread < 0i32) or
+                (dreams.in_gw_or_sh_counter < 0i32) {
+                fail SaveError.InvalidData
+            }
+            let dflags = read_u8(inout r)?
+            if (dflags & (~0x1Fu8)) != 0u8 { fail SaveError.InvalidData }
+            dreams.ever_slept_in_sb = (dflags & 1u8) != 0u8
+            dreams.ever_slept_in_sb_s01 = (dflags & 2u8) != 0u8
+            dreams.ever_ate_moon_neuron = (dflags & 4u8) != 0u8
+            dreams.guide_shown_player = (dflags & 8u8) != 0u8
+            dreams.guide_shown_moon = (dflags & 16u8) != 0u8
+            let ev_b = read_u8(inout r)?
+            let up_b = read_u8(inout r)?
+            let _dp = read_u8(inout r)?
+            dreams.event_dream = match dreams_mod.dream_id_from_u8_checked(ev_b) {
+                .Some(d) => d,
+                .None => { fail SaveError.InvalidData }
+            }
+            dreams.upcoming_dream = match dreams_mod.dream_id_from_u8_checked(up_b) {
+                .Some(d) => d,
+                .None => { fail SaveError.InvalidData }
+            }
+
+            let k_cnt = usize.from(read_u32(inout r)?)
+            check_vec_count(total, bin.BinReader.pos(inout r), k_cnt, WIRE_TOTAL_KILL, MAX_TOTAL_KILL_SPECIES)?
+            total_kills_kinds = Vec.[u8].with_capacity(k_cnt)
+            total_kills_counts = Vec.[u16].with_capacity(k_cnt)
+            var seen_k: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+            for _ in 0usize..k_cnt {
+                let kk = read_u8(inout r)?
+                let _kp = read_u8(inout r)?
+                let kc = read_u16(inout r)?
+                if kc == 0u16 { fail SaveError.InvalidData }
+                let wi = usize.from(kk) / 64usize
+                let bit = 1u64 << u64.from(u32.trunc(usize.from(kk) % 64usize))
+                if (seen_k[wi] & bit) != 0u64 { fail SaveError.InvalidData }
+                seen_k[wi] = seen_k[wi] | bit
+                Vec.push(inout total_kills_kinds, kk)
+                Vec.push(inout total_kills_counts, kc)
+            }
         }
 
         if bin.BinReader.remaining(inout r) != 0usize {
@@ -1503,6 +1736,18 @@ impl SaveState {
             spinning_top_mask: spinning_top_mask,
             warps_opened: warps_opened,
             prince_encountered: prince_encountered,
+            tot_food: tot_food,
+            survives: survives,
+            deaths: deaths,
+            quits: quits,
+            tot_time_sec: tot_time_sec,
+            friends_saved: friends_saved,
+            pebbles_seen_green_neuron: pebbles_seen_green_neuron,
+            met_pebbles: met_pebbles,
+            met_moon: met_moon,
+            dreams: dreams,
+            total_kills_kinds: move total_kills_kinds,
+            total_kills_counts: move total_kills_counts,
         }
     }
 
@@ -1769,10 +2014,10 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in decoded.communities, sw.COMM_SCAVENGERS, 0u32), 0.6f32, 1.0e-4f32))
     assert(math.approx_eq_f32(sw.CreatureCommunities.like_of_player(in decoded.communities, sw.COMM_SCAVENGERS, 1u32), 0.3f32, 1.0e-4f32))
 
-    // Backwards compatibility: v1 save without trailing v2..v7 sections decodes cleanly!
-    // Base empty v7 trailing bytes = v2 (36B) + v3 (20B) + v4 (12B) + v5 (12B) + v6 (16B) + v7 (16B) = 112B.
+    // Backwards compatibility: v1 save without trailing v2..v8 sections decodes cleanly!
+    // Base empty v8 trailing bytes = v2 (36B) + v3 (20B) + v4 (12B) + v5 (12B) + v6 (16B) + v7 (16B) + v8 (60B) = 172B.
     var v1_buf = SaveState.encode(in SaveState.new(0u8, ""))
-    let v1_len = Vec.len(v1_buf) - 112usize
+    let v1_len = Vec.len(v1_buf) - (112usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout v1_buf, v1_len, 0u8)
     patch_u32(inout v1_buf, 4usize, SAVE_VERSION_V1)
     reseal_save_crc(inout v1_buf)
@@ -1785,9 +2030,9 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(math.approx_eq_f32(v1_dec.ripple_level, 1.0f32, 1.0e-5f32) and math.approx_eq_f32(v1_dec.max_ripple_level, 1.0f32, 1.0e-5f32))
     assert((v1_dec.spinning_top_mask == 0u32) and (v1_dec.warps_opened == 0u16) and (!v1_dec.prince_encountered))
 
-    // Backwards compatibility: v2 save without trailing v3..v7 sections decodes cleanly!
+    // Backwards compatibility: v2 save without trailing v3..v8 sections decodes cleanly!
     var v2_buf = SaveState.encode(in SaveState.new(2u8, "LF_S01"))
-    let v2_len = Vec.len(v2_buf) - 76usize
+    let v2_len = Vec.len(v2_buf) - (76usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout v2_buf, v2_len, 0u8)
     patch_u32(inout v2_buf, 4usize, SAVE_VERSION_V2)
     reseal_save_crc(inout v2_buf)
@@ -1799,9 +2044,9 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(math.approx_eq_f32(v2_dec.ripple_level, 1.0f32, 1.0e-5f32) and math.approx_eq_f32(v2_dec.max_ripple_level, 1.0f32, 1.0e-5f32))
     assert((v2_dec.spinning_top_mask == 0u32) and (v2_dec.warps_opened == 0u16) and (!v2_dec.prince_encountered))
 
-    // Backwards compatibility: v3 save without trailing v4..v7 sections decodes cleanly!
+    // Backwards compatibility: v3 save without trailing v4..v8 sections decodes cleanly!
     var v3_buf = SaveState.encode(in SaveState.new(1u8, "SU_S01"))
-    let v3_len = Vec.len(v3_buf) - 56usize
+    let v3_len = Vec.len(v3_buf) - (56usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout v3_buf, v3_len, 0u8)
     patch_u32(inout v3_buf, 4usize, SAVE_VERSION_V3)
     reseal_save_crc(inout v3_buf)
@@ -1813,10 +2058,10 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(math.approx_eq_f32(v3_dec.ripple_level, 1.0f32, 1.0e-5f32) and math.approx_eq_f32(v3_dec.max_ripple_level, 1.0f32, 1.0e-5f32))
     assert((v3_dec.spinning_top_mask == 0u32) and (v3_dec.warps_opened == 0u16) and (!v3_dec.prince_encountered))
 
-    // Backwards compatibility: v4 save without trailing v5..v7 sections decodes cleanly!
+    // Backwards compatibility: v4 save without trailing v5..v8 sections decodes cleanly!
     let dp_compat = mods_mod.EnabledMods.downpour()
     var v4_buf = SaveState.encode(in SaveState.new_with_mods(3u8, "OE_S01", in dp_compat))
-    let v4_len = Vec.len(v4_buf) - 44usize
+    let v4_len = Vec.len(v4_buf) - (44usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout v4_buf, v4_len, 0u8)
     patch_u32(inout v4_buf, 4usize, SAVE_VERSION_V4)
     reseal_save_crc(inout v4_buf)
@@ -1829,9 +2074,9 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(math.approx_eq_f32(v4_dec.ripple_level, 1.0f32, 1.0e-5f32) and math.approx_eq_f32(v4_dec.max_ripple_level, 1.0f32, 1.0e-5f32))
     assert((v4_dec.spinning_top_mask == 0u32) and (v4_dec.warps_opened == 0u16) and (!v4_dec.prince_encountered))
 
-    // Backwards compatibility: v5 save without trailing v6..v7 sections decodes cleanly!
+    // Backwards compatibility: v5 save without trailing v6..v8 sections decodes cleanly!
     var v5_buf = SaveState.encode(in SaveState.new(0u8, "SU_S01"))
-    let v5_len = Vec.len(v5_buf) - 32usize
+    let v5_len = Vec.len(v5_buf) - (32usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout v5_buf, v5_len, 0u8)
     patch_u32(inout v5_buf, 4usize, SAVE_VERSION_V5)
     reseal_save_crc(inout v5_buf)
@@ -1843,9 +2088,9 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(math.approx_eq_f32(v5_dec.ripple_level, 1.0f32, 1.0e-5f32) and math.approx_eq_f32(v5_dec.max_ripple_level, 1.0f32, 1.0e-5f32))
     assert((v5_dec.spinning_top_mask == 0u32) and (v5_dec.warps_opened == 0u16) and (!v5_dec.prince_encountered))
 
-    // Backwards compatibility: v6 save without trailing v7 Watcher section decodes cleanly!
+    // Backwards compatibility: v6 save without trailing v7..v8 sections decodes cleanly!
     var v6_buf = SaveState.encode(in SaveState.new(0u8, "SU_S01"))
-    let v6_len = Vec.len(v6_buf) - 16usize
+    let v6_len = Vec.len(v6_buf) - (16usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout v6_buf, v6_len, 0u8)
     patch_u32(inout v6_buf, 4usize, SAVE_VERSION_V6)
     reseal_save_crc(inout v6_buf)
@@ -1856,6 +2101,18 @@ test "save state atomic roundtrip crc32 prealloc dos guard and domain validation
     assert(SaveState.primed_echoes_mask(in v6_dec) == 0u32)
     assert(math.approx_eq_f32(v6_dec.ripple_level, 1.0f32, 1.0e-5f32) and math.approx_eq_f32(v6_dec.max_ripple_level, 1.0f32, 1.0e-5f32))
     assert((v6_dec.spinning_top_mask == 0u32) and (v6_dec.warps_opened == 0u16) and (!v6_dec.prince_encountered))
+
+    // Backwards compatibility: v7 save without trailing v8 section decodes cleanly!
+    var v7_buf = SaveState.encode(in SaveState.new(0u8, "SU_S01"))
+    let v7_len = Vec.len(v7_buf) - EMPTY_V8_TRAIL_BYTES
+    Vec.resize(inout v7_buf, v7_len, 0u8)
+    patch_u32(inout v7_buf, 4usize, SAVE_VERSION_V7)
+    reseal_save_crc(inout v7_buf)
+    let v7_dec = SaveState.decode(Vec.as_slice(v7_buf)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((v7_dec.survives == 0u32) and (v7_dec.deaths == 0u32) and (v7_dec.quits == 0u32) and (Vec.len(v7_dec.total_kills_kinds) == 0usize))
 
     // Corrupt byte fails with ChecksumMismatch.
     var bad = SaveState.encode(in st)
@@ -1955,7 +2212,7 @@ test "save v2 communities validation duplicate slots out of range nan dos and hi
     // Helper: base empty v2 save (truncate trailing 20B v3 + 12B v4 + 12B v5 + 16B v6 + 16B v7 sections and tag version=2):
     let base_empty = SaveState.new(0u8, "")
     var v2_template = SaveState.encode(in base_empty)
-    let v2_tlen = Vec.len(v2_template) - 76usize
+    let v2_tlen = Vec.len(v2_template) - (76usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout v2_template, v2_tlen, 0u8)
     patch_u32(inout v2_template, 4usize, SAVE_VERSION_V2)
     reseal_save_crc(inout v2_template)
@@ -2146,7 +2403,7 @@ test "save v3 negative decode validation duplicates dos truncation and grant_mar
     let base = SaveState.new(0u8, "")
     var v3_tmpl = SaveState.encode(in base)
     // Trim trailing 12B v4 + 12B v5 + 16B v6 + 16B v7 sections and tag version=3 so v3 wire validation tests run cleanly on v3!
-    let v3_tlen = Vec.len(v3_tmpl) - 56usize
+    let v3_tlen = Vec.len(v3_tmpl) - (56usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout v3_tmpl, v3_tlen, 0u8)
     patch_u32(inout v3_tmpl, 4usize, SAVE_VERSION_V3)
     reseal_save_crc(inout v3_tmpl)
@@ -2260,7 +2517,7 @@ test "save v4 downpour roundtrip food quest unlock and strict negative decode va
 
     // Negative v4 validation: unknown mod bits, invalid bool bytes, high bits in food quest mask, ending > 7, slugcat > 8!
     var base_v4 = SaveState.encode(in SaveState.new(3u8, ""))
-    let base_v4_len = Vec.len(base_v4) - 44usize
+    let base_v4_len = Vec.len(base_v4) - (44usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout base_v4, base_v4_len, 0u8)
     patch_u32(inout base_v4, 4usize, SAVE_VERSION_V4)
     reseal_save_crc(inout base_v4)
@@ -2311,7 +2568,7 @@ test "save v4 downpour roundtrip food quest unlock and strict negative decode va
 
     // v4 wire rejects Watcher slugcat_class == 9u8!
     var v4_bad_cls = SaveState.encode(in SaveState.new(9u8, ""))
-    let v4_blen = Vec.len(v4_bad_cls) - 44usize
+    let v4_blen = Vec.len(v4_bad_cls) - (44usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout v4_bad_cls, v4_blen, 0u8)
     patch_u32(inout v4_bad_cls, 4usize, SAVE_VERSION_V4)
     reseal_save_crc(inout v4_bad_cls)
@@ -2319,7 +2576,7 @@ test "save v4 downpour roundtrip food quest unlock and strict negative decode va
 
     // v3 wire rejects Downpour slugcat_class == 3u8!
     var v3_bad_cls = SaveState.encode(in SaveState.new(3u8, ""))
-    let v3_blen = Vec.len(v3_bad_cls) - 56usize
+    let v3_blen = Vec.len(v3_bad_cls) - (56usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout v3_bad_cls, v3_blen, 0u8)
     patch_u32(inout v3_bad_cls, 4usize, SAVE_VERSION_V3)
     reseal_save_crc(inout v3_bad_cls)
@@ -2471,7 +2728,7 @@ test "save v7 watcher roundtrip ripple spinning top idempotency and strict negat
     var v6_ik25_st = SaveState.new(0u8, "")
     SaveState.add_shelter_item(inout v6_ik25_st, 25u8, 1u16)
     var v6_ik25 = SaveState.encode(in v6_ik25_st)
-    let v6_ik25_len = Vec.len(v6_ik25) - 16usize
+    let v6_ik25_len = Vec.len(v6_ik25) - (16usize + EMPTY_V8_TRAIL_BYTES)
     Vec.resize(inout v6_ik25, v6_ik25_len, 0u8)
     patch_u32(inout v6_ik25, 4usize, SAVE_VERSION_V6)
     reseal_save_crc(inout v6_ik25)
@@ -2536,7 +2793,11 @@ test "save v7 watcher roundtrip ripple spinning top idempotency and strict negat
     assert(decode_fails_with(Vec.as_slice(enc_bad_top), in SaveError.InvalidData))
 
     // 3. Invalid prince_encountered byte (2), truncated v7 trailer, trailing byte, slugcat > 9, ending > 9!
-    let base_v7 = SaveState.encode(in SaveState.new_with_mods(9u8, "", in wm))
+    var base_v7 = SaveState.encode(in SaveState.new_with_mods(9u8, "", in wm))
+    let base_v7_len = Vec.len(base_v7) - EMPTY_V8_TRAIL_BYTES
+    Vec.resize(inout base_v7, base_v7_len, 0u8)
+    patch_u32(inout base_v7, 4usize, SAVE_VERSION_V7)
+    reseal_save_crc(inout base_v7)
     let v7_off = Vec.len(base_v7) - 16usize
     var bad_pr = Vec.[u8].with_capacity(Vec.len(base_v7))
     for bi in 0usize..Vec.len(base_v7) { Vec.push(inout bad_pr, base_v7[bi]) }
@@ -2565,4 +2826,48 @@ test "save v7 watcher roundtrip ripple spinning top idempotency and strict negat
     bad_end7[v7_off - 16usize - 12usize - 12usize - 20usize + 3usize] = 10u8
     reseal_save_crc(inout bad_end7)
     assert(decode_fails_with(Vec.as_slice(bad_end7), in SaveError.InvalidData))
+}
+
+test "save state v8 statistics dreams total kills roundtrip and lifecycle updates" {
+    var st = SaveState.new(2u8, "LF_S01")
+    let kills: [u8; 4] = [1u8, 1u8, 38u8, 11u8]
+    SaveState.on_hibernate_with_stats(inout st, "SU_S01", 3i32, 6u32, 185u32, Slice.as_view(kills))
+    SaveState.on_death(inout st)
+    SaveState.on_quit_karma_loss(inout st)
+    st.friends_saved = 2u32
+    st.pebbles_seen_green_neuron = true
+    st.met_pebbles = true
+    st.met_moon = true
+    st.dreams.family_thread = 2i32
+    st.dreams.guide_thread = 1i32
+    st.dreams.ever_slept_in_sb = true
+    st.dreams.event_dream = dreams_mod.DreamId.Pebbles
+    st.dreams.upcoming_dream = dreams_mod.DreamId.MoonFriend
+
+    assert((st.survives == 1u32) and (st.deaths == 1u32) and (st.quits == 1u32))
+    assert((st.tot_food == 6u32) and (st.tot_time_sec == 185u32))
+    assert((Vec.len(st.total_kills_kinds) == 3usize) and (st.total_kills_counts[0usize] == 2u16))
+
+    let enc = SaveState.encode_checked(in st) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let dec = SaveState.decode(Vec.as_slice(enc)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((dec.tot_food == 6u32) and (dec.survives == 1u32) and (dec.deaths == 1u32) and (dec.quits == 1u32))
+    assert((dec.tot_time_sec == 185u32) and (dec.friends_saved == 2u32))
+    assert(dec.pebbles_seen_green_neuron and dec.met_pebbles and dec.met_moon)
+    assert((dec.dreams.family_thread == 2i32) and (dec.dreams.guide_thread == 1i32) and dec.dreams.ever_slept_in_sb)
+    assert(dreams_mod.dream_id_to_u8(dec.dreams.event_dream) == dreams_mod.dream_id_to_u8(dreams_mod.DreamId.Pebbles))
+    assert(dreams_mod.dream_id_to_u8(dec.dreams.upcoming_dream) == dreams_mod.dream_id_to_u8(dreams_mod.DreamId.MoonFriend))
+    assert((Vec.len(dec.total_kills_kinds) == 3usize) and (dec.total_kills_kinds[0usize] == 1u8) and (dec.total_kills_counts[0usize] == 2u16))
+
+    // Regression: negative DreamsState counters rejected on both encode_checked and decode!
+    var neg_d = SaveState.new(0u8, "SU_S01")
+    neg_d.dreams.family_thread = -1i32
+    assert(encode_fails_with(in neg_d, in SaveError.InvalidData))
+    let enc_neg = SaveState.encode(in neg_d)
+    assert(decode_fails_with(Vec.as_slice(enc_neg), in SaveError.InvalidData))
 }
