@@ -53,6 +53,11 @@ import world/scratch as scratch_mod
 pub const INVALID_ROOM: u32 = 0xFFFF_FFFFu32
 pub const INVALID_REGION: u32 = 0xFFFF_FFFFu32
 
+pub const GHOST_MODE_INCREASE_KARMA_CAP: u8 = 0u8
+pub const GHOST_MODE_KARMA_TO_MAX: u8 = 1u8
+pub const GHOST_MODE_KARMA_TO_MIN: u8 = 2u8
+pub const GHOST_MODE_VENGEANCE: u8 = 3u8
+
 @flat
 pub enum SimMode {
     ActiveRegion,
@@ -1743,7 +1748,7 @@ impl RoomSim {
                 let perk_bs = is_exp_mode and ((ctx.exp_perks_mask & eexp.PERK_BACKSPEAR) != 0u32)
                 let perk_ag = is_exp_mode and ctx.enabled_mods.msc and ((ctx.exp_perks_mask & eexp.PERK_AGILITY) != 0u32)
                 let perk_dw = is_exp_mode and ctx.enabled_mods.msc and ((ctx.exp_perks_mask & eexp.PERK_DUAL_WIELD) != 0u32)
-                player_mod.PlayerStore.step_multiplayer_grid(
+                player_mod.PlayerStore.step_multiplayer_grid_ex(
                     inout players,
                     ridx,
                     ctx.tick,
@@ -1751,6 +1756,7 @@ impl RoomSim {
                     ctx.enabled_mods.msc,
                     ctx.enabled_mods.watcher,
                     is_coop_mode,
+                    self.void_sea.enabled,
                     ctx.jolly_friendly_steal,
                     ctx.jolly_camera_input_delay,
                     perk_bs,
@@ -1772,14 +1778,23 @@ impl RoomSim {
                 } else {
                     player_mod.PlayerInput.neutral()
                 }
-                player_mod.PlayerStore.step_with_gravity_and_mods_grid(
+                let sp_inputs: [player_mod.PlayerInput; 4] = [p_input, player_mod.PlayerInput.neutral(), player_mod.PlayerInput.neutral(), player_mod.PlayerInput.neutral()]
+                player_mod.PlayerStore.step_multiplayer_grid_ex(
                     inout players,
                     ridx,
                     ctx.tick,
                     zero_grav,
                     ctx.enabled_mods.msc,
                     ctx.enabled_mods.watcher,
-                    in p_input,
+                    false,
+                    self.void_sea.enabled,
+                    true,
+                    5u8,
+                    false,
+                    false,
+                    false,
+                    in sp_inputs,
+                    1u8,
                     inout chunks,
                     inout items,
                     inout shortcuts,
@@ -1888,22 +1903,29 @@ impl RoomSim {
                     }
                 }
             }
-            // JollyCoop death pit -> perma_dead when falling below open bottom border.
-            if is_coop_mode and ((rm.flags & pworld.ROOM_FLAG_BORDER_SOLID) == 0u32) {
+            // Death pit -> kills player falling below open bottom border (and sets perma_dead in JollyCoop).
+            if (!self.void_sea.enabled) and ((rm.flags & pworld.ROOM_FLAG_BORDER_SOLID) == 0u32) {
                 for pi_dp in 0usize..Vec.len(players.players) {
-                    if (!players.players[pi_dp].alive) or players.players[pi_dp].jolly.perma_dead { continue }
+                    if !players.players[pi_dp].alive { continue }
+                    if is_coop_mode and players.players[pi_dp].jolly.perma_dead { continue }
+                    if (!is_coop_mode) and players.players[pi_dp].dead { continue }
                     let pbi_dp = usize.from(players.players[pi_dp].body_chunk)
                     if (pbi_dp < Vec.len(chunks.alive)) and chunks.alive[pbi_dp] and (chunks.pos_y[pbi_dp] < -40.0f32) {
+                        let was_dead = players.players[pi_dp].dead
                         players.players[pi_dp].dead = true
-                        players.players[pi_dp].jolly.perma_dead = true
+                        if is_coop_mode {
+                            players.players[pi_dp].jolly.perma_dead = true
+                        }
                         players.players[pi_dp].body_mode = player_mod.BodyModeIndex.Dead
-                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
-                            room_idx: ridx,
-                            killer_id: 0xFFFF_FFF9u32,
-                            victim_kind: sw.KID_SLUGCAT,
-                            pad0: 0u8,
-                            pad1: 0u16,
-                        }))
+                        if !was_dead {
+                            Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                room_idx: ridx,
+                                killer_id: 0xFFFF_FFF9u32,
+                                victim_kind: sw.KID_SLUGCAT,
+                                pad0: 0u8,
+                                pad1: 0u16,
+                            }))
+                        }
                     }
                 }
             }
@@ -2620,6 +2642,7 @@ pub struct WorldMeta {
     cycle_start_msc_passages: [i32; 4],
     last_transition_karma: i32,
     has_last_transition_karma: bool,
+    ghost_encounter_mode: u8,
     dreams: dreams_mod.DreamsState,
 }
 
@@ -2663,6 +2686,9 @@ impl WorldMeta {
         rwc.StateHasher.write_bool(inout h, self.pending_gate_from_left)
         rwc.StateHasher.write_u8(inout h, process_state_id(self.process_state))
         rwc.StateHasher.write_bool(inout h, self.last_death_karma_reinforced)
+        if self.ghost_encounter_mode != GHOST_MODE_INCREASE_KARMA_CAP {
+            rwc.StateHasher.write_u8(inout h, self.ghost_encounter_mode)
+        }
         if mods_mod.EnabledMods.any_enabled(in self.enabled_mods) {
             mods_mod.EnabledMods.hash_into(in self.enabled_mods, inout h)
         }
@@ -2772,8 +2798,17 @@ fn find_spawn_pos_side(in scenario: scen.Scenario, in rm: pworld.RoomEntry, spaw
         return find_spawn_pos(in scenario, in rm)
     }
     let mid = rw / 2i32
-    let x_start = if spawn_right { mid + 1i32 } else { 1i32 }
-    let x_end = if spawn_right { rw } else { mid }
+    // Place strictly outside middle gate door d1_x..d1_x+1 on both 48-tile standard gates and smaller synthetic rooms.
+    let x_start = if spawn_right {
+        if (mid + 2i32) < rw { mid + 2i32 } else { mid + 1i32 }
+    } else {
+        1i32
+    }
+    let x_end = if spawn_right {
+        rw
+    } else {
+        if mid > 2i32 { mid - 1i32 } else { mid }
+    }
     var tx = x_start
     loop {
         if tx >= x_end {
@@ -3053,6 +3088,60 @@ impl SimWorld {
         Self.load_region_with_mods(in scenario, region_idx, cls, cycle_length, in vanilla)
     }
 
+    // Loads every inter-region GateEntry connected to region_idx whose merged RoomEntry lives in the neighboring region.
+    fn append_region_border_gates(
+        in scenario: scen.Scenario,
+        region_idx: u32,
+        in mods: mods_mod.EnabledMods,
+        gate_room_name: Str,
+        inout rooms: Vec[RoomSim],
+        inout room_to_slot: Vec[u32],
+        inout matched_gate_room: u32,
+    ) needs Alloc {
+        if region_idx >= scen.Scenario.region_count(in scenario) {
+            return
+        }
+        let rcode = scen.Scenario.region_code(in scenario, region_idx) catch |_| String.new()
+        let rcode_s = String.as_str(rcode)
+        if Slice.len(rcode_s) == 0usize {
+            return
+        }
+        let total_rooms = scen.Scenario.room_count(in scenario)
+        let gate_n = scen.Scenario.gate_count(in scenario)
+        let want_gate_name = Slice.len(gate_room_name) > 0usize
+        for gi in 0u32..gate_n {
+            let ge = scen.Scenario.gate(in scenario, gi) catch |_| { continue }
+            if (ge.room_idx >= total_rooms) or (usize.from(ge.room_idx) >= Vec.len(room_to_slot)) {
+                continue
+            }
+            let lr = if ge.left_region_len > 0u32 {
+                scen.Scenario.world_string(in scenario, ge.left_region_off, ge.left_region_len) catch |_| String.new()
+            } else {
+                String.new()
+            }
+            let rr = if ge.right_region_len > 0u32 {
+                scen.Scenario.world_string(in scenario, ge.right_region_off, ge.right_region_len) catch |_| String.new()
+            } else {
+                String.new()
+            }
+            let touches = str_mod.eq_ignore_ascii_case(String.as_str(lr), rcode_s) or str_mod.eq_ignore_ascii_case(String.as_str(rr), rcode_s)
+            if !touches {
+                continue
+            }
+            if room_to_slot[usize.from(ge.room_idx)] == INVALID_ROOM {
+                let slot = u32.trunc(Vec.len(rooms))
+                room_to_slot[usize.from(ge.room_idx)] = slot
+                Vec.push(inout rooms, RoomSim.from_scenario_with_mods(in scenario, ge.room_idx, in mods))
+            }
+            if want_gate_name and (matched_gate_room == INVALID_ROOM) {
+                let rn = scen.Scenario.room_name(in scenario, ge.room_idx) catch |_| String.new()
+                if str_mod.eq_ignore_ascii_case(String.as_str(rn), gate_room_name) {
+                    matched_gate_room = ge.room_idx
+                }
+            }
+        }
+    }
+
     pub fn load_region_with_mods(
         in scenario: scen.Scenario,
         region_idx: u32,
@@ -3104,6 +3193,8 @@ impl SimWorld {
                 }
             }
         }
+        var unused_gate_match = INVALID_ROOM
+        Self.append_region_border_gates(in scenario, region_idx, in mods, "", inout rooms, inout room_to_slot, inout unused_gate_match)
         Self.finalize_init_with_mods(in scenario, SimMode.ActiveRegion, region_idx, first_room_idx, cls, cycle_length, in mods, move rooms, move room_to_slot)
     }
 
@@ -3180,6 +3271,9 @@ impl SimWorld {
                 }
             }
         }
+        var unused_gate_save = INVALID_ROOM
+        let save_mods_copy = save.enabled_mods
+        Self.append_region_border_gates(in scenario, region_idx, in save_mods_copy, "", inout rooms, inout room_to_slot, inout unused_gate_save)
         let cls = player_mod.slugcat_class_from_u8(save.slugcat_class)
         let mods = save.enabled_mods
         Self.finalize_init_with_save(in scenario, SimMode.ActiveRegion, region_idx, start_room_idx, cls, cycle_length, in mods, move save, true, true, move rooms, move room_to_slot)
@@ -3189,6 +3283,7 @@ impl SimWorld {
     fn load_region_for_gate(
         in scenario: scen.Scenario,
         region_idx: u32,
+        gate_room_name: Str,
         cls: player_mod.SlugcatClass,
         cycle_length: i32,
         in mods: mods_mod.EnabledMods,
@@ -3200,6 +3295,8 @@ impl SimWorld {
 
         var rooms = Vec.[RoomSim].new()
         var start_room_idx = INVALID_ROOM
+        var matched_gate_room = INVALID_ROOM
+        let want_gate_name = Slice.len(gate_room_name) > 0usize
         if region_idx < scen.Scenario.region_count(in scenario) {
             let reg = scen.Scenario.region(in scenario, region_idx) catch |_| {
                 pworld.RegionEntry.{
@@ -3221,11 +3318,19 @@ impl SimWorld {
                     if start_room_idx == INVALID_ROOM {
                         start_room_idx = ridx
                     }
+                    if want_gate_name and (matched_gate_room == INVALID_ROOM) {
+                        let rn = scen.Scenario.room_name(in scenario, ridx) catch |_| String.new()
+                        if str_mod.eq_ignore_ascii_case(String.as_str(rn), gate_room_name) {
+                            matched_gate_room = ridx
+                        }
+                    }
                     Vec.push(inout rooms, RoomSim.from_scenario_with_mods(in scenario, ridx, in mods))
                 }
             }
         }
-        Self.finalize_init_with_save(in scenario, SimMode.ActiveRegion, region_idx, start_room_idx, cls, cycle_length, in mods, move save, true, false, move rooms, move room_to_slot)
+        Self.append_region_border_gates(in scenario, region_idx, in mods, gate_room_name, inout rooms, inout room_to_slot, inout matched_gate_room)
+        let chosen_start = if matched_gate_room != INVALID_ROOM { matched_gate_room } else { start_room_idx }
+        Self.finalize_init_with_save(in scenario, SimMode.ActiveRegion, region_idx, chosen_start, cls, cycle_length, in mods, move save, true, false, move rooms, move room_to_slot)
     }
 
     fn finalize_init_with_mods(
@@ -3478,6 +3583,7 @@ impl SimWorld {
                 cycle_start_msc_passages: init_msc_passages,
                 last_transition_karma: 0i32,
                 has_last_transition_karma: false,
+                ghost_encounter_mode: GHOST_MODE_INCREASE_KARMA_CAP,
                 dreams: init_dreams,
             },
             rooms: move rms,
@@ -3762,6 +3868,7 @@ impl SimWorld {
                 cycle_start_msc_passages: arena_msc_passages,
                 last_transition_karma: 0i32,
                 has_last_transition_karma: false,
+                ghost_encounter_mode: GHOST_MODE_INCREASE_KARMA_CAP,
                 dreams: dreams_mod.DreamsState.new(),
             },
             rooms: move rooms,
@@ -3908,6 +4015,8 @@ impl SimWorld {
                 }
             }
         }
+        var unused_gate_exp = INVALID_ROOM
+        Self.append_region_border_gates(in scenario, region_idx, in eff_mods, "", inout rooms, inout room_to_slot, inout unused_gate_exp)
         let start_room_idx = if Vec.len(shelter_candidates) > 0usize {
             let pick = eexp.pick_weighted_shelter_index(seed, Vec.as_slice(shelter_weights))
             shelter_candidates[pick]
@@ -4599,9 +4708,6 @@ impl SimWorld {
                         self.meta.process_state = ProcessState.StarveScreen
                     }
                     .TriggerStarveDeath(c) => {
-                        if self.meta.save.karma_reinforced {
-                            Self.record_death_karma_flower(inout self, in scenario, c.shelter_room_idx, c.player_id)
-                        }
                         match Self.room_slot(in self, c.shelter_room_idx) {
                             .Some(sh_slot) => {
                                 for pi in 0usize..Vec.len(self.rooms[sh_slot].players.players) {
@@ -4613,11 +4719,7 @@ impl SimWorld {
                             }
                             .None => {},
                         }
-                        self.meta.last_death_karma_reinforced = self.meta.save.karma_reinforced
-                        self.meta.last_transition_karma = self.meta.save.karma
-                        self.meta.has_last_transition_karma = true
-                        save_mod.SaveState.on_death(inout self.meta.save)
-                        self.meta.process_state = ProcessState.DeathScreen
+                        Self.apply_player_death(inout self, in scenario, c.shelter_room_idx, c.player_id)
                     }
                     .ReportConsumedItem(c) => {
                         let rcode = match scen.Scenario.room(in scenario, c.room_idx) catch |_| pworld.RoomEntry.{
@@ -4670,28 +4772,10 @@ impl SimWorld {
                             }
                         } else if c.victim_kind == sw.KID_SLUGCAT {
                             // In Co-op Expedition, defer permadeath & karma decrement until evaluate_jolly_game_over triggers GameOver.
+                            // In single-player (RainWorldGame.cs:1810), record death and switch to DeathScreen / Hunter StoryStats / ExpeditionGameOver.
                             if !self.meta.enabled_mods.jolly {
-                                if is_exp_rk {
-                                    match self.meta.expedition_state {
-                                        .Some(e_val) => {
-                                            var e_st = e_val
-                                            if eexp.evaluate_expedition_permadeath(e_st.active_burdens_mask, self.meta.save.karma, self.meta.save.karma_reinforced) {
-                                                e_st.expedition_failed = true
-                                                self.meta.process_state = ProcessState.ExpeditionGameOver
-                                            }
-                                            self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
-                                        }
-                                        .None => {},
-                                    }
-                                }
-                                if self.meta.save.karma_reinforced {
-                                    let pid_k = self.meta.player_id
-                                    Self.record_death_karma_flower(inout self, in scenario, c.room_idx, pid_k)
-                                }
-                                self.meta.last_death_karma_reinforced = self.meta.save.karma_reinforced
-                                self.meta.last_transition_karma = self.meta.save.karma
-                                self.meta.has_last_transition_karma = true
-                                save_mod.SaveState.on_death(inout self.meta.save)
+                                let pid_k = self.meta.player_id
+                                Self.apply_player_death(inout self, in scenario, c.room_idx, pid_k)
                             }
                         } else if (c.killer_id == self.meta.player_id) or (self.meta.enabled_mods.jolly and (c.killer_id < u32.from(self.meta.player_count))) {
                             self.meta.kill_count = self.meta.kill_count + 1u32
@@ -4783,6 +4867,8 @@ impl SimWorld {
                         save_mod.SaveState.mark_echo_primed(inout self.meta.save, c.echo_id)
                     }
                     .EchoEncounterComplete(c) => {
+                        let pre_cap = self.meta.save.karma_cap
+                        let is_arti_vengeance = self.meta.enabled_mods.msc and (player_mod.slugcat_class_to_u8(self.meta.slugcat_class) == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Artificer)) and self.meta.save.chieftain_defeated
                         let ename = echo_mod.echo_room_name(c.echo_id)
                         if (Slice.len(ename) > 0usize) and (!save_mod.SaveState.has_visited_echo(in self.meta.save, ename)) {
                             save_mod.SaveState.mark_echo_visited(inout self.meta.save, ename)
@@ -4807,7 +4893,16 @@ impl SimWorld {
                         if c.reset_cycle {
                             Self.reset_cycle_rain(inout self)
                             self.meta.hibernation_pending = true
-                            self.meta.process_state = ProcessState.SleepScreen
+                            self.meta.ghost_encounter_mode = if is_arti_vengeance {
+                                GHOST_MODE_VENGEANCE
+                            } else if pre_cap < 9i32 {
+                                GHOST_MODE_INCREASE_KARMA_CAP
+                            } else {
+                                GHOST_MODE_KARMA_TO_MAX
+                            }
+                            if process_state_id(self.meta.process_state) == process_state_id(ProcessState.Game) {
+                                self.meta.process_state = ProcessState.GhostScreen
+                            }
                         }
                     }
                     .TriggerCampaignEnding(c) => {
@@ -4816,6 +4911,9 @@ impl SimWorld {
                             self.meta.save.saint_attuned = true
                         } else {
                             self.meta.save.campaign_completed = c.ending
+                        }
+                        if (rcmd.campaign_ending_to_u8(self.meta.save.campaign_completed) != rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.None)) and (process_state_id(self.meta.process_state) == process_state_id(ProcessState.Game)) {
+                            self.meta.process_state = ProcessState.StoryStats
                         }
                     }
                     .ScavengerTollPaid(c) => {
@@ -4860,6 +4958,73 @@ impl SimWorld {
                 }
             }
             Vec.clear(inout self.rooms[sidx].out_cmds)
+        }
+    }
+
+    // Single source of truth for player death accounting and process transition (RainWorldGame.cs:1810-1843).
+    // Strictly guarded on ProcessState.Game so SaveState.on_death never double-fires on the same cycle.
+    fn apply_player_death(inout self: Self, in scenario: scen.Scenario, death_room_idx: u32, death_player_id: u32) needs Alloc {
+        if process_state_id(self.meta.process_state) != process_state_id(ProcessState.Game) {
+            return
+        }
+        let is_exp = mods_mod.session_mode_to_u8(self.meta.session_mode) == mods_mod.session_mode_to_u8(mods_mod.SessionMode.Expedition)
+        var exp_perma = false
+        if is_exp {
+            match self.meta.expedition_state {
+                .Some(e_val) => {
+                    var e_st = e_val
+                    if eexp.evaluate_expedition_permadeath(e_st.active_burdens_mask, self.meta.save.karma, self.meta.save.karma_reinforced) {
+                        e_st.expedition_failed = true
+                        exp_perma = true
+                    }
+                    self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
+                }
+                .None => {},
+            }
+        }
+        if self.meta.save.karma_reinforced {
+            Self.record_death_karma_flower(inout self, in scenario, death_room_idx, death_player_id)
+        }
+        self.meta.last_death_karma_reinforced = self.meta.save.karma_reinforced
+        self.meta.last_transition_karma = self.meta.save.karma
+        self.meta.has_last_transition_karma = true
+        save_mod.SaveState.on_death(inout self.meta.save)
+        let is_hunter_perma = (!is_exp) and (rcmd.campaign_ending_to_u8(self.meta.save.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.HunterPermadeath))
+        self.meta.process_state = if exp_perma {
+            ProcessState.ExpeditionGameOver
+        } else if is_hunter_perma {
+            ProcessState.StoryStats
+        } else {
+            ProcessState.DeathScreen
+        }
+    }
+
+    // Lightweight single-player death safety net invoked unconditionally on every step (including vanilla Story).
+    fn check_single_player_death_safety_net(inout self: Self, in scenario: scen.Scenario) needs Alloc {
+        if self.meta.enabled_mods.jolly or mods_mod.session_mode_is_arena(self.meta.session_mode) {
+            return
+        }
+        if process_state_id(self.meta.process_state) != process_state_id(ProcessState.Game) {
+            return
+        }
+        var sp_seen = false
+        var sp_any_alive = false
+        var sp_dead_room = self.meta.player_room_idx
+        for ri in 0usize..Vec.len(self.rooms) {
+            for pi in 0usize..Vec.len(self.rooms[ri].players.players) {
+                if self.rooms[ri].players.players[pi].alive {
+                    sp_seen = true
+                    if !self.rooms[ri].players.players[pi].dead {
+                        sp_any_alive = true
+                    } else {
+                        sp_dead_room = self.rooms[ri].room_idx
+                    }
+                }
+            }
+        }
+        if sp_seen and (!sp_any_alive) {
+            let pid_sp = self.meta.player_id
+            Self.apply_player_death(inout self, in scenario, sp_dead_room, pid_sp)
         }
     }
 
@@ -5444,17 +5609,18 @@ impl SimWorld {
                     if !self.rooms[ri].players.players[pi].jolly.perma_dead {
                         non_perma_cnt = non_perma_cnt + 1u32
                     }
+                    if r_void {
+                        in_void_cutscene = true
+                    }
                     if !self.rooms[ri].players.players[pi].dead {
                         if pid < 4u32 {
                             alive_by_pid[usize.from(pid)] = true
                         }
-                        if r_void {
-                            in_void_cutscene = true
-                        }
                         if alive_cnt == 0u32 {
                             first_alive_pid = u8.trunc(pid)
                             first_alive_room = self.rooms[ri].room_idx
-                            first_alive_danger_grasp = self.rooms[ri].players.players[pi].danger_grasp_creature_id != player_mod.INVALID_HELD_CREATURE
+                            // Match Player.cs:5132-5162: only trigger dangerGrasp GameOver at danger_grasp_time >= 60 so the 30-tick counter-throw escape window works.
+                            first_alive_danger_grasp = (self.rooms[ri].players.players[pi].danger_grasp_creature_id != player_mod.INVALID_HELD_CREATURE) and (self.rooms[ri].players.players[pi].danger_grasp_time >= 60u16)
                         }
                         alive_cnt = alive_cnt + 1u32
                         if pid == u32.from(self.meta.camera_focus_player) {
@@ -5540,33 +5706,9 @@ impl SimWorld {
                 false
             }
             if death_go or grasp_go {
-                let is_go = true
-                if is_go and (process_state_id(self.meta.process_state) == process_state_id(ProcessState.Game)) {
-                    var exp_perma = false
-                    if is_exp {
-                        match self.meta.expedition_state {
-                            .Some(e_val) => {
-                                var e_st = e_val
-                                if eexp.evaluate_expedition_permadeath(e_st.active_burdens_mask, self.meta.save.karma, self.meta.save.karma_reinforced) {
-                                    e_st.expedition_failed = true
-                                    exp_perma = true
-                                }
-                                self.meta.expedition_state = Option.[eexp.ExpeditionSessionState].Some(e_st)
-                            }
-                            .None => {},
-                        }
-                    }
-                    if self.meta.save.karma_reinforced {
-                        let kf_room = self.meta.player_room_idx
-                        let kf_pid = u32.from(self.meta.camera_focus_player)
-                        Self.record_death_karma_flower(inout self, in scenario, kf_room, kf_pid)
-                    }
-                    self.meta.last_death_karma_reinforced = self.meta.save.karma_reinforced
-                    self.meta.last_transition_karma = self.meta.save.karma
-                    self.meta.has_last_transition_karma = true
-                    save_mod.SaveState.on_death(inout self.meta.save)
-                    self.meta.process_state = if exp_perma { ProcessState.ExpeditionGameOver } else { ProcessState.DeathScreen }
-                }
+                let kf_room = self.meta.player_room_idx
+                let kf_pid = u32.from(self.meta.camera_focus_player)
+                Self.apply_player_death(inout self, in scenario, kf_room, kf_pid)
             }
         }
 
@@ -5985,6 +6127,7 @@ impl SimWorld {
         if m6c_active {
             Self.step_m6c_post_commit(inout self, in scenario, in inputs)
         }
+        Self.check_single_player_death_safety_net(inout self, in scenario)
         self.meta.tick = tick + 1u32
     }
 
@@ -6052,6 +6195,7 @@ impl SimWorld {
         if m6c_active {
             Self.step_m6c_post_commit(inout self, in scenario, in inputs)
         }
+        Self.check_single_player_death_safety_net(inout self, in scenario)
         self.meta.tick = tick + 1u32
     }
 
@@ -6200,6 +6344,11 @@ impl OverWorld {
         let prev_start_msc_passages = world.meta.cycle_start_msc_passages
         let prev_sounds = world.meta.sound_hint_count
         let from_left = world.meta.pending_gate_from_left
+        let gate_rname = if world.meta.pending_gate_room != INVALID_ROOM {
+            scen.Scenario.room_name(in scenario, world.meta.pending_gate_room) catch |_| String.new()
+        } else {
+            String.new()
+        }
 
         // Notify Expedition PursuedTracker of region switch (ExpeditionGame.cs:111-118).
         let dest_rcode_s = scen.Scenario.region_code(in scenario, target_region_idx) catch |_| String.from_str("SU")
@@ -6213,7 +6362,7 @@ impl OverWorld {
         }
 
         // Pass the real SaveState into region population BEFORE rooms populate (OverWorld.cs, World.cs:93).
-        var next_world = SimWorld.load_region_for_gate(in scenario, target_region_idx, cls, cycle_len, in prev_mods, move saved)
+        var next_world = SimWorld.load_region_for_gate(in scenario, target_region_idx, String.as_str(gate_rname), cls, cycle_len, in prev_mods, move saved)
         next_world.meta.global_rain = prev_rain
         next_world.meta.tick = prev_tick
         next_world.meta.kill_count = prev_kills
@@ -6237,6 +6386,19 @@ impl OverWorld {
         let camp_bw_g = player_mod.SlugcatStats.for_class(cls, false).body_weight_fac
         match SimWorld.room_slot(in next_world, dest_room) {
             .Some(nslot) => {
+                // Mark the destination gate already crossed for this cycle (middle door closed) so the player exits cleanly without bouncing back.
+                match next_world.rooms[nslot].gate {
+                    .Some(g_val) => {
+                        var gd = g_val
+                        gd.mode = doors_mod.RegionGateMode.Closed
+                        gd.entering_from_left = from_left
+                        gd.airlock_closed_fac = 0.0f32
+                        gd.middle_open_fac = 0.0f32
+                        gd.transition_emitted = true
+                        next_world.rooms[nslot].gate = Option.[doors_mod.RegionGate].Some(gd)
+                    }
+                    .None => {},
+                }
                 let dest_pos = find_spawn_pos_side(in scenario, in next_world.rooms[nslot].rm, from_left)
                 // Clear any default starting items (e.g. Inv's SingularityBomb) before replacing player so none are orphaned!
                 let _ = RoomSim.capture_and_despawn_player_items(inout next_world.rooms[nslot], pid)
@@ -6295,8 +6457,7 @@ impl OverWorld {
                         RoomSim.restore_player_items(inout next_world.rooms[nslot], pslot, p_x, dest_pos.y, snap_g0[su], snap_g1[su], snap_back[su])
                     }
                 }
-                let rcode = scen.Scenario.region_code(in scenario, next_world.rooms[nslot].rm.region_idx) catch |_| String.from_str("SU")
-                let ri = save_mod.SaveState.find_or_add_region(inout next_world.meta.save, String.as_str(rcode))
+                let ri = save_mod.SaveState.find_or_add_region(inout next_world.meta.save, String.as_str(dest_rcode_s))
                 save_mod.RegionState.mark_room_visited(inout next_world.meta.save.regions[ri], dest_room)
             }
             .None => {},
@@ -6454,6 +6615,13 @@ impl ProcessManager {
         }
     }
 
+    pub fn new_in_state(state: ProcessState) -> Self {
+        Self.{
+            state: state,
+            game: Option.[RainWorldGame].None,
+        }
+    }
+
     pub fn start_game(
         inout self: Self,
         in scenario: scen.Scenario,
@@ -6487,11 +6655,11 @@ impl ProcessManager {
         if !can_toggle {
             return
         }
+        self.state = if pause { ProcessState.Paused } else { ProcessState.Game }
         match core.replace(inout self.game, Option.[RainWorldGame].None) {
             .Some(g_val) => {
                 var g = move g_val
                 g.paused = pause
-                self.state = if pause { ProcessState.Paused } else { ProcessState.Game }
                 g.session.world.meta.process_state = self.state
                 self.game = Option.[RainWorldGame].Some(move g)
             }
@@ -6499,15 +6667,15 @@ impl ProcessManager {
         }
     }
 
-    // Finding 16: Wake from SleepScreen or StarveScreen after hibernation back to Game.
+    // Finding 16: Wake from SleepScreen, StarveScreen, or GhostScreen after hibernation back to Game.
     pub fn wake_from_sleep(inout self: Self) {
         match self.state {
-            .SleepScreen | .StarveScreen => {
+            .SleepScreen | .StarveScreen | .GhostScreen => {
+                self.state = ProcessState.Game
                 match core.replace(inout self.game, Option.[RainWorldGame].None) {
                     .Some(g_val) => {
                         var g = move g_val
                         SimWorld.complete_hibernation(inout g.session.world)
-                        self.state = ProcessState.Game
                         self.game = Option.[RainWorldGame].Some(move g)
                     }
                     .None => {},
@@ -7596,6 +7764,7 @@ test "world meta cycle_kills cap 64 passage snapshots and complete_hibernation r
     assert(w.meta.has_last_transition_karma and (w.meta.last_transition_karma == 4i32) and (w.meta.save.karma == 4i32))
 
     // Regression: Death at karma == 0 snapshots exact pre-transition karma == 0!
+    w.meta.process_state = ProcessState.Game
     w.meta.save.karma = 0i32
     w.meta.has_last_transition_karma = false
     Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
