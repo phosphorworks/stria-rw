@@ -161,6 +161,59 @@ pub fn step_tier1_species(
             in grid,
             inout out_cmds,
         )
+        // Drive path-following climb velocity along corridors/poles/walls (including the final step up off a
+        // corridor/pole/wall onto an upper floor tile) unless step_species_physics_grid already steered directly
+        // along unobstructed LOS to a live target; strip grav_comp when already lifted to avoid double anti-gravity!
+        if step.valid and (chunks.submersion[head_u] < 0.35f32) {
+            let head_tile_l = rwc.pos_to_tile(head_pos)
+            let acc_l = rwc.RoomTileGrid.acc(in grid, head_tile_l.x, head_tile_l.y)
+            let next_tx_l = head_tile_l.x + i32.from(step.dx)
+            let next_ty_l = head_tile_l.y + i32.from(step.dy)
+            let next_acc_l = rwc.RoomTileGrid.acc(in grid, next_tx_l, next_ty_l)
+            let cell_l = u8.trunc((rwc.RoomTileGrid.cell_packed(in grid, head_tile_l.x, head_tile_l.y) >> 8u32) & 0xFFu32)
+            let on_wall_l = ((cell_l & pworld.TILE_FLAG_WALL_BEHIND) != 0u8) or ((acc_l & (rwc.ACC_WALL | rwc.ACC_CEILING)) != 0u16)
+            let on_pole_l = tpl.can_climb_poles and (((cell_l & (pworld.TILE_FLAG_VERTICAL_BEAM | pworld.TILE_FLAG_HORIZONTAL_BEAM)) != 0u8) or ((acc_l & (rwc.ACC_VPOLE | rwc.ACC_HPOLE)) != 0u16))
+            let in_corridor_l = ((acc_l & rwc.ACC_CORRIDOR) != 0u16) or ((next_acc_l & rwc.ACC_CORRIDOR) != 0u16)
+            let already_lifted = (lizard_mod.lizard_can_climb_bg_wall_id(cur_kid) and on_wall_l) or on_pole_l
+            let wants_climb_l = (step.move_kind == aimap_mod.MOVE_KIND_CLIMB) or
+                ((step.dy > 0i8) and (step.move_kind != aimap_mod.MOVE_KIND_JUMP) and (in_corridor_l or already_lifted))
+            let direct_target_climb = already_lifted and has_tgt and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, head_pos, tgt_pos)
+            if wants_climb_l and (!direct_target_climb) {
+                let raw_grip = lizard_mod.LizardState.grip_traction_factor(in lizards.states[lti])
+                let grip_fac = if in_corridor_l { math.max_f32(raw_grip, 0.75f32) } else { raw_grip }
+                if grip_fac > 0.0f32 {
+                    let climb_spd = tpl.tile_costs.move_speed * 0.78f32 * grip_fac
+                    let next_ctr = rwc.tile_center(next_tx_l, next_ty_l)
+                    let fx_c = f32.from(step.dx)
+                    let fy_c = f32.from(step.dy)
+                    let accel = 0.32f32 * grip_fac
+                    let nc_l = if usize.from(c_cnt) > 8usize { 8usize } else { usize.from(c_cnt) }
+                    let lifted_before = already_lifted and (raw_grip > 0.0f32)
+                    let prior_grav = 0.9f32 * raw_grip
+                    let grav_comp = 0.9f32 * grip_fac
+                    for ci in 0usize..nc_l {
+                        let cu = usize.from(c_arr[ci])
+                        if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] and (!chunks.kinematic[cu]) {
+                            let w = if ci == 0usize { 1.0f32 } else { 0.85f32 }
+                            if (step.dx == 0i8) and (step.dy != 0i8) {
+                                let err_x = next_ctr.x - chunks.pos_x[cu]
+                                let center_vx = math.clamp_f32(err_x * 0.60f32, -climb_spd, climb_spd)
+                                let center_alpha = if in_corridor_l { 0.72f32 } else { accel }
+                                chunks.vel_x[cu] = rwc.lerp(chunks.vel_x[cu], center_vx, center_alpha)
+                                let aligned = (!in_corridor_l) or (math.abs_f32(err_x) < 4.0f32)
+                                let vy_tgt = if aligned { fy_c * climb_spd * w } else { 0.0f32 }
+                                let base_vy = if lifted_before { chunks.vel_y[cu] - prior_grav } else { chunks.vel_y[cu] * 0.82f32 }
+                                chunks.vel_y[cu] = rwc.lerp(base_vy, vy_tgt, accel) + grav_comp
+                            } else {
+                                chunks.vel_x[cu] = rwc.lerp(chunks.vel_x[cu], fx_c * climb_spd * w, accel)
+                                let base_vy = if lifted_before { chunks.vel_y[cu] - prior_grav } else { chunks.vel_y[cu] * 0.82f32 }
+                                chunks.vel_y[cu] = rwc.lerp(base_vy, fy_c * climb_spd * w, accel) + grav_comp
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // WhiteLizard Ambush state while camouflaged!
         if (cur_kid == sw.KID_WHITE_LIZARD) and (lizards.states[lti].camo_progress >= 0.6f32) and (!is_fleeing) and (!is_following_friend) {
             store.slots[i].behavior_state = cslot.CreatureBehaviorState.Ambush
@@ -205,8 +258,21 @@ pub fn step_tier1_species(
         let cti = usize.from(cur_t1)
         let c_arr = store.slots[i].chunk_indices
         let c_cnt = store.slots[i].chunk_count
-        let has_goal = store.slots[i].pather.has_dest or (is_hunting and (prey_chunk != pchunks.INVALID_CHUNK))
-        let goal_p = if is_hunting and (prey_chunk != pchunks.INVALID_CHUNK) {
+        let lead_c = centi_mod.CentipedeState.active_head_chunk(in centipedes.states[cti], c_arr, c_cnt)
+        let lead_u = usize.from(lead_c)
+        let lead_pos = if (lead_u < Vec.len(chunks.alive)) and chunks.alive[lead_u] {
+            rwc.Vec2.new(chunks.pos_x[lead_u], chunks.pos_y[lead_u])
+        } else {
+            head_pos
+        }
+        let has_prey_goal = is_hunting and (prey_chunk != pchunks.INVALID_CHUNK)
+        let prey_los = has_prey_goal and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, lead_pos, prey_pos_live)
+        let has_goal = has_prey_goal or step.valid or store.slots[i].pather.has_dest
+        let goal_p = if prey_los {
+            prey_pos_live
+        } else if step.valid {
+            rwc.Vec2.new(lead_pos.x + (f32.from(step.dx) * 40.0f32), lead_pos.y + (f32.from(step.dy) * 40.0f32))
+        } else if has_prey_goal {
             prey_pos_live
         } else {
             rwc.tile_center(store.slots[i].pather.dest_x, store.slots[i].pather.dest_y)
@@ -853,12 +919,13 @@ pub fn step_tier1_species(
                 }
             }
         }
-        let cev = rot_mod.RotBody.step_tentacles_grid(
+        let cev = rot_mod.RotBody.step_tentacles_multi_grid(
             inout rot_pool.bodies[rti],
             room_idx,
             tick,
             cid,
-            head_c,
+            store.slots[i].chunk_indices,
+            store.slots[i].chunk_count,
             has_snd,
             snd_pos,
             rp_type != rot_mod.ROT_GRAB_NONE,
