@@ -179,15 +179,27 @@ pub fn step_tier3_species(
             } else {
                 1.0f32
             }
+            let v_mode_before = vulture_mod.vulture_flight_state_to_u8(tier3.vultures.states[ti3].flight_state)
+            let offscreen_u8 = vulture_mod.vulture_flight_state_to_u8(vulture_mod.VultureFlightState.OffscreenSky)
+            let dead_u8 = vulture_mod.vulture_flight_state_to_u8(vulture_mod.VultureFlightState.Dead)
+            let was_offscreen = v_mode_before == offscreen_u8
+            let v_holding_prey = cslot.grasp_target_type_to_u8(store.slots[i].grasp_target_type) != cslot.grasp_target_type_to_u8(cslot.GraspTargetType.None)
+
             // VultureAI.cs: track via PreyTracker or shared visibility, OR spot open-sky targets while descending from OffscreenSky.
-            var has_vtgt = prey_chunk != pchunks.INVALID_CHUNK
+            // While OffscreenSky, only targets actually exposed to the open sky can trigger descent.
+            var has_vtgt = (!v_holding_prey) and (prey_chunk != pchunks.INVALID_CHUNK)
             var vtgt_is_player = store.slots[i].prey_tracker.prey_is_player
             var vtgt_id = store.slots[i].prey_tracker.prey_id
             var vtgt_pos = prey_pos_live
-            if !has_vtgt {
-                let v_mode = vulture_mod.vulture_flight_state_to_u8(tier3.vultures.states[ti3].flight_state)
-                let sky_watch = (v_mode == vulture_mod.vulture_flight_state_to_u8(vulture_mod.VultureFlightState.OffscreenSky)) or
-                    (v_mode == vulture_mod.vulture_flight_state_to_u8(vulture_mod.VultureFlightState.Descending))
+            if has_vtgt and was_offscreen {
+                let pt_check = rwc.pos_to_tile(vtgt_pos)
+                if !env_mod.RoomRain.is_tile_exposed_to_sky_grid(in grid, pt_check.x, pt_check.y) {
+                    has_vtgt = false
+                }
+            }
+            if (!v_holding_prey) and (!has_vtgt) {
+                let sky_watch = was_offscreen or
+                    (v_mode_before == vulture_mod.vulture_flight_state_to_u8(vulture_mod.VultureFlightState.Descending))
                 let v_tpl = store.slots[i].tpl
                 if sky_watch {
                     for pi in 0usize..Vec.len(players.players) {
@@ -245,6 +257,13 @@ pub fn step_tier3_species(
                 }
             }
             var v_st = tier3.vultures.states[ti3]
+            let retreating_u8 = vulture_mod.vulture_flight_state_to_u8(vulture_mod.VultureFlightState.Retreating)
+            // VultureAI.Behavior.ReturnPrey: when holding prey, ascend back into the sky; resume Hunting if healthy and grasp was lost!
+            if v_holding_prey and (!was_offscreen) and (v_mode_before != dead_u8) {
+                v_st.flight_state = vulture_mod.VultureFlightState.Retreating
+            } else if (!v_holding_prey) and (v_mode_before == retreating_u8) and (hp_frac >= 0.35f32) and (v_st.sky_timer > 0u16) {
+                v_st.flight_state = vulture_mod.VultureFlightState.Hunting
+            }
             let v_bit = vulture_mod.VultureState.step_flight_and_combat_grid(
                 inout v_st,
                 room_idx,
@@ -261,12 +280,39 @@ pub fn step_tier3_species(
                 inout out_cmds,
             )
             tier3.vultures.states[ti3] = v_st
-            if v_bit and has_vtgt {
+
+            // Carrying prey offscreen into the sky completes the lethal capture!
+            let now_offscreen = vulture_mod.vulture_flight_state_to_u8(tier3.vultures.states[ti3].flight_state) == offscreen_u8
+            if (!was_offscreen) and now_offscreen and v_holding_prey {
+                if cslot.grasp_target_type_to_u8(store.slots[i].grasp_target_type) == cslot.grasp_target_type_to_u8(cslot.GraspTargetType.Player) {
+                    let gpid = store.slots[i].grasp_target_id
+                    for pi in 0usize..Vec.len(players.players) {
+                        if players.players[pi].alive and (!players.players[pi].dead) and (players.players[pi].player_id == gpid) {
+                            players.players[pi].dead = true
+                            players.players[pi].body_mode = player_mod.BodyModeIndex.Dead
+                            players.players[pi].danger_grasp_creature_id = player_mod.INVALID_HELD_CREATURE
+                            players.players[pi].danger_grasp_time = 0u16
+                            players.players[pi].danger_grasp_throw_freed = false
+                            Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                room_idx: room_idx,
+                                killer_id: cid,
+                                victim_kind: sw.KID_SLUGCAT,
+                                pad0: 0u8,
+                                pad1: 0u16,
+                            }))
+                            break
+                        }
+                    }
+                }
+                store.slots[i].grasp_target_type = cslot.GraspTargetType.None
+            }
+
+            if v_bit and has_vtgt and (!v_holding_prey) {
                 let neck_pos = rwc.Vec2.new(tier3.vultures.states[ti3].neck_x, tier3.vultures.states[ti3].neck_y)
                 if !vtgt_is_player {
                     let (hit_ok, vti) = ccombat.can_strike_live_creature_grid(
                         neck_pos,
-                        34.0f32,
+                        28.0f32,
                         vtgt_id,
                         in store,
                         in shortcuts,
@@ -305,27 +351,36 @@ pub fn step_tier3_species(
                         }
                     }
                 } else {
+                    // Canonical Vulture.cs:JawSlamShut + Player.cs:5121-5160: grab into DangerGrasp with <30-tick stun escape window, then ascend (ReturnPrey)!
                     let (hit_ok, pi) = ccombat.can_strike_live_player_grid(
                         neck_pos,
-                        34.0f32,
+                        22.0f32,
                         vtgt_id,
                         in players,
                         in shortcuts,
                         in chunks,
                         in grid,
                     )
-                    if hit_ok {
+                    if hit_ok and (players.players[pi].danger_grasp_creature_id == player_mod.INVALID_HELD_CREATURE) {
                         let pbi = usize.from(players.players[pi].body_chunk)
                         let live_ppos = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
                         if rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, head_pos, live_ppos) {
-                            players.players[pi].dead = true
-                            players.players[pi].body_mode = player_mod.BodyModeIndex.Dead
-                            Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                            store.slots[i].grasp_target_type = cslot.GraspTargetType.Player
+                            store.slots[i].grasp_target_id = players.players[pi].player_id
+                            players.players[pi].danger_grasp_creature_id = cid
+                            players.players[pi].danger_grasp_time = 0u16
+                            players.players[pi].danger_grasp_throw_freed = false
+                            if players.players[pi].stun_ticks < 18i32 {
+                                players.players[pi].stun_ticks = 18i32
+                            }
+                            tier3.vultures.states[ti3].flight_state = vulture_mod.VultureFlightState.Retreating
+                            Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
                                 room_idx: room_idx,
-                                killer_id: cid,
-                                victim_kind: sw.KID_SLUGCAT,
-                                pad0: 0u8,
-                                pad1: 0u16,
+                                sound_kind: rcmd.SOUND_HINT_CREATURE_BITE,
+                                pad0: 0u16,
+                                pos_x: neck_pos.x,
+                                pos_y: neck_pos.y,
+                                volume: 0.95f32,
                             }))
                         }
                     }
