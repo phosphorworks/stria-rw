@@ -19,23 +19,37 @@ import std/hash/crc32 as crc32
 import std/sys/dirs as dirs
 import std/text/strconv as strconv
 
-pub const INPUT_ACTION_COUNT: usize = 8usize
+pub const INPUT_ACTION_COUNT: usize = 9usize
+const INPUT_CORE_KEY_COUNT: usize = 8usize
 pub const INPUT_SETTINGS_MAGIC: u32 = 0x4E49_5752u32 // "RWIN" LE
-pub const INPUT_SETTINGS_VERSION: u32 = 1u32
-pub const INPUT_SETTINGS_FILE_BYTES: usize = 160usize // 16B header + 4 * (4B dev/pad + 32B keys)
+pub const INPUT_SETTINGS_VERSION_V1: u32 = 1u32
+pub const INPUT_SETTINGS_VERSION: u32 = 2u32
+pub const INPUT_SETTINGS_FILE_BYTES_V1: usize = 160usize // 16B header + 4 * (4B dev/pad + 32B keys)
+pub const INPUT_SETTINGS_FILE_BYTES: usize = 176usize // v1 + 4 * 4B special_key
+
+pub const DEVICE_KEYBOARD: u8 = 0u8
+pub const DEVICE_GAMEPAD_1: u8 = 1u8
+pub const DEVICE_GAMEPAD_2: u8 = 2u8
+pub const DEVICE_GAMEPAD_3: u8 = 3u8
+pub const DEVICE_GAMEPAD_4: u8 = 4u8
+pub const DEVICE_ANY: u8 = 5u8 // Options.ControlToUse.ANY (keyboard + gamepad simultaneously)
 
 @flat
 pub struct PlayerInputBindings {
-    device_kind: u8, // 0=Keyboard, 1=Gamepad 1, 2=Gamepad 2, 3=Gamepad 3, 4=Gamepad 4
+    device_kind: u8, // 0=Keyboard, 1..4=Gamepad 1..4, 5=Any (Keyboard + Gamepad 1)
     pad0: u8,
     pad1: u16,
     keys: [u32; 8], // 0:Up, 1:Down, 2:Left, 3:Right, 4:Jump, 5:Pickup, 6:Throw, 7:Map
+    special_key: u32, // Canonical Rain World Special key (default KEY_C, ControlMap.cs:411)
 }
 
 impl PlayerInputBindings {
     @no_drop_alloc
     pub fn default_for_player(player_idx: usize) -> Self {
-        let dev: u8 = if player_idx == 0usize { 0u8 } else { u8.trunc(player_idx) }
+        // Options.cs:197: P0 defaults to ControlToUse.ANY; P1..P3 default to specific gamepads 1..3.
+        let dev: u8 = if player_idx == 0usize { DEVICE_ANY } else { u8.trunc(player_idx) }
+        // Menu/ControlMap.cs:393-412 canonical keyboard bindings:
+        // Arrows=Move, Z=Jump, Shift=PickUp/Eat, X=Throw, Space=Map, C=Special.
         Self.{
             device_kind: dev,
             pad0: 0u8,
@@ -46,10 +60,11 @@ impl PlayerInputBindings {
                 pinput.KEY_LEFT,
                 pinput.KEY_RIGHT,
                 pinput.KEY_Z,
+                pinput.KEY_LEFT_SHIFT,
                 pinput.KEY_X,
-                pinput.KEY_C,
-                pinput.KEY_M,
+                pinput.KEY_SPACE,
             ],
+            special_key: pinput.KEY_C,
         }
     }
 }
@@ -57,7 +72,7 @@ impl PlayerInputBindings {
 @flat
 pub struct InputSettingsState {
     selected_player: usize,
-    listening_action: i8, // -1 when idle, 0..7 when awaiting key press
+    listening_action: i8, // -1 when idle, 0..8 when awaiting key press
     pad0: u8,
     pad1: u16,
     players: [PlayerInputBindings; 4],
@@ -88,7 +103,7 @@ impl InputSettingsState {
 
     pub fn cycle_device(inout self: Self, step: i32) {
         let p = if self.selected_player < 4usize { self.selected_player } else { 0usize }
-        let cur = (i32.from(self.players[p].device_kind) + step + 5i32) % 5i32
+        let cur = (i32.from(self.players[p].device_kind) + step + 6i32) % 6i32
         self.players[p].device_kind = u8.trunc(cur)
     }
 
@@ -98,8 +113,10 @@ impl InputSettingsState {
         }
         let p = if self.selected_player < 4usize { self.selected_player } else { 0usize }
         let act = usize.trunc(self.listening_action)
-        if act < INPUT_ACTION_COUNT {
+        if act < INPUT_CORE_KEY_COUNT {
             self.players[p].keys[act] = key_code
+        } else if act == INPUT_CORE_KEY_COUNT {
+            self.players[p].special_key = key_code
         }
         self.listening_action = -1i8
         true
@@ -111,14 +128,17 @@ impl InputSettingsState {
         }
         self.listening_action = -1i8
         for pi in 0usize..4usize {
-            if self.players[pi].device_kind > 4u8 {
-                self.players[pi].device_kind = if pi == 0usize { 0u8 } else { u8.trunc(pi) }
+            let def_p = PlayerInputBindings.default_for_player(pi)
+            if self.players[pi].device_kind > DEVICE_ANY {
+                self.players[pi].device_kind = def_p.device_kind
             }
-            for ai in 0usize..INPUT_ACTION_COUNT {
+            for ai in 0usize..INPUT_CORE_KEY_COUNT {
                 if (self.players[pi].keys[ai] == 0u32) or (self.players[pi].keys[ai] >= u32.trunc(pinput.MAX_KEY_CODES)) {
-                    let def_p = PlayerInputBindings.default_for_player(pi)
                     self.players[pi].keys[ai] = def_p.keys[ai]
                 }
+            }
+            if (self.players[pi].special_key == 0u32) or (self.players[pi].special_key >= u32.trunc(pinput.MAX_KEY_CODES)) {
+                self.players[pi].special_key = def_p.special_key
             }
         }
     }
@@ -139,10 +159,14 @@ impl InputSettingsState {
             m[off + 2usize] = 0u8
             m[off + 3usize] = 0u8
             off = off + 4usize
-            for ai in 0usize..INPUT_ACTION_COUNT {
+            for ai in 0usize..INPUT_CORE_KEY_COUNT {
                 bin.write_u32_le(inout m, off, st.players[pi].keys[ai])
                 off = off + 4usize
             }
+        }
+        for pi in 0usize..4usize {
+            bin.write_u32_le(inout m, off, st.players[pi].special_key)
+            off = off + 4usize
         }
         let crc = crc32.ieee(Slice.sub(Vec.as_slice(buf), 16usize, INPUT_SETTINGS_FILE_BYTES))
         var m2 = Vec.as_mut_slice(inout buf)
@@ -151,34 +175,47 @@ impl InputSettingsState {
     }
 
     pub fn decode(data: view [u8]) -> Self fails rerr.RenderError {
-        if Slice.len(data) != INPUT_SETTINGS_FILE_BYTES {
+        let dlen = Slice.len(data)
+        if (dlen != INPUT_SETTINGS_FILE_BYTES_V1) and (dlen != INPUT_SETTINGS_FILE_BYTES) {
             fail rerr.RenderError.IoError
         }
         let magic = bin.read_u32_le(data, 0usize)
         let ver = bin.read_u32_le(data, 4usize)
         let sz = bin.read_u32_le(data, 8usize)
         let expected_crc = bin.read_u32_le(data, 12usize)
-        if (magic != INPUT_SETTINGS_MAGIC) or (ver != INPUT_SETTINGS_VERSION) or (usize.from(sz) != INPUT_SETTINGS_FILE_BYTES) {
+        let ver_ok = ((ver == INPUT_SETTINGS_VERSION_V1) and (dlen == INPUT_SETTINGS_FILE_BYTES_V1)) or
+            ((ver == INPUT_SETTINGS_VERSION) and (dlen == INPUT_SETTINGS_FILE_BYTES))
+        if (magic != INPUT_SETTINGS_MAGIC) or (!ver_ok) or (usize.from(sz) != dlen) {
             fail rerr.RenderError.IoError
         }
-        if crc32.ieee(Slice.sub(data, 16usize, INPUT_SETTINGS_FILE_BYTES)) != expected_crc {
+        if crc32.ieee(Slice.sub(data, 16usize, dlen)) != expected_crc {
             fail rerr.RenderError.IoError
         }
         var out = Self.default_state()
         var off: usize = 16usize
         for pi in 0usize..4usize {
             let dev = data[off]
-            if dev > 4u8 {
+            if dev > DEVICE_ANY {
                 fail rerr.RenderError.IoError
             }
             out.players[pi].device_kind = dev
             off = off + 4usize
-            for ai in 0usize..INPUT_ACTION_COUNT {
+            for ai in 0usize..INPUT_CORE_KEY_COUNT {
                 let kc = bin.read_u32_le(data, off)
                 if (kc == 0u32) or (kc >= u32.trunc(pinput.MAX_KEY_CODES)) {
                     fail rerr.RenderError.IoError
                 }
                 out.players[pi].keys[ai] = kc
+                off = off + 4usize
+            }
+        }
+        if ver >= INPUT_SETTINGS_VERSION {
+            for pi in 0usize..4usize {
+                let sk = bin.read_u32_le(data, off)
+                if (sk == 0u32) or (sk >= u32.trunc(pinput.MAX_KEY_CODES)) {
+                    fail rerr.RenderError.IoError
+                }
+                out.players[pi].special_key = sk
                 off = off + 4usize
             }
         }
@@ -241,15 +278,17 @@ pub fn action_label(idx: usize) -> Str {
     if idx == 4usize { return "JUMP" }
     if idx == 5usize { return "PICKUP" }
     if idx == 6usize { return "THROW" }
-    "MAP"
+    if idx == 7usize { return "MAP" }
+    "SPECIAL"
 }
 
 pub fn device_label(dev: u8) -> Str {
-    if dev == 0u8 { return "KEYBOARD" }
-    if dev == 1u8 { return "GAMEPAD 1" }
-    if dev == 2u8 { return "GAMEPAD 2" }
-    if dev == 3u8 { return "GAMEPAD 3" }
-    "GAMEPAD 4"
+    if dev == DEVICE_KEYBOARD { return "KEYBOARD" }
+    if dev == DEVICE_GAMEPAD_1 { return "GAMEPAD 1" }
+    if dev == DEVICE_GAMEPAD_2 { return "GAMEPAD 2" }
+    if dev == DEVICE_GAMEPAD_3 { return "GAMEPAD 3" }
+    if dev == DEVICE_GAMEPAD_4 { return "GAMEPAD 4" }
+    "ANY (KB + PAD)"
 }
 
 pub fn key_code_label(k: u32) -> String needs Alloc {
@@ -351,16 +390,17 @@ pub fn draw_input_options(
     for ai in 0usize..INPUT_ACTION_COUNT {
         let r = mtypes.button_rect(mtypes.MenuScreen.InputOptions, 5usize + ai)
         let is_listen = (state.listening_action >= 0i8) and (usize.trunc(state.listening_action) == ai)
+        let kcode = if ai < INPUT_CORE_KEY_COUNT { state.players[sp].keys[ai] } else { state.players[sp].special_key }
         let val_s = if is_listen {
             String.from_str("PRESS A KEY...")
         } else {
-            key_code_label(state.players[sp].keys[ai])
+            key_code_label(kcode)
         }
         mwidgets.draw_menu_toggle(inout stage, r, action_label(ai), String.as_str(val_s), (focus_idx == (5usize + ai)) or is_listen)
     }
 
-    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.InputOptions, 13usize), "RESET DEFAULTS", focus_idx == 13usize, anim_time * 4.0f32)
-    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.InputOptions, 14usize), "BACK", focus_idx == 14usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.InputOptions, 14usize), "RESET DEFAULTS", focus_idx == 14usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.InputOptions, 15usize), "BACK", focus_idx == 15usize, anim_time * 4.0f32)
 
     let hint = if state.listening_action >= 0i8 {
         "PRESS ANY KEY TO BIND   ESC: CANCEL"
@@ -424,7 +464,7 @@ test "input settings atomic persistence roundtrip corruption and key labels" {
 
     var bad_dev = InputSettingsState.encode(in st)
     var bdm = Vec.as_mut_slice(inout bad_dev)
-    bdm[16usize] = 5u8
+    bdm[16usize] = 6u8
     let bdcrc = crc32.ieee(Slice.sub(Slice.as_view(bdm), 16usize, INPUT_SETTINGS_FILE_BYTES))
     bin.write_u32_le(inout bdm, 12usize, bdcrc)
     var dev_failed = false
@@ -433,6 +473,20 @@ test "input settings atomic persistence roundtrip corruption and key labels" {
         InputSettingsState.default_state()
     }
     assert(dev_failed)
+
+    // Backward compatibility: v1 (160B) input.bin decodes cleanly and fills canonical KEY_C for special_key!
+    var v1_buf = InputSettingsState.encode(in st)
+    Vec.resize(inout v1_buf, INPUT_SETTINGS_FILE_BYTES_V1, 0u8)
+    var v1m = Vec.as_mut_slice(inout v1_buf)
+    bin.write_u32_le(inout v1m, 4usize, INPUT_SETTINGS_VERSION_V1)
+    bin.write_u32_le(inout v1m, 8usize, u32.trunc(INPUT_SETTINGS_FILE_BYTES_V1))
+    let v1crc = crc32.ieee(Slice.sub(Slice.as_view(v1m), 16usize, INPUT_SETTINGS_FILE_BYTES_V1))
+    bin.write_u32_le(inout v1m, 12usize, v1crc)
+    let v1_dec = InputSettingsState.decode(Vec.as_slice(v1_buf)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((v1_dec.players[0usize].device_kind == 1u8) and (v1_dec.players[0usize].special_key == pinput.KEY_C))
 
     var bad_zero_k = InputSettingsState.encode(in st)
     var bzm = Vec.as_mut_slice(inout bad_zero_k)
@@ -478,4 +532,17 @@ test "input settings atomic persistence roundtrip corruption and key labels" {
     assert(String.as_str(l9) == "9")
     assert(String.as_str(lra) == "R-ALT")
     assert(String.as_str(lbs) == "BACKSPACE")
+
+    // Finding 17: SPECIAL is action index 8 (INPUT_ACTION_COUNT == 9), rebindable via apply_rebind and persisted in v2!
+    assert((INPUT_ACTION_COUNT == 9usize) and (action_label(8usize) == "SPECIAL"))
+    var st_sp = InputSettingsState.default_state()
+    st_sp.listening_action = 8i8
+    assert(InputSettingsState.apply_rebind(inout st_sp, pinput.KEY_V))
+    assert((st_sp.listening_action == -1i8) and (st_sp.players[0usize].special_key == pinput.KEY_V))
+    let sp_enc = InputSettingsState.encode(in st_sp)
+    let sp_dec = InputSettingsState.decode(Vec.as_slice(sp_enc)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(sp_dec.players[0usize].special_key == pinput.KEY_V)
 }

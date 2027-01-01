@@ -993,6 +993,32 @@ impl ShortcutHandler {
         Option.[(i32, i32)].None
     }
 
+    // Returns the outward air opening direction (dx, sim_dy in Y-up sim coordinates) of a shortcut entrance tile.
+    // Matches Room.ShorcutEntranceHoleDirection (Room.cs:5078-5089).
+    pub fn shortcut_entrance_hole_dir(
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        sim_tx: i32,
+        sim_ty: i32,
+    ) -> (i32, i32) {
+        let rw = i32.trunc(rm.width)
+        let rh = i32.trunc(rm.height)
+        let ndx: [i32; 4] = [-1i32, 0i32, 1i32, 0i32]
+        let ndy: [i32; 4] = [0i32, 1i32, 0i32, -1i32]
+        for k in 0usize..4usize {
+            let nx = sim_tx + ndx[k]
+            let ny = sim_ty + ndy[k]
+            if (nx >= 0i32) and (nx < rw) and (ny >= 0i32) and (ny < rh) {
+                let nb = rwc.query_room_tile(in scenario, in rm, nx, ny)
+                if nb.terrain != pworld.TERRAIN_SOLID {
+                    return (ndx[k], ndy[k])
+                }
+            }
+        }
+        let (idx, idy) = Self.entrance_into_dir(in scenario, in rm, sim_tx, sim_ty)
+        (-idx, -idy)
+    }
+
     // Returns the into-pipe cardinal direction (dx, sim_dy in Y-up sim coordinates) for a shortcut entrance tile.
     // Matches Room.ShorcutEntranceHoleDirection: if exactly one cardinal neighbor is non-solid, enter opposite to it
     // (supporting 90-degree bent edge pipes); otherwise fall back to ShortcutPath step / dominant axis.
@@ -1002,17 +1028,23 @@ impl ShortcutHandler {
         sim_tx: i32,
         sim_ty: i32,
     ) -> (i32, i32) {
+        let rw = i32.trunc(rm.width)
+        let rh = i32.trunc(rm.height)
         let ndx: [i32; 4] = [-1i32, 1i32, 0i32, 0i32]
         let ndy: [i32; 4] = [0i32, 0i32, -1i32, 1i32]
         var open_cnt: u32 = 0u32
         var open_dx: i32 = 0i32
         var open_dy: i32 = 0i32
         for k in 0usize..4usize {
-            let nb = rwc.query_room_tile(in scenario, in rm, sim_tx + ndx[k], sim_ty + ndy[k])
-            if nb.terrain != pworld.TERRAIN_SOLID {
-                open_cnt = open_cnt + 1u32
-                open_dx = ndx[k]
-                open_dy = ndy[k]
+            let nx = sim_tx + ndx[k]
+            let ny = sim_ty + ndy[k]
+            if (nx >= 0i32) and (nx < rw) and (ny >= 0i32) and (ny < rh) {
+                let nb = rwc.query_room_tile(in scenario, in rm, nx, ny)
+                if nb.terrain != pworld.TERRAIN_SOLID {
+                    open_cnt = open_cnt + 1u32
+                    open_dx = ndx[k]
+                    open_dy = ndy[k]
+                }
             }
         }
         if open_cnt == 1u32 {
@@ -1320,49 +1352,83 @@ impl ShortcutHandler {
                         if (nd.node_type == pworld.NODE_EXIT) and (nd.connection_idx >= 0i32) {
                             let want_exit = u32.trunc(nd.connection_idx)
                             var found_ex = false
+                            var found_specific_ex = false
                             for ei in 0u32..rm.exit_count {
                                 let ex = scen.Scenario.exit(in scenario, rm.exit_first + ei) catch |_| { continue }
                                 if ex.exit_idx != want_exit {
                                     continue
                                 }
-                                let mask_ok = (ex.conditional_slugcat_mask == 0u64) or ((ex.conditional_slugcat_mask & slugcat_mask) != 0u64)
-                                if !mask_ok {
-                                    continue
+                                let specific_ok = (ex.conditional_slugcat_mask != 0u64) and ((ex.conditional_slugcat_mask & slugcat_mask) != 0u64)
+                                let generic_ok = ex.conditional_slugcat_mask == 0u64
+                                if specific_ok {
+                                    target_room = ex.target_room_idx
+                                    target_exit = ex.target_exit_idx
+                                    found_ex = true
+                                    found_specific_ex = true
+                                    break
+                                } else if generic_ok and (!found_ex) {
+                                    target_room = ex.target_room_idx
+                                    target_exit = ex.target_exit_idx
+                                    found_ex = true
                                 }
-                                target_room = ex.target_room_idx
-                                target_exit = ex.target_exit_idx
-                                found_ex = true
-                                break
                             }
+                            let _ = found_specific_ex
                             if found_ex and (target_room != 0xFFFF_FFFFu32) {
                                 let trm = scen.Scenario.room(in scenario, target_room) catch |_| rm
                                 dest_sim_tx = i32.trunc(trm.width / 2u32)
                                 dest_sim_ty = i32.trunc(trm.height / 2u32)
-                                if u64.from(target_exit) < u64.from(trm.exit_count) {
-                                    let tex = scen.Scenario.exit(in scenario, trm.exit_first + target_exit) catch |_| pworld.RoomExit.{
-                                        room_idx: 0u32,
-                                        exit_idx: 0u32,
-                                        target_room_idx: 0xFFFF_FFFFu32,
-                                        target_exit_idx: 0u32,
-                                        tile_x: -1i32,
-                                        tile_y: -1i32,
-                                        target_name_off: 0u32,
-                                        target_name_len: 0u32,
-                                        conditional_slugcat_mask: 0u64,
+                                // Match tex.exit_idx == target_exit AND conditional_slugcat_mask (preferring explicit slugcat-specific mask),
+                                // falling back to slot offset trm.exit_first + target_exit only when no exit matches tex.exit_idx == target_exit!
+                                var matched_specific = false
+                                var matched_generic = false
+                                var fallback_found = false
+                                var fallback_tx: i32 = dest_sim_tx
+                                var fallback_ty: i32 = dest_sim_ty
+                                for tei in 0u32..trm.exit_count {
+                                    let tex = scen.Scenario.exit(in scenario, trm.exit_first + tei) catch |_| { continue }
+                                    if tex.exit_idx != target_exit {
+                                        continue
                                     }
-                                    if (tex.tile_x >= 0i32) and (tex.tile_y >= 0i32) and (tex.tile_x < i32.trunc(trm.width)) and (tex.tile_y < i32.trunc(trm.height)) {
+                                    let valid_xy = (tex.tile_x >= 0i32) and (tex.tile_y >= 0i32) and (tex.tile_x < i32.trunc(trm.width)) and (tex.tile_y < i32.trunc(trm.height))
+                                    if !valid_xy {
+                                        continue
+                                    }
+                                    let specific_ok = (tex.conditional_slugcat_mask != 0u64) and ((tex.conditional_slugcat_mask & slugcat_mask) != 0u64)
+                                    let generic_ok = tex.conditional_slugcat_mask == 0u64
+                                    if specific_ok {
                                         dest_sim_tx = tex.tile_x
                                         dest_sim_ty = rwc.pack_y_to_sim_ty(tex.tile_y, trm.height)
+                                        matched_specific = true
+                                        break
+                                    } else if generic_ok and (!matched_generic) {
+                                        dest_sim_tx = tex.tile_x
+                                        dest_sim_ty = rwc.pack_y_to_sim_ty(tex.tile_y, trm.height)
+                                        matched_generic = true
+                                    } else if !fallback_found {
+                                        fallback_tx = tex.tile_x
+                                        fallback_ty = rwc.pack_y_to_sim_ty(tex.tile_y, trm.height)
+                                        fallback_found = true
                                     }
-                                } else {
-                                    for tei in 0u32..trm.exit_count {
-                                        let tex = scen.Scenario.exit(in scenario, trm.exit_first + tei) catch |_| { continue }
-                                        if tex.exit_idx == target_exit {
-                                            if (tex.tile_x >= 0i32) and (tex.tile_y >= 0i32) and (tex.tile_x < i32.trunc(trm.width)) and (tex.tile_y < i32.trunc(trm.height)) {
-                                                dest_sim_tx = tex.tile_x
-                                                dest_sim_ty = rwc.pack_y_to_sim_ty(tex.tile_y, trm.height)
-                                            }
-                                            break
+                                }
+                                if (!matched_specific) and (!matched_generic) {
+                                    if fallback_found {
+                                        dest_sim_tx = fallback_tx
+                                        dest_sim_ty = fallback_ty
+                                    } else if u64.from(target_exit) < u64.from(trm.exit_count) {
+                                        let tex_slot = scen.Scenario.exit(in scenario, trm.exit_first + target_exit) catch |_| pworld.RoomExit.{
+                                            room_idx: 0u32,
+                                            exit_idx: 0u32,
+                                            target_room_idx: 0xFFFF_FFFFu32,
+                                            target_exit_idx: 0u32,
+                                            tile_x: -1i32,
+                                            tile_y: -1i32,
+                                            target_name_off: 0u32,
+                                            target_name_len: 0u32,
+                                            conditional_slugcat_mask: 0u64,
+                                        }
+                                        if (tex_slot.tile_x >= 0i32) and (tex_slot.tile_y >= 0i32) and (tex_slot.tile_x < i32.trunc(trm.width)) and (tex_slot.tile_y < i32.trunc(trm.height)) {
+                                            dest_sim_tx = tex_slot.tile_x
+                                            dest_sim_ty = rwc.pack_y_to_sim_ty(tex_slot.tile_y, trm.height)
                                         }
                                     }
                                 }
