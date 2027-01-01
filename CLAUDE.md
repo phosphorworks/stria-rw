@@ -29,7 +29,7 @@ This repository contains clean-room engine code and synthetic test fixtures only
 | --- | --- |
 | `stria.toml` | Root `stria_rw` package and workspace manifest |
 | `src/main.stria` | Root CLI subcommand router (`play`, `assets`, `sim`, `audio`) |
-| `src/cli/play.stria` | Live Wayland and headless Vulkan viewer, PNG renderer, and GPU benchmark subcommand |
+| `src/cli/play.stria` | Live Wayland/X11 and headless Vulkan viewer, PNG renderer, and GPU benchmark subcommand |
 | `src/cli/assets/` | Offline Rain World asset compiler and pack inspector subcommand |
 | `src/cli/sim.stria` | Headless simulation, determinism verifier, and performance benchmark subcommand |
 | `src/cli/audio.stria` | Audio pack inspector, offline WAV renderer, determinism verifier, and mixer benchmark subcommand |

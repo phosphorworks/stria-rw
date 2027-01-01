@@ -18,6 +18,19 @@ pub const HALF_TILE: f32 = 10.0f32
 pub const INV_TILE_SIZE: f32 = 0.05f32
 pub const TICKS_PER_SECOND: u32 = 40u32
 
+// Precomputed tile accessibility bitmask constants shared with ai/aimap.
+pub const ACC_FLOOR: u16 = 1u16
+pub const ACC_SLOPE: u16 = 2u16
+pub const ACC_VPOLE: u16 = 4u16
+pub const ACC_HPOLE: u16 = 8u16
+pub const ACC_WALL: u16 = 16u16
+pub const ACC_CEILING: u16 = 32u16
+pub const ACC_CORRIDOR: u16 = 64u16
+pub const ACC_WATER: u16 = 128u16
+pub const ACC_AIR: u16 = 256u16
+pub const ACC_SHORTCUT: u16 = 512u16
+pub const ACC_HIVE: u16 = 1024u16
+
 @flat
 pub struct Vec2 {
     x: f32,
@@ -327,6 +340,281 @@ pub fn query_room_aimap(
     }
     let pack_y = sim_ty_to_pack_y(sim_ty, rm.height)
     scen.Scenario.aimap_at_entry(in scenario, in rm, u32.trunc(sim_tx), u32.trunc(pack_y)) catch |_| 0u8
+}
+
+// ---- Flat Y-up Row-Major Per-Room Tile Cache (0 bytes for empty rooms) ----
+
+pub struct RoomTileGrid {
+    cells: Vec[u32],
+    prox: Vec[u8],
+    acc: Vec[u16],
+    width: i32,
+    height: i32,
+    border_solid: bool,
+    built: bool,
+    room_tile_offset: u32,
+}
+
+impl RoomTileGrid {
+    pub fn empty() -> Self {
+        Self.{
+            cells: Vec.[u32].new(),
+            prox: Vec.[u8].new(),
+            acc: Vec.[u16].new(),
+            width: 0i32,
+            height: 0i32,
+            border_solid: false,
+            built: false,
+            room_tile_offset: 0xFFFF_FFFFu32,
+        }
+    }
+
+    pub fn from_room(in scenario: scen.Scenario, in rm: pworld.RoomEntry) -> Self needs Alloc {
+        var g = Self.empty()
+        Self.ensure_built(inout g, in scenario, in rm)
+        move g
+    }
+
+    // Lazily populates packed Y-up cells, proximity, and static accessibility flags ONCE per room.
+    pub fn ensure_built(inout self: Self, in scenario: scen.Scenario, in rm: pworld.RoomEntry) needs Alloc {
+        let rw = i32.trunc(rm.width)
+        let rh = i32.trunc(rm.height)
+        let border_solid = (rm.flags & pworld.ROOM_FLAG_BORDER_SOLID) != 0u32
+        if self.built and (self.room_tile_offset == rm.tile_offset) and (self.width == rw) and (self.height == rh) and (self.border_solid == border_solid) {
+            return
+        }
+        self.width = rw
+        self.height = rh
+        self.border_solid = border_solid
+        self.room_tile_offset = rm.tile_offset
+        self.built = true
+
+        let total = usize.from(rm.width) * usize.from(rm.height)
+        if total == 0usize {
+            Vec.clear(inout self.cells)
+            Vec.clear(inout self.prox)
+            Vec.clear(inout self.acc)
+            return
+        }
+        Vec.resize(inout self.cells, total, 0u32)
+        Vec.resize(inout self.prox, total, 0u8)
+        Vec.resize(inout self.acc, total, 0u16)
+
+        let w_us = usize.from(rm.width)
+        // Pass 1: pack TileCell into u32, store terrain proximity and static aimap accessibility flags.
+        for ty in 0i32..rh {
+            let row_off = usize.from(u32.trunc(ty)) * w_us
+            for tx in 0i32..rw {
+                let idx = row_off + usize.from(u32.trunc(tx))
+                let cell = query_room_tile(in scenario, in rm, tx, ty)
+                let packed = u32.from(cell.terrain) |
+                (u32.from(cell.flags) << 8u32) |
+                (u32.from(cell.shortcut_type) << 16u32) |
+                (u32.from(cell.slope_dir) << 24u32)
+                self.cells[idx] = packed
+                let pr = query_room_terrain_prox(in scenario, in rm, tx, ty)
+                self.prox[idx] = pr
+                if cell.terrain == pworld.TERRAIN_SOLID {
+                    self.acc[idx] = 0u16
+                    continue
+                }
+                let aim = query_room_aimap(in scenario, in rm, tx, ty)
+                var flags: u16 = ACC_AIR
+                if ((cell.flags & pworld.TILE_FLAG_WATER) != 0u8) or ((aim & pworld.AIMAP_WATER) != 0u8) {
+                    flags = flags | ACC_WATER
+                }
+                if ((cell.flags & pworld.TILE_FLAG_VERTICAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_VERTICAL_POLE) != 0u8) {
+                    flags = flags | ACC_VPOLE
+                }
+                if ((cell.flags & pworld.TILE_FLAG_HORIZONTAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_HORIZONTAL_POLE) != 0u8) {
+                    flags = flags | ACC_HPOLE
+                }
+                if (cell.terrain == pworld.TERRAIN_SHORTCUT_ENTRANCE) or ((aim & pworld.AIMAP_SHORTCUT_ENTRANCE) != 0u8) {
+                    flags = flags | ACC_SHORTCUT
+                }
+                if (cell.flags & pworld.TILE_FLAG_HIVE) != 0u8 {
+                    flags = flags | ACC_HIVE
+                }
+                if cell.terrain == pworld.TERRAIN_SLOPE {
+                    flags = flags | ACC_SLOPE | ACC_FLOOR
+                }
+                if cell.terrain == pworld.TERRAIN_FLOOR {
+                    flags = flags | ACC_FLOOR
+                }
+                if (aim & pworld.AIMAP_FLOOR) != 0u8 {
+                    flags = flags | ACC_FLOOR
+                }
+                if (aim & pworld.AIMAP_CORRIDOR) != 0u8 {
+                    flags = flags | ACC_CORRIDOR
+                }
+                if ((cell.flags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8) or ((aim & pworld.AIMAP_CLIMB) != 0u8) {
+                    flags = flags | ACC_WALL
+                }
+                self.acc[idx] = flags
+            }
+        }
+        // Pass 2: resolve neighbor-dependent FLOOR/CEILING/WALL/CORRIDOR bits from packed cells.
+        for ty in 0i32..rh {
+            let row_off = usize.from(u32.trunc(ty)) * w_us
+            for tx in 0i32..rw {
+                let idx = row_off + usize.from(u32.trunc(tx))
+                if u8.trunc(self.cells[idx] & 0xFFu32) == pworld.TERRAIN_SOLID {
+                    continue
+                }
+                let near_border = border_solid and ((tx == 0i32) or (ty == 0i32) or (tx == (rw - 1i32)) or (ty == (rh - 1i32)))
+                if (self.prox[idx] <= 1u8) or near_border {
+                    let below_t = if ty > 0i32 { u8.trunc(self.cells[idx - w_us] & 0xFFu32) } else if border_solid { pworld.TERRAIN_SOLID } else { pworld.TERRAIN_AIR }
+                    let above_t = if (ty + 1i32) < rh { u8.trunc(self.cells[idx + w_us] & 0xFFu32) } else if border_solid { pworld.TERRAIN_SOLID } else { pworld.TERRAIN_AIR }
+                    let left_t = if tx > 0i32 { u8.trunc(self.cells[idx - 1usize] & 0xFFu32) } else if border_solid { pworld.TERRAIN_SOLID } else { pworld.TERRAIN_AIR }
+                    let right_t = if (tx + 1i32) < rw { u8.trunc(self.cells[idx + 1usize] & 0xFFu32) } else if border_solid { pworld.TERRAIN_SOLID } else { pworld.TERRAIN_AIR }
+                    var flags = self.acc[idx]
+                    if (below_t == pworld.TERRAIN_SOLID) or (below_t == pworld.TERRAIN_FLOOR) or (below_t == pworld.TERRAIN_SLOPE) {
+                        flags = flags | ACC_FLOOR
+                    }
+                    if above_t == pworld.TERRAIN_SOLID {
+                        flags = flags | ACC_CEILING
+                    }
+                    if (left_t == pworld.TERRAIN_SOLID) or (right_t == pworld.TERRAIN_SOLID) {
+                        flags = flags | ACC_WALL
+                    }
+                    if ((above_t == pworld.TERRAIN_SOLID) and (below_t == pworld.TERRAIN_SOLID)) or
+                        ((left_t == pworld.TERRAIN_SOLID) and (right_t == pworld.TERRAIN_SOLID)) {
+                        flags = flags | ACC_CORRIDOR
+                    }
+                    self.acc[idx] = flags
+                }
+            }
+        }
+    }
+
+    @no_drop_alloc
+    pub fn cell_packed(in self: Self, tx: i32, ty: i32) -> u32 {
+        if (tx < 0i32) or (ty < 0i32) or (tx >= self.width) or (ty >= self.height) {
+            if self.border_solid {
+                return u32.from(pworld.TERRAIN_SOLID)
+            }
+            return 0u32
+        }
+        self.cells[(usize.from(u32.trunc(ty)) * usize.from(u32.trunc(self.width))) + usize.from(u32.trunc(tx))]
+    }
+
+    @no_drop_alloc
+    pub fn cell_packed_with_overrides(in self: Self, in overrides: TileSolidOverrides, tx: i32, ty: i32) -> u32 {
+        if overrides.has_any and TileSolidOverrides.is_solid_at(in overrides, tx, ty) {
+            return u32.from(pworld.TERRAIN_SOLID)
+        }
+        Self.cell_packed(in self, tx, ty)
+    }
+
+    @no_drop_alloc
+    pub fn tile(in self: Self, tx: i32, ty: i32) -> pworld.TileCell {
+        let p = Self.cell_packed(in self, tx, ty)
+        pworld.TileCell.{
+            terrain: u8.trunc(p & 0xFFu32),
+            flags: u8.trunc((p >> 8u32) & 0xFFu32),
+            shortcut_type: u8.trunc((p >> 16u32) & 0xFFu32),
+            slope_dir: u8.trunc((p >> 24u32) & 0xFFu32),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn tile_with_overrides(in self: Self, in overrides: TileSolidOverrides, tx: i32, ty: i32) -> pworld.TileCell {
+        let p = Self.cell_packed_with_overrides(in self, in overrides, tx, ty)
+        pworld.TileCell.{
+            terrain: u8.trunc(p & 0xFFu32),
+            flags: u8.trunc((p >> 8u32) & 0xFFu32),
+            shortcut_type: u8.trunc((p >> 16u32) & 0xFFu32),
+            slope_dir: u8.trunc((p >> 24u32) & 0xFFu32),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn terrain(in self: Self, tx: i32, ty: i32) -> u8 {
+        u8.trunc(Self.cell_packed(in self, tx, ty) & 0xFFu32)
+    }
+
+    @no_drop_alloc
+    pub fn prox(in self: Self, tx: i32, ty: i32) -> u8 {
+        if (tx < 0i32) or (ty < 0i32) or (tx >= self.width) or (ty >= self.height) {
+            return 0u8
+        }
+        self.prox[(usize.from(u32.trunc(ty)) * usize.from(u32.trunc(self.width))) + usize.from(u32.trunc(tx))]
+    }
+
+    @no_drop_alloc
+    pub fn acc(in self: Self, tx: i32, ty: i32) -> u16 {
+        if (tx < 0i32) or (ty < 0i32) or (tx >= self.width) or (ty >= self.height) {
+            return 0u16
+        }
+        self.acc[(usize.from(u32.trunc(ty)) * usize.from(u32.trunc(self.width))) + usize.from(u32.trunc(tx))]
+    }
+
+    // Bit-exact O(1)-per-tile DDA ray trace through cached Y-up RoomTileGrid.
+    @no_drop_alloc
+    pub fn ray_trace_tiles_for_terrain(in self: Self, start_pos: Vec2, end_pos: Vec2) -> bool {
+        if !math.is_finite_f32(start_pos.x) or !math.is_finite_f32(start_pos.y) or !math.is_finite_f32(end_pos.x) or !math.is_finite_f32(end_pos.y) {
+            return false
+        }
+        let border_solid = self.border_solid
+        let rw = i64.from(self.width)
+        let rh = i64.from(self.height)
+        if (rw <= 0i64) or (rh <= 0i64) {
+            return !border_solid
+        }
+        let max_px = f64.from(rw) * 20.0
+        let max_py = f64.from(rh) * 20.0
+        let sx0 = f64.from(start_pos.x)
+        let sy0 = f64.from(start_pos.y)
+        let ex0 = f64.from(end_pos.x)
+        let ey0 = f64.from(end_pos.y)
+
+        let start_outside = (sx0 < 0.0) or (sy0 < 0.0) or (sx0 >= max_px) or (sy0 >= max_py)
+        let end_outside = (ex0 < 0.0) or (ey0 < 0.0) or (ex0 >= max_px) or (ey0 >= max_py)
+        if border_solid and (start_outside or end_outside) {
+            return false
+        }
+
+        let (csx, csy, cex, cey) = match clip_segment_aabb_f64(sx0, sy0, ex0, ey0, 0.0, 0.0, max_px - 1.0e-4, max_py - 1.0e-4) {
+            .Some(quad) => quad,
+            .None => { return !border_solid }
+        }
+
+        var x0 = clamp_i64(f64.to_i64_sat(math.floor(csx * 0.05)), 0i64, rw - 1i64)
+        var y0 = clamp_i64(f64.to_i64_sat(math.floor(csy * 0.05)), 0i64, rh - 1i64)
+        let x1 = clamp_i64(f64.to_i64_sat(math.floor(cex * 0.05)), 0i64, rw - 1i64)
+        let y1 = clamp_i64(f64.to_i64_sat(math.floor(cey * 0.05)), 0i64, rh - 1i64)
+
+        let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+        let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+        let step_x: i64 = if x0 < x1 { 1i64 } else { -1i64 }
+        let step_y: i64 = if y0 < y1 { 1i64 } else { -1i64 }
+        var dda_err = dx - dy
+
+        var steps: i64 = 0i64
+        let max_steps = dx + dy + 2i64
+        loop {
+            if Self.terrain(in self, i32.trunc(x0), i32.trunc(y0)) == pworld.TERRAIN_SOLID {
+                return false
+            }
+            if (x0 == x1) and (y0 == y1) {
+                return true
+            }
+            steps = steps + 1i64
+            if steps > max_steps {
+                return true
+            }
+            let e2 = dda_err * 2i64
+            if e2 > -dy {
+                dda_err = dda_err - dy
+                x0 = x0 + step_x
+            }
+            if e2 < dx {
+                dda_err = dda_err + dx
+                y0 = y0 + step_y
+            }
+        }
+        true
+    }
 }
 
 pub fn dist_sq(a: Vec2, b: Vec2) -> f32 {
@@ -886,5 +1174,22 @@ test "ray_trace_tiles_for_terrain huge coords clip safely without i32 overflow" 
     assert(ray_trace_tiles_for_terrain(in sc, in rm, Vec2.new(50.0f32, 10.0f32), Vec2.new(50.0f32, 70.0f32)))
     // NaN ray returns false.
     assert(!ray_trace_tiles_for_terrain(in sc, in rm, Vec2.new(math.nan_f32(), 10.0f32), Vec2.new(50.0f32, 10.0f32)))
+
+    // RoomTileGrid exact parity with Scenario queries and ray_trace_tiles_for_terrain.
+    let grid = RoomTileGrid.from_room(in sc, in rm)
+    for ty in -1i32..5i32 {
+        for tx in -1i32..11i32 {
+            let ref_c = query_room_tile(in sc, in rm, tx, ty)
+            let got_c = RoomTileGrid.tile(in grid, tx, ty)
+            assert(got_c.terrain == ref_c.terrain)
+            assert(got_c.flags == ref_c.flags)
+            assert(got_c.shortcut_type == ref_c.shortcut_type)
+            assert(got_c.slope_dir == ref_c.slope_dir)
+            assert(RoomTileGrid.prox(in grid, tx, ty) == query_room_terrain_prox(in sc, in rm, tx, ty))
+        }
+    }
+    assert(!RoomTileGrid.ray_trace_tiles_for_terrain(in grid, Vec2.new(-1.0e20f32, 10.0f32), Vec2.new(1.0e20f32, 10.0f32)))
+    assert(RoomTileGrid.ray_trace_tiles_for_terrain(in grid, Vec2.new(50.0f32, 10.0f32), Vec2.new(50.0f32, 70.0f32)))
+    assert(!RoomTileGrid.ray_trace_tiles_for_terrain(in grid, Vec2.new(math.nan_f32(), 10.0f32), Vec2.new(50.0f32, 10.0f32)))
     scen.Scenario.close(inout sc)
 }
