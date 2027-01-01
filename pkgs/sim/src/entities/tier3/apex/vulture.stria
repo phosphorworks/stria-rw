@@ -48,10 +48,51 @@ pub struct VultureState {
     bite_cooldown: u16,
     roar_cooldown: u16,
     sky_timer: u16,
+    sky_arrival_ticks: u16,
     laser_aim_ticks: [u16; 2],
     harpoon_cooldown: [u16; 2],
     laser_dir_x: [f32; 2],
     laser_dir_y: [f32; 2],
+}
+
+@no_drop_alloc
+fn update_vulture_neck(inout self: VultureState, head: rwc.Vec2, goal: rwc.Vec2, smooth: f32, max_reach: f32) {
+    let reach_cap = math.min_f32(math.max_f32(max_reach, 1.0f32), 46.0f32)
+    let cur_x = if math.is_finite_f32(self.neck_x) { self.neck_x } else { head.x }
+    let cur_y = if math.is_finite_f32(self.neck_y) { self.neck_y } else { head.y - 16.0f32 }
+    let gx = if math.is_finite_f32(goal.x) { goal.x } else { head.x }
+    let gy = if math.is_finite_f32(goal.y) { goal.y } else { head.y - 16.0f32 }
+
+    let dgx = gx - head.x
+    let dgy = gy - head.y
+    let dg_len = math.sqrt_f32((dgx * dgx) + (dgy * dgy))
+    let clamped_gx = if math.is_finite_f32(dg_len) and (dg_len > reach_cap) {
+        head.x + ((dgx / dg_len) * reach_cap)
+    } else {
+        gx
+    }
+    let clamped_gy = if math.is_finite_f32(dg_len) and (dg_len > reach_cap) {
+        head.y + ((dgy / dg_len) * reach_cap)
+    } else {
+        gy
+    }
+
+    var nx = rwc.lerp(cur_x, clamped_gx, smooth)
+    var ny = rwc.lerp(cur_y, clamped_gy, smooth)
+    let ox = nx - head.x
+    let oy = ny - head.y
+    let dist = math.sqrt_f32((ox * ox) + (oy * oy))
+    if (!math.is_finite_f32(dist)) or (dist > reach_cap) {
+        if math.is_finite_f32(dist) and (dist > 0.001f32) {
+            nx = head.x + ((ox / dist) * reach_cap)
+            ny = head.y + ((oy / dist) * reach_cap)
+        } else {
+            nx = head.x
+            ny = head.y - 16.0f32
+        }
+    }
+    self.neck_x = nx
+    self.neck_y = ny
 }
 
 impl VultureState {
@@ -70,14 +111,41 @@ impl VultureState {
             neck_y: sy - 14.0f32,
             target_x: sx,
             target_y: sy - 80.0f32,
-            bite_cooldown: 0u16,
+            bite_cooldown: 30u16,
             roar_cooldown: 0u16,
             sky_timer: 900u16,
+            sky_arrival_ticks: 0u16,
             laser_aim_ticks: [0u16, 0u16],
             harpoon_cooldown: [0u16, 0u16],
             laser_dir_x: [1.0f32, -1.0f32],
             laser_dir_y: [-0.5f32, -0.5f32],
         }
+    }
+
+    @no_drop_alloc
+    pub fn new_offscreen(is_king: bool, x: f32, y: f32, seed: u32) -> Self {
+        var st = Self.new(is_king, x, y, seed)
+        Self.set_offscreen_arrival(inout st, seed)
+        st
+    }
+
+    // Configures an OFFSCREEN sky-den Vulture with a deterministic 240..600 tick arrival countdown (VultureAbstractAI.cs).
+    @no_drop_alloc
+    pub fn set_offscreen_arrival(inout self: Self, seed: u32) {
+        self.flight_state = VultureFlightState.OffscreenSky
+        self.sky_arrival_ticks = 240u16 + u16.trunc(rwc.lowbias32(seed ^ 0x517C_C1B7u32) % 361u32)
+        self.bite_cooldown = 30u16
+        self.laser_aim_ticks[0usize] = 0u16
+        self.laser_aim_ticks[1usize] = 0u16
+    }
+
+    // Keeps neck_x/neck_y smoothly coupled to head while stunned or dead (when active AI flight is skipped).
+    @no_drop_alloc
+    pub fn sync_neck_to_head(inout self: Self, head: rwc.Vec2) {
+        if (!math.is_finite_f32(head.x)) or (!math.is_finite_f32(head.y)) {
+            return
+        }
+        update_vulture_neck(inout self, head, rwc.Vec2.new(head.x, head.y - 14.0f32), 0.45f32, 28.0f32)
     }
 
     // Detaches VultureMask / KingVultureMask when struck on head (chunk 0) with a Spear!
@@ -182,14 +250,36 @@ impl VultureState {
                         chunks.vel_y[cu] = 0.0f32
                     }
                 }
+                update_vulture_neck(inout self, head, rwc.Vec2.new(head.x, head.y - 16.0f32), 1.0f32, 46.0f32)
+                self.laser_aim_ticks[0usize] = 0u16
+                self.laser_aim_ticks[1usize] = 0u16
+                if self.sky_arrival_ticks > 0u16 {
+                    self.sky_arrival_ticks = self.sky_arrival_ticks - 1u16
+                } else if safe_target and (safe_hp >= 0.35f32) {
+                    self.flight_state = VultureFlightState.Descending
+                    self.sky_timer = 900u16
+                    if self.bite_cooldown < 30u16 {
+                        self.bite_cooldown = 30u16
+                    }
+                    self.roar_cooldown = 180u16
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_VULTURE_ROAR,
+                        pad0: 0u16,
+                        pos_x: head.x,
+                        pos_y: head.y,
+                        volume: 0.65f32,
+                    }))
+                }
                 return false
             }
             .Descending => {
+                let above_top = head.y >= (room_height_px - 8.0f32)
                 for ci in 0usize..nc {
                     let cu = usize.from(chunk_indices[ci])
                     if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
                         chunks.kinematic[cu] = false
-                        chunks.collide_with_terrain[cu] = true
+                        chunks.collide_with_terrain[cu] = !above_top
                         chunks.collide_with_objects[cu] = true
                     }
                 }
@@ -198,6 +288,8 @@ impl VultureState {
                 let dir = rwc.Vec2.normalized(rwc.Vec2.sub(rwc.Vec2.new(goal_x, goal_y), head))
                 chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * 6.5f32, 0.25f32)
                 chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * 6.5f32) + wing_lift, 0.25f32)
+                let desc_neck_goal = if safe_target { target_pos } else { rwc.Vec2.new(head.x, head.y - 22.0f32) }
+                update_vulture_neck(inout self, head, desc_neck_goal, 0.45f32, 36.0f32)
                 if self.roar_cooldown == 0u16 {
                     self.roar_cooldown = 180u16
                     Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
@@ -211,6 +303,9 @@ impl VultureState {
                 }
                 if (head.y <= (goal_y + 28.0f32)) or (chunks.contact_y[hu] == -1i8) {
                     self.flight_state = VultureFlightState.Hunting
+                    if self.bite_cooldown < 30u16 {
+                        self.bite_cooldown = 30u16
+                    }
                 }
             }
             .Hunting => {
@@ -243,14 +338,12 @@ impl VultureState {
                     }
                 }
 
-                // Articulated neck extends toward target!
+                // Articulated neck extends toward target (clamped <= 46px from head)!
                 if safe_target {
                     let to_t = rwc.Vec2.sub(target_pos, head)
                     let td = rwc.Vec2.len(to_t)
-                    let neck_reach = math.min_f32(td, 46.0f32)
                     let ndir = rwc.Vec2.normalized(to_t)
-                    self.neck_x = head.x + (ndir.x * neck_reach)
-                    self.neck_y = head.y + (ndir.y * neck_reach)
+                    update_vulture_neck(inout self, head, target_pos, 0.55f32, 46.0f32)
 
                     // KingVulture dual harpoon laser-aim telegraph -> fire into room-level harpoon_mod.VultureHarpoonPool!
                     if self.is_king and (td >= 60.0f32) and (td <= 380.0f32) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, head, target_pos) {
@@ -303,14 +396,13 @@ impl VultureState {
                         self.laser_aim_ticks[1usize] = 0u16
                     }
 
-                    // Close neck bite strike!
-                    if (self.bite_cooldown == 0u16) and rwc.dist_less(rwc.Vec2.new(self.neck_x, self.neck_y), target_pos, 28.0f32) {
+                    // Close neck bite strike (Vulture.cs:JawSlamShut realistic jaw reach <= 22px from neck tip)!
+                    if (self.bite_cooldown == 0u16) and rwc.dist_less(rwc.Vec2.new(self.neck_x, self.neck_y), target_pos, 22.0f32) {
                         self.bite_cooldown = 32u16
                         return true
                     }
                 } else {
-                    self.neck_x = head.x
-                    self.neck_y = head.y - 16.0f32
+                    update_vulture_neck(inout self, head, rwc.Vec2.new(head.x, head.y - 16.0f32), 0.45f32, 46.0f32)
                     self.laser_aim_ticks[0usize] = 0u16
                     self.laser_aim_ticks[1usize] = 0u16
                 }
@@ -326,11 +418,19 @@ impl VultureState {
                         chunks.vel_y[cu] = rwc.lerp(chunks.vel_y[cu], 8.5f32, 0.35f32)
                     }
                 }
+                update_vulture_neck(inout self, head, rwc.Vec2.new(head.x, head.y - 18.0f32), 0.45f32, 32.0f32)
+                self.laser_aim_ticks[0usize] = 0u16
+                self.laser_aim_ticks[1usize] = 0u16
                 if head.y >= sky_exit_y {
                     self.flight_state = VultureFlightState.OffscreenSky
+                    self.sky_arrival_ticks = 300u16
                 }
             }
-            .Dead => {},
+            .Dead => {
+                update_vulture_neck(inout self, head, rwc.Vec2.new(head.x, head.y - 14.0f32), 0.45f32, 28.0f32)
+                self.laser_aim_ticks[0usize] = 0u16
+                self.laser_aim_ticks[1usize] = 0u16
+            }
         }
         false
     }
@@ -398,14 +498,36 @@ impl VultureState {
                         chunks.vel_y[cu] = 0.0f32
                     }
                 }
+                update_vulture_neck(inout self, head, rwc.Vec2.new(head.x, head.y - 16.0f32), 1.0f32, 46.0f32)
+                self.laser_aim_ticks[0usize] = 0u16
+                self.laser_aim_ticks[1usize] = 0u16
+                if self.sky_arrival_ticks > 0u16 {
+                    self.sky_arrival_ticks = self.sky_arrival_ticks - 1u16
+                } else if safe_target and (safe_hp >= 0.35f32) {
+                    self.flight_state = VultureFlightState.Descending
+                    self.sky_timer = 900u16
+                    if self.bite_cooldown < 30u16 {
+                        self.bite_cooldown = 30u16
+                    }
+                    self.roar_cooldown = 180u16
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_VULTURE_ROAR,
+                        pad0: 0u16,
+                        pos_x: head.x,
+                        pos_y: head.y,
+                        volume: 0.65f32,
+                    }))
+                }
                 return false
             }
             .Descending => {
+                let above_top = head.y >= (room_height_px - 8.0f32)
                 for ci in 0usize..nc {
                     let cu = usize.from(chunk_indices[ci])
                     if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
                         chunks.kinematic[cu] = false
-                        chunks.collide_with_terrain[cu] = true
+                        chunks.collide_with_terrain[cu] = !above_top
                         chunks.collide_with_objects[cu] = true
                     }
                 }
@@ -414,6 +536,8 @@ impl VultureState {
                 let dir = rwc.Vec2.normalized(rwc.Vec2.sub(rwc.Vec2.new(goal_x, goal_y), head))
                 chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * 6.5f32, 0.25f32)
                 chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * 6.5f32) + wing_lift, 0.25f32)
+                let desc_neck_goal = if safe_target { target_pos } else { rwc.Vec2.new(head.x, head.y - 22.0f32) }
+                update_vulture_neck(inout self, head, desc_neck_goal, 0.45f32, 36.0f32)
                 if self.roar_cooldown == 0u16 {
                     self.roar_cooldown = 180u16
                     Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
@@ -427,6 +551,9 @@ impl VultureState {
                 }
                 if (head.y <= (goal_y + 28.0f32)) or (chunks.contact_y[hu] == -1i8) {
                     self.flight_state = VultureFlightState.Hunting
+                    if self.bite_cooldown < 30u16 {
+                        self.bite_cooldown = 30u16
+                    }
                 }
             }
             .Hunting => {
@@ -462,10 +589,8 @@ impl VultureState {
                 if safe_target {
                     let to_t = rwc.Vec2.sub(target_pos, head)
                     let td = rwc.Vec2.len(to_t)
-                    let neck_reach = math.min_f32(td, 46.0f32)
                     let ndir = rwc.Vec2.normalized(to_t)
-                    self.neck_x = head.x + (ndir.x * neck_reach)
-                    self.neck_y = head.y + (ndir.y * neck_reach)
+                    update_vulture_neck(inout self, head, target_pos, 0.55f32, 46.0f32)
 
                     if self.is_king and (td >= 60.0f32) and (td <= 380.0f32) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, head, target_pos) {
                         for s in 0usize..2usize {
@@ -516,13 +641,12 @@ impl VultureState {
                         self.laser_aim_ticks[1usize] = 0u16
                     }
 
-                    if (self.bite_cooldown == 0u16) and rwc.dist_less(rwc.Vec2.new(self.neck_x, self.neck_y), target_pos, 28.0f32) {
+                    if (self.bite_cooldown == 0u16) and rwc.dist_less(rwc.Vec2.new(self.neck_x, self.neck_y), target_pos, 22.0f32) {
                         self.bite_cooldown = 32u16
                         return true
                     }
                 } else {
-                    self.neck_x = head.x
-                    self.neck_y = head.y - 16.0f32
+                    update_vulture_neck(inout self, head, rwc.Vec2.new(head.x, head.y - 16.0f32), 0.45f32, 46.0f32)
                     self.laser_aim_ticks[0usize] = 0u16
                     self.laser_aim_ticks[1usize] = 0u16
                 }
@@ -537,11 +661,19 @@ impl VultureState {
                         chunks.vel_y[cu] = rwc.lerp(chunks.vel_y[cu], 8.5f32, 0.35f32)
                     }
                 }
+                update_vulture_neck(inout self, head, rwc.Vec2.new(head.x, head.y - 18.0f32), 0.45f32, 32.0f32)
+                self.laser_aim_ticks[0usize] = 0u16
+                self.laser_aim_ticks[1usize] = 0u16
                 if head.y >= sky_exit_y {
                     self.flight_state = VultureFlightState.OffscreenSky
+                    self.sky_arrival_ticks = 300u16
                 }
             }
-            .Dead => {},
+            .Dead => {
+                update_vulture_neck(inout self, head, rwc.Vec2.new(head.x, head.y - 14.0f32), 0.45f32, 28.0f32)
+                self.laser_aim_ticks[0usize] = 0u16
+                self.laser_aim_ticks[1usize] = 0u16
+            }
         }
         false
     }
@@ -562,6 +694,7 @@ impl VultureState {
         rwc.StateHasher.write_u32(inout h, u32.from(self.bite_cooldown))
         rwc.StateHasher.write_u32(inout h, u32.from(self.roar_cooldown))
         rwc.StateHasher.write_u32(inout h, u32.from(self.sky_timer))
+        rwc.StateHasher.write_u32(inout h, u32.from(self.sky_arrival_ticks))
         for s in 0usize..2usize {
             rwc.StateHasher.write_u32(inout h, u32.from(self.laser_aim_ticks[s]))
             rwc.StateHasher.write_u32(inout h, u32.from(self.harpoon_cooldown[s]))
