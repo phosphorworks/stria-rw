@@ -20,18 +20,23 @@ import entities/tier1/leech as leech_mod
 import entities/tier1/lizard as lizard_mod
 import entities/tier1/rot as rot_mod
 import math/custom as rwc
+import pack/world as pworld
 import physics/chunks as pchunks
+import scenario as scen
 import std/math as math
 import story/effects as effects_mod
 import world/cmd as rcmd
 import world/environment as env_mod
 
-// Steps all 11 WatcherPools species deterministically with strict lifecycle, phasing, and finite guards using RoomTileGrid!
+// Steps all 11 WatcherPools species deterministically with strict lifecycle, visibility, phasing, and finite guards using RoomTileGrid!
 pub fn step_watcher_species(
     inout store: cstore.CreatureStore,
     i: usize,
     n: usize,
     room_idx: u32,
+    water_y: f32,
+    room_darkness: f32,
+    msc_enabled: bool,
     cid: u32,
     cur_kind: sw.CreatureKind,
     cur_wi: u32,
@@ -40,12 +45,15 @@ pub fn step_watcher_species(
     prey_chunk: u32,
     prey_pos_live: rwc.Vec2,
     in pctx: ccombat.RoomPlayerSnapshot,
+    in lcache: ccombat.RoomLightCache,
     in shortcuts: env_mod.ShortcutHandler,
     inout chunks: pchunks.BodyChunkTable,
     inout items: items_mod.ItemStore,
     inout players: player_mod.PlayerStore,
     inout smoke: effects_mod.SmokePool,
     in grid: rwc.RoomTileGrid,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
     inout lizards: lizard_mod.LizardPool,
     inout centipedes: centi_mod.CentipedePool,
     inout cicadas: cicada_mod.CicadaPool,
@@ -65,30 +73,69 @@ pub fn step_watcher_species(
         return
     }
 
-    // Find nearest non-phased, alive, in-room player for Watcher species interaction.
+    // Sensory player detection honoring visual_radius, room darkness, Hazer ink, crouch, Watcher camo, and in_ripple_space!
+    let w_tpl = store.slots[i].tpl
+    let vis_max_d2 = w_tpl.visual_radius * w_tpl.visual_radius
     var near_p_ok = false
     var near_p_idx: usize = Vec.len(players.players)
     var near_p_id: u32 = 0u32
     var near_p_chunk: u32 = pchunks.INVALID_CHUNK
     var near_p_pos = pctx.active_p_pos
-    var near_p_d2: f32 = 1.0e12f32
+    var near_p_d2: f32 = vis_max_d2 + 1.0f32
+
+    // Separate physical proximity lookup ONLY for passive ride/warmth interactions (SkyWhale, BigMoth, FireSprite).
+    var prox_p_ok = false
+    var prox_p_idx: usize = Vec.len(players.players)
+    var prox_p_id: u32 = 0u32
+    var prox_p_pos = pctx.active_p_pos
+    var prox_p_d2: f32 = 1.0e12f32
+
     for pi in 0usize..Vec.len(players.players) {
         let pid = players.players[pi].player_id
         if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!players.players[pi].watcher.in_ripple_space) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid)) {
             let pbi = usize.from(players.players[pi].body_chunk)
             if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
                 let pp = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
-                if math.is_finite_f32(pp.x) and math.is_finite_f32(pp.y) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, head_pos, pp) {
-                    let d2 = rwc.dist_sq(head_pos, pp)
-                    if d2 < near_p_d2 {
-                        near_p_d2 = d2
-                        near_p_ok = true
-                        near_p_idx = pi
-                        near_p_id = pid
-                        near_p_chunk = players.players[pi].body_chunk
-                        near_p_pos = pp
+                if math.is_finite_f32(pp.x) and math.is_finite_f32(pp.y) {
+                    let pd2 = rwc.dist_sq(head_pos, pp)
+                    if pd2 < prox_p_d2 {
+                        prox_p_d2 = pd2
+                        prox_p_ok = true
+                        prox_p_idx = pi
+                        prox_p_id = pid
+                        prox_p_pos = pp
                     }
                 }
+            }
+        }
+        let (ok_vis, vpos, vis) = ccombat.observe_player_visibility_grid(
+            head_pos,
+            store.slots[i].facing,
+            water_y,
+            room_darkness,
+            in w_tpl,
+            in players.players[pi],
+            in lcache,
+            in items,
+            in chunks,
+            in store,
+            in tier2,
+            in smoke,
+            in shortcuts,
+            msc_enabled,
+            in grid,
+            in scenario,
+            in rm,
+        )
+        if ok_vis and (vis > 0.12f32) {
+            let d2 = rwc.dist_sq(head_pos, vpos)
+            if (d2 <= vis_max_d2) and (d2 < near_p_d2) {
+                near_p_d2 = d2
+                near_p_ok = true
+                near_p_idx = pi
+                near_p_id = pid
+                near_p_chunk = players.players[pi].body_chunk
+                near_p_pos = vpos
             }
         }
     }
@@ -99,24 +146,57 @@ pub fn step_watcher_species(
             let threat = store.slots[i].threat_tracker.has_threat or (near_p_ok and (near_p_d2 < (85.0f32 * 85.0f32)))
             watcher_cr.BarnacleState.step(inout watcher.barnacles[wi], head_c, threat, inout chunks)
         }
-        .DrillCrab | .TowerCrab => {
+        .TowerCrab => {
             if wi >= Vec.len(watcher.drill_crabs) { return }
-            let has_t = (prey_chunk != pchunks.INVALID_CHUNK) or near_p_ok
+            // TowerCrab is passive (StaticWorld.cs:1954-1968): never charges or attacks players.
+            let _ = watcher_cr.DrillCrabState.step(inout watcher.drill_crabs[wi], room_idx, head_c, false, head_pos, inout chunks, inout out_cmds)
+        }
+        .DrillCrab => {
+            if wi >= Vec.len(watcher.drill_crabs) { return }
+            // DrillCrab -> Slugcat is Afraid (0.8) (StaticWorld.cs:1932); only triggers defensive spin-up when cornered closely
+            // and only deals blunt damage when spun up (spin_up >= 0.25) and colliding at speed (DrillCrab.cs:1178-1200).
+            let cornered_p = near_p_ok and (near_p_d2 <= (95.0f32 * 95.0f32))
+            let has_t = (prey_chunk != pchunks.INVALID_CHUNK) or cornered_p
             let tpos = if prey_chunk != pchunks.INVALID_CHUNK { prey_pos_live } else { near_p_pos }
             let charging = watcher_cr.DrillCrabState.step(inout watcher.drill_crabs[wi], room_idx, head_c, has_t, tpos, inout chunks, inout out_cmds)
-            if charging {
+            let hu = usize.from(head_c)
+            let spin_up: f32 = if charging and (watcher.drill_crabs[wi].charge_ticks > 0u16) {
+                let ct_clamped = if watcher.drill_crabs[wi].charge_ticks > 22u16 { 22u16 } else { watcher.drill_crabs[wi].charge_ticks }
+                math.clamp_f32(f32.from(24u16 - ct_clamped) / 22.0f32, 0.25f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+            if charging and (spin_up >= 0.25f32) and (hu < Vec.len(chunks.alive)) and chunks.alive[hu] {
                 if near_p_ok {
                     let (p_hit, hpi) = ccombat.can_strike_live_player_grid(head_pos, 32.0f32, near_p_id, in players, in shortcuts, in chunks, in grid)
                     if p_hit {
-                        players.players[hpi].dead = true
-                        players.players[hpi].body_mode = player_mod.BodyModeIndex.Dead
-                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
-                            room_idx: room_idx,
-                            killer_id: cid,
-                            victim_kind: sw.KID_SLUGCAT,
-                            pad0: 0u8,
-                            pad1: 0u16,
-                        }))
+                        let pbi = usize.from(players.players[hpi].body_chunk)
+                        if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                            let rvx = chunks.vel_x[hu] - chunks.vel_x[pbi]
+                            let rvy = chunks.vel_y[hu] - chunks.vel_y[pbi]
+                            let rel_spd = math.sqrt_f32((rvx * rvx) + (rvy * rvy))
+                            if math.is_finite_f32(rel_spd) and (rel_spd >= 4.0f32) {
+                                let spd_fac = 1.0f32 + math.clamp_f32(rel_spd / 20.0f32, 0.0f32, 1.0f32)
+                                let blunt_dmg = spin_up * spd_fac
+                                let away = rwc.Vec2.normalized(rwc.Vec2.sub(rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi]), head_pos))
+                                chunks.vel_x[pbi] = chunks.vel_x[pbi] + (away.x * blunt_dmg * 10.0f32)
+                                chunks.vel_y[pbi] = chunks.vel_y[pbi] + (away.y * blunt_dmg * 8.0f32) + 3.0f32
+                                if players.players[hpi].stun_ticks < 20i32 {
+                                    players.players[hpi].stun_ticks = 20i32
+                                }
+                                if (blunt_dmg >= 1.2f32) and (rel_spd >= 8.0f32) {
+                                    players.players[hpi].dead = true
+                                    players.players[hpi].body_mode = player_mod.BodyModeIndex.Dead
+                                    Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                                        room_idx: room_idx,
+                                        killer_id: cid,
+                                        victim_kind: sw.KID_SLUGCAT,
+                                        pad0: 0u8,
+                                        pad1: 0u16,
+                                    }))
+                                }
+                            }
+                        }
                     }
                 }
                 for oi in 0usize..n {
@@ -126,7 +206,7 @@ pub fn step_watcher_species(
                     let (c_hit, _) = ccombat.can_strike_live_creature_grid(head_pos, 32.0f32, store.slots[oi].creature_id, in store, in shortcuts, in chunks, in grid)
                     if c_hit {
                         let otpl = store.slots[oi].tpl
-                        let dk = cslot.HealthState.apply_hit(inout store.slots[oi].health_state, in otpl, 1.4f32, 55.0f32, cid)
+                        let dk = cslot.HealthState.apply_hit(inout store.slots[oi].health_state, in otpl, spin_up * 1.4f32, 20.0f32, cid)
                         cstore.finalize_creature_victim_harm(oi, dk, true, false, cid, room_idx, inout store, in shortcuts, inout chunks, inout items, inout players, inout lizards, inout centipedes, inout cicadas, inout leeches, inout rot_pool, inout tier2, inout tier3, inout msc, inout watcher, inout out_cmds)
                     }
                 }
@@ -139,18 +219,36 @@ pub fn step_watcher_species(
         }
         .SandGrub | .BigSandGrub => {
             if wi >= Vec.len(watcher.sand_grubs) { return }
+            let is_big = sw.creature_kind_to_u8(cur_kind) == sw.KID_BIG_SAND_GRUB
             let has_t = near_p_ok or (prey_chunk != pchunks.INVALID_CHUNK)
             let tpos = if near_p_ok { near_p_pos } else { prey_pos_live }
             let struck = watcher_cr.SandGrubState.step(inout watcher.sand_grubs[wi], head_c, has_t, tpos, inout chunks)
             if struck and near_p_ok {
                 let (p_hit, hpi) = ccombat.can_strike_live_player_grid(head_pos, 32.0f32, near_p_id, in players, in shortcuts, in chunks, in grid)
                 if p_hit {
-                    if players.players[hpi].stun_ticks < 45i32 {
+                    if is_big {
+                        let bg_already_grasping = cslot.grasp_target_type_to_u8(store.slots[i].grasp_target_type) != cslot.grasp_target_type_to_u8(cslot.GraspTargetType.None)
+                        if (!bg_already_grasping) and (store.slots[i].bite_cooldown == 0u16) and (players.players[hpi].danger_grasp_creature_id == player_mod.INVALID_HELD_CREATURE) {
+                            // SandGrub.cs:800, 893-894 & Player.cs:6783: BigSandGrub initiates DangerGrasp (stun < 30) and drags prey toward burrow!
+                            store.slots[i].bite_cooldown = 35u16
+                            store.slots[i].grasp_target_type = cslot.GraspTargetType.Player
+                            store.slots[i].grasp_target_id = near_p_id
+                            players.players[hpi].danger_grasp_creature_id = cid
+                            players.players[hpi].danger_grasp_time = 0u16
+                            players.players[hpi].danger_grasp_throw_freed = false
+                            if players.players[hpi].stun_ticks < 18i32 {
+                                players.players[hpi].stun_ticks = 18i32
+                            }
+                        }
+                    } else if (players.players[hpi].danger_grasp_creature_id == player_mod.INVALID_HELD_CREATURE) and (players.players[hpi].stun_ticks < 45i32) {
                         players.players[hpi].stun_ticks = 45i32
                     }
                     let pbi = usize.from(players.players[hpi].body_chunk)
                     if pbi < Vec.len(chunks.vel_y) {
-                        chunks.vel_y[pbi] = chunks.vel_y[pbi] - 4.0f32
+                        let burrow = rwc.Vec2.new(watcher.sand_grubs[wi].anchor_x, watcher.sand_grubs[wi].anchor_y)
+                        let pull = rwc.Vec2.normalized(rwc.Vec2.sub(burrow, rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])))
+                        chunks.vel_x[pbi] = chunks.vel_x[pbi] + (pull.x * 3.5f32)
+                        chunks.vel_y[pbi] = chunks.vel_y[pbi] + (pull.y * 3.5f32) - 2.0f32
                     }
                 }
             }
@@ -232,6 +330,7 @@ pub fn step_watcher_species(
         }
         .Rattler => {
             if wi >= Vec.len(watcher.rattlers) { return }
+            // Watcher/Rattler.cs:350-377 & StaticWorld.cs:2031: Rattler is Afraid of Slugcat and relocates non-lethally (stun 30)!
             let has_t = (prey_chunk != pchunks.INVALID_CHUNK) or near_p_ok
             let tpos = if prey_chunk != pchunks.INVALID_CHUNK { prey_pos_live } else { near_p_pos }
             let lunging = watcher_cr.RattlerState.step(inout watcher.rattlers[wi], head_c, has_t, tpos, inout chunks)
@@ -239,15 +338,15 @@ pub fn step_watcher_species(
                 if near_p_ok {
                     let (p_hit, hpi) = ccombat.can_strike_live_player_grid(head_pos, 28.0f32, near_p_id, in players, in shortcuts, in chunks, in grid)
                     if p_hit {
-                        players.players[hpi].dead = true
-                        players.players[hpi].body_mode = player_mod.BodyModeIndex.Dead
-                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
-                            room_idx: room_idx,
-                            killer_id: cid,
-                            victim_kind: sw.KID_SLUGCAT,
-                            pad0: 0u8,
-                            pad1: 0u16,
-                        }))
+                        if players.players[hpi].stun_ticks < 30i32 {
+                            players.players[hpi].stun_ticks = 30i32
+                        }
+                        let pbi = usize.from(players.players[hpi].body_chunk)
+                        if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                            let away = rwc.Vec2.normalized(rwc.Vec2.sub(rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi]), head_pos))
+                            chunks.vel_x[pbi] = chunks.vel_x[pbi] + (away.x * 5.0f32)
+                            chunks.vel_y[pbi] = chunks.vel_y[pbi] + 2.5f32
+                        }
                     }
                 }
                 for oi in 0usize..n {
@@ -256,9 +355,15 @@ pub fn step_watcher_species(
                     }
                     let (c_hit, _) = ccombat.can_strike_live_creature_grid(head_pos, 28.0f32, store.slots[oi].creature_id, in store, in shortcuts, in chunks, in grid)
                     if c_hit {
-                        let otpl = store.slots[oi].tpl
-                        let rk = cslot.HealthState.apply_hit(inout store.slots[oi].health_state, in otpl, 1.3f32, 48.0f32, cid)
-                        cstore.finalize_creature_victim_harm(oi, rk, true, false, cid, room_idx, inout store, in shortcuts, inout chunks, inout items, inout players, inout lizards, inout centipedes, inout cicadas, inout leeches, inout rot_pool, inout tier2, inout tier3, inout msc, inout watcher, inout out_cmds)
+                        if store.slots[oi].health_state.stun_ticks < 30u16 {
+                            store.slots[oi].health_state.stun_ticks = 30u16
+                        }
+                        let ohc = usize.from(store.slots[oi].chunk_indices[0usize])
+                        if (ohc < Vec.len(chunks.alive)) and chunks.alive[ohc] {
+                            let away = rwc.Vec2.normalized(rwc.Vec2.sub(rwc.Vec2.new(chunks.pos_x[ohc], chunks.pos_y[ohc]), head_pos))
+                            chunks.vel_x[ohc] = chunks.vel_x[ohc] + (away.x * 5.0f32)
+                            chunks.vel_y[ohc] = chunks.vel_y[ohc] + 2.5f32
+                        }
                     }
                 }
             }
@@ -354,15 +459,15 @@ pub fn step_watcher_species(
                 if !kept {
                     watcher_cr.SkyWhaleState.clear_rider(inout watcher.sky_whales[wi])
                 }
-            } else if deck_ok and near_p_ok and (near_p_idx < Vec.len(players.players)) and (!players.players[near_p_idx].watcher.riding_sky_whale) {
-                let pbi = usize.from(players.players[near_p_idx].body_chunk)
-                if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] and (players.players[near_p_idx].stun_ticks == 0i32) {
+            } else if deck_ok and prox_p_ok and (prox_p_idx < Vec.len(players.players)) and (!players.players[prox_p_idx].watcher.riding_sky_whale) {
+                let pbi = usize.from(players.players[prox_p_idx].body_chunk)
+                if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] and (players.players[prox_p_idx].stun_ticks == 0i32) {
                     let pp = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
                     if (math.abs_f32(pp.x - deck.x) <= 44.0f32) and (math.abs_f32(pp.y - deck.y) <= 28.0f32) and (chunks.vel_y[pbi] <= 1.5f32) {
-                        watcher.sky_whales[wi].rider_player_id = near_p_id
-                        players.players[near_p_idx].watcher.riding_sky_whale = true
-                        pchunks.BodyChunkTable.set_pos(inout chunks, players.players[near_p_idx].body_chunk, deck.x, deck.y)
-                        pchunks.BodyChunkTable.set_pos(inout chunks, players.players[near_p_idx].head_chunk, deck.x, deck.y + 17.0f32)
+                        watcher.sky_whales[wi].rider_player_id = prox_p_id
+                        players.players[prox_p_idx].watcher.riding_sky_whale = true
+                        pchunks.BodyChunkTable.set_pos(inout chunks, players.players[prox_p_idx].body_chunk, deck.x, deck.y)
+                        pchunks.BodyChunkTable.set_pos(inout chunks, players.players[prox_p_idx].head_chunk, deck.x, deck.y + 17.0f32)
                     }
                 }
             }
@@ -372,9 +477,9 @@ pub fn step_watcher_species(
             let disturbed = near_p_ok and (near_p_d2 <= (70.0f32 * 70.0f32))
             watcher_cr.FireSpriteState.step(inout watcher.fire_sprites[wi], head_c, disturbed, inout chunks)
             // Warmth from FireSprite eases hypothermia for nearby players (e.g. when combined with MSC)!
-            if near_p_ok and (near_p_idx < Vec.len(players.players)) and (near_p_d2 <= (140.0f32 * 140.0f32)) {
-                if math.is_finite_f32(players.players[near_p_idx].msc.hypothermia) and (players.players[near_p_idx].msc.hypothermia > 0.0f32) {
-                    players.players[near_p_idx].msc.hypothermia = math.max_f32(0.0f32, players.players[near_p_idx].msc.hypothermia - 0.008f32)
+            if prox_p_ok and (prox_p_idx < Vec.len(players.players)) and (prox_p_d2 <= (140.0f32 * 140.0f32)) {
+                if math.is_finite_f32(players.players[prox_p_idx].msc.hypothermia) and (players.players[prox_p_idx].msc.hypothermia > 0.0f32) {
+                    players.players[prox_p_idx].msc.hypothermia = math.max_f32(0.0f32, players.players[prox_p_idx].msc.hypothermia - 0.008f32)
                 }
             }
         }
@@ -410,11 +515,11 @@ pub fn step_watcher_species(
                 if !kept {
                     watcher_cr.BigMothState.release_rider(inout watcher.big_moths[wi])
                 }
-            } else if near_p_ok and (near_p_idx < Vec.len(players.players)) and (!players.players[near_p_idx].watcher.riding_moth) {
-                if players.players[near_p_idx].input.pckp and (players.players[near_p_idx].stun_ticks == 0i32) and (watcher.big_moths[wi].stamina > 0.15f32) and (near_p_d2 <= (44.0f32 * 44.0f32)) {
-                    watcher.big_moths[wi].rider_player_id = near_p_id
-                    players.players[near_p_idx].watcher.riding_moth = true
-                    players.players[near_p_idx].watcher.riding_moth_id = cid
+            } else if prox_p_ok and (prox_p_idx < Vec.len(players.players)) and (!players.players[prox_p_idx].watcher.riding_moth) {
+                if players.players[prox_p_idx].input.pckp and (players.players[prox_p_idx].stun_ticks == 0i32) and (watcher.big_moths[wi].stamina > 0.15f32) and (prox_p_d2 <= (44.0f32 * 44.0f32)) {
+                    watcher.big_moths[wi].rider_player_id = prox_p_id
+                    players.players[prox_p_idx].watcher.riding_moth = true
+                    players.players[prox_p_idx].watcher.riding_moth_id = cid
                 }
             }
         }
