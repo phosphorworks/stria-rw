@@ -969,6 +969,90 @@ impl VirtualMicrophone {
         }
     }
 
+    // Stops every active emitter across all rooms and buses (used when exiting gameplay to menus/sleep/death).
+    // Preserves slot & clip pin with pending_stop if stop_voice fails on a full SPSC ring so the next tick retries cleanly.
+    pub fn stop_all_emitters(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+    ) {
+        let n = Vec.len(self.emitters.slots)
+        for i in 0usize..n {
+            if !self.emitters.slots[i].active {
+                continue
+            }
+            let vid = self.emitters.slots[i].voice_id
+            var stop_ok = true
+            if saudio.VoiceId.is_valid(vid) {
+                saudio.MixerControl.stop_voice(inout mixer, vid) catch |_| {
+                    stop_ok = false
+                }
+            }
+            if !stop_ok {
+                self.emitters.slots[i].fading_out = true
+                self.emitters.slots[i].fade_gain = 0.0f32
+                self.emitters.slots[i].pending_stop = true
+                continue
+            }
+            let (cidx, bkt) = emit.EmitterPool.release_slot_ex(inout self.emitters, i)
+            sid.SoundLoader.unpin_clip_bucket(inout loader, cidx, bkt)
+        }
+    }
+
+    // Plays or refreshes coalesced loop-hint burst(s) with active upkeep so *_LOOP creature cues fade out smoothly
+    // instead of stacking endlessly or cutting off abruptly when triggered via one-shot sim hints.
+    fn play_loop_hint_burst(
+        inout self: Self,
+        inout mixer: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        name: Str,
+        room_idx: u32,
+        pos_x: f32,
+        pos_y: f32,
+        vol: f32,
+    ) -> emit.EmitterHandle needs Alloc fails rerr.RwAudioError {
+        let safe_vol = mods.clamp_f32(mods.sanitize_f32(vol, 0.0f32), 0.0f32, 4.0f32)
+        let safe_x = mods.sanitize_f32(pos_x, 0.0f32)
+        let safe_y = mods.sanitize_f32(pos_y, 0.0f32)
+        let sh = hash_ascii_lower(name)
+        let n_slots = Vec.len(self.emitters.slots)
+        var first_handle = emit.EmitterHandle.invalid()
+        for si in 0usize..n_slots {
+            if self.emitters.slots[si].active and
+                self.emitters.slots[si].require_active_upkeep and
+                (self.emitters.slots[si].room_idx == room_idx) and
+                (self.emitters.slots[si].sample_hash == sh) and
+                (!self.emitters.slots[si].pending_stop) {
+                self.emitters.slots[si].pos_x = safe_x
+                self.emitters.slots[si].pos_y = safe_y
+                self.emitters.slots[si].base_vol = self.emitters.slots[si].variant_vol * safe_vol
+                self.emitters.slots[si].alive_this_tick = true
+                self.emitters.slots[si].fading_out = false
+                self.emitters.slots[si].fade_gain = 1.0f32
+                if !emit.EmitterHandle.is_valid(first_handle) {
+                    first_handle = emit.EmitterHandle.{
+                        index: u32.trunc(si),
+                        generation: self.emitters.slots[si].generation,
+                    }
+                }
+            }
+        }
+        if emit.EmitterHandle.is_valid(first_handle) {
+            return first_handle
+        }
+        var slot = emit.EmitterSlot.empty()
+        slot.kind = emit.SoundEmitterKind.Positioned
+        slot.room_idx = room_idx
+        slot.pos_x = safe_x
+        slot.pos_y = safe_y
+        slot.looping = true
+        slot.require_active_upkeep = true
+        slot.alive_this_tick = true
+        slot.sample_hash = sh
+        Self.spawn_resolved_emitter(inout self, inout mixer, inout loader, in pack, name, slot, safe_vol, 1.0f32, svoice.BUS_SFX, 124u8)?
+    }
+
     // Consumes pkgs/sim SoundHintCmds (guaranteed ascending room_idx order) and triggers matching SoundIDs in the viewed room.
     pub fn consume_sim_hints(
         inout self: Self,
@@ -984,25 +1068,42 @@ impl VirtualMicrophone {
             if h.room_idx != self.viewed_room_idx {
                 continue
             }
-            let sname = match sid.sound_hint_to_name(h.sound_kind) {
-                .Some(nm) => nm,
+            let snd_id = match sid.sound_hint_to_id(h.sound_kind) {
+                .Some(id) => id,
                 .None => { continue }
             }
+            let sname = sid.SoundId.name(snd_id)
             match paudio.AudioPack.find_sound_id(in pack, sname) {
                 .Some(_) => {
-                    let handle = Self.play_sound(
-                        inout self,
-                        inout mixer,
-                        inout loader,
-                        in pack,
-                        sname,
-                        h.room_idx,
-                        h.pos_x,
-                        h.pos_y,
-                        h.volume,
-                        1.0f32,
-                    ) catch |_| {
-                        continue
+                    let handle = if sid.SoundId.is_loop_hint(snd_id) {
+                        Self.play_loop_hint_burst(
+                            inout self,
+                            inout mixer,
+                            inout loader,
+                            in pack,
+                            sname,
+                            h.room_idx,
+                            h.pos_x,
+                            h.pos_y,
+                            h.volume,
+                        ) catch |_| {
+                            continue
+                        }
+                    } else {
+                        Self.play_sound(
+                            inout self,
+                            inout mixer,
+                            inout loader,
+                            in pack,
+                            sname,
+                            h.room_idx,
+                            h.pos_x,
+                            h.pos_y,
+                            h.volume,
+                            1.0f32,
+                        ) catch |_| {
+                            continue
+                        }
                     }
                     if emit.EmitterHandle.is_valid(handle) {
                         dispatched = dispatched + 1u32

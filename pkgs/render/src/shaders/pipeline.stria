@@ -21,7 +21,7 @@ pub struct RoomShaderUniforms {
     cam_rect: f32x4,
     // rain_time, light_level, darkness, fog_amount
     env0: f32x4,
-    // water_level, water_depth, palette_fade, clouds_speed
+    // water_level, effect_darkness, palette_fade, clouds_speed
     env1: f32x4,
     // grime, effect_a_mix, effect_b_mix, blur_amount
     env2: f32x4,
@@ -62,7 +62,7 @@ pub struct RoomUniformData {
     darkness: f32,
     fog_amount: f32,
     water_level: f32,
-    water_depth: f32,
+    effect_darkness: f32,
     palette_fade: f32,
     clouds_speed: f32,
     grime: f32,
@@ -92,7 +92,7 @@ impl RoomUniformData {
             darkness: 0.0f32,
             fog_amount: 0.25f32,
             water_level: 0.0f32,
-            water_depth: 0.0f32,
+            effect_darkness: 0.0f32,
             palette_fade: 0.0f32,
             clouds_speed: 0.15f32,
             grime: 0.2f32,
@@ -128,7 +128,7 @@ impl RoomUniformData {
         bin.write_f32_le(inout out, 44usize, self.fog_amount)
 
         bin.write_f32_le(inout out, 48usize, self.water_level)
-        bin.write_f32_le(inout out, 52usize, self.water_depth)
+        bin.write_f32_le(inout out, 52usize, self.effect_darkness)
         bin.write_f32_le(inout out, 56usize, self.palette_fade)
         bin.write_f32_le(inout out, 60usize, self.clouds_speed)
 
@@ -218,20 +218,13 @@ fn sample_palette_dark(pal_arr: Sampler2DArray, u: f32, row_0_to_7: f32, fade: f
     gpu.mix(lit, dark, gpu.clamp(darkness, 0.0f32, 1.0f32))
 }
 
-// Remaps viewport screen UV to 1400x800 overscan _LevelTex UV (matching LightSource/WaterSurface/DeepWater.shader).
+// Remaps viewport screen UV to 1400x800 overscan _LevelTex UV using exact camera overscan origin (ov_x, ov_y, w, h)
+// so lighting, water, and depth clipping stay pixel-locked during camera lean (matching LightSource/WaterSurface/DeepWater.shader).
 fn level_uv_from_scr(scr_pos: f32x2, screen_size: f32x4, cam_rect: f32x4) -> f32x2 {
-    let u = if cam_rect.z > (screen_size.x + 0.5f32) {
-        let ov_x = 0.5f32 * (cam_rect.z - screen_size.x)
-        gpu.clamp(((scr_pos.x * screen_size.x) + ov_x) / cam_rect.z, 0.0004f32, 0.9996f32)
-    } else {
-        scr_pos.x
-    }
-    let v = if cam_rect.w > (screen_size.y + 0.5f32) {
-        let ov_y = 0.5f32 * (cam_rect.w - screen_size.y)
-        gpu.clamp(((scr_pos.y * screen_size.y) + ov_y) / cam_rect.w, 0.0004f32, 0.9996f32)
-    } else {
-        scr_pos.y
-    }
+    let w = if cam_rect.z > 0.5f32 { cam_rect.z } else { screen_size.x }
+    let h = if cam_rect.w > 0.5f32 { cam_rect.w } else { screen_size.y }
+    let u = gpu.clamp(((scr_pos.x * screen_size.x) - cam_rect.x) / w, 0.0004f32, 0.9996f32)
+    let v = gpu.clamp(((scr_pos.y * screen_size.y) - cam_rect.y) / h, 0.0004f32, 0.9996f32)
     f32x2.new(u, v)
 }
 
@@ -354,7 +347,14 @@ fn shade_level_terrain(
     // Linear Rain World depth fog: depth_i * fog_amt / 30.0, halved on foreground notFloorDark pixels.
     let floor_fac = if depth_i < 10.0f32 { gpu.mix(not_floor_dark, 1.0f32, 0.5f32) } else { 1.0f32 }
     let depth_fog = gpu.clamp((depth_i * floor_fac * fog_amt) / 30.0f32, 0.0f32, 1.0f32)
-    gpu.mix(rgb, fog_pal, depth_fog)
+    let lit_rgb = gpu.mix(rgb, fog_pal, depth_fog)
+    // Room effect Darkness (env1.y): darken terrain toward palette blackColor (2, 0) without breaking dry DarkPalette rows.
+    let eff_dark = gpu.clamp(env1.y, 0.0f32, 1.0f32)
+    if eff_dark > 0.001f32 {
+        let black_pal = sample_palette_dark(pal_tex, 2.5f32 / 32.0f32, 0.0f32, fade, darkness)
+        return gpu.mix(lit_rgb, black_pal, eff_dark * 0.92f32)
+    }
+    lit_rgb
 }
 
 // ---- 1. Basic & BasicAdditive ----
@@ -418,7 +418,12 @@ pub fn frag_level_color(
     let is_sky = ((lvl.r >= 0.996f32) and (lvl.g >= 0.996f32) and (lvl.b >= 0.996f32)) or (red <= 0.5f32)
 
     if is_sky {
-        let sky_pal = sample_palette_dark(pal_tex, 0.5f32 / 32.0f32, 0.0f32, fade, darkness)
+        var sky_pal = sample_palette_dark(pal_tex, 0.5f32 / 32.0f32, 0.0f32, fade, darkness)
+        let eff_dark = gpu.clamp(ubo.env1.y, 0.0f32, 1.0f32)
+        if eff_dark > 0.001f32 {
+            let black_pal = sample_palette_dark(pal_tex, 2.5f32 / 32.0f32, 0.0f32, fade, darkness)
+            sky_pal = gpu.mix(sky_pal, black_pal, eff_dark * 0.92f32)
+        }
         return f32x4.new(sky_pal.x * color.r, sky_pal.y * color.g, sky_pal.z * color.b, 1.0f32)
     }
 
@@ -872,7 +877,7 @@ pub fn frag_bloom(
     @binding(set = 0, binding = 0) in ubo: Uniform[RoomShaderUniforms],
     @binding(set = 0, binding = 5) in grab_tex: Sampler2D,
 ) -> f32x4 {
-    let radius = gpu.max(ubo.env2.w, 1.0f32) * 3.0f32
+    let radius = gpu.clamp(ubo.env2.w, 0.25f32, 2.0f32) * 3.0f32
     let dx = ubo.screen_size.z * radius
     let dy = ubo.screen_size.w * radius
 

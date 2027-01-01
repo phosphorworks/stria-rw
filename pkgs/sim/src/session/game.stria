@@ -59,6 +59,10 @@ pub const GHOST_MODE_KARMA_TO_MAX: u8 = 1u8
 pub const GHOST_MODE_KARMA_TO_MIN: u8 = 2u8
 pub const GHOST_MODE_VENGEANCE: u8 = 3u8
 
+pub const GAME_OVER_RESTART_LOCKOUT_TICKS: u16 = 40u16
+pub const GAME_OVER_PROMPT_SOUND_TICK: u16 = 20u16
+pub const GAME_OVER_AUTO_TIMEOUT_TICKS: u16 = 240u16
+
 @flat
 pub enum SimMode {
     ActiveRegion,
@@ -2396,7 +2400,7 @@ impl RoomSim {
             )
             self.scavenger_toll = toll_tmp
             self.scavenger_squad = squad_tmp
-            if is_coop_mode and (items.neurons_eaten_this_tick > 0u8) {
+            if items.neurons_eaten_this_tick > 0u8 {
                 for pi_ng in 0usize..Vec.len(players.players) {
                     if players.players[pi_ng].alive and (!players.players[pi_ng].dead) {
                         players.players[pi_ng].jolly.has_neuron_glow = true
@@ -3009,6 +3013,11 @@ pub struct WorldMeta {
     has_last_transition_karma: bool,
     ghost_encounter_mode: u8,
     dreams: dreams_mod.DreamsState,
+    game_over_grace_enabled: bool,
+    game_over_mode: bool,
+    game_over_prompt_sound_played: bool,
+    game_over_ticks: u16,
+    pending_death_process_state: ProcessState,
 }
 
 pub const MAX_CYCLE_KILLS: usize = 64usize
@@ -3060,6 +3069,13 @@ impl WorldMeta {
         }
         rwc.StateHasher.write_u8(inout h, process_state_id(self.process_state))
         rwc.StateHasher.write_bool(inout h, self.last_death_karma_reinforced)
+        if self.game_over_grace_enabled or self.game_over_mode {
+            rwc.StateHasher.write_u8(inout h, 0x47u8)
+            rwc.StateHasher.write_bool(inout h, self.game_over_grace_enabled)
+            rwc.StateHasher.write_bool(inout h, self.game_over_mode)
+            rwc.StateHasher.write_u32(inout h, u32.from(self.game_over_ticks))
+            rwc.StateHasher.write_u8(inout h, process_state_id(self.pending_death_process_state))
+        }
         if self.ghost_encounter_mode != GHOST_MODE_INCREASE_KARMA_CAP {
             rwc.StateHasher.write_u8(inout h, self.ghost_encounter_mode)
         }
@@ -3629,7 +3645,7 @@ fn step_rooms_slice_par(
     if (n == 0usize) or (task_budget <= 1u32) or (n <= 1usize) or (has_pw and (slice_w <= 64u32)) {
         for i in 0usize..n {
             RoomSim.step(inout r[i], in scenario, in ctx)
-            hc[i] = if Vec.len(r[i].out_cmds) > 0usize { 1u8 } else { 0u8 }
+            hc[i] = if (Vec.len(r[i].out_cmds) > 0usize) or (r[i].items.neurons_eaten_this_tick > 0u8) { 1u8 } else { 0u8 }
         }
         return
     }
@@ -4343,6 +4359,11 @@ impl SimWorld {
                 has_last_transition_karma: false,
                 ghost_encounter_mode: GHOST_MODE_INCREASE_KARMA_CAP,
                 dreams: init_dreams,
+                game_over_grace_enabled: false,
+                game_over_mode: false,
+                game_over_prompt_sound_played: false,
+                game_over_ticks: 0u16,
+                pending_death_process_state: ProcessState.DeathScreen,
             },
             rooms: move rms,
             room_to_slot: move room_to_slot,
@@ -4353,6 +4374,18 @@ impl SimWorld {
         w_out.meta.cycle_number = w_out.meta.save.cycle_number
         if from_existing_save {
             Self.sync_rooms_from_save(inout w_out)
+        }
+        // Canonical Player.cs:4695-4699: Watcher gains the_glow when ripple_level > 0.0.
+        let is_watcher_init = player_mod.slugcat_class_to_u8(cls) == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Watcher)
+        if is_watcher_init and (w_out.meta.save.ripple_level > 0.0f32) {
+            w_out.meta.save.the_glow = true
+        }
+        if w_out.meta.save.the_glow {
+            for r_gl in 0usize..Vec.len(w_out.rooms) {
+                for p_gl in 0usize..Vec.len(w_out.rooms[r_gl].players.players) {
+                    w_out.rooms[r_gl].players.players[p_gl].jolly.has_neuron_glow = true
+                }
+            }
         }
         Self.sync_room_names_from_save(inout w_out, in scenario)
         move w_out
@@ -4408,6 +4441,7 @@ impl SimWorld {
                         let pslot = RoomSim.spawn_player(inout w.rooms[sidx], spawned_id, p_cls, ox, base_y, 0i32)
                         if pslot < Vec.len(w.rooms[sidx].players.players) {
                             w.rooms[sidx].players.players[pslot].still_in_start_shelter = is_sh
+                            w.rooms[sidx].players.players[pslot].jolly.has_neuron_glow = w.meta.save.the_glow
                             w.rooms[sidx].players.players[pslot].jolly.is_pup = jolly_opts.players[pi].is_pup
                             w.rooms[sidx].players.players[pslot].jolly.back_spear_enabled = jolly_opts.players[pi].back_spear
                             w.rooms[sidx].players.players[pslot].jolly.override_campaign_stats = true
@@ -4843,6 +4877,11 @@ impl SimWorld {
                 has_last_transition_karma: false,
                 ghost_encounter_mode: GHOST_MODE_INCREASE_KARMA_CAP,
                 dreams: dreams_mod.DreamsState.new(),
+                game_over_grace_enabled: false,
+                game_over_mode: false,
+                game_over_prompt_sound_played: false,
+                game_over_ticks: 0u16,
+                pending_death_process_state: ProcessState.DeathScreen,
             },
             rooms: move rooms,
             room_to_slot: move room_to_slot,
@@ -5043,12 +5082,14 @@ impl SimWorld {
             }
             .None => {},
         }
+        let prev_grace = world.meta.game_over_grace_enabled
         let saved = core.replace(inout world.meta.save, save_mod.SaveState.new(0u8, ""))
         var next_w = if active_mods.jolly {
             Self.load_region_from_save_jolly(in scenario, reg_idx, move saved, cycle_length, in jolly_opts)
         } else {
             Self.load_region_from_save(in scenario, reg_idx, move saved, cycle_length)
         }
+        next_w.meta.game_over_grace_enabled = prev_grace
         next_w.meta.session_mode = mods_mod.SessionMode.Expedition
         next_w.meta.expedition_state = prev_exp
         next_w.meta.process_state = ProcessState.Game
@@ -5165,6 +5206,9 @@ impl SimWorld {
         save.moon_neurons_remaining = 5u8
         if (perks_mask & eexp.PERK_KARMA) != 0u32 {
             save.karma_reinforced = true
+        }
+        if (perks_mask & eexp.PERK_GLOW) != 0u32 {
+            save.the_glow = true
         }
 
         var w_exp = Self.finalize_init_with_save(
@@ -5419,6 +5463,9 @@ impl SimWorld {
     pub fn complete_hibernation(inout self: Self) {
         self.meta.hibernation_pending = false
         self.meta.last_death_karma_reinforced = false
+        self.meta.game_over_mode = false
+        self.meta.game_over_ticks = 0u16
+        self.meta.game_over_prompt_sound_played = false
         WorldMeta.reset_cycle_tracking(inout self.meta)
         self.meta.process_state = ProcessState.Game
     }
@@ -5535,6 +5582,9 @@ impl SimWorld {
                         save_mod.RegionState.set_shelter_state(inout self.meta.save.regions[ri], c.room_idx, broken, c.closed_fac)
                     }
                     .TriggerHibernation(c) => {
+                        if self.meta.game_over_mode {
+                            continue
+                        }
                         // Finding 16: snapshot shelter items, update live player food, reset rain/flood, open shelter door!
                         let den_name = scen.Scenario.room_name(in scenario, c.shelter_room_idx) catch |_| String.from_str("SHELTER")
                         let req = if self.meta.save.malnourished {
@@ -5789,6 +5839,9 @@ impl SimWorld {
                         }
                     }
                     .TriggerStarveHibernate(c) => {
+                        if self.meta.game_over_mode {
+                            continue
+                        }
                         let den_name = scen.Scenario.room_name(in scenario, c.shelter_room_idx) catch |_| String.from_str("SHELTER")
                         save_mod.SaveState.on_starve_hibernate(inout self.meta.save, String.as_str(den_name))
                         if self.meta.enabled_mods.msc and (player_mod.slugcat_class_to_u8(self.meta.slugcat_class) == player_mod.slugcat_class_to_u8(player_mod.SlugcatClass.Artificer)) {
@@ -6131,7 +6184,7 @@ impl SimWorld {
                             } else {
                                 GHOST_MODE_KARMA_TO_MAX
                             }
-                            if process_state_id(self.meta.process_state) == process_state_id(ProcessState.Game) {
+                            if (!self.meta.game_over_mode) and (process_state_id(self.meta.process_state) == process_state_id(ProcessState.Game)) {
                                 self.meta.process_state = ProcessState.GhostScreen
                             }
                         }
@@ -6201,6 +6254,14 @@ impl SimWorld {
                                 let _ = save_mod.SaveState.record_spinning_top(inout self.meta.save, u8.trunc(c.value))
                             } else if (c.event_kind == rcmd.WATCHER_EVENT_RIPPLE_BOOST) and (c.value > 0u32) and (c.value <= 400u32) {
                                 save_mod.SaveState.raise_ripple(inout self.meta.save, f32.from(c.value) * 0.01f32)
+                                if self.meta.save.ripple_level > 0.0f32 {
+                                    self.meta.save.the_glow = true
+                                    for p_gl in 0usize..Vec.len(self.rooms[sidx].players.players) {
+                                        if self.rooms[sidx].players.players[p_gl].alive {
+                                            self.rooms[sidx].players.players[p_gl].jolly.has_neuron_glow = true
+                                        }
+                                    }
+                                }
                             } else if c.event_kind == rcmd.WATCHER_EVENT_WARP_OPENED {
                                 save_mod.SaveState.record_warp_opened(inout self.meta.save)
                             } else if c.event_kind == rcmd.WATCHER_EVENT_PRINCE_ENCOUNTERED {
@@ -6228,15 +6289,78 @@ impl SimWorld {
                 }
             }
             Vec.clear(inout self.rooms[sidx].out_cmds)
+            if self.rooms[sidx].items.neurons_eaten_this_tick > 0u8 {
+                self.meta.save.the_glow = true
+                for p_gl in 0usize..Vec.len(self.rooms[sidx].players.players) {
+                    if self.rooms[sidx].players.players[p_gl].alive {
+                        self.rooms[sidx].players.players[p_gl].jolly.has_neuron_glow = true
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_game_over_grace_enabled(inout self: Self, enabled: bool) {
+        self.meta.game_over_grace_enabled = enabled
+    }
+
+    // Advances canonical GameOverMode into DeathScreen / ExpeditionGameOver / StoryStats once 40-tick lockout elapses.
+    pub fn confirm_game_over(inout self: Self) -> bool {
+        if (!self.meta.game_over_mode) or (self.meta.game_over_ticks < GAME_OVER_RESTART_LOCKOUT_TICKS) {
+            return false
+        }
+        self.meta.game_over_mode = false
+        self.meta.process_state = self.meta.pending_death_process_state
+        true
+    }
+
+    fn step_game_over_timer(inout self: Self) {
+        if !self.meta.game_over_mode {
+            return
+        }
+        if self.meta.game_over_ticks < 65535u16 {
+            self.meta.game_over_ticks = self.meta.game_over_ticks + 1u16
+        }
+        if self.meta.game_over_ticks >= GAME_OVER_AUTO_TIMEOUT_TICKS {
+            self.meta.game_over_mode = false
+            self.meta.process_state = self.meta.pending_death_process_state
         }
     }
 
     // Single source of truth for player death accounting and process transition (RainWorldGame.cs:1810-1843).
-    // Strictly guarded on ProcessState.Game so SaveState.on_death never double-fires on the same cycle.
+    // Strictly guarded on ProcessState.Game and !game_over_mode so SaveState.on_death never double-fires on the same cycle.
     fn apply_player_death(inout self: Self, in scenario: scen.Scenario, death_room_idx: u32, death_player_id: u32) needs Alloc {
-        if process_state_id(self.meta.process_state) != process_state_id(ProcessState.Game) {
+        if (process_state_id(self.meta.process_state) != process_state_id(ProcessState.Game)) or self.meta.game_over_mode {
             return
         }
+        // Emit canonical Slugcat_Die SFX hint at the player's death coordinates (Player.cs:6742).
+        var dx: f32 = 80.0f32
+        var dy: f32 = 40.0f32
+        match Self.room_slot(in self, death_room_idx) {
+            .Some(dsl) => {
+                for pi in 0usize..Vec.len(self.rooms[dsl].players.players) {
+                    if self.rooms[dsl].players.players[pi].alive and (self.rooms[dsl].players.players[pi].player_id == death_player_id) {
+                        let bi = usize.from(self.rooms[dsl].players.players[pi].body_chunk)
+                        if (bi < Vec.len(self.rooms[dsl].chunks.alive)) and self.rooms[dsl].chunks.alive[bi] {
+                            dx = self.rooms[dsl].chunks.pos_x[bi]
+                            dy = self.rooms[dsl].chunks.pos_y[bi]
+                        }
+                        break
+                    }
+                }
+            }
+            .None => {},
+        }
+        Vec.push(inout self.sound_hints, rcmd.SoundHintCmd.{
+            room_idx: death_room_idx,
+            sound_kind: rcmd.SOUND_HINT_SLUGCAT_DIE,
+            pad0: 0u16,
+            pos_x: dx,
+            pos_y: dy,
+            volume: 1.0f32,
+        })
+        self.meta.sound_hint_count = self.meta.sound_hint_count + 1u64
+
         let is_exp = mods_mod.session_mode_to_u8(self.meta.session_mode) == mods_mod.session_mode_to_u8(mods_mod.SessionMode.Expedition)
         var exp_perma = false
         if is_exp {
@@ -6260,12 +6384,20 @@ impl SimWorld {
         self.meta.has_last_transition_karma = true
         save_mod.SaveState.on_death(inout self.meta.save)
         let is_hunter_perma = (!is_exp) and (rcmd.campaign_ending_to_u8(self.meta.save.campaign_completed) == rcmd.campaign_ending_to_u8(rcmd.CampaignEnding.HunterPermadeath))
-        self.meta.process_state = if exp_perma {
+        let target_state = if exp_perma {
             ProcessState.ExpeditionGameOver
         } else if is_hunter_perma {
             ProcessState.StoryStats
         } else {
             ProcessState.DeathScreen
+        }
+        if self.meta.game_over_grace_enabled {
+            self.meta.game_over_mode = true
+            self.meta.game_over_ticks = 0u16
+            self.meta.game_over_prompt_sound_played = false
+            self.meta.pending_death_process_state = target_state
+        } else {
+            self.meta.process_state = target_state
         }
     }
 
@@ -7575,7 +7707,7 @@ impl SimWorld {
         }
         for i in 0usize..n {
             RoomSim.step(inout self.rooms[i], in scenario, in ctx)
-            self.room_has_cmds[i] = if Vec.len(self.rooms[i].out_cmds) > 0usize { 1u8 } else { 0u8 }
+            self.room_has_cmds[i] = if (Vec.len(self.rooms[i].out_cmds) > 0usize) or (self.rooms[i].items.neurons_eaten_this_tick > 0u8) { 1u8 } else { 0u8 }
         }
         Self.commit_all_room_cmds_impl(inout self, in scenario, true)
         let m6c_active = (mods_mod.session_mode_to_u8(self.meta.session_mode) != 0u8) or
@@ -7587,6 +7719,7 @@ impl SimWorld {
         }
         Self.check_post_step_campaign_events(inout self)
         Self.check_single_player_death_safety_net(inout self, in scenario)
+        Self.step_game_over_timer(inout self)
         self.meta.tick = tick + 1u32
     }
 
@@ -7623,7 +7756,7 @@ impl SimWorld {
         if (num_threads <= 1u32) or (n <= 1usize) {
             for i in 0usize..n {
                 RoomSim.step(inout self.rooms[i], in scenario, in ctx)
-                self.room_has_cmds[i] = if Vec.len(self.rooms[i].out_cmds) > 0usize { 1u8 } else { 0u8 }
+                self.room_has_cmds[i] = if (Vec.len(self.rooms[i].out_cmds) > 0usize) or (self.rooms[i].items.neurons_eaten_this_tick > 0u8) { 1u8 } else { 0u8 }
             }
         } else {
             if Vec.len(self.room_weights) != n {
@@ -7656,6 +7789,7 @@ impl SimWorld {
         }
         Self.check_post_step_campaign_events(inout self)
         Self.check_single_player_death_safety_net(inout self, in scenario)
+        Self.step_game_over_timer(inout self)
         self.meta.tick = tick + 1u32
     }
 
@@ -7795,6 +7929,7 @@ impl OverWorld {
         }
 
         let saved = core.replace(inout world.meta.save, save_mod.SaveState.new(0u8, ""))
+        let prev_grace = world.meta.game_over_grace_enabled
         let prev_rain = world.meta.global_rain
         let cycle_len = if world.meta.base_cycle_length > 0i32 { world.meta.base_cycle_length } else { prev_rain.cycle.cycle_length }
         let prev_tick = world.meta.tick
@@ -7838,6 +7973,7 @@ impl OverWorld {
         next_world.meta.jolly_options = prev_jolly_opts
         next_world.meta.jolly_shared_quarters = prev_jolly_quarters
         next_world.meta.expedition_state = prev_exp_state
+        next_world.meta.game_over_grace_enabled = prev_grace
         SimWorld.sync_rooms_from_save(inout next_world)
 
         // Reposition player(s) on the opposite side of mid_x (from_left=true -> spawn right, from_left=false -> spawn left)
@@ -8040,6 +8176,7 @@ impl OverWorld {
         }
 
         let saved = core.replace(inout world.meta.save, save_mod.SaveState.new(0u8, ""))
+        let prev_grace = world.meta.game_over_grace_enabled
         let prev_rain = world.meta.global_rain
         let cycle_len = if world.meta.base_cycle_length > 0i32 { world.meta.base_cycle_length } else { prev_rain.cycle.cycle_length }
         let prev_tick = world.meta.tick
@@ -8075,6 +8212,7 @@ impl OverWorld {
         next_world.meta.jolly_options = prev_jolly_opts
         next_world.meta.jolly_shared_quarters = prev_jolly_quarters
         next_world.meta.expedition_state = prev_exp_state
+        next_world.meta.game_over_grace_enabled = prev_grace
         SimWorld.sync_rooms_from_save(inout next_world)
 
         let actual_dest_room = next_world.meta.player_room_idx
