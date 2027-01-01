@@ -241,7 +241,7 @@ fn decode_level_depth(lvl: f32x4) -> f32 {
     let idx = gpu.max(r_adj - 1.0f32, 0.0f32)
     let layer = gpu.floor(idx / 30.0f32)
     let d = idx - (layer * 30.0f32)
-    gpu.clamp(d / 29.0f32, 0.0f32, 1.0f32)
+    gpu.clamp(d / 30.0f32, 0.0f32, 1.0f32)
 }
 
 // Evaluates Rain World LevelColor shading for a non-sky terrain pixel at (uv, lvl).
@@ -268,10 +268,12 @@ fn shade_level_terrain(
         not_floor_dark = 0.0f32
         green = green - 16.0f32
     }
-    var effect_col = green
+    var is_colored_prop = false
     if green >= 7.5f32 {
-        effect_col = 100.0f32
         green = green - 8.0f32
+        if lvl.b > 0.002f32 {
+            is_colored_prop = true
+        }
     }
 
     let is_sunlit = red > 90.5f32
@@ -307,18 +309,22 @@ fn shade_level_terrain(
     }
     var rgb = gpu.mix(col_sun, col_shad, shadow)
 
-    // Rainbow grime strip (PNG row 1, dark row 9) applied where green >= 4.
+    // Rainbow grime strip (PNG row 1, dark row 9) applied where bit 2 (green >= 4) is set.
+    // Always subtract 4.0 so g == 5, 6, 7 preserve their Effect Color A / B / 3 below.
     let grime_amt = gpu.clamp(env2.x, 0.0f32, 1.0f32)
-    if (green >= 3.5f32) and (grime_amt > 0.005f32) {
-        let g_uv = f32x2.new(gpu.fract(uv.x * 2.0f32), gpu.fract(uv.y * 2.0f32))
-        let gn = Sampler2D.sample(noise_tex, g_uv).r
-        let rbcol = (gpu.sin((env0.x + (gn * 4.0f32) + (depth_i / 12.0f32)) * 6.2831853f32) * 0.5f32) + 0.5f32
-        let grime_col = sample_palette_dark(pal_tex, (5.5f32 + (rbcol * 25.0f32)) / 32.0f32, 1.0f32, fade, darkness)
-        rgb = gpu.mix(rgb, grime_col, 0.2f32 * grime_amt)
+    if green >= 3.5f32 {
+        if grime_amt > 0.005f32 {
+            let g_uv = f32x2.new(gpu.fract(uv.x * 2.0f32), gpu.fract(uv.y * 2.0f32))
+            let gn = Sampler2D.sample(noise_tex, g_uv).r
+            let rbcol = (gpu.sin((env0.x + (gn * 4.0f32) + (depth_i / 12.0f32)) * 6.2831853f32) * 0.5f32) + 0.5f32
+            let grime_col = sample_palette_dark(pal_tex, (5.5f32 + (rbcol * 25.0f32)) / 32.0f32, 1.0f32, fade, darkness)
+            rgb = gpu.mix(rgb, grime_col, 0.2f32 * grime_amt)
+        }
+        green = green - 4.0f32
     }
 
-    // Colored props (effect_col == 100): sample prop decal palette from top row (y = 0) of level_tex.
-    if effect_col > 50.0f32 {
+    // Colored props (bit 3 with lvl.b > 0.002): sample prop decal palette from top row (y = 0) of level_tex.
+    if is_colored_prop {
         let b_idx = gpu.floor((lvl.b * 255.0f32) + 0.5f32)
         let decal_u = gpu.clamp((255.5f32 - b_idx) / 1400.0f32, 0.0004f32, 0.9996f32)
         var decal_col = Sampler2D.sample(level_tex, f32x2.new(decal_u, 0.5f32 / 800.0f32)).rgb
@@ -342,6 +348,11 @@ fn shade_level_terrain(
         let eff_col = gpu.mix(eff_near, eff_far, gpu.clamp(depth_i / 30.0f32, 0.0f32, 1.0f32))
         let eff_mix = if green < 1.5f32 { gpu.clamp(env2.y, 0.0f32, 1.0f32) } else { gpu.clamp(env2.z, 0.0f32, 1.0f32) }
         rgb = gpu.mix(rgb, eff_col, gpu.clamp(lvl.b * eff_mix, 0.0f32, 1.0f32))
+    } else if (green > 2.5f32) and (green < 3.5f32) and (lvl.b > 0.004f32) {
+        // Effect Color 3 (green == 3): palette-independent white/highlight tint modulated by shadow and lvl.b.
+        let hl_shade = (1.0f32 - (shadow * 0.35f32)) * (1.0f32 - (darkness * 0.5f32))
+        let hl_col = f32x3.new(hl_shade, hl_shade, hl_shade)
+        rgb = gpu.mix(rgb, hl_col, gpu.clamp(lvl.b, 0.0f32, 1.0f32))
     }
 
     // Linear Rain World depth fog: depth_i * fog_amt / 30.0, halved on foreground notFloorDark pixels.
@@ -838,7 +849,7 @@ pub fn frag_death_rain(
     f32x4.new(color.r, color.g, color.b, alpha)
 }
 
-// ---- 13. CustomDepth (clips sprite pixel against _LevelTex terrain depth) ----
+// ---- 13. CustomDepth (clips decal pixels against [from_depth, to_depth], rejects sky, and applies noise alpha) ----
 
 @fragment
 pub fn frag_custom_depth(
@@ -849,21 +860,36 @@ pub fn frag_custom_depth(
     @binding(set = 0, binding = 0) in ubo: Uniform[RoomShaderUniforms],
     @binding(set = 0, binding = 1) in main_tex: Sampler2D,
     @binding(set = 0, binding = 2) in level_tex: Sampler2D,
+    @binding(set = 0, binding = 4) in noise_tex: Sampler2D,
 ) -> f32x4 {
     let lvl = Sampler2D.sample(level_tex, level_uv_from_scr(scr_pos, ubo.screen_size, ubo.cam_rect))
-    let lvl_depth = decode_level_depth(lvl)
-    if lvl_depth < params.x {
+    let red = gpu.floor((lvl.r * 255.0f32) + 0.5f32)
+    let is_sky = ((lvl.r >= 0.996f32) and (lvl.g >= 0.996f32) and (lvl.b >= 0.996f32)) or (red <= 0.5f32)
+    if is_sky {
         gpu.discard()
     }
-    if (params.y > 0.001f32) and (lvl_depth > params.y) {
+    let lvl_depth = decode_level_depth(lvl)
+    if lvl_depth >= 0.98f32 {
+        gpu.discard()
+    }
+    let lo = gpu.clamp(params.x, 0.0f32, 0.97f32)
+    let hi = gpu.clamp(gpu.max(lo, params.y), lo, 0.97f32)
+    if (lvl_depth < (lo - 0.005f32)) or (lvl_depth > (hi + 0.005f32)) {
         gpu.discard()
     }
     let tex = Sampler2D.sample(main_tex, uv)
-    let out_c = tex * color
-    if out_c.a <= 0.01f32 {
+    var alpha = tex.a * color.a
+    let noise_amt = gpu.clamp(params.z, 0.0f32, 1.0f32)
+    if noise_amt > 0.005f32 {
+        let n_uv = f32x2.new(gpu.fract(uv.x * 3.0f32), gpu.fract(uv.y * 3.0f32))
+        let n_val = Sampler2D.sample(noise_tex, n_uv).r
+        let n_mod = gpu.mix(1.0f32, gpu.smoothstep(0.15f32, 0.85f32, n_val), noise_amt * 0.65f32)
+        alpha = alpha * n_mod
+    }
+    if alpha <= 0.01f32 {
         gpu.discard()
     }
-    out_c
+    f32x4.new(tex.r * color.r, tex.g * color.g, tex.b * color.b, alpha)
 }
 
 // ---- 14. Bloom (multi-tap cross blur on _GrabTexture for bright additive highlights) ----
