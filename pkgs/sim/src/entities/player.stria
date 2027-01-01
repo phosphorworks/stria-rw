@@ -21,6 +21,7 @@ import world/cmd as rcmd
 pub const SLUGCAT_HEAD_RAD: f32 = 9.0f32
 pub const SLUGCAT_BODY_RAD: f32 = 8.0f32
 pub const SLUGCAT_MASS: f32 = 0.7f32
+pub const SLUGCAT_CHUNK_MASS: f32 = 0.35f32
 pub const SLUGCAT_CHUNK_DIST_STAND: f32 = 17.0f32
 pub const SLUGCAT_CHUNK_DIST_CROUCH: f32 = 12.0f32
 pub const INVALID_HELD_CREATURE: u32 = 0xFFFF_FFFFu32
@@ -287,6 +288,11 @@ pub fn slugcat_mass(c: SlugcatClass) -> f32 {
     SLUGCAT_MASS * SlugcatStats.for_class(c, false).body_weight_fac
 }
 
+// Per-chunk mass matching Player.cs:4640-4643 (0.7f * bodyWeightFac / 2f = 0.35f * bodyWeightFac).
+pub fn slugcat_chunk_mass(c: SlugcatClass) -> f32 {
+    (SLUGCAT_MASS * 0.5f32) * SlugcatStats.for_class(c, false).body_weight_fac
+}
+
 pub fn slugcat_lung_drain_mult(c: SlugcatClass) -> f32 {
     SlugcatStats.for_class(c, false).lungs_fac
 }
@@ -455,6 +461,7 @@ pub enum AnimationIndex {
     DownOnFours,
     SurfaceSwim,
     DeepSwim,
+    BeamTip,
 }
 
 pub fn animation_to_u8(a: AnimationIndex) -> u8 {
@@ -473,6 +480,7 @@ pub fn animation_to_u8(a: AnimationIndex) -> u8 {
         .DownOnFours => 11u8,
         .SurfaceSwim => 12u8,
         .DeepSwim => 13u8,
+        .BeamTip => 14u8,
     }
 }
 
@@ -1193,7 +1201,15 @@ pub struct Player {
     crawl_turn_delay: u8,
     long_belly_slide: bool,
     whiplash_jump: bool,
-    pad_mush: u16,
+    standing: bool,
+    slide_up_pole: u8,
+    slow_movement_stun: u8,
+    danger_grasp_last_pckp: bool,
+    danger_grasp_has_target: bool,
+    pad_mush: u8,
+    drown: f32,
+    danger_grasp_target_x: f32,
+    danger_grasp_target_y: f32,
 }
 
 impl Player {
@@ -1231,7 +1247,7 @@ impl Player {
         y: f32,
         food: i32,
     ) -> Self needs Alloc {
-        let pmass = slugcat_mass(cls)
+        let pmass = slugcat_chunk_mass(cls)
         let head = pchunks.BodyChunkTable.add_chunk(
             inout chunks,
             x,
@@ -1324,7 +1340,15 @@ impl Player {
             crawl_turn_delay: 0u8,
             long_belly_slide: false,
             whiplash_jump: false,
-            pad_mush: 0u16,
+            standing: true,
+            slide_up_pole: 0u8,
+            slow_movement_stun: 0u8,
+            danger_grasp_last_pckp: false,
+            danger_grasp_has_target: false,
+            pad_mush: 0u8,
+            drown: 0.0f32,
+            danger_grasp_target_x: 0.0f32,
+            danger_grasp_target_y: 0.0f32,
         }
     }
 
@@ -1413,6 +1437,18 @@ impl Player {
             rwc.StateHasher.write_bool(inout h, self.long_belly_slide)
             rwc.StateHasher.write_bool(inout h, self.whiplash_jump)
         }
+        if (!self.standing) or (self.slide_up_pole != 0u8) or (self.slow_movement_stun != 0u8) or self.danger_grasp_last_pckp or (self.drown > 0.0f32) {
+            rwc.StateHasher.write_bool(inout h, self.standing)
+            rwc.StateHasher.write_u8(inout h, self.slide_up_pole)
+            rwc.StateHasher.write_u8(inout h, self.slow_movement_stun)
+            rwc.StateHasher.write_bool(inout h, self.danger_grasp_last_pckp)
+            rwc.StateHasher.write_f32(inout h, self.drown)
+        }
+        if self.danger_grasp_has_target {
+            rwc.StateHasher.write_bool(inout h, true)
+            rwc.StateHasher.write_f32(inout h, self.danger_grasp_target_x)
+            rwc.StateHasher.write_f32(inout h, self.danger_grasp_target_y)
+        }
     }
 }
 
@@ -1481,6 +1517,31 @@ fn has_horizontal_beam_opt(
     items_mod.ItemStore.has_stuck_spear_pole_at(in items, tx, ty)
 }
 
+// Counts how many of the 4 opposite 8-neighbor pairs (N/S, E/W, NE/SW, SE/NW) are both solid (Player.cs:12141-12151).
+fn count_corridor_opposite_pairs(
+    use_grid: bool,
+    in grid: rwc.RoomTileGrid,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    tx: i32,
+    ty: i32,
+) -> i32 {
+    var pairs: i32 = 0i32
+    let n = player_query_tile(use_grid, in grid, in scenario, in rm, tx, ty + 1i32).terrain == pworld.TERRAIN_SOLID
+    let s = player_query_tile(use_grid, in grid, in scenario, in rm, tx, ty - 1i32).terrain == pworld.TERRAIN_SOLID
+    let e = player_query_tile(use_grid, in grid, in scenario, in rm, tx + 1i32, ty).terrain == pworld.TERRAIN_SOLID
+    let w = player_query_tile(use_grid, in grid, in scenario, in rm, tx - 1i32, ty).terrain == pworld.TERRAIN_SOLID
+    let ne = player_query_tile(use_grid, in grid, in scenario, in rm, tx + 1i32, ty + 1i32).terrain == pworld.TERRAIN_SOLID
+    let sw = player_query_tile(use_grid, in grid, in scenario, in rm, tx - 1i32, ty - 1i32).terrain == pworld.TERRAIN_SOLID
+    let se = player_query_tile(use_grid, in grid, in scenario, in rm, tx + 1i32, ty - 1i32).terrain == pworld.TERRAIN_SOLID
+    let nw = player_query_tile(use_grid, in grid, in scenario, in rm, tx - 1i32, ty + 1i32).terrain == pworld.TERRAIN_SOLID
+    if n and s { pairs = pairs + 1i32 }
+    if e and w { pairs = pairs + 1i32 }
+    if ne and sw { pairs = pairs + 1i32 }
+    if se and nw { pairs = pairs + 1i32 }
+    pairs
+}
+
 fn is_corridor_tile_opt(use_grid: bool, in grid: rwc.RoomTileGrid, in scenario: scen.Scenario, in rm: pworld.RoomEntry, tx: i32, ty: i32) -> bool {
     let c = player_query_tile(use_grid, in grid, in scenario, in rm, tx, ty)
     if c.terrain == pworld.TERRAIN_SOLID {
@@ -1488,9 +1549,133 @@ fn is_corridor_tile_opt(use_grid: bool, in grid: rwc.RoomTileGrid, in scenario: 
     }
     let l = player_query_tile(use_grid, in grid, in scenario, in rm, tx - 1i32, ty).terrain == pworld.TERRAIN_SOLID
     let r = player_query_tile(use_grid, in grid, in scenario, in rm, tx + 1i32, ty).terrain == pworld.TERRAIN_SOLID
-    let u = player_query_tile(use_grid, in grid, in scenario, in rm, tx, ty + 1i32).terrain == pworld.TERRAIN_SOLID
-    let d = player_query_tile(use_grid, in grid, in scenario, in rm, tx, ty - 1i32).terrain == pworld.TERRAIN_SOLID
-    (l and r) or (u and d)
+    if l and r {
+        return true
+    }
+    count_corridor_opposite_pairs(use_grid, in grid, in scenario, in rm, tx, ty) >= 2i32
+}
+
+// Checks both head and body chunks for corridor enclosure, L-corners, and T-junctions (Player.cs:12141-12186).
+fn is_in_corridor_pair_opt(
+    use_grid: bool,
+    in grid: rwc.RoomTileGrid,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    head_tx: i32,
+    head_ty: i32,
+    body_tx: i32,
+    body_ty: i32,
+) -> bool {
+    let h_ew = (player_query_tile(use_grid, in grid, in scenario, in rm, head_tx - 1i32, head_ty).terrain == pworld.TERRAIN_SOLID) and
+        (player_query_tile(use_grid, in grid, in scenario, in rm, head_tx + 1i32, head_ty).terrain == pworld.TERRAIN_SOLID)
+    let b_ew = (player_query_tile(use_grid, in grid, in scenario, in rm, body_tx - 1i32, body_ty).terrain == pworld.TERRAIN_SOLID) and
+        (player_query_tile(use_grid, in grid, in scenario, in rm, body_tx + 1i32, body_ty).terrain == pworld.TERRAIN_SOLID)
+    if h_ew or b_ew {
+        return true
+    }
+    let head_cell = player_query_tile(use_grid, in grid, in scenario, in rm, head_tx, head_ty)
+    let body_cell = player_query_tile(use_grid, in grid, in scenario, in rm, body_tx, body_ty)
+    // Player.cs:12182: chunks on a slope skip diagonal/multi-pair corridor entry (keeping vertical E/W shafts only).
+    if (head_cell.terrain == pworld.TERRAIN_SLOPE) or (body_cell.terrain == pworld.TERRAIN_SLOPE) {
+        return false
+    }
+    if (head_cell.terrain == pworld.TERRAIN_SOLID) and (body_cell.terrain == pworld.TERRAIN_SOLID) {
+        return false
+    }
+    if (head_tx == body_tx) and (head_ty == body_ty) {
+        // Avoid double-counting a single diagonal floor+wall corner pair when both chunks share one tile!
+        let h_ns = (player_query_tile(use_grid, in grid, in scenario, in rm, head_tx, head_ty + 1i32).terrain == pworld.TERRAIN_SOLID) and
+            (player_query_tile(use_grid, in grid, in scenario, in rm, head_tx, head_ty - 1i32).terrain == pworld.TERRAIN_SOLID)
+        return h_ns or (count_corridor_opposite_pairs(use_grid, in grid, in scenario, in rm, head_tx, head_ty) >= 2i32)
+    }
+    let total_pairs = count_corridor_opposite_pairs(use_grid, in grid, in scenario, in rm, head_tx, head_ty) +
+    count_corridor_opposite_pairs(use_grid, in grid, in scenario, in rm, body_tx, body_ty)
+    total_pairs > 1i32
+}
+
+// Player.cs:9679-9729 GravitateToOpening: gently pulls the nearest chunk into a 1-tile wall, floor, or ceiling opening.
+fn gravitate_to_opening(
+    hi: usize,
+    bi: usize,
+    in input: PlayerInput,
+    eff_gravity: f32,
+    inout chunks: pchunks.BodyChunkTable,
+    use_grid: bool,
+    in grid: rwc.RoomTileGrid,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+) {
+    let head_t = rwc.pos_to_tile(rwc.Vec2.new(chunks.pos_x[hi], chunks.pos_y[hi]))
+    let body_t = rwc.pos_to_tile(rwc.Vec2.new(chunks.pos_x[bi], chunks.pos_y[bi]))
+    let pull_mag = rwc.lerp(0.5f32, 1.0f32, math.clamp_f32(eff_gravity, 0.0f32, 1.0f32))
+    let center_k = rwc.lerp(0.01f32, 0.1f32, math.clamp_f32(eff_gravity, 0.0f32, 1.0f32))
+    if (input.x != 0i8) and (input.y == 0i8) {
+        let dx = i32.from(input.x)
+        var base_t = head_t
+        var ok = false
+        for pass_i in 0usize..2usize {
+            let ct = if pass_i == 0usize { head_t } else { body_t }
+            let open_fwd = player_query_tile(use_grid, in grid, in scenario, in rm, ct.x + dx, ct.y).terrain != pworld.TERRAIN_SOLID
+            let wall_up = player_query_tile(use_grid, in grid, in scenario, in rm, ct.x + dx, ct.y + 1i32).terrain == pworld.TERRAIN_SOLID
+            let wall_dn = player_query_tile(use_grid, in grid, in scenario, in rm, ct.x + dx, ct.y - 1i32).terrain == pworld.TERRAIN_SOLID
+            let already_h = (player_query_tile(use_grid, in grid, in scenario, in rm, ct.x, ct.y + 1i32).terrain == pworld.TERRAIN_SOLID) and
+                (player_query_tile(use_grid, in grid, in scenario, in rm, ct.x, ct.y - 1i32).terrain == pworld.TERRAIN_SOLID)
+            if open_fwd and wall_up and wall_dn and (!already_h) {
+                base_t = ct
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            return
+        }
+        let target = rwc.tile_center(base_t.x + dx, base_t.y)
+        let dh = math.sqrt_f32(((chunks.pos_x[hi] - target.x) * (chunks.pos_x[hi] - target.x)) + ((chunks.pos_y[hi] - target.y) * (chunks.pos_y[hi] - target.y)))
+        let db = math.sqrt_f32(((chunks.pos_x[bi] - target.x) * (chunks.pos_x[bi] - target.x)) + ((chunks.pos_y[bi] - target.y) * (chunks.pos_y[bi] - target.y)))
+        let near_i = if dh <= db { hi } else { bi }
+        let dir = rwc.Vec2.normalized(rwc.Vec2.new(target.x - chunks.pos_x[near_i], target.y - chunks.pos_y[near_i]))
+        chunks.vel_x[near_i] = chunks.vel_x[near_i] + (dir.x * pull_mag)
+        chunks.vel_y[near_i] = chunks.vel_y[near_i] + (dir.y * pull_mag)
+        let hc_c = rwc.tile_center(head_t.x, head_t.y)
+        let bc_c = rwc.tile_center(body_t.x, body_t.y)
+        chunks.vel_y[hi] = chunks.vel_y[hi] - ((chunks.pos_y[hi] - hc_c.y) * center_k)
+        chunks.vel_y[bi] = chunks.vel_y[bi] - ((chunks.pos_y[bi] - bc_c.y) * center_k)
+    } else if (input.y != 0i8) and (input.x == 0i8) {
+        let dy = i32.from(input.y)
+        var base_t = head_t
+        var ok = false
+        for pass_i in 0usize..2usize {
+            let ct = if (dy < 0i32) {
+                if pass_i == 0usize { body_t } else { head_t }
+            } else {
+                if pass_i == 0usize { head_t } else { body_t }
+            }
+            let open_v = player_query_tile(use_grid, in grid, in scenario, in rm, ct.x, ct.y + dy).terrain != pworld.TERRAIN_SOLID
+            let wall_r = player_query_tile(use_grid, in grid, in scenario, in rm, ct.x + 1i32, ct.y + dy).terrain == pworld.TERRAIN_SOLID
+            let wall_l = player_query_tile(use_grid, in grid, in scenario, in rm, ct.x - 1i32, ct.y + dy).terrain == pworld.TERRAIN_SOLID
+            let already_v = (player_query_tile(use_grid, in grid, in scenario, in rm, ct.x + 1i32, ct.y).terrain == pworld.TERRAIN_SOLID) and
+                (player_query_tile(use_grid, in grid, in scenario, in rm, ct.x - 1i32, ct.y).terrain == pworld.TERRAIN_SOLID)
+            if open_v and wall_r and wall_l and (!already_v) {
+                base_t = ct
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            return
+        }
+        let target = rwc.tile_center(base_t.x, base_t.y + dy)
+        let dh = math.sqrt_f32(((chunks.pos_x[hi] - target.x) * (chunks.pos_x[hi] - target.x)) + ((chunks.pos_y[hi] - target.y) * (chunks.pos_y[hi] - target.y)))
+        let db = math.sqrt_f32(((chunks.pos_x[bi] - target.x) * (chunks.pos_x[bi] - target.x)) + ((chunks.pos_y[bi] - target.y) * (chunks.pos_y[bi] - target.y)))
+        let near_i = if dh <= db { hi } else { bi }
+        let dir = rwc.Vec2.normalized(rwc.Vec2.new(target.x - chunks.pos_x[near_i], target.y - chunks.pos_y[near_i]))
+        chunks.vel_x[near_i] = chunks.vel_x[near_i] + (dir.x * pull_mag)
+        chunks.vel_y[near_i] = chunks.vel_y[near_i] + (dir.y * pull_mag)
+        let hc_c = rwc.tile_center(head_t.x, head_t.y)
+        let bc_c = rwc.tile_center(body_t.x, body_t.y)
+        chunks.vel_x[hi] = chunks.vel_x[hi] - ((chunks.pos_x[hi] - hc_c.x) * center_k)
+        chunks.vel_x[bi] = chunks.vel_x[bi] - ((chunks.pos_x[bi] - bc_c.x) * center_k)
+    }
 }
 
 pub struct PlayerStore {
@@ -1988,17 +2173,37 @@ impl PlayerStore {
                 let pn = Vec.len(self.players)
                 for pi in 0usize..pn {
                     if self.players[pi].alive and (self.players[pi].player_id == arr.entity_idx) {
+                        // Player.cs:6978, 6990-6994 SpitOutOfShortCut: align chunks along real entrance opening dir and clear still_in_start_shelter!
                         let dest = rwc.tile_center(arr.tile_x, arr.tile_y)
+                        let (hdx, hdy) = env_mod.ShortcutHandler.shortcut_entrance_hole_dir(in scenario, in rm, arr.tile_x, arr.tile_y)
                         let hc = self.players[pi].head_chunk
                         let bc = self.players[pi].body_chunk
-                        pchunks.BodyChunkTable.set_pos(inout chunks, hc, dest.x, dest.y + 8.0f32)
-                        pchunks.BodyChunkTable.set_pos(inout chunks, bc, dest.x, dest.y)
-                        chunks.collide_with_terrain[usize.from(hc)] = true
-                        chunks.collide_with_terrain[usize.from(bc)] = true
-                        chunks.collide_with_objects[usize.from(hc)] = true
-                        chunks.collide_with_objects[usize.from(bc)] = true
-                        chunks.kinematic[usize.from(hc)] = false
-                        chunks.kinematic[usize.from(bc)] = false
+                        let hci = usize.from(hc)
+                        let bci = usize.from(bc)
+                        if (hdx != 0i32) or (hdy != 0i32) {
+                            let vx_d = f32.from(hdx)
+                            let vy_d = f32.from(hdy)
+                            pchunks.BodyChunkTable.set_pos(inout chunks, hc, dest.x + (vx_d * 2.5f32), dest.y + (vy_d * 2.5f32))
+                            pchunks.BodyChunkTable.set_pos(inout chunks, bc, dest.x - (vx_d * 2.5f32), dest.y - (vy_d * 2.5f32))
+                            chunks.vel_x[hci] = vx_d * 2.0f32
+                            chunks.vel_y[hci] = vy_d * 2.0f32
+                            chunks.vel_x[bci] = vx_d * 2.0f32
+                            chunks.vel_y[bci] = vy_d * 2.0f32
+                        } else {
+                            pchunks.BodyChunkTable.set_pos(inout chunks, hc, dest.x, dest.y + 4.0f32)
+                            pchunks.BodyChunkTable.set_pos(inout chunks, bc, dest.x, dest.y)
+                            chunks.vel_x[hci] = 0.0f32
+                            chunks.vel_y[hci] = 0.0f32
+                            chunks.vel_x[bci] = 0.0f32
+                            chunks.vel_y[bci] = 0.0f32
+                        }
+                        chunks.collide_with_terrain[hci] = true
+                        chunks.collide_with_terrain[bci] = true
+                        chunks.collide_with_objects[hci] = true
+                        chunks.collide_with_objects[bci] = true
+                        chunks.kinematic[hci] = false
+                        chunks.kinematic[bci] = false
+                        self.players[pi].still_in_start_shelter = false
                         self.players[pi].pending_transfer = false
                         self.players[pi].body_mode = BodyModeIndex.Stand
                         self.players[pi].animation = AnimationIndex.None
@@ -2195,6 +2400,7 @@ fn step_single_player(
     if env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, p.player_id) or p.pending_transfer {
         MscPlayerState.clear_active_abilities(inout p.msc)
         WatcherPlayerState.clear_active_abilities(inout p.watcher)
+        p.slide_up_pole = 0u8
         p.body_mode = BodyModeIndex.ClimbIntoShortCut
         chunks.collide_with_terrain[hi] = false
         chunks.collide_with_terrain[bi] = false
@@ -2219,16 +2425,17 @@ fn step_single_player(
     }
 
     // Track neutral no-input ticks for automatic shelter hibernation (Player.cs:5771).
+    // still_in_start_shelter stays true until SpitOutOfShortCut (Player.cs:6978), never cleared on keypress!
     let any_input = (input.x != 0i8) or (input.y != 0i8) or input.jmp or input.thrw or input.pckp
     if any_input {
         p.no_input_ticks = 0u16
-        p.still_in_start_shelter = false
     } else if p.no_input_ticks < 600u16 {
         p.no_input_ticks = p.no_input_ticks + 1u16
     }
 
     if p.no_grab_counter > 0i32 { p.no_grab_counter = p.no_grab_counter - 1i32 }
     if p.swap_tap_timer > 0i32 { p.swap_tap_timer = p.swap_tap_timer - 1i32 }
+    if p.slow_movement_stun > 0u8 { p.slow_movement_stun = p.slow_movement_stun - 1u8 }
     p.danger_grasp_throw_freed = false
 
     // Stun and death checks.
@@ -2237,6 +2444,11 @@ fn step_single_player(
         MscPlayerState.clear_active_abilities(inout p.msc)
         p.danger_grasp_creature_id = INVALID_HELD_CREATURE
         p.danger_grasp_time = 0u16
+        p.danger_grasp_has_target = false
+        p.danger_grasp_target_x = 0.0f32
+        p.danger_grasp_target_y = 0.0f32
+        p.drown = 0.0f32
+        p.slide_up_pole = 0u8
         WatcherPlayerState.clear_active_abilities(inout p.watcher)
         chunks.collide_with_objects[hi] = true
         chunks.collide_with_objects[bi] = true
@@ -2257,14 +2469,14 @@ fn step_single_player(
         p.spear_on_back = items_mod.ItemHandle.invalid()
     }
 
-    // Sync live chunk mass to current SlugcatStats (accounts for malnourished bodyWeightFac, SlugcatStats.cs:184,
-    // and JollyCoop pup=(0.7*bw)/2 vs adult=(0.75*bw)/2 with campaign bodyWeightFac override).
+    // Sync live chunk mass to current SlugcatStats (Player.cs:4640-4643: 0.7f * bodyWeightFac / 2f per chunk;
+    // JollyCoop pup=(0.7*bw)/2 vs adult=(0.75*bw)/2 with campaign bodyWeightFac override).
     let stats_cur = SlugcatStats.for_class(p.slugcat_class, p.malnourished)
     let eff_bw = if p.jolly.override_campaign_stats { p.jolly.campaign_body_weight_fac } else { stats_cur.body_weight_fac }
     let cur_mass = if is_coop {
         if p.jolly.is_pup { (0.7f32 * eff_bw) * 0.5f32 } else { (0.75f32 * eff_bw) * 0.5f32 }
     } else {
-        SLUGCAT_MASS * eff_bw
+        (SLUGCAT_MASS * 0.5f32) * eff_bw
     }
     chunks.mass[hi] = cur_mass
     chunks.mass[bi] = cur_mass
@@ -2333,38 +2545,59 @@ fn step_single_player(
         }
     }
 
-    // DangerGrasp escape window (Player.cs:5121-5165):
-    // 30-tick window to throw a held Rock/Spear to break free before LoseAllGrasps at tick 30 and fatal kill at tick 60!
+    // DangerGrasp escape window (Player.cs:5121-5165, 11397-11500):
+    // 30-tick window to DangerGraspPickup a nearby Spear/Rock and ThrowToGetFree (Spear prioritized, aimed at grabber)!
     if p.danger_grasp_creature_id != INVALID_HELD_CREATURE {
         p.danger_grasp_time = p.danger_grasp_time + 1u16
         if p.danger_grasp_time < 30u16 {
             let dg_thrw_edge = input.thrw and (!p.danger_grasp_last_thrw)
+            let dg_pckp_edge = input.pckp and (!p.danger_grasp_last_pckp)
             if dg_thrw_edge and (p.stun_ticks < 30i32) {
+                // Player.cs:11397-11417: prioritize Spear over Rock/other weapons!
                 var esc_slot: usize = 2usize
                 for g in 0usize..2usize {
                     let gh = p.grasps[g]
                     if items_mod.ItemHandle.is_valid(gh) {
                         match items.kind[usize.from(gh.idx)] {
-                            .Spear | .ExplosiveSpear | .ElectricSpear | .LillyPuck | .ScavengerBomb | .FireEgg | .Rock => {
+                            .Spear | .ExplosiveSpear | .ElectricSpear => {
                                 esc_slot = g
                                 break
                             }
-                            .Boomerang => {
-                                if watcher_enabled {
+                            _ => {},
+                        }
+                    }
+                }
+                if esc_slot >= 2usize {
+                    for g in 0usize..2usize {
+                        let gh = p.grasps[g]
+                        if items_mod.ItemHandle.is_valid(gh) {
+                            match items.kind[usize.from(gh.idx)] {
+                                .LillyPuck | .ScavengerBomb | .FireEgg | .Rock => {
                                     esc_slot = g
                                     break
                                 }
+                                .Boomerang => {
+                                    if watcher_enabled {
+                                        esc_slot = g
+                                        break
+                                    }
+                                }
+                                _ => {},
                             }
-                            _ => {},
                         }
                     }
                 }
                 if esc_slot < 2usize {
                     let gidx = p.grasps[esc_slot].idx
                     p.grasps[esc_slot] = items_mod.ItemHandle.invalid()
-                    let tx_dir = f32.from(p.facing)
                     let hx_dg = chunks.pos_x[hi]
                     let hy_dg = chunks.pos_y[hi]
+                    // Player.cs:11442: aim toward the grabbing creature's chunk position!
+                    let tx_dir = if p.danger_grasp_has_target {
+                        if hx_dg < p.danger_grasp_target_x { 1.0f32 } else { -1.0f32 }
+                    } else {
+                        f32.from(p.facing)
+                    }
                     items_mod.ItemStore.throw_item(
                         inout items,
                         inout chunks,
@@ -2388,7 +2621,69 @@ fn step_single_player(
                     }))
                 }
             }
+            // Player.cs:5146, 11473-11500 DangerGraspPickup: press Pickup while grabbed to pull back spear or grab nearby Spear/Rock!
+            if dg_pckp_edge and (!p.danger_grasp_throw_freed) and (p.stun_ticks < 30i32) {
+                var free_dg: usize = 2usize
+                var already_spear = false
+                for g in 0usize..2usize {
+                    if !items_mod.ItemHandle.is_valid(p.grasps[g]) {
+                        free_dg = g
+                    } else {
+                        match items.kind[usize.from(p.grasps[g].idx)] {
+                            .Spear | .ExplosiveSpear | .ElectricSpear => { already_spear = true },
+                            _ => {},
+                        }
+                    }
+                }
+                if (free_dg < 2usize) and (!already_spear) {
+                    if items_mod.ItemStore.is_handle_mode(in items, p.spear_on_back, items_mod.ItemMode.OnBack) {
+                        let bs_h = p.spear_on_back
+                        p.spear_on_back = items_mod.ItemHandle.invalid()
+                        p.grasps[free_dg] = bs_h
+                        items_mod.ItemStore.set_carried(inout items, inout chunks, bs_h.idx)
+                    } else {
+                        let hx_p = chunks.pos_x[hi]
+                        let hy_p = chunks.pos_y[hi]
+                        var best_idx: u32 = 0xFFFF_FFFFu32
+                        var best_score: f32 = 1.0e9f32
+                        for ii_dg in 0usize..Vec.len(items.alive) {
+                            if !items.alive[ii_dg] { continue }
+                            let is_free = match items.mode[ii_dg] { .Free => true, _ => false }
+                            if !is_free { continue }
+                            let is_sp = match items.kind[ii_dg] {
+                                .Spear | .ExplosiveSpear | .ElectricSpear => true,
+                                _ => false,
+                            }
+                            let is_wep = is_sp or match items.kind[ii_dg] {
+                                .Rock | .ScavengerBomb | .LillyPuck | .FireEgg => true,
+                                .Boomerang => watcher_enabled,
+                                _ => false,
+                            }
+                            if !is_wep { continue }
+                            let ic = usize.from(items.chunk_idx[ii_dg])
+                            if (ic >= Vec.len(chunks.alive)) or (!chunks.alive[ic]) { continue }
+                            let dx = chunks.pos_x[ic] - hx_p
+                            let dy = chunks.pos_y[ic] - hy_p
+                            let dist = math.sqrt_f32((dx * dx) + (dy * dy))
+                            let reach = chunks.rad[ic] + 40.0f32
+                            if dist <= reach {
+                                let score = if is_sp { dist - 100.0f32 } else { dist }
+                                if score < best_score {
+                                    best_score = score
+                                    best_idx = u32.trunc(ii_dg)
+                                }
+                            }
+                        }
+                        if best_idx != 0xFFFF_FFFFu32 {
+                            p.grasps[free_dg] = items_mod.ItemStore.handle_of(in items, best_idx)
+                            items_mod.ItemStore.set_carried(inout items, inout chunks, best_idx)
+                            items_mod.ItemStore.mark_origin_consumed(inout items, best_idx, inout out_cmds)
+                        }
+                    }
+                }
+            }
             p.danger_grasp_last_thrw = input.thrw
+            p.danger_grasp_last_pckp = input.pckp
         } else if p.danger_grasp_time == 30u16 {
             // Player.cs:5133 LoseAllGrasps at dangerGraspTime == 30.
             for g in 0usize..2usize {
@@ -2440,12 +2735,114 @@ fn step_single_player(
     } else {
         p.danger_grasp_time = 0u16
         p.danger_grasp_last_thrw = input.thrw
+        p.danger_grasp_last_pckp = input.pckp
+        p.danger_grasp_has_target = false
+        p.danger_grasp_target_x = 0.0f32
+        p.danger_grasp_target_y = 0.0f32
+    }
+
+    // Swimming breath, BubbleGrass oxygen restoration (BubbleGrass.cs:266-290), and canonical 120-tick drown struggle
+    // (Player.cs:6142-6196) run even while stunned so the 3-second drown stun window progresses smoothly every tick!
+    let head_sub = chunks.submersion[hi]
+    let body_sub = chunks.submersion[bi]
+    let in_water = (head_sub > 0.35f32) or (body_sub > 0.65f32)
+    let head_pos = rwc.Vec2.new(chunks.pos_x[hi], chunks.pos_y[hi])
+    let body_pos = rwc.Vec2.new(chunks.pos_x[bi], chunks.pos_y[bi])
+    var active_bubble_grass = false
+    if head_sub > 0.85f32 {
+        let is_arti_bg = msc_enabled and (slugcat_class_to_u8(p.slugcat_class) == slugcat_class_to_u8(SlugcatClass.Artificer))
+        let is_surf_half = (animation_to_u8(p.animation) == animation_to_u8(AnimationIndex.SurfaceSwim)) and (p.air_in_lungs > 0.5f32)
+        // Check held BubbleGrass first, then any submerged BubbleGrass within 40px (BubbleGrass.cs:276-282).
+        for g in 0usize..2usize {
+            let gh = p.grasps[g]
+            if items_mod.ItemHandle.is_valid(gh) {
+                let bgu = usize.from(gh.idx)
+                match items.kind[bgu] {
+                    .BubbleGrass => {
+                        if items.charges[bgu] < 255u8 {
+                            active_bubble_grass = true
+                            if !is_surf_half {
+                                if is_arti_bg {
+                                    let nxt = u16.from(items.charges[bgu]) + 10u16
+                                    items.charges[bgu] = if nxt > 255u16 { 255u8 } else { u8.trunc(nxt) }
+                                } else if (tick & 3u32) == 0u32 {
+                                    items.charges[bgu] = items.charges[bgu] + 1u8
+                                }
+                            }
+                            break
+                        }
+                    }
+                    _ => {},
+                }
+            }
+        }
+        if !active_bubble_grass {
+            for ii_bg in 0usize..Vec.len(items.alive) {
+                if !items.alive[ii_bg] { continue }
+                let is_bg = match items.kind[ii_bg] { .BubbleGrass => true, _ => false }
+                if (!is_bg) or (items.charges[ii_bg] >= 255u8) { continue }
+                let bgc = usize.from(items.chunk_idx[ii_bg])
+                if (bgc >= Vec.len(chunks.alive)) or (!chunks.alive[bgc]) { continue }
+                if chunks.submersion[bgc] <= 0.9f32 { continue }
+                let dx = chunks.pos_x[bgc] - head_pos.x
+                let dy = chunks.pos_y[bgc] - head_pos.y
+                if ((dx * dx) + (dy * dy)) <= (40.0f32 * 40.0f32) {
+                    active_bubble_grass = true
+                    if (!is_surf_half) and ((tick & 3u32) == 0u32) {
+                        items.charges[ii_bg] = items.charges[ii_bg] + 1u8
+                    }
+                    break
+                }
+            }
+        }
+        if active_bubble_grass {
+            p.air_in_lungs = 1.0f32
+            p.drown = 0.0f32
+        } else {
+            let eff_lung_cls = if agility_perk { SlugcatClass.Rivulet } else { p.slugcat_class }
+            let drain = 0.0025f32 * slugcat_lung_drain_mult(eff_lung_cls)
+            p.air_in_lungs = math.max_f32(0.0f32, p.air_in_lungs - drain)
+            if (p.air_in_lungs <= 0.0f32) and (body_sub > 0.5f32) {
+                // Player.cs:6182-6189: 120-tick (3s) drown struggle/stun window instead of instant death!
+                p.air_in_lungs = 0.0f32
+                if p.stun_ticks < 10i32 {
+                    p.stun_ticks = 10i32
+                }
+                p.drown = p.drown + (1.0f32 / 120.0f32)
+                if p.drown >= 1.0f32 {
+                    release_held_creature(inout p, false)
+                    MscPlayerState.clear_active_abilities(inout p.msc)
+                    WatcherPlayerState.clear_active_abilities(inout p.watcher)
+                    chunks.collide_with_objects[hi] = true
+                    chunks.collide_with_objects[bi] = true
+                    p.carrying_light_source = false
+                    p.dead = true
+                    p.body_mode = BodyModeIndex.Dead
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                        room_idx: room_idx,
+                        killer_id: 0xFFFF_FFFBu32,
+                        victim_kind: 0u8,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                    }))
+                    return
+                }
+            }
+        }
+    } else {
+        p.air_in_lungs = math.min_f32(1.0f32, p.air_in_lungs + 0.04f32)
+        if p.air_in_lungs >= 1.0f32 {
+            p.drown = 0.0f32
+        } else if p.drown > 0.0f32 {
+            p.drown = math.max_f32(0.0f32, p.drown - (1.0f32 / 120.0f32))
+        }
     }
 
     if p.stun_ticks > 0i32 {
         release_held_creature(inout p, false)
         MscPlayerState.clear_active_abilities(inout p.msc)
         WatcherPlayerState.clear_active_abilities(inout p.watcher)
+        p.slide_up_pole = 0u8
         chunks.collide_with_objects[hi] = true
         chunks.collide_with_objects[bi] = true
         p.carrying_light_source = has_carried_lantern(in p, in items, msc_enabled)
@@ -2468,134 +2865,71 @@ fn step_single_player(
         p.crawl_turn_delay = p.crawl_turn_delay + 1u8
     }
 
-    let head_pos = rwc.Vec2.new(chunks.pos_x[hi], chunks.pos_y[hi])
-    let body_pos = rwc.Vec2.new(chunks.pos_x[bi], chunks.pos_y[bi])
     let body_tile = rwc.pos_to_tile(body_pos)
     let head_tile = rwc.pos_to_tile(head_pos)
 
-    // Check BubbleGrass and Lantern in either hand for underwater breathing & item light source!
-    // CreatureStore.step sets carrying_light_source = true strictly for a live, unstunned carried LanternMouse.
-    var has_bubble_grass = false
-    for g in 0usize..2usize {
-        let gh = p.grasps[g]
-        if items_mod.ItemHandle.is_valid(gh) {
-            match items.kind[usize.from(gh.idx)] {
-                .BubbleGrass => { has_bubble_grass = true },
-                _ => {},
-            }
-        }
-    }
+    // Carried item light source (CreatureStore.step sets carrying_light_source = true for a live carried LanternMouse).
     p.carrying_light_source = has_carried_lantern(in p, in items, msc_enabled)
 
-    // Swimming & breath (air_in_lungs).
-    let head_sub = chunks.submersion[hi]
-    let body_sub = chunks.submersion[bi]
-    let in_water = (head_sub > 0.35f32) or (body_sub > 0.65f32)
-    if head_sub > 0.85f32 {
-        let base_drain = if has_bubble_grass { 0.0005f32 } else { 0.0025f32 }
-        let drain = base_drain * slugcat_lung_drain_mult(p.slugcat_class)
-        p.air_in_lungs = math.max_f32(0.0f32, p.air_in_lungs - drain)
-        if p.air_in_lungs <= 0.0f32 {
-            release_held_creature(inout p, false)
-            MscPlayerState.clear_active_abilities(inout p.msc)
-            WatcherPlayerState.clear_active_abilities(inout p.watcher)
-            chunks.collide_with_objects[hi] = true
-            chunks.collide_with_objects[bi] = true
-            p.carrying_light_source = false
-            p.dead = true
-            p.body_mode = BodyModeIndex.Dead
-            Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
-                room_idx: room_idx,
-                killer_id: 0xFFFF_FFFBu32,
-                victim_kind: 0u8,
-                pad0: 0u8,
-                pad1: 0u16,
-            }))
-            return
+    // Shortcut entrance check (Player.cs:12767-12781): loop over body_tile, head_tile, and floor shortcut directly below
+    // body_tile when pressing Down over a vertical floor pipe, continuing past CreatureHole/DeadEnd!
+    let sc_cand_x: [i32; 3] = [body_tile.x, head_tile.x, body_tile.x]
+    let sc_cand_y: [i32; 3] = [body_tile.y, head_tile.y, body_tile.y - 1i32]
+    let sc_cand_n: usize = if (input.y < 0i8) and (input.x == 0i8) { 3usize } else { 2usize }
+    for sc_ci in 0usize..sc_cand_n {
+        let cx = sc_cand_x[sc_ci]
+        let cy = sc_cand_y[sc_ci]
+        if (sc_ci == 1usize) and (cx == body_tile.x) and (cy == body_tile.y) {
+            continue
         }
-    } else {
-        p.air_in_lungs = math.min_f32(1.0f32, p.air_in_lungs + 0.04f32)
-    }
-
-    // Shortcut entrance check when pressing towards / into shortcut entrance tile.
-    let body_cell = player_query_tile(use_grid, in grid, in scenario, in rm, body_tile.x, body_tile.y)
-    let head_cell = player_query_tile(use_grid, in grid, in scenario, in rm, head_tile.x, head_tile.y)
-    if (body_cell.terrain == pworld.TERRAIN_SHORTCUT_ENTRANCE) and shortcut_input_allows_entry(in input, in scenario, in rm, body_tile.x, body_tile.y) {
-        let (entered, is_exit) = env_mod.ShortcutHandler.try_enter_at_tile_with_wait(
-            inout shortcuts,
-            in scenario,
-            in rm,
-            env_mod.VESSEL_ENTITY_PLAYER,
-            p.player_id,
-            0u8,
-            0u8,
-            body_tile.x,
-            body_tile.y,
-            smart_shortcut_wait,
-        )
-        if entered {
-            // ShortcutHandler.cs: keep carried creatures attached across shortcut vessel transit instead of dropping them.
-            MscPlayerState.clear_active_abilities(inout p.msc)
-            WatcherPlayerState.clear_active_abilities(inout p.watcher)
-            p.body_mode = BodyModeIndex.ClimbIntoShortCut
-            p.pending_transfer = is_exit
-            p.transfer_origin_x = body_pos.x
-            p.transfer_origin_y = body_pos.y
-            chunks.collide_with_terrain[hi] = false
-            chunks.collide_with_terrain[bi] = false
-            chunks.kinematic[hi] = true
-            chunks.kinematic[bi] = true
-            chunks.vel_x[hi] = 0.0f32
-            chunks.vel_y[hi] = 0.0f32
-            chunks.vel_x[bi] = 0.0f32
-            chunks.vel_y[bi] = 0.0f32
-            Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
-                room_idx: room_idx,
-                sound_kind: rcmd.SOUND_HINT_SHORTCUT_ENTER,
-                pad0: 0u16,
-                pos_x: body_pos.x,
-                pos_y: body_pos.y,
-                volume: 0.7f32,
-            }))
-            return
+        if sc_ci == 2usize {
+            let floor_c = rwc.tile_center(cx, cy)
+            if (math.abs_f32(body_pos.x - floor_c.x) > 12.0f32) or ((body_pos.y - floor_c.y) > 26.0f32) {
+                continue
+            }
         }
-    } else if (head_cell.terrain == pworld.TERRAIN_SHORTCUT_ENTRANCE) and shortcut_input_allows_entry(in input, in scenario, in rm, head_tile.x, head_tile.y) {
-        let (entered, is_exit) = env_mod.ShortcutHandler.try_enter_at_tile_with_wait(
-            inout shortcuts,
-            in scenario,
-            in rm,
-            env_mod.VESSEL_ENTITY_PLAYER,
-            p.player_id,
-            0u8,
-            0u8,
-            head_tile.x,
-            head_tile.y,
-            smart_shortcut_wait,
-        )
-        if entered {
-            MscPlayerState.clear_active_abilities(inout p.msc)
-            WatcherPlayerState.clear_active_abilities(inout p.watcher)
-            p.body_mode = BodyModeIndex.ClimbIntoShortCut
-            p.pending_transfer = is_exit
-            p.transfer_origin_x = body_pos.x
-            p.transfer_origin_y = body_pos.y
-            chunks.collide_with_terrain[hi] = false
-            chunks.collide_with_terrain[bi] = false
-            chunks.kinematic[hi] = true
-            chunks.kinematic[bi] = true
-            chunks.vel_x[hi] = 0.0f32
-            chunks.vel_y[hi] = 0.0f32
-            chunks.vel_x[bi] = 0.0f32
-            chunks.vel_y[bi] = 0.0f32
-            Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
-                room_idx: room_idx,
-                sound_kind: rcmd.SOUND_HINT_SHORTCUT_ENTER,
-                pad0: 0u16,
-                pos_x: head_pos.x,
-                pos_y: head_pos.y,
-                volume: 0.7f32,
-            }))
-            return
+        let sc_cell = player_query_tile(use_grid, in grid, in scenario, in rm, cx, cy)
+        if (sc_cell.terrain == pworld.TERRAIN_SHORTCUT_ENTRANCE) and shortcut_input_allows_entry(in input, in scenario, in rm, cx, cy) {
+            let (entered, is_exit) = env_mod.ShortcutHandler.try_enter_at_tile_with_wait(
+                inout shortcuts,
+                in scenario,
+                in rm,
+                env_mod.VESSEL_ENTITY_PLAYER,
+                p.player_id,
+                0u8,
+                0u8,
+                cx,
+                cy,
+                smart_shortcut_wait,
+            )
+            if entered {
+                // ShortcutHandler.cs: keep carried creatures attached across shortcut vessel transit instead of dropping them.
+                MscPlayerState.clear_active_abilities(inout p.msc)
+                WatcherPlayerState.clear_active_abilities(inout p.watcher)
+                p.body_mode = BodyModeIndex.ClimbIntoShortCut
+                p.pending_transfer = is_exit
+                p.transfer_origin_x = body_pos.x
+                p.transfer_origin_y = body_pos.y
+                chunks.collide_with_terrain[hi] = false
+                chunks.collide_with_terrain[bi] = false
+                chunks.kinematic[hi] = true
+                chunks.kinematic[bi] = true
+                chunks.vel_x[hi] = 0.0f32
+                chunks.vel_y[hi] = 0.0f32
+                chunks.vel_x[bi] = 0.0f32
+                chunks.vel_y[bi] = 0.0f32
+                let sx_pos = if sc_ci == 1usize { head_pos.x } else { body_pos.x }
+                let sy_pos = if sc_ci == 1usize { head_pos.y } else { body_pos.y }
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_SHORTCUT_ENTER,
+                    pad0: 0u16,
+                    pos_x: sx_pos,
+                    pos_y: sy_pos,
+                    volume: 0.7f32,
+                }))
+                return
+            }
         }
     }
 
@@ -2612,7 +2946,9 @@ fn step_single_player(
     let body_h_beam = has_horizontal_beam_opt(use_grid, in grid, in scenario, in rm, in items, body_tile.x, body_tile.y)
     let head_h_beam = has_horizontal_beam_opt(use_grid, in grid, in scenario, in rm, in items, head_tile.x, head_tile.y)
     let on_h_beam = body_h_beam or head_h_beam
-    let in_corridor = is_corridor_tile_opt(use_grid, in grid, in scenario, in rm, body_tile.x, body_tile.y)
+    let v_beam_below_body = has_vertical_beam_opt(use_grid, in grid, in scenario, in rm, in items, body_tile.x, body_tile.y - 1i32)
+    let on_beam_tip = (animation_to_u8(p.animation) == animation_to_u8(AnimationIndex.BeamTip)) and (v_beam_below_body or body_v_beam)
+    let in_corridor = is_in_corridor_pair_opt(use_grid, in grid, in scenario, in rm, head_tile.x, head_tile.y, body_tile.x, body_tile.y)
 
     // One-way platform drop-through (Finding 10): Down+Jump while standing on a one-way Floor drops through!
     let below_body = player_query_tile(use_grid, in grid, in scenario, in rm, body_tile.x, body_tile.y - 1i32)
@@ -2730,12 +3066,14 @@ fn step_single_player(
 
     if zero_gravity {
         p.last_air_vel_y = 0.0f32
+        p.slide_up_pole = 0u8
         p.body_mode = BodyModeIndex.ZeroG
         p.animation = AnimationIndex.None
         chunks.vel_x[hi] = (chunks.vel_x[hi] * 0.92f32) + (f32.from(input.x) * 0.55f32 * run_spd)
         chunks.vel_y[hi] = (chunks.vel_y[hi] * 0.92f32) + (f32.from(input.y) * 0.55f32 * run_spd)
         chunks.vel_x[bi] = (chunks.vel_x[bi] * 0.92f32) + (f32.from(input.x) * 0.45f32 * run_spd)
         chunks.vel_y[bi] = (chunks.vel_y[bi] * 0.92f32) + (f32.from(input.y) * 0.45f32 * run_spd)
+        gravitate_to_opening(hi, bi, in input, 0.0f32, inout chunks, use_grid, in grid, in scenario, in rm)
         if jmp_pressed and ((wall_contact != 0i8) or grounded) {
             p.want_to_jump = 0i32
             let px_push: f32 = if input.x != 0i8 { f32.from(input.x) * 5.0f32 } else { -f32.from(wall_contact) * 4.5f32 }
@@ -2745,6 +3083,7 @@ fn step_single_player(
         }
     } else if in_water {
         p.last_air_vel_y = 0.0f32
+        p.slide_up_pole = 0u8
         p.body_mode = BodyModeIndex.Swimming
         p.animation = if head_sub > 0.7f32 { AnimationIndex.DeepSwim } else { AnimationIndex.SurfaceSwim }
         let jet_mult_x: f32 = if p.held_creature_jetfish_boost { 2.45f32 } else { 1.0f32 }
@@ -2752,7 +3091,24 @@ fn step_single_player(
         let swim_x = f32.from(input.x) * 1.15f32 * run_spd * jet_mult_x
         let swim_y = f32.from(input.y) * 1.1f32 * run_spd * jet_mult_y
         chunks.vel_x[hi] = chunks.vel_x[hi] + swim_x
-        chunks.vel_y[hi] = chunks.vel_y[hi] + swim_y + 0.15f32
+        if animation_to_u8(p.animation) == animation_to_u8(AnimationIndex.SurfaceSwim) {
+            // Player.cs:8212-8229 SurfaceSwim upward float equilibrium so Slugcat floats cleanly at the water surface with neutral input!
+            if (input.y > -1i8) and (chunks.vel_y[hi] > -5.0f32) and (chunks.vel_y[hi] < 3.0f32) and (p.water_jump_delay == 0u8) and (!input.jmp) {
+                chunks.vel_y[hi] = chunks.vel_y[hi] * 0.8f32
+                chunks.vel_y[bi] = chunks.vel_y[bi] * 0.8f32
+                let float_push = math.clamp_f32(((18.0f32 * head_sub) + 6.0f32) * 0.1f32, -0.5f32, 1.5f32)
+                chunks.vel_y[hi] = chunks.vel_y[hi] + float_push
+                chunks.vel_y[bi] = chunks.vel_y[bi] - 0.15f32
+            } else if input.y == -1i8 {
+                chunks.vel_y[hi] = chunks.vel_y[hi] + swim_y - 0.2f32
+                chunks.vel_y[bi] = chunks.vel_y[bi] + 0.1f32
+            } else if input.y == 1i8 {
+                chunks.vel_y[hi] = chunks.vel_y[hi] + swim_y + 0.5f32
+            }
+        } else {
+            chunks.vel_y[hi] = chunks.vel_y[hi] + swim_y + 0.15f32
+        }
+        gravitate_to_opening(hi, bi, in input, 0.9f32, inout chunks, use_grid, in grid, in scenario, in rm)
         if p.held_creature_jetfish_boost {
             let dir_x = if input.x != 0i8 { f32.from(input.x) } else { f32.from(p.facing) }
             chunks.vel_x[hi] = chunks.vel_x[hi] + (dir_x * 1.35f32)
@@ -2793,29 +3149,142 @@ fn step_single_player(
                 p.water_jump_delay = boost_cd
             }
         }
-    } else if (p.no_grab_counter == 0i32) and (on_v_beam or on_h_beam) and ((input.y > 0i8) or (body_mode_to_u8(p.body_mode) == body_mode_to_u8(BodyModeIndex.ClimbingOnBeam))) {
+    } else if (p.no_grab_counter == 0i32) and (on_v_beam or on_h_beam or on_beam_tip) and ((input.y > 0i8) or (body_mode_to_u8(p.body_mode) == body_mode_to_u8(BodyModeIndex.ClimbingOnBeam))) {
         p.last_air_vel_y = 0.0f32
         p.body_mode = BodyModeIndex.ClimbingOnBeam
-        if on_v_beam {
-            // Finding 14: pick whichever tile holds the vertical beam and compensate gravity (+0.9) so neutral hold stays steady!
-            let beam_tx = if body_v_beam { body_tile.x } else { head_tile.x }
-            let pole_x = (f32.from(beam_tx) * rwc.TILE_SIZE) + rwc.HALF_TILE
-            chunks.pos_x[hi] = rwc.lerp(chunks.pos_x[hi], pole_x, 0.4f32)
-            chunks.pos_x[bi] = rwc.lerp(chunks.pos_x[bi], pole_x, 0.4f32)
-            chunks.vel_x[hi] = 0.0f32
-            chunks.vel_x[bi] = 0.0f32
-            let climb_vy = (f32.from(input.y) * 3.1f32 * pole_spd) + 0.9f32
-            chunks.vel_y[hi] = climb_vy
-            chunks.vel_y[bi] = climb_vy
-            let above_v = has_vertical_beam_opt(use_grid, in grid, in scenario, in rm, in items, beam_tx, head_tile.y + 1i32)
-            p.animation = if (!above_v) and (input.y >= 0i8) { AnimationIndex.StandOnBeam } else { AnimationIndex.ClimbOnBeam }
+        p.standing = true
+        let cur_anim_u8 = animation_to_u8(p.animation)
+        let was_h_beam = (cur_anim_u8 == animation_to_u8(AnimationIndex.HangFromBeam)) or (cur_anim_u8 == animation_to_u8(AnimationIndex.StandOnBeam))
+        let was_beam_tip = cur_anim_u8 == animation_to_u8(AnimationIndex.BeamTip)
+        // Player.cs:7932-7941: at a '+' intersection, pressing Left/Right on a vertical pole transfers onto the horizontal beam!
+        let transfer_v_to_h = on_h_beam and on_v_beam and (!was_h_beam) and (!was_beam_tip) and (input.x != 0i8) and (input.y == 0i8)
+        let stay_h_beam = was_h_beam and on_h_beam and (!(on_v_beam and (input.y != 0i8) and (p.prev_input.y == 0i8)))
+        let use_h_beam = (on_h_beam and (!on_v_beam) and (!was_beam_tip)) or transfer_v_to_h or stay_h_beam
+        var dismounted_pole = false
+        var pole_boost_used = false
+        if on_beam_tip and (!use_h_beam) {
+            // Player.cs:7985-8004 BeamTip: perch stably on top of vertical pole until tapping Up/Down or jumping!
+            p.animation = AnimationIndex.BeamTip
+            p.can_jump = 5i32
+            let tip_tx = body_tile.x
+            let tip_ty = if body_v_beam { body_tile.y } else { body_tile.y - 1i32 }
+            let tip_c = rwc.tile_center(tip_tx, tip_ty)
+            let perch_y = tip_c.y + 10.0f32
+            chunks.vel_x[bi] = chunks.vel_x[bi] * 0.5f32
+            chunks.vel_y[bi] = 0.9f32
+            chunks.pos_x[bi] = (chunks.pos_x[bi] + tip_c.x) * 0.5f32
+            chunks.pos_y[bi] = (chunks.pos_y[bi] + perch_y) * 0.5f32
+            chunks.pos_x[hi] = rwc.lerp(chunks.pos_x[hi], tip_c.x + (f32.from(input.x) * 2.0f32), 0.35f32)
+            chunks.vel_x[hi] = f32.from(input.x) * 0.1f32
+            chunks.vel_y[hi] = 1.5f32 + (f32.from(input.y) * 0.1f32)
+            if (input.y > 0i8) and (p.prev_input.y == 0i8) {
+                chunks.vel_y[bi] = chunks.vel_y[bi] - 1.0f32
+                p.can_jump = 0i32
+                p.body_mode = BodyModeIndex.Default
+                p.animation = AnimationIndex.None
+                p.no_grab_counter = 10i32
+                dismounted_pole = true
+            } else if (input.y < 0i8) and (p.prev_input.y == 0i8) {
+                p.animation = AnimationIndex.ClimbOnBeam
+                chunks.pos_y[hi] = tip_c.y
+                chunks.pos_y[bi] = tip_c.y - 12.0f32
+            }
+        } else if (!use_h_beam) and on_v_beam {
+            // Player.cs:7944-7947: when grounded on the floor on a vertical pole, allow walking Left/Right or pressing Down to step off!
+            if grounded and (input.y <= 0i8) and ((input.x != 0i8) or (input.y < 0i8)) {
+                p.body_mode = BodyModeIndex.Stand
+                p.animation = AnimationIndex.StandUp
+                p.no_grab_counter = 10i32
+                p.slide_up_pole = 0u8
+                if input.x != 0i8 {
+                    let walk_off_vx = f32.from(input.x) * 3.8f32 * run_spd
+                    chunks.vel_x[hi] = walk_off_vx
+                    chunks.vel_x[bi] = walk_off_vx
+                }
+                dismounted_pole = true
+            } else {
+                let beam_tx = if body_v_beam { body_tile.x } else { head_tile.x }
+                let pole_x = (f32.from(beam_tx) * rwc.TILE_SIZE) + rwc.HALF_TILE
+                chunks.pos_x[hi] = rwc.lerp(chunks.pos_x[hi], pole_x, 0.4f32)
+                chunks.pos_x[bi] = rwc.lerp(chunks.pos_x[bi], pole_x, 0.4f32)
+                chunks.vel_x[hi] = 0.0f32
+                chunks.vel_x[bi] = 0.0f32
+                let stun_scale = rwc.lerp(1.0f32, 0.2f32, math.clamp_f32(f32.from(p.slow_movement_stun) / 10.0f32, 0.0f32, 1.0f32))
+                var climb_vy = (f32.from(input.y) * 3.1f32 * pole_spd * stun_scale) + 0.9f32
+                // Player.cs:12899-12912 Pole Boost: Jump + Up (with x==0) while climbing vertical pole triggers slideUpPole = 17!
+                if (p.want_to_jump > 0i32) and (input.x == 0i8) and (input.y > 0i8) {
+                    p.want_to_jump = 0i32
+                    pole_boost_used = true
+                    if (p.slow_movement_stun == 0u8) and (p.slide_up_pole == 0u8) {
+                        p.slide_up_pole = 17u8
+                        chunks.pos_y[hi] = chunks.pos_y[hi] + 4.5f32
+                        chunks.pos_y[bi] = chunks.pos_y[bi] + 4.5f32
+                        climb_vy = climb_vy + 2.0f32
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                            room_idx: room_idx,
+                            sound_kind: rcmd.SOUND_HINT_SLUGCAT_JUMP,
+                            pad0: 0u16,
+                            pos_x: body_pos.x,
+                            pos_y: body_pos.y,
+                            volume: 0.6f32,
+                        }))
+                    }
+                }
+                if p.slide_up_pole > 0u8 {
+                    p.slide_up_pole = p.slide_up_pole - 1u8
+                    if p.slide_up_pole == 0u8 {
+                        if p.slow_movement_stun < 16u8 {
+                            p.slow_movement_stun = 16u8
+                        }
+                    }
+                    if p.slide_up_pole > 14u8 {
+                        chunks.pos_y[hi] = chunks.pos_y[hi] + 2.0f32
+                        chunks.pos_y[bi] = chunks.pos_y[bi] + 2.0f32
+                    }
+                    let t_boost = 1.0f32 - (f32.from(p.slide_up_pole) / 17.0f32)
+                    let boost_h = rwc.lerp(3.0f32, -1.2f32, t_boost)
+                    let boost_b = rwc.lerp(1.5f32, -1.4f32, t_boost)
+                    chunks.vel_y[hi] = climb_vy + boost_h
+                    chunks.vel_y[bi] = climb_vy + boost_b
+                } else {
+                    chunks.vel_y[hi] = climb_vy
+                    chunks.vel_y[bi] = climb_vy
+                }
+                // Player.cs:7950-7983: reaching top of vertical pole perches cleanly on BeamTip instead of launching off!
+                let above_v = has_vertical_beam_opt(use_grid, in grid, in scenario, in rm, in items, beam_tx, head_tile.y + 1i32)
+                if (!head_v_beam) and body_v_beam and (input.y >= 0i8) {
+                    p.animation = AnimationIndex.BeamTip
+                    p.slide_up_pole = 0u8
+                    p.can_jump = 5i32
+                    let tip_c2 = rwc.tile_center(beam_tx, body_tile.y)
+                    chunks.pos_y[bi] = tip_c2.y + 10.0f32
+                    chunks.vel_y[bi] = 0.9f32
+                    chunks.vel_y[hi] = 0.9f32
+                } else if (!above_v) and (input.y >= 0i8) and (head_pos.y >= ((f32.from(head_tile.y) * rwc.TILE_SIZE) + 16.0f32)) {
+                    p.animation = AnimationIndex.BeamTip
+                    p.slide_up_pole = 0u8
+                    p.can_jump = 5i32
+                    let tip_c3 = rwc.tile_center(beam_tx, head_tile.y)
+                    chunks.pos_y[bi] = tip_c3.y + 10.0f32
+                    chunks.vel_y[bi] = 0.9f32
+                    chunks.vel_y[hi] = 0.9f32
+                } else {
+                    p.animation = AnimationIndex.ClimbOnBeam
+                }
+            }
         } else {
-            // Horizontal pole hanging and standing/walking (Player.cs:7809-7850 StandOnBeam).
+            // Horizontal pole hanging and standing/walking (Player.cs:7809-7850 StandOnBeam & 7932-7941 '+' transfer).
+            p.slide_up_pole = 0u8
             let beam_ty = if body_h_beam { body_tile.y } else { head_tile.y }
             let pole_y = (f32.from(beam_ty) * rwc.TILE_SIZE) + rwc.HALF_TILE
             let already_standing = animation_to_u8(p.animation) == animation_to_u8(AnimationIndex.StandOnBeam)
             let already_hanging = animation_to_u8(p.animation) == animation_to_u8(AnimationIndex.HangFromBeam)
-            let stand_now = already_standing or (already_hanging and (input.y > 0i8) and (p.prev_input.y <= 0i8)) or ((!already_hanging) and (body_pos.y >= (pole_y + 1.0f32)))
+            let head_below_solid = player_query_tile(use_grid, in grid, in scenario, in rm, head_tile.x, head_tile.y - 1i32).terrain == pworld.TERRAIN_SOLID
+            let stand_now = if transfer_v_to_h {
+                (!head_h_beam) or head_below_solid
+            } else {
+                already_standing or (already_hanging and (input.y > 0i8) and (p.prev_input.y <= 0i8)) or ((!already_hanging) and (body_pos.y >= (pole_y + 1.0f32)))
+            }
             if stand_now {
                 p.animation = AnimationIndex.StandOnBeam
                 p.can_jump = 5i32
@@ -2841,14 +3310,16 @@ fn step_single_player(
                     p.body_mode = BodyModeIndex.Default
                     p.animation = AnimationIndex.None
                     p.no_grab_counter = 12i32
+                    dismounted_pole = true
                 }
             }
         }
-        if p.want_to_jump > 0i32 {
+        if (!dismounted_pole) and (!pole_boost_used) and (p.want_to_jump > 0i32) {
             p.want_to_jump = 0i32
             p.body_mode = BodyModeIndex.Default
             p.animation = AnimationIndex.None
             p.no_grab_counter = 14i32
+            p.slide_up_pole = 0u8
             chunks.vel_y[hi] = 8.5f32
             chunks.vel_y[bi] = 7.5f32
             if input.x != 0i8 {
@@ -2857,15 +3328,40 @@ fn step_single_player(
             }
         }
     } else if in_corridor {
+        // Player.cs:9558-9580 CorridorClimb: smooth movement + per-axis tile centering toward tile_center!
         p.last_air_vel_y = 0.0f32
+        p.slide_up_pole = 0u8
         p.body_mode = BodyModeIndex.CorridorClimb
         p.animation = AnimationIndex.None
+        let hc_center = rwc.tile_center(head_tile.x, head_tile.y)
+        let bc_center = rwc.tile_center(body_tile.x, body_tile.y)
         chunks.vel_x[hi] = (chunks.vel_x[hi] * 0.5f32) + (f32.from(input.x) * 2.8f32 * corr_spd)
         chunks.vel_y[hi] = (chunks.vel_y[hi] * 0.5f32) + (f32.from(input.y) * 2.8f32 * corr_spd) + 0.9f32
         chunks.vel_x[bi] = (chunks.vel_x[bi] * 0.5f32) + (f32.from(input.x) * 2.4f32 * corr_spd)
         chunks.vel_y[bi] = (chunks.vel_y[bi] * 0.5f32) + (f32.from(input.y) * 2.4f32 * corr_spd) + 0.9f32
+        if (input.x != 0i8) and (input.y == 0i8) {
+            chunks.vel_y[hi] = (chunks.vel_y[hi] * 0.8f32) - ((chunks.pos_y[hi] - hc_center.y) * 0.2f32) + 0.18f32
+            chunks.vel_y[bi] = (chunks.vel_y[bi] * 0.8f32) - ((chunks.pos_y[bi] - bc_center.y) * 0.2f32) + 0.18f32
+        } else if (input.y != 0i8) and (input.x == 0i8) {
+            chunks.vel_x[hi] = (chunks.vel_x[hi] * 0.8f32) - ((chunks.pos_x[hi] - hc_center.x) * 0.2f32)
+            chunks.vel_x[bi] = (chunks.vel_x[bi] * 0.8f32) - ((chunks.pos_x[bi] - bc_center.x) * 0.2f32)
+        } else if (input.x == 0i8) and (input.y == 0i8) {
+            chunks.vel_x[hi] = chunks.vel_x[hi] - ((chunks.pos_x[hi] - hc_center.x) * 0.12f32)
+            chunks.vel_x[bi] = chunks.vel_x[bi] - ((chunks.pos_x[bi] - bc_center.x) * 0.12f32)
+        }
+        if p.want_to_jump > 0i32 {
+            let above_open = player_query_tile(use_grid, in grid, in scenario, in rm, head_tile.x, head_tile.y + 1i32).terrain != pworld.TERRAIN_SOLID
+            if above_open {
+                p.want_to_jump = 0i32
+                p.standing = true
+                p.jump_boost = 8.0f32
+                chunks.vel_y[hi] = 6.0f32
+                chunks.vel_y[bi] = 5.0f32
+            }
+        }
         target_chunk_dist = 14.0f32
     } else if p.roll_counter > 0i32 {
+        p.slide_up_pole = 0u8
         p.roll_counter = p.roll_counter - 1i32
         p.body_mode = BodyModeIndex.Crawl
         p.animation = AnimationIndex.Roll
@@ -2882,6 +3378,7 @@ fn step_single_player(
             chunks.vel_y[bi] = 9.5f32
         }
     } else if p.slide_counter > 0i32 {
+        p.slide_up_pole = 0u8
         p.slide_counter = p.slide_counter - 1i32
         p.body_mode = BodyModeIndex.Crawl
         p.animation = AnimationIndex.BellySlide
@@ -2939,13 +3436,29 @@ fn step_single_player(
             p.whiplash_jump = false
         }
     } else if grounded {
-        if input.y < 0i8 {
+        p.slide_up_pole = 0u8
+        // Player.cs:12242-12253 Toggle crouch: tapping Down sets standing=false, tapping Up sets standing=true if ceiling clear!
+        let ceiling_blocked = player_query_tile(use_grid, in grid, in scenario, in rm, body_tile.x, body_tile.y + 1i32).terrain == pworld.TERRAIN_SOLID
+        if (input.y == 1i8) and (p.prev_input.y != 1i8) {
+            if !ceiling_blocked {
+                p.standing = true
+            }
+        } else if (input.y == -1i8) and (p.prev_input.y != -1i8) {
+            p.standing = false
+        } else if input.y < 0i8 {
+            p.standing = false
+        }
+        if ceiling_blocked {
+            p.standing = false
+        }
+        let is_crouched = (!p.standing) or (input.y < 0i8) or ceiling_blocked
+        if is_crouched {
             p.skid_counter = 0i32
             p.init_skid_counter = 0i32
             p.body_mode = BodyModeIndex.Crawl
             target_chunk_dist = SLUGCAT_CHUNK_DIST_CROUCH
             // Finding 11: Belly slide initiates here when running fast + pressing Down + Jump simultaneously!
-            if jmp_pressed and (!standing_on_platform) and (input.x != 0i8) and (math.abs_f32(chunks.vel_x[bi]) > 2.0f32) {
+            if jmp_pressed and (input.y < 0i8) and (!standing_on_platform) and (input.x != 0i8) and (math.abs_f32(chunks.vel_x[bi]) > 2.0f32) {
                 p.want_to_jump = 0i32
                 p.slide_counter = 18i32
                 p.slide_dir = input.x
@@ -2969,6 +3482,7 @@ fn step_single_player(
                         p.super_launch_jump = 0i32
                         p.want_to_jump = 0i32
                         p.can_jump = 0i32
+                        p.standing = true
                         p.body_mode = BodyModeIndex.Default
                         p.animation = AnimationIndex.RocketJump
                         chunks.vel_x[hi] = dir_x * 11.5f32 * run_spd
@@ -2983,6 +3497,12 @@ fn step_single_player(
                             pos_y: body_pos.y,
                             volume: 0.65f32,
                         }))
+                    } else if input.jmp and (p.super_launch_jump >= 20i32) {
+                        // Holding Left/Right 1 tick before releasing Jump preserves a fully charged crouch pounce!
+                        p.want_to_jump = 0i32
+                        chunks.vel_x[hi] = chunks.vel_x[hi] * 0.7f32
+                        chunks.vel_x[bi] = chunks.vel_x[bi] * 0.7f32
+                        p.animation = AnimationIndex.None
                     } else {
                         p.super_launch_jump = 0i32
                         let reversed_crawl = (input.x != prev_facing) and (p.crawl_turn_delay > 5u8)
@@ -3006,7 +3526,8 @@ fn step_single_player(
                     chunks.vel_x[hi] = chunks.vel_x[hi] * 0.7f32
                     chunks.vel_x[bi] = chunks.vel_x[bi] * 0.7f32
                     p.animation = AnimationIndex.None
-                    if input.jmp and (!standing_on_platform) {
+                    // Player.cs:12651-12675: charge superLaunchJump while crouched with neutral direction (x==0, y==0) OR Down+Jump!
+                    if input.jmp and (input.y <= 0i8) and (!standing_on_platform) {
                         p.want_to_jump = 0i32
                         p.super_launch_jump = if p.super_launch_jump < 20i32 { p.super_launch_jump + 1i32 } else { 20i32 }
                     } else if p.super_launch_jump >= 20i32 {
@@ -3014,6 +3535,7 @@ fn step_single_player(
                         p.super_launch_jump = 0i32
                         p.want_to_jump = 0i32
                         p.can_jump = 0i32
+                        p.standing = true
                         p.body_mode = BodyModeIndex.Default
                         p.animation = AnimationIndex.RocketJump
                         chunks.vel_x[hi] = dir_x * 11.5f32 * run_spd
@@ -3034,6 +3556,7 @@ fn step_single_player(
                         p.super_launch_jump = 0i32
                         p.want_to_jump = 0i32
                         p.can_jump = 0i32
+                        p.standing = true
                         p.body_mode = BodyModeIndex.Default
                         chunks.vel_x[hi] = dir_x * 2.5f32 * run_spd
                         chunks.vel_x[bi] = dir_x * 2.2f32 * run_spd
@@ -3050,6 +3573,7 @@ fn step_single_player(
                     }
                 }
             }
+            gravitate_to_opening(hi, bi, in input, 0.9f32, inout chunks, use_grid, in grid, in scenario, in rm)
         } else {
             p.super_launch_jump = 0i32
             p.body_mode = BodyModeIndex.Stand
@@ -3099,9 +3623,11 @@ fn step_single_player(
                 chunks.vel_x[hi] = chunks.vel_x[hi] * 0.72f32
                 chunks.vel_x[bi] = chunks.vel_x[bi] * 0.72f32
             }
+            gravitate_to_opening(hi, bi, in input, 0.9f32, inout chunks, use_grid, in grid, in scenario, in rm)
         }
     } else if (wall_contact != 0i8) and (input.x == wall_contact) and (chunks.vel_y[hi] < 1.0f32) {
         p.last_air_vel_y = 0.0f32
+        p.slide_up_pole = 0u8
         p.skid_counter = 0i32
         p.init_skid_counter = 0i32
         let wall_x = head_tile.x + i32.from(wall_contact)
@@ -3118,6 +3644,7 @@ fn step_single_player(
             if chunks.vel_y[bi] < -2.2f32 { chunks.vel_y[bi] = -2.2f32 }
         }
     } else {
+        p.slide_up_pole = 0u8
         p.skid_counter = 0i32
         p.init_skid_counter = 0i32
         p.body_mode = BodyModeIndex.Default
@@ -3125,6 +3652,7 @@ fn step_single_player(
             chunks.vel_x[hi] = chunks.vel_x[hi] + (f32.from(input.x) * 0.45f32 * run_spd)
             chunks.vel_x[bi] = chunks.vel_x[bi] + (f32.from(input.x) * 0.35f32 * run_spd)
         }
+        gravitate_to_opening(hi, bi, in input, 0.9f32, inout chunks, use_grid, in grid, in scenario, in rm)
     }
 
     if animation_to_u8(p.animation) != animation_to_u8(AnimationIndex.BellySlide) {
@@ -3146,6 +3674,7 @@ fn step_single_player(
         if (p.can_jump > 0i32) and (input.y >= 0i8) {
             p.can_jump = 0i32
             p.want_to_jump = 0i32
+            p.standing = true
             if (p.skid_counter > 0i32) and (p.skid_counter < 10i32) {
                 // Player.cs:13144-13176 standing skid-turn backflip!
                 p.animation = AnimationIndex.Flip
@@ -3229,7 +3758,14 @@ fn step_single_player(
     }
 
     // Enforce 2-chunk Slugcat spine distance constraint!
-    pchunks.connect_chunks(inout chunks, p.head_chunk, p.body_chunk, target_chunk_dist, 0.9f32, 0.5f32)
+    // When body_chunk is planted on the floor in Crawl/Stand or perched on BeamTip, move head toward body
+    // rather than yanking body_chunk up off the floor/tip when spine length changes (Player.cs weightSymmetry).
+    let spine_weight = if ((chunks.contact_y[bi] == -1i8) and (body_mode_to_u8(p.body_mode) == body_mode_to_u8(BodyModeIndex.Crawl))) or (animation_to_u8(p.animation) == animation_to_u8(AnimationIndex.BeamTip)) {
+        1.0f32
+    } else {
+        0.5f32
+    }
+    pchunks.connect_chunks(inout chunks, p.head_chunk, p.body_chunk, target_chunk_dist, 0.9f32, spine_weight)
 
     // ---- Dual-hand Grasps: Pickup, Swap, Store-on-Back (Hunter), Eat, Drop, Throw ----
 
