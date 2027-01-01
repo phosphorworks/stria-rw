@@ -1219,6 +1219,8 @@ impl VirtualMicrophone {
         in pack: paudio.AudioPack,
     ) -> u32 needs Alloc {
         var swapped: u32 = 0u32
+        var uncached_builds: u32 = 0u32
+        let max_uncached_builds_per_tick: u32 = 1u32
         let n = Vec.len(self.emitters.slots)
         for i in 0usize..n {
             if !self.emitters.slots[i].active {
@@ -1244,6 +1246,13 @@ impl VirtualMicrophone {
                 self.emitters.slots[i].lpf_debounce_ticks = ticks
                 continue
             }
+            let is_cached = match sid.SoundLoader.find_cached_bucket(in loader, slot_snap.clip_idx, m.lpf_bucket) {
+                .Some(_) => true,
+                .None => false,
+            }
+            if (!is_cached) and (uncached_builds >= max_uncached_builds_per_tick) {
+                continue
+            }
             let new_cid = sid.SoundLoader.ensure_clip_with_lpf(
                 inout loader,
                 inout mixer,
@@ -1251,7 +1260,16 @@ impl VirtualMicrophone {
                 slot_snap.clip_idx,
                 m.lpf_bucket,
                 true,
-            ) catch |_| { continue }
+            ) catch |_| {
+                if !is_cached {
+                    uncached_builds = uncached_builds + 1u32
+                }
+                self.emitters.slots[i].lpf_debounce_ticks = 0u8
+                continue
+            }
+            if !is_cached {
+                uncached_builds = uncached_builds + 1u32
+            }
             let is_amb = match slot_snap.kind {
                 .AmbientOmni | .AmbientDirectional | .AmbientSpot | .AmbientLoop => true,
                 _ => false,
@@ -1673,6 +1691,80 @@ test "virtual microphone underwater biquad lpf ignore_effects bypass and omni di
     let sw_up = VirtualMicrophone.sync_lpf_buckets(inout vm1, inout mix1, inout ld1, in pack)
     assert(sw_up >= 1u32)
     assert(vm1.emitters.slots[usize.from(ho.index)].lpf_bucket == lpf_mod.LPF_BUCKET_DRY)
+
+    // Uncached LPF budget: 2 distinct looping clips transitioning to an uncached bucket spread across 2 ticks (1 build/tick).
+    var vm_b = VirtualMicrophone.new(11u64)
+    var ld_b = sid.SoundLoader.new()
+    let (bm_raw, _be_raw) = saudio.create_mixer(mcfg) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var mix_b = move bm_raw
+    VirtualMicrophone.new_room(inout vm_b, 0u32, 683.0f32, 384.0f32)
+    VirtualMicrophone.set_environment(inout vm_b, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let ha1 = VirtualMicrophone.play_ambient_omni(inout vm_b, inout mix_b, inout ld_b, in pack, "AM_ENV-Wind.ogg", 0u32, 0.5f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    let ha2 = VirtualMicrophone.play_ambient_omni(inout vm_b, inout mix_b, inout ld_b, in pack, "hi_tone", 0u32, 0.5f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    assert(emit.EmitterHandle.is_valid(ha1) and emit.EmitterHandle.is_valid(ha2))
+    let dec_after_dry = sid.SoundLoader.decode_count(in ld_b)
+    assert(dec_after_dry == 2u64)
+    VirtualMicrophone.set_environment(inout vm_b, 1.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let sw0 = VirtualMicrophone.sync_lpf_buckets(inout vm_b, inout mix_b, inout ld_b, in pack)
+    assert(sw0 == 0u32)
+    let sw1 = VirtualMicrophone.sync_lpf_buckets(inout vm_b, inout mix_b, inout ld_b, in pack)
+    assert(sw1 == 1u32)
+    let sw2 = VirtualMicrophone.sync_lpf_buckets(inout vm_b, inout mix_b, inout ld_b, in pack)
+    assert(sw2 == 1u32)
+    assert(vm_b.emitters.slots[usize.from(ha1.index)].lpf_bucket == lpf_mod.LPF_BUCKET_UNDERWATER)
+    assert(vm_b.emitters.slots[usize.from(ha2.index)].lpf_bucket == lpf_mod.LPF_BUCKET_UNDERWATER)
+    // Dry PCM cache prevented any re-decode from pack during underwater LPF transitions!
+    assert(sid.SoundLoader.decode_count(in ld_b) == dec_after_dry)
+
+    // Two emitters sharing the same uncached (clip_idx, lpf_bucket) both swap in one tick after debounce.
+    var vm_sh = VirtualMicrophone.new(12u64)
+    var ld_sh = sid.SoundLoader.new()
+    let (shm_raw, _she_raw) = saudio.create_mixer(mcfg) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var mix_sh = move shm_raw
+    VirtualMicrophone.new_room(inout vm_sh, 0u32, 683.0f32, 384.0f32)
+    VirtualMicrophone.set_environment(inout vm_sh, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let hs1 = VirtualMicrophone.play_ambient_omni(inout vm_sh, inout mix_sh, inout ld_sh, in pack, "AM_ENV-Wind.ogg", 0u32, 0.5f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    let hs2 = VirtualMicrophone.play_ambient_omni(inout vm_sh, inout mix_sh, inout ld_sh, in pack, "AM_ENV-Wind.ogg", 0u32, 0.4f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    assert(emit.EmitterHandle.is_valid(hs1) and emit.EmitterHandle.is_valid(hs2))
+    VirtualMicrophone.set_environment(inout vm_sh, 1.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let _ = VirtualMicrophone.sync_lpf_buckets(inout vm_sh, inout mix_sh, inout ld_sh, in pack)
+    let sw_shared = VirtualMicrophone.sync_lpf_buckets(inout vm_sh, inout mix_sh, inout ld_sh, in pack)
+    assert(sw_shared == 2u32)
+
+    // Failed ensure_clip_with_lpf charges budget and yields debounce so a later valid emitter gets a turn next tick.
+    var vm_fail = VirtualMicrophone.new(13u64)
+    var ld_fail = sid.SoundLoader.new()
+    let (fm_raw, _fe_raw) = saudio.create_mixer(mcfg) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var mix_fail = move fm_raw
+    VirtualMicrophone.new_room(inout vm_fail, 0u32, 683.0f32, 384.0f32)
+    VirtualMicrophone.set_environment(inout vm_fail, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let hf1 = VirtualMicrophone.play_ambient_omni(inout vm_fail, inout mix_fail, inout ld_fail, in pack, "AM_ENV-Wind.ogg", 0u32, 0.5f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    let hf2 = VirtualMicrophone.play_ambient_omni(inout vm_fail, inout mix_fail, inout ld_fail, in pack, "hi_tone", 0u32, 0.5f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    assert(emit.EmitterHandle.is_valid(hf1) and emit.EmitterHandle.is_valid(hf2))
+    // Force slot 0 to an invalid clip_idx so its uncached build fails cleanly.
+    vm_fail.emitters.slots[usize.from(hf1.index)].clip_idx = 99999u32
+    VirtualMicrophone.set_environment(inout vm_fail, 1.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let _ = VirtualMicrophone.sync_lpf_buckets(inout vm_fail, inout mix_fail, inout ld_fail, in pack)
+    // Tick 2: slot 0 fails, charges budget, resets debounce -> slot 1 deferred to tick 3 (0 swaps on tick 2).
+    let sw_f1 = VirtualMicrophone.sync_lpf_buckets(inout vm_fail, inout mix_fail, inout ld_fail, in pack)
+    assert(sw_f1 == 0u32)
+    assert(vm_fail.emitters.slots[usize.from(hf1.index)].lpf_debounce_ticks == 0u8)
+    // Tick 3: slot 0 is at debounce 1 (yielded), so slot 1 is not starved and swaps cleanly!
+    let sw_f2 = VirtualMicrophone.sync_lpf_buckets(inout vm_fail, inout mix_fail, inout ld_fail, in pack)
+    assert(sw_f2 == 1u32)
+    assert(vm_fail.emitters.slots[usize.from(hf2.index)].lpf_bucket == lpf_mod.LPF_BUCKET_UNDERWATER)
 
     // Finding 1 & Finding 7: sync_room_ambients resurrects pending_stop OMNI cleanly and excludes rwtw_sigil.ogg.
     var wb = pworld.WorldPackBuilder.new()

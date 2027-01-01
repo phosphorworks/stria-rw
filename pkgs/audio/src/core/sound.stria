@@ -31,6 +31,9 @@ import std/encoding/bin as bin
 import std/math as math
 
 pub const DEFAULT_MAX_CACHED_CLIPS: usize = 200usize
+pub const MAX_DRY_PCM_CACHE_ENTRIES: usize = 24usize
+pub const MAX_DRY_PCM_CLIP_SAMPLES: usize = 4000000usize
+pub const MAX_DRY_PCM_TOTAL_SAMPLES: usize = 16000000usize
 
 // Core Rain World (Vanilla + Downpour + Watcher) SoundID enum catalog.
 @flat
@@ -937,11 +940,21 @@ struct CachedClipSlot {
     last_used_tick: u64,
 }
 
-// Generation-safe clip decoder & ClipBank slot cache with refcounted pins, LPF bucket variants, and LRU eviction.
+struct CachedDryPcm {
+    clip_idx: u32,
+    last_used_tick: u64,
+    sample_count: usize,
+    clip: saudio.AudioClip,
+}
+
+// Generation-safe clip decoder & ClipBank slot cache with refcounted pins, dry PCM reuse, LPF bucket variants, and LRU eviction.
 pub struct SoundLoader {
     vorbis_registry: codecs.Fsb5VorbisSetupRegistry,
     limits: codecs.DecodeLimits,
     cache: Vec[CachedClipSlot],
+    dry_pcm: Vec[CachedDryPcm],
+    dry_pcm_samples: usize,
+    decode_count: u64,
     active_cached: usize,
     max_cached: usize,
     tick: u64,
@@ -953,6 +966,9 @@ impl SoundLoader {
             vorbis_registry: codecs.Fsb5VorbisSetupRegistry.new(),
             limits: codecs.DecodeLimits.default_limits(),
             cache: Vec.[CachedClipSlot].new(),
+            dry_pcm: Vec.[CachedDryPcm].new(),
+            dry_pcm_samples: 0usize,
+            decode_count: 0u64,
             active_cached: 0usize,
             max_cached: DEFAULT_MAX_CACHED_CLIPS,
             tick: 1u64,
@@ -980,6 +996,9 @@ impl SoundLoader {
             vorbis_registry: default_vorbis_registry(),
             limits: limits,
             cache: move cache,
+            dry_pcm: Vec.[CachedDryPcm].new(),
+            dry_pcm_samples: 0usize,
+            decode_count: 0u64,
             active_cached: 0usize,
             max_cached: DEFAULT_MAX_CACHED_CLIPS,
             tick: 1u64,
@@ -1018,6 +1037,74 @@ impl SoundLoader {
 
     pub fn cached_count(in self: Self) -> usize {
         self.active_cached
+    }
+
+    pub fn decode_count(in self: Self) -> u64 {
+        self.decode_count
+    }
+
+    pub fn dry_pcm_cached_count(in self: Self) -> usize {
+        Vec.len(self.dry_pcm)
+    }
+
+    fn find_dry_pcm_index(in self: Self, clip_idx: u32) -> usize {
+        for i in 0usize..Vec.len(self.dry_pcm) {
+            if self.dry_pcm[i].clip_idx == clip_idx {
+                return i
+            }
+        }
+        Vec.len(self.dry_pcm)
+    }
+
+    fn cache_dry_pcm(inout self: Self, clip_idx: u32, move clip: saudio.AudioClip) needs Alloc {
+        let n_samp = Slice.len(saudio.AudioClip.samples(in clip))
+        if (n_samp == 0usize) or (n_samp > MAX_DRY_PCM_CLIP_SAMPLES) {
+            return
+        }
+        let existing = Self.find_dry_pcm_index(in self, clip_idx)
+        if existing < Vec.len(self.dry_pcm) {
+            self.dry_pcm[existing].last_used_tick = self.tick
+            return
+        }
+        loop {
+            if (Vec.len(self.dry_pcm) < MAX_DRY_PCM_CACHE_ENTRIES) and
+                ((self.dry_pcm_samples + n_samp) <= MAX_DRY_PCM_TOTAL_SAMPLES)
+            {
+                break
+            }
+            if Vec.len(self.dry_pcm) == 0usize {
+                break
+            }
+            var evict_unpinned: usize = Vec.len(self.dry_pcm)
+            var oldest_unpinned: u64 = u64.MAX
+            var evict_any: usize = 0usize
+            var oldest_any: u64 = u64.MAX
+            for i in 0usize..Vec.len(self.dry_pcm) {
+                let t = self.dry_pcm[i].last_used_tick
+                if t < oldest_any {
+                    oldest_any = t
+                    evict_any = i
+                }
+                if (Self.pin_count(in self, self.dry_pcm[i].clip_idx) == 0u32) and (t < oldest_unpinned) {
+                    oldest_unpinned = t
+                    evict_unpinned = i
+                }
+            }
+            let evict_i = if evict_unpinned < Vec.len(self.dry_pcm) { evict_unpinned } else { evict_any }
+            let removed = Vec.remove(inout self.dry_pcm, evict_i)
+            if self.dry_pcm_samples >= removed.sample_count {
+                self.dry_pcm_samples = self.dry_pcm_samples - removed.sample_count
+            } else {
+                self.dry_pcm_samples = 0usize
+            }
+        }
+        Vec.push(inout self.dry_pcm, CachedDryPcm.{
+            clip_idx: clip_idx,
+            last_used_tick: self.tick,
+            sample_count: n_samp,
+            clip: move clip,
+        })
+        self.dry_pcm_samples = self.dry_pcm_samples + n_samp
     }
 
     pub fn find_cached_bucket(in self: Self, clip_idx: u32, lpf_bucket: u8) -> Option[saudio.ClipId] {
@@ -1133,6 +1220,10 @@ impl SoundLoader {
                 if pin and (self.cache[i].pin_count < u32.MAX) {
                     self.cache[i].pin_count = self.cache[i].pin_count + 1u32
                 }
+                let dry_hit = Self.find_dry_pcm_index(in self, clip_idx)
+                if dry_hit < Vec.len(self.dry_pcm) {
+                    self.dry_pcm[dry_hit].last_used_tick = self.tick
+                }
                 return self.cache[i].clip_id
             }
         }
@@ -1141,12 +1232,26 @@ impl SoundLoader {
             fail rerr.RwAudioError.MixerError(saudio.AudioError.ClipTableFull)
         }
 
-        // Decode first so invalid/unsupported clips never evict a working cached clip.
-        let raw_decoded = decode_clip_from_pack(in pack, clip_idx, in self.vorbis_registry, in self.limits)?
-        let decoded = if lpf_bucket == lpf_mod.LPF_BUCKET_DRY {
-            move raw_decoded
+        // Reuse cached dry PCM when available so underwater LPF bucket swaps never re-decode Ogg/MP3 on the main thread.
+        let dry_idx = Self.find_dry_pcm_index(in self, clip_idx)
+        var newly_decoded: Option[saudio.AudioClip] = .None
+        var filtered_clip: Option[saudio.AudioClip] = .None
+        if dry_idx < Vec.len(self.dry_pcm) {
+            self.dry_pcm[dry_idx].last_used_tick = self.tick
+            if lpf_bucket != lpf_mod.LPF_BUCKET_DRY {
+                filtered_clip = .Some(lpf_mod.filter_audio_clip(in self.dry_pcm[dry_idx].clip, lpf_mod.bucket_cutoff_hz(lpf_bucket))?)
+            }
         } else {
-            lpf_mod.filter_audio_clip(in raw_decoded, lpf_mod.bucket_cutoff_hz(lpf_bucket))?
+            // Decode first so invalid/unsupported clips never evict a working cached clip.
+            let raw_decoded = decode_clip_from_pack(in pack, clip_idx, in self.vorbis_registry, in self.limits)?
+            self.decode_count = self.decode_count + 1u64
+            if lpf_bucket != lpf_mod.LPF_BUCKET_DRY {
+                filtered_clip = .Some(lpf_mod.filter_audio_clip(in raw_decoded, lpf_mod.bucket_cutoff_hz(lpf_bucket))?)
+                // Cache dry PCM immediately so transient ClipTableFull retries never re-decode the compressed asset.
+                Self.cache_dry_pcm(inout self, clip_idx, move raw_decoded)
+            } else {
+                newly_decoded = .Some(move raw_decoded)
+            }
         }
 
         loop {
@@ -1154,6 +1259,10 @@ impl SoundLoader {
                 break
             }
             if !Self.evict_oldest_unpinned(inout self, inout mixer) {
+                match newly_decoded {
+                    .Some(dc) => Self.cache_dry_pcm(inout self, clip_idx, move dc),
+                    .None => {},
+                }
                 fail rerr.RwAudioError.MixerError(saudio.AudioError.ClipTableFull)
             }
         }
@@ -1167,12 +1276,39 @@ impl SoundLoader {
             }
         }
         if free_slot >= Vec.len(self.cache) {
+            match newly_decoded {
+                .Some(dc) => Self.cache_dry_pcm(inout self, clip_idx, move dc),
+                .None => {},
+            }
             fail rerr.RwAudioError.MixerError(saudio.AudioError.ClipTableFull)
         }
 
-        let cid = saudio.MixerControl.register_clip(inout mixer, in decoded) catch |e| {
-            let _ = Self.evict_oldest_unpinned(inout self, inout mixer)
-            fail rerr.RwAudioError.MixerError(move e)
+        let cid = match filtered_clip {
+            .Some(fc) => saudio.MixerControl.register_clip(inout mixer, in fc) catch |e| {
+                let _ = Self.evict_oldest_unpinned(inout self, inout mixer)
+                fail rerr.RwAudioError.MixerError(move e)
+            },
+            .None => match newly_decoded {
+                .Some(dc) => {
+                    var reg_ok = true
+                    var reg_err = saudio.AudioError.ClipTableFull
+                    let reg_id = saudio.MixerControl.register_clip(inout mixer, in dc) catch |e| {
+                        reg_ok = false
+                        reg_err = move e
+                        saudio.ClipId.invalid()
+                    }
+                    Self.cache_dry_pcm(inout self, clip_idx, move dc)
+                    if !reg_ok {
+                        let _ = Self.evict_oldest_unpinned(inout self, inout mixer)
+                        fail rerr.RwAudioError.MixerError(move reg_err)
+                    }
+                    reg_id
+                }
+                .None => saudio.MixerControl.register_clip(inout mixer, in self.dry_pcm[dry_idx].clip) catch |e| {
+                    let _ = Self.evict_oldest_unpinned(inout self, inout mixer)
+                    fail rerr.RwAudioError.MixerError(move e)
+                },
+            },
         }
 
         self.cache[free_slot] = CachedClipSlot.{
@@ -1676,6 +1812,91 @@ test "sound trigger v2 parity playall groups silent_chance zero_vol pitch_jitter
         saudio.ClipId.invalid()
     }
     assert(SoundLoader.cached_count(in loader) <= 2usize)
+
+    // Dry PCM cache: transitioning c3 across all 5 LPF buckets decodes from pack only once!
+    SoundLoader.set_max_cached(inout loader, 16usize)
+    let dec_before = SoundLoader.decode_count(in loader)
+    let _ = SoundLoader.ensure_clip_with_lpf(inout loader, inout mixer, in pack, c3, lpf_mod.LPF_BUCKET_LIGHT, false) catch |_| {
+        assert(false)
+        saudio.ClipId.invalid()
+    }
+    let _ = SoundLoader.ensure_clip_with_lpf(inout loader, inout mixer, in pack, c3, lpf_mod.LPF_BUCKET_MEDIUM, false) catch |_| {
+        assert(false)
+        saudio.ClipId.invalid()
+    }
+    let _ = SoundLoader.ensure_clip_with_lpf(inout loader, inout mixer, in pack, c3, lpf_mod.LPF_BUCKET_DEEP, false) catch |_| {
+        assert(false)
+        saudio.ClipId.invalid()
+    }
+    let _ = SoundLoader.ensure_clip_with_lpf(inout loader, inout mixer, in pack, c3, lpf_mod.LPF_BUCKET_UNDERWATER, false) catch |_| {
+        assert(false)
+        saudio.ClipId.invalid()
+    }
+    assert(SoundLoader.decode_count(in loader) == dec_before)
+    assert(SoundLoader.dry_pcm_cached_count(in loader) >= 1usize)
+
+    // Decoding first into UNDERWATER and later surfacing to DRY hits dry_pcm with zero re-decode!
+    var loader_uw = SoundLoader.new()
+    let (mc_uw, _me_uw) = saudio.create_mixer(saudio.MixerConfig.default()) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var mixer_uw = move mc_uw
+    let _ = SoundLoader.ensure_clip_with_lpf(inout loader_uw, inout mixer_uw, in pack, c0, lpf_mod.LPF_BUCKET_UNDERWATER, true) catch |_| {
+        assert(false)
+        saudio.ClipId.invalid()
+    }
+    assert(SoundLoader.decode_count(in loader_uw) == 1u64)
+    let _ = SoundLoader.ensure_clip_with_lpf(inout loader_uw, inout mixer_uw, in pack, c0, lpf_mod.LPF_BUCKET_DRY, false) catch |_| {
+        assert(false)
+        saudio.ClipId.invalid()
+    }
+    assert(SoundLoader.decode_count(in loader_uw) == 1u64)
+
+    // Pin preservation + dry_pcm LRU eviction: pinned c0 survives >24 unpinned clips & cache-hit tick refresh!
+    var ab_many = paudio.AudioPackBuilder.new()
+    let n_many = MAX_DRY_PCM_CACHE_ENTRIES + 4usize
+    for mi in 0usize..n_many {
+        var pcm_m = cmedia.AudioPcmF32.new(48000u32, 1u16)
+        for si in 0usize..64usize { Vec.push(inout pcm_m.samples, 0.1f32) }
+        let wm = codecs.encode_wav_pcm16(in pcm_m) catch |_| Vec.[u8].new()
+        let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let digits = "0123456789"
+        let a_i = mi % 26usize
+        let d_i = mi / 26usize
+        var nm = String.from_str("clip_")
+        String.push_str(inout nm, Slice.sub(alpha, a_i, a_i + 1usize))
+        String.push_str(inout nm, Slice.sub(digits, d_i, d_i + 1usize))
+        let _ = paudio.AudioPackBuilder.add_clip(inout ab_many, String.as_str(nm), paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 1u32, move wm) catch |_| 0u32
+    }
+    let raw_m = paudio.AudioPackBuilder.build(in ab_many) catch |_| Vec.[u8].new()
+    let blob_m = mblob.MmapBlob.from_vec(move raw_m, in plim) catch |_| mblob.MmapBlob.empty()
+    var pack_m = paudio.AudioPack.open_blob(move blob_m, in plim) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    let (mc_m, _me_m) = saudio.create_mixer(saudio.MixerConfig.default()) catch |_| {
+        assert(false)
+        paudio.AudioPack.close(inout pack_m)
+        paudio.AudioPack.close(inout pack)
+        return
+    }
+    var mixer_m = move mc_m
+    var loader_m = SoundLoader.new()
+    // Pin clip 0 (simulating room ambient), then load 27 unpinned SFX clips!
+    let _ = SoundLoader.ensure_clip(inout loader_m, inout mixer_m, in pack_m, 0u32, true) catch |_| saudio.ClipId.invalid()
+    for mi in 1usize..n_many {
+        SoundLoader.advance_tick(inout loader_m)
+        let _ = SoundLoader.ensure_clip(inout loader_m, inout mixer_m, in pack_m, u32.trunc(mi), false) catch |_| saudio.ClipId.invalid()
+    }
+    assert(SoundLoader.dry_pcm_cached_count(in loader_m) == MAX_DRY_PCM_CACHE_ENTRIES)
+    // Diving underwater with pinned clip 0 must still hit dry_pcm (0 extra decodes)!
+    let dec_m_before = SoundLoader.decode_count(in loader_m)
+    let _ = SoundLoader.ensure_clip_with_lpf(inout loader_m, inout mixer_m, in pack_m, 0u32, lpf_mod.LPF_BUCKET_UNDERWATER, true) catch |_| saudio.ClipId.invalid()
+    assert(SoundLoader.decode_count(in loader_m) == dec_m_before)
+    paudio.AudioPack.close(inout pack_m)
 
     paudio.AudioPack.close(inout pack)
 }
