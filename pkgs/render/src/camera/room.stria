@@ -538,6 +538,7 @@ pub struct RoomCamera {
     fade_coord: f32,
     light_level: f32,
     darkness: f32,
+    effect_darkness: f32,
     fog_amount: f32,
     grime: f32,
     clouds_speed: f32,
@@ -560,6 +561,12 @@ pub struct RoomCamera {
     rain_time: f32,
     enable_bloom: bool,
     bloom_strength: f32,
+    quality_level: u8,
+    decal_cache_names: Vec[String],
+    decal_cache_tex_ids: Vec[u32],
+    decal_cache_last_used: Vec[u64],
+    decal_cache_tick: u64,
+    decal_missing_names: Vec[String],
 }
 
 impl RoomCamera {
@@ -586,6 +593,7 @@ impl RoomCamera {
             fade_coord: 0.0f32,
             light_level: 1.0f32,
             darkness: 0.0f32,
+            effect_darkness: 0.0f32,
             fog_amount: 0.25f32,
             grime: 0.2f32,
             clouds_speed: 0.15f32,
@@ -608,7 +616,17 @@ impl RoomCamera {
             rain_time: 0.0f32,
             enable_bloom: false,
             bloom_strength: 0.0f32,
+            quality_level: 2u8,
+            decal_cache_names: Vec.[String].new(),
+            decal_cache_tex_ids: Vec.[u32].new(),
+            decal_cache_last_used: Vec.[u64].new(),
+            decal_cache_tick: 0u64,
+            decal_missing_names: Vec.[String].new(),
         }
+    }
+
+    pub fn set_quality(inout self: Self, quality: u8) {
+        self.quality_level = if quality > 2u8 { 2u8 } else { quality }
     }
 
     pub fn set_palette_fade(inout self: Self, fade: f32) {
@@ -642,6 +660,31 @@ impl RoomCamera {
 
     pub fn shelter_tex_id(in self: Self) -> u32 {
         self.shelter_tex_id
+    }
+
+    fn sync_room_effects(inout self: Self, in scenario: scen.Scenario, ridx: u32) needs Alloc {
+        self.enable_bloom = false
+        self.bloom_strength = 0.0f32
+        self.effect_darkness = 0.0f32
+        let mut_effects = scen.Scenario.room_effects(in scenario, ridx) catch |_| Vec.[pworld.RoomEffectEntry].new()
+        for ei in 0usize..Vec.len(mut_effects) {
+            let eff = mut_effects[ei]
+            let ename = scen.Scenario.world_string(in scenario, eff.type_name_off, eff.type_name_len) catch |_| String.new()
+            let es = String.as_str(ename)
+            if str_mod.eq_ignore_ascii_case(es, "SkyBloom") or
+                str_mod.eq_ignore_ascii_case(es, "SkyAndLightBloom") or
+                str_mod.eq_ignore_ascii_case(es, "LightBurn") or
+                str_mod.eq_ignore_ascii_case(es, "Bloom") {
+                if eff.amount > 0.01f32 {
+                    self.enable_bloom = true
+                    self.bloom_strength = math.max_f32(self.bloom_strength, math.clamp_f32(eff.amount, 0.05f32, 1.0f32))
+                }
+            } else if str_mod.eq_ignore_ascii_case(es, "Darkness") {
+                if math.is_finite_f32(eff.amount) and (eff.amount > 0.001f32) {
+                    self.effect_darkness = math.max_f32(self.effect_darkness, math.clamp_f32(eff.amount, 0.0f32, 1.0f32))
+                }
+            }
+        }
     }
 
     // Updates camera room/screen tracking from SimWorld player chunk position (smoothly tracking within room).
@@ -736,6 +779,7 @@ impl RoomCamera {
         if room_changed or (self.cached_room_name_idx != ridx) {
             self.cached_room_name = scen.Scenario.room_name(in scenario, ridx) catch |_| String.new()
             self.cached_room_name_idx = ridx
+            Self.sync_room_effects(inout self, in scenario, ridx)
         }
 
         let rm = scen.Scenario.room(in scenario, ridx) catch |_| { return }
@@ -982,28 +1026,14 @@ impl RoomCamera {
 
         gpu_ren.VulkanStageRenderer.upload_palette_pair(inout renderer, in dev, Vec.as_slice(pal_a), Vec.as_slice(pal_b))?
 
-        // Conditional Bloom: enable ONLY when room effects declare a Bloom effect!
-        self.enable_bloom = false
-        self.bloom_strength = 0.0f32
-        let mut_effects = scen.Scenario.room_effects(in scenario, self.room_idx) catch |_| Vec.[pworld.RoomEffectEntry].new()
-        for ei in 0usize..Vec.len(mut_effects) {
-            let eff = mut_effects[ei]
-            let ename = scen.Scenario.world_string(in scenario, eff.type_name_off, eff.type_name_len) catch |_| String.new()
-            let es = String.as_str(ename)
-            if str_mod.eq_ignore_ascii_case(es, "SkyBloom") or
-                str_mod.eq_ignore_ascii_case(es, "SkyAndLightBloom") or
-                str_mod.eq_ignore_ascii_case(es, "LightBurn") or
-                str_mod.eq_ignore_ascii_case(es, "Bloom") {
-                if eff.amount > 0.01f32 {
-                    self.enable_bloom = true
-                    self.bloom_strength = math.max_f32(self.bloom_strength, math.clamp_f32(eff.amount, 0.05f32, 1.0f32))
-                }
-            }
-        }
+        // Conditional Bloom & RoomEffect Darkness: enable ONLY when room effects declare them!
+        let eff_ridx = self.room_idx
+        Self.sync_room_effects(inout self, in scenario, eff_ridx)
 
         // Parse & cache static PlacedObject lights, waterfalls, shortcut entrances, and world visuals on room change (0 allocs per frame).
         if self.room_idx != self.loaded_room_idx {
             Self.rebuild_room_caches(inout self, in scenario, in rm, in settings)
+            Self.upload_room_decal_textures(inout self, in scenario, inout renderer, in dev)
         }
 
         // Decode real M77 room screen from screens.m77pack, or synthesize authentic depth map from TileCells!
@@ -1222,18 +1252,132 @@ impl RoomCamera {
         }
     }
 
+    fn decal_lru_evict_index(in last_used: Vec[u64]) -> usize {
+        var best_i: usize = 0usize
+        var best_t: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        for i in 0usize..Vec.len(last_used) {
+            if last_used[i] < best_t {
+                best_t = last_used[i]
+                best_i = i
+            }
+        }
+        best_i
+    }
+
+    fn upload_room_decal_textures(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        inout renderer: gpu_ren.VulkanStageRenderer,
+        in dev: pgpu.GpuDevice,
+    ) needs Alloc {
+        let max_cached_decals: usize = 24usize
+        let max_missing_decals: usize = 64usize
+        let dcnt = Vec.len(self.world_visuals.decals)
+        let ncnt = Vec.len(self.world_visuals.decal_names)
+        let lim = if dcnt < ncnt { dcnt } else { ncnt }
+        for di in 0usize..lim {
+            let raw_name = str_mod.trim(String.as_str(self.world_visuals.decal_names[di]))
+            if Slice.len(raw_name) == 0usize {
+                continue
+            }
+            let lower = str_mod.to_ascii_lower(raw_name)
+            self.decal_cache_tick = self.decal_cache_tick + 1u64
+            let ls = String.as_str(lower)
+            var found_tid: u32 = 0u32
+            for ci in 0usize..Vec.len(self.decal_cache_names) {
+                if Str.eq(String.as_str(self.decal_cache_names[ci]), ls) {
+                    found_tid = self.decal_cache_tex_ids[ci]
+                    self.decal_cache_last_used[ci] = self.decal_cache_tick
+                    break
+                }
+            }
+            if found_tid >= ct.TEX_DYNAMIC_BASE {
+                self.world_visuals.decals[di].tex_id = found_tid
+                continue
+            }
+            // Skip negatively cached missing decal keys so failed decodes are never repeated.
+            var is_missing = false
+            for mi in 0usize..Vec.len(self.decal_missing_names) {
+                if Str.eq(String.as_str(self.decal_missing_names[mi]), ls) {
+                    is_missing = true
+                    break
+                }
+            }
+            if is_missing {
+                continue
+            }
+            var dkey = String.from_str("decals/")
+            String.push_str(inout dkey, ls)
+            var img = scen.Scenario.decode_image_rgba8(in scenario, String.as_str(dkey)) catch |_| cmedia.ImageRgba8.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+            if (img.width == 0u32) or (img.height == 0u32) {
+                img = scen.Scenario.decode_image_rgba8(in scenario, ls) catch |_| cmedia.ImageRgba8.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+            }
+            if (img.width > 0u32) and (img.height > 0u32) {
+                let can_alloc = (Vec.len(self.decal_cache_names) < max_cached_decals) and
+                    (gpu_ren.VulkanStageRenderer.remaining_atlas_slots(in renderer) > 8usize)
+                if can_alloc {
+                    let tid = gpu_ren.VulkanStageRenderer.upload_atlas_page_filtered(
+                        inout renderer,
+                        in dev,
+                        img.width,
+                        img.height,
+                        Vec.as_slice(img.pixels),
+                        false,
+                    ) catch |_| 0u32
+                    if tid >= ct.TEX_DYNAMIC_BASE {
+                        Vec.push(inout self.decal_cache_names, move lower)
+                        Vec.push(inout self.decal_cache_tex_ids, tid)
+                        Vec.push(inout self.decal_cache_last_used, self.decal_cache_tick)
+                        self.world_visuals.decals[di].tex_id = tid
+                    }
+                } else if Vec.len(self.decal_cache_names) > 0usize {
+                    // Bounded LRU slot reuse via replace_atlas_page so decal caching never leaks GPU atlas slots.
+                    let evict_i = Self.decal_lru_evict_index(in self.decal_cache_last_used)
+                    let evict_tid = self.decal_cache_tex_ids[evict_i]
+                    var rep_ok = true
+                    gpu_ren.VulkanStageRenderer.replace_atlas_page(
+                        inout renderer,
+                        in dev,
+                        evict_tid,
+                        img.width,
+                        img.height,
+                        Vec.as_slice(img.pixels),
+                        false,
+                    ) catch |_| {
+                        rep_ok = false
+                    }
+                    if rep_ok {
+                        self.decal_cache_names[evict_i] = move lower
+                        self.decal_cache_last_used[evict_i] = self.decal_cache_tick
+                        self.world_visuals.decals[di].tex_id = evict_tid
+                    }
+                }
+            } else {
+                if Vec.len(self.decal_missing_names) >= max_missing_decals {
+                    let _ = Vec.remove(inout self.decal_missing_names, 0usize)
+                }
+                Vec.push(inout self.decal_missing_names, move lower)
+            }
+        }
+    }
+
     pub fn build_uniforms(in self: Self, in sim: rw_game.SimWorld) -> rwsh.RoomUniformData {
         var u = rwsh.RoomUniformData.default_canonical()
         u.screen_w = ct.CANONICAL_WIDTH
         u.screen_h = ct.CANONICAL_HEIGHT
-        u.cam_rect_x = self.cam_x
-        u.cam_rect_y = self.cam_y
-        u.cam_rect_w = f32.from(self.level_tex_w)
-        u.cam_rect_h = f32.from(self.level_tex_h)
+        let ov = Self.level_overscan(in self)
+        let quad_w = if self.has_real_screen { f32.from(self.level_tex_w) } else { ct.CANONICAL_WIDTH }
+        let quad_h = if self.has_real_screen { f32.from(self.level_tex_h) } else { ct.CANONICAL_HEIGHT }
+        u.cam_rect_x = ov.x
+        u.cam_rect_y = ov.y
+        u.cam_rect_w = quad_w
+        u.cam_rect_h = quad_h
         u.rain_time = self.rain_time
         u.light_level = math.clamp_f32(self.light_level - (sim.meta.global_rain.intensity * 0.45f32), 0.15f32, 1.0f32)
-        // Decouple palette pixel (30,0) darkness from DarkPalette (rows 8..15 blend driven by rain/outage/Expedition blinded).
-        var base_dark = math.clamp_f32(self.rain_dark_palette + (sim.meta.global_rain.intensity * 0.45f32), 0.0f32, 0.95f32)
+        // DarkPalette blend (env0.z -> rows 8..15) is driven ONLY by rain/outage/Expedition blinded so dry palettes
+        // (e.g. palette3/palette26) are never darkened by palette(30,0). Room Darkness effect travels separately in
+        // u.effect_darkness (env1.y) to attenuate terrain & sky directly toward blackColor!
+        var base_dark = math.clamp_f32(self.rain_dark_palette + (sim.meta.global_rain.intensity * 0.45f32), 0.0f32, 1.0f32)
         let exp_blinded = match sim.meta.expedition_state {
             .Some(e_st) => rw_eexp.ExpeditionSessionState.has_burden(in e_st, rw_eexp.BURDEN_BLINDED),
             .None => false,
@@ -1242,11 +1386,13 @@ impl RoomCamera {
             base_dark = rw_eexp.BLINDED_MIN_DARKNESS
         }
         u.darkness = base_dark
+        u.effect_darkness = math.clamp_f32(self.effect_darkness, 0.0f32, 1.0f32)
         u.fog_amount = math.clamp_f32(self.fog_amount + (sim.meta.global_rain.intensity * 0.2f32), 0.0f32, 1.5f32)
         u.water_level = self.last_water_level_norm
         u.palette_fade = self.fade_coord
         u.clouds_speed = self.clouds_speed
         u.grime = self.grime
+        u.blur_amount = if self.quality_level == 0u8 { 0.5f32 } else if self.quality_level == 1u8 { 0.75f32 } else { 1.0f32 }
         u.sky_color = if exp_blinded { cr_h.desaturate_color(self.sky_color, rw_eexp.BLINDED_DESATURATION) } else { self.sky_color }
         u.water_surface_color = if exp_blinded { cr_h.desaturate_color(self.water_surface_color, rw_eexp.BLINDED_DESATURATION) } else { self.water_surface_color }
         u.water_deep_color = if exp_blinded { cr_h.desaturate_color(self.water_deep_color, rw_eexp.BLINDED_DESATURATION) } else { self.water_deep_color }
@@ -1332,7 +1478,7 @@ impl RoomCamera {
         )
 
         var active_pal = self.palette
-        active_pal.darkness = math.clamp_f32(self.darkness + (sim.meta.global_rain.intensity * 0.35f32), 0.0f32, 0.95f32)
+        active_pal.darkness = math.clamp_f32(math.max_f32(self.darkness, self.effect_darkness) + (sim.meta.global_rain.intensity * 0.35f32), 0.0f32, 1.0f32)
         let exp_blinded_w = match sim.meta.expedition_state {
             .Some(e_st) => rw_eexp.ExpeditionSessionState.has_burden(in e_st, rw_eexp.BURDEN_BLINDED),
             .None => false,
@@ -1352,6 +1498,7 @@ impl RoomCamera {
             time_sec: self.time_sec,
             darkness: active_pal.darkness,
             has_mark_of_communication: sim.meta.save.has_mark_of_communication,
+            has_the_glow: sim.meta.save.the_glow,
             palette: active_pal,
         }
 
@@ -1544,8 +1691,9 @@ impl RoomCamera {
             )
         }
 
-        // 9. Conditional Bloom layer: enabled ONLY when room settings declare a Bloom effect!
-        if self.enable_bloom and (self.bloom_strength > 0.01f32) {
+        // 9. Conditional Bloom layer: enabled ONLY when room settings declare a Bloom effect and quality > Low!
+        if self.enable_bloom and (self.bloom_strength > 0.01f32) and (self.quality_level > 0u8) {
+            let q_bloom = if self.quality_level == 1u8 { self.bloom_strength * 0.70f32 } else { self.bloom_strength }
             stg.Stage.add_rect_params(
                 inout stage,
                 ct.ContainerLayer.Bloom,
@@ -1555,7 +1703,7 @@ impl RoomCamera {
                 0.0f32,
                 ct.CANONICAL_WIDTH,
                 ct.CANONICAL_HEIGHT,
-                ct.Color4.rgba(1.0f32, 0.98f32, 0.95f32, math.clamp_f32(self.bloom_strength * 0.75f32, 0.12f32, 0.65f32)),
+                ct.Color4.rgba(1.0f32, 0.98f32, 0.95f32, math.clamp_f32(q_bloom * 0.75f32, 0.12f32, 0.65f32)),
                 [0.64f32, 0.0f32, 0.0f32, 0.0f32],
             )
         }
@@ -1585,9 +1733,42 @@ impl RoomCamera {
                 let sx = ((wx - self.cam_x) + ov.x) + sc_ent.off_x
                 let sy = ((wy_down - self.cam_y) + ov.y) + sc_ent.off_y
                 if (sx >= -36.0f32) and (sx <= (ct.CANONICAL_WIDTH + 36.0f32)) and (sy >= -36.0f32) and (sy <= (ct.CANONICAL_HEIGHT + 36.0f32)) {
-                    let sym_col = ct.Color4.with_alpha(pal.shortcut_symbol, 0.92f32 * pulse)
-                    let halo_col = ct.Color4.with_alpha(cr_h.RoomPalette.shortcut_color(in pal, u32.from(sc_ent.shortcut_type)), 0.36f32 * pulse)
-                    cr_h.draw_soft_glow(inout stage, ct.ContainerLayer.ForegroundLights, sx, sy, 22.0f32, halo_col)
+                    // ShortcutGraphics.cs:156-184: blink shortcut entrance in arriving creature's color when a vessel approaches this exit.
+                    var incoming_blink = false
+                    var incoming_col = pal.shortcut_symbol
+                    for vi_b in 0usize..Vec.len(rsim.shortcuts.vessels) {
+                        let vb = rsim.shortcuts.vessels[vi_b]
+                        if (!vb.active) or (vb.path_len == 0u32) or (vb.entity_kind == rw_env.VESSEL_ENTITY_ITEM) {
+                            continue
+                        }
+                        let rem_steps = if vb.path_pos < vb.path_len { (vb.path_len - 1u32) - vb.path_pos } else { 0u32 }
+                        if rem_steps <= 6u32 {
+                            let end_tc = scen.Scenario.shortcut_coord(in scenario, vb.path_first + (vb.path_len - 1u32)) catch |_| pworld.TileCoord.{ x: i16.trunc(vb.dest_x), y: i16.trunc(vb.dest_y) }
+                            if ((i32.from(end_tc.x) == sc_ent.start_x) and (i32.from(end_tc.y) == sc_ent.start_y)) or
+                                ((vb.dest_x == sc_ent.start_x) and (vb.dest_y == sc_ent.start_y)) {
+                                incoming_blink = true
+                                incoming_col = if vb.entity_kind == rw_env.VESSEL_ENTITY_PLAYER {
+                                    ct.Color4.white()
+                                } else {
+                                    cr_h.RoomPalette.shortcut_color(in pal, vb.entity_idx)
+                                }
+                                break
+                            }
+                        }
+                    }
+                    let blink_on = (!incoming_blink) or ((f32.to_i32_sat(self.time_sec * 40.0f32) & 3i32) < 3i32)
+                    let sym_col = if incoming_blink {
+                        if blink_on { incoming_col } else { ct.Color4.with_alpha(pal.black_color, 0.9f32) }
+                    } else {
+                        ct.Color4.with_alpha(pal.shortcut_symbol, 0.92f32 * pulse)
+                    }
+                    let halo_rad = if incoming_blink { 34.0f32 } else { 22.0f32 }
+                    let halo_col = if incoming_blink {
+                        ct.Color4.with_alpha(incoming_col, if blink_on { 0.72f32 } else { 0.20f32 })
+                    } else {
+                        ct.Color4.with_alpha(cr_h.RoomPalette.shortcut_color(in pal, u32.from(sc_ent.shortcut_type)), 0.36f32 * pulse)
+                    }
+                    cr_h.draw_soft_glow(inout stage, ct.ContainerLayer.ForegroundLights, sx, sy, halo_rad, halo_col)
 
                     let icon_name = if sc_ent.icon_kind == SC_ICON_GATE {
                         "ShortcutGate"
@@ -1639,23 +1820,6 @@ impl RoomCamera {
                             if sc_ent.shortcut_type == pworld.SHORTCUT_ROOM_EXIT {
                                 stg.Stage.add_circle(inout stage, ct.ContainerLayer.Shortcuts, ct.ShaderId.Basic, sx, sy, 2.5f32, 8u32, sym_col)
                             }
-                        }
-                    }
-                }
-
-                // Draw subtle flashing pipe tiles along active shortcut path when a vessel uses it, or near entrances.
-                if sc_ent.path_len > 1u32 {
-                    let base_tile_col = ct.Color4.with_alpha(cr_h.RoomPalette.shortcut_color(in pal, u32.trunc(ci)), 0.14f32)
-                    let step_n = if sc_ent.path_len > 48u32 { 48u32 } else { sc_ent.path_len }
-                    for pi in 1u32..step_n {
-                        let tc = scen.Scenario.shortcut_coord(in scenario, sc_ent.path_first + pi) catch |_| { break }
-                        let px = ((f32.from(tc.x) + 0.5f32) * rwc.TILE_SIZE) - self.cam_x + ov.x
-                        let py = ((f32.from(tc.y) + 0.5f32) * rwc.TILE_SIZE) - self.cam_y + ov.y
-                        if (px < -12.0f32) or (px > (ct.CANONICAL_WIDTH + 12.0f32)) or (py < -12.0f32) or (py > (ct.CANONICAL_HEIGHT + 12.0f32)) {
-                            continue
-                        }
-                        if (pi & 1u32) == 0u32 {
-                            stg.Stage.add_rect(inout stage, ct.ContainerLayer.Shortcuts, ct.ShaderId.Basic, px - 2.0f32, py - 2.0f32, 4.0f32, 4.0f32, base_tile_col)
                         }
                     }
                 }
@@ -2138,4 +2302,163 @@ test "r2-2 room camera shortcut pipe vessel tracking multi-cam hysteresis and le
     sim.rooms[0usize].shortcuts.vessels[0usize].path_pos = 1u32
     RoomCamera.update_from_sim(inout cam, in sim, in sc, 0.025f32)
     assert(cam.cam_idx == 1u32)
+}
+
+test "r3-3 dark room ubo darkness overscan cam_rect lean shortcut blink the_glow lantern and custom decals" {
+    var wb = pworld.WorldPackBuilder.new()
+    let _ = pworld.WorldPackBuilder.add_region(inout wb, "SH", pworld.RegionEntry.{
+        code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+        default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+        first_room: 0u32, room_count: 1u32, first_gate: 0u32, gate_count: 0u32,
+        first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+        first_template: 0u32, template_count: 0u32,
+    }) catch |_| 0u32
+    let w: u32 = 40u32
+    let h: u32 = 24u32
+    let toff = u32.trunc(Vec.len(wb.tiles))
+    for x in 0u32..w {
+        for y in 0u32..h {
+            var c = pworld.TileCell.air()
+            if (x == 0u32) or (x == (w - 1u32)) or (y == 0u32) or (y == (h - 1u32)) {
+                c.terrain = pworld.TERRAIN_SOLID
+            }
+            if (x == 10u32) and (y == 20u32) {
+                c.terrain = pworld.TERRAIN_SHORTCUT_ENTRANCE
+            }
+            Vec.push(inout wb.tiles, c)
+        }
+    }
+    Vec.push(inout wb.cameras, pworld.CameraPos.{ x: 0i32, y: 0i32 })
+    Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: 10i16, y: 20i16 })
+    Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: 14i16, y: 20i16 })
+    Vec.push(inout wb.shortcuts, pworld.ShortcutPath.{
+        start_x: 10i32, start_y: 20i32, dest_x: 14i32, dest_y: 20i32,
+        dest_node_idx: -1i32, shortcut_type: pworld.SHORTCUT_NORMAL, pad0: 0u8, pad1: 0u16,
+        path_first: 0u32, path_len: 2u32,
+    })
+    let eff_name = pworld.WorldPackBuilder.intern(inout wb, "Darkness") catch |_| {
+        assert(false)
+        return
+    }
+    Vec.push(inout wb.effects, pworld.RoomEffectEntry.{
+        type_name_off: eff_name.off, type_name_len: eff_name.len, amount: 0.65f32,
+        panel_x: 0.0f32, panel_y: 0.0f32, extra_off: 0u32, extra_len: 0u32,
+    })
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SH_A01", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32, flags: 0u32,
+        camera_first: 0u32, camera_count: 1u32, tile_offset: toff, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 1u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 1u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    let wbytes = pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new()
+    let abytes = patlas.AtlasPackBuilder.build(in patlas.AtlasPackBuilder.new()) catch |_| Vec.[u8].new()
+    let aubytes = paudio.AudioPackBuilder.build(in paudio.AudioPackBuilder.new()) catch |_| Vec.[u8].new()
+    let ibytes = pimg.ImagePackBuilder.build(in pimg.ImagePackBuilder.new()) catch |_| Vec.[u8].new()
+    let sbytes = pscr.ScreenPackBuilder.build(in pscr.ScreenPackBuilder.new()) catch |_| Vec.[u8].new()
+    var sc = scen.Scenario.from_buffers(move wbytes, move abytes, move aubytes, move ibytes, move sbytes) catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc)
+
+    var sim = rw_game.SimWorld.load_region(in sc, 0u32, rw_player.SlugcatClass.Survivor, 1200i32)
+    var cam = RoomCamera.new()
+    RoomCamera.update_from_sim(inout cam, in sim, in sc, 0.025f32)
+
+    // 1. P0-3 & Track B fix: Room Darkness effect (0.65) travels in u.effect_darkness (env1.y) while dry
+    // palette(30,0) darkness (0.85) stays decoupled from DarkPalette u.darkness (env0.z == 0.0 when rain == 0)!
+    assert(cam.effect_darkness >= 0.64f32)
+    let u_eff = RoomCamera.build_uniforms(in cam, in sim)
+    assert((u_eff.effect_darkness >= 0.64f32) and math.approx_eq_f32(u_eff.darkness, 0.0f32, 1.0e-4f32))
+    RoomCamera.set_darkness(inout cam, 0.85f32)
+    let u_pal = RoomCamera.build_uniforms(in cam, in sim)
+    assert((u_pal.effect_darkness >= 0.64f32) and math.approx_eq_f32(u_pal.darkness, 0.0f32, 1.0e-4f32))
+
+    // 2. P1-10: Overscan lean_x / lean_y wires directly into u.cam_rect_x / u.cam_rect_y!
+    cam.has_real_screen = true
+    cam.lean_x = 0.75f32
+    cam.lean_y = -0.5f32
+    let ov = RoomCamera.level_overscan(in cam)
+    let u_lean = RoomCamera.build_uniforms(in cam, in sim)
+    assert(math.approx_eq_f32(u_lean.cam_rect_x, ov.x, 1.0e-3f32))
+    assert(math.approx_eq_f32(u_lean.cam_rect_y, ov.y, 1.0e-3f32))
+    assert(u_lean.cam_rect_x < -20.0f32)
+    assert(math.approx_eq_f32(u_lean.cam_rect_w, 1400.0f32, 1.0e-3f32))
+    cam.has_real_screen = false
+
+    // 3. P2-3: RoomCamera.set_quality scales blur_amount cleanly!
+    RoomCamera.set_quality(inout cam, 0u8)
+    let u_q0 = RoomCamera.build_uniforms(in cam, in sim)
+    RoomCamera.set_quality(inout cam, 2u8)
+    let u_q2 = RoomCamera.build_uniforms(in cam, in sim)
+    assert(u_q0.blur_amount < u_q2.blur_amount)
+
+    // 4. P1-9: save.the_glow is silent at dark == 0.0 (no bright-room washout), and emits 300px LightSource when dark > 0!
+    sim.meta.save.the_glow = true
+    let _ = rw_game.RoomSim.spawn_item(inout sim.rooms[0usize], rw_items.ItemKind.Lantern, 260.0f32, 160.0f32)
+    let _ = rw_game.RoomSim.spawn_item(inout sim.rooms[0usize], rw_items.ItemKind.GreenNeuron, 320.0f32, 160.0f32)
+    // Bright room check (dark == 0, effect_darkness == 0): Lantern (500px) & GreenNeuron (330px) glow, but 600px the_glow stays off!
+    RoomCamera.set_darkness(inout cam, 0.0f32)
+    cam.effect_darkness = 0.0f32
+    var st = stg.Stage.new()
+    stg.Stage.begin_frame(inout st)
+    RoomCamera.draw_world(inout cam, in sim, in sc, inout st)
+    stg.Stage.compile_batches(inout st)
+    var bright_max_w: f32 = 0.0f32
+    for i in 0usize..Vec.len(st.sprites.shader) {
+        let is_ls = match st.sprites.shader[i] { .LightSource => true, _ => false }
+        if is_ls and (st.sprites.width[i] > bright_max_w) {
+            bright_max_w = st.sprites.width[i]
+        }
+    }
+    assert(bright_max_w < 550.0f32)
+
+    // Dark room check: 300px radius => 600px diameter quad for the_glow, plus Lantern (500px) and GreenNeuron (330px)!
+    RoomCamera.set_darkness(inout cam, 0.85f32)
+    cam.effect_darkness = 0.65f32
+    stg.Stage.begin_frame(inout st)
+    RoomCamera.draw_world(inout cam, in sim, in sc, inout st)
+    stg.Stage.compile_batches(inout st)
+    var max_light_w: f32 = 0.0f32
+    var light_quad_count: usize = 0usize
+    for i in 0usize..Vec.len(st.sprites.shader) {
+        let is_ls = match st.sprites.shader[i] { .LightSource => true, _ => false }
+        if is_ls {
+            light_quad_count = light_quad_count + 1usize
+            if st.sprites.width[i] > max_light_w {
+                max_light_w = st.sprites.width[i]
+            }
+        }
+    }
+    assert((light_quad_count >= 3usize) and (max_light_w >= 599.0f32))
+
+    // 5. P1-8: CustomDecal binds uploaded dynamic texture & LRU eviction picks oldest-used slot!
+    var lru_times = Vec.[u64].new()
+    Vec.push(inout lru_times, 12u64)
+    Vec.push(inout lru_times, 3u64)
+    Vec.push(inout lru_times, 9u64)
+    assert(RoomCamera.decal_lru_evict_index(in lru_times) == 1usize)
+    var st_dec = stg.Stage.new()
+    stg.Stage.begin_frame(inout st_dec)
+    var rv = wvis.RoomWorldVisuals.new()
+    Vec.push(inout rv.decals, wvis.CachedCustomDecal.{
+        p0_x: 160.0f32, p0_y: 160.0f32, p1_x: 240.0f32, p1_y: 160.0f32,
+        p2_x: 240.0f32, p2_y: 240.0f32, p3_x: 160.0f32, p3_y: 240.0f32,
+        v_alpha: [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        v_depth: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        from_depth: 0.0f32, to_depth: 1.0f32, noise: 0.0f32, tint_seed: 1u32,
+        tex_id: ct.TEX_DYNAMIC_BASE + 5u32,
+    })
+    let pal = cr_h.RoomPalette.default_palette()
+    let dctx = cr_h.DrawCtx.{
+        cam_x: 0.0f32, cam_y: 0.0f32, ov_x: 0.0f32, ov_y: 0.0f32,
+        room_h_px: 480.0f32, time_sec: 0.0f32, darkness: 0.0f32,
+        has_mark_of_communication: false, has_the_glow: false, palette: pal,
+    }
+    wvis.RoomWorldVisuals.draw_custom_decals(in rv, in dctx, ct.Color4.white(), ct.Color4.white(), inout st_dec)
+    assert((Vec.len(st_dec.meshes.spans) >= 1usize) and (st_dec.meshes.spans[0usize].texture_id == (ct.TEX_DYNAMIC_BASE + 5u32)))
 }
