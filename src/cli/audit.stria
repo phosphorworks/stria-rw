@@ -1,0 +1,689 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Fast headless all-room Vulkan render audit (--audit-rooms) with independent CPU LevelColor verification.
+
+module cli/audit
+
+import pack/world as pworld
+import platform/app/platform as papp
+import platform/gpu/device as pgpu
+import render as rwren
+import scenario as scen
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/math as math
+import std/text/strconv as strconv
+import std/text/str as str_mod
+import std/time/duration as dur
+import std/time/instant as instant
+
+pub struct AuditRoomRow {
+    room_name: String,
+    cam_idx: u32,
+    hash: u64,
+    missing_screen: bool,
+    total_decals: usize,
+    missing_decals: usize,
+    ref_mae: f64,
+    magenta_pct: f64,
+    black_pct: f64,
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    math.clamp_f32(v, lo, hi)
+}
+
+fn mix_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + ((b - a) * t)
+}
+
+fn mix_rgb(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
+    (mix_f32(a.0, b.0, t), mix_f32(a.1, b.1, t), mix_f32(a.2, b.2, t))
+}
+
+fn fract_f32(v: f32) -> f32 {
+    let f = v - math.floor_f32(v)
+    if f < 0.0f32 { f + 1.0f32 } else { f }
+}
+
+fn sample_pal_nearest_cpu(pal: view [u8], u: f32, v: f32) -> (f32, f32, f32) {
+    let pw = usize.from(rwren.PALETTE_WIDTH)
+    let ph = usize.from(rwren.PALETTE_HEIGHT)
+    let cu = clamp_f32(u, 0.015625f32, 0.984375f32)
+    let cv = clamp_f32(v, 0.03125f32, 0.96875f32)
+    let xi = f32.to_i32_sat(math.floor_f32(cu * f32.from(rwren.PALETTE_WIDTH)))
+    let yi = f32.to_i32_sat(math.floor_f32(cv * f32.from(rwren.PALETTE_HEIGHT)))
+    let x = if xi < 0i32 { 0usize } else if usize.trunc(xi) >= pw { pw - 1usize } else { usize.trunc(xi) }
+    let y = if yi < 0i32 { 0usize } else if usize.trunc(yi) >= ph { ph - 1usize } else { usize.trunc(yi) }
+    let off = ((y * pw) + x) * 4usize
+    if (off + 2usize) >= Slice.len(pal) {
+        return (0.0f32, 0.0f32, 0.0f32)
+    }
+    (
+        f32.from(pal[off]) / 255.0f32,
+        f32.from(pal[off + 1usize]) / 255.0f32,
+        f32.from(pal[off + 2usize]) / 255.0f32,
+    )
+}
+
+fn sample_pal_pair_cpu(pal_a: view [u8], pal_b: view [u8], u: f32, v: f32, fade: f32) -> (f32, f32, f32) {
+    let ca = sample_pal_nearest_cpu(pal_a, u, v)
+    let cb = sample_pal_nearest_cpu(pal_b, u, v)
+    mix_rgb(ca, cb, clamp_f32(fade, 0.0f32, 1.0f32))
+}
+
+fn sample_pal_dark_cpu(
+    pal_a: view [u8],
+    pal_b: view [u8],
+    u: f32,
+    row_0_to_7: f32,
+    fade: f32,
+    darkness: f32,
+) -> (f32, f32, f32) {
+    let v_lit = (row_0_to_7 + 0.5f32) / 16.0f32
+    let lit = sample_pal_pair_cpu(pal_a, pal_b, u, v_lit, fade)
+    if darkness <= 0.001f32 {
+        return lit
+    }
+    let v_dark = (row_0_to_7 + 8.5f32) / 16.0f32
+    let dark = sample_pal_pair_cpu(pal_a, pal_b, u, v_dark, fade)
+    mix_rgb(lit, dark, clamp_f32(darkness, 0.0f32, 1.0f32))
+}
+
+fn sample_noise_r_linear_repeat_cpu(noise_px: view [u8], u: f32, v: f32) -> f32 {
+    let dim = usize.from(rwren.NOISE_DIM)
+    let fdim = f32.from(rwren.NOISE_DIM)
+    let fx = (fract_f32(u) * fdim) - 0.5f32
+    let fy = (fract_f32(v) * fdim) - 0.5f32
+    let x0_i = f32.to_i32_sat(math.floor_f32(fx))
+    let y0_i = f32.to_i32_sat(math.floor_f32(fy))
+    let tx = fx - f32.from(x0_i)
+    let ty = fy - f32.from(y0_i)
+    let dm = i32.trunc(rwren.NOISE_DIM)
+    let x0 = usize.trunc(((x0_i % dm) + dm) % dm)
+    let y0 = usize.trunc(((y0_i % dm) + dm) % dm)
+    let x1 = (x0 + 1usize) % dim
+    let y1 = (y0 + 1usize) % dim
+    let r00 = f32.from(noise_px[((y0 * dim) + x0) * 4usize]) / 255.0f32
+    let r10 = f32.from(noise_px[((y0 * dim) + x1) * 4usize]) / 255.0f32
+    let r01 = f32.from(noise_px[((y1 * dim) + x0) * 4usize]) / 255.0f32
+    let r11 = f32.from(noise_px[((y1 * dim) + x1) * 4usize]) / 255.0f32
+    mix_f32(mix_f32(r00, r10, tx), mix_f32(r01, r11, tx), ty)
+}
+
+fn sample_level_nearest_cpu(level_px: view [u8], lw: u32, lh: u32, u: f32, v: f32) -> (f32, f32, f32) {
+    let w = usize.from(lw)
+    let h = usize.from(lh)
+    let xi = f32.to_i32_sat(math.floor_f32(clamp_f32(u, 0.0f32, 0.9999f32) * f32.from(lw)))
+    let yi = f32.to_i32_sat(math.floor_f32(clamp_f32(v, 0.0f32, 0.9999f32) * f32.from(lh)))
+    let x = if xi < 0i32 { 0usize } else if usize.trunc(xi) >= w { w - 1usize } else { usize.trunc(xi) }
+    let y = if yi < 0i32 { 0usize } else if usize.trunc(yi) >= h { h - 1usize } else { usize.trunc(yi) }
+    let off = ((y * w) + x) * 4usize
+    if (off + 2usize) >= Slice.len(level_px) {
+        return (0.0f32, 0.0f32, 0.0f32)
+    }
+    (
+        f32.from(level_px[off]) / 255.0f32,
+        f32.from(level_px[off + 1usize]) / 255.0f32,
+        f32.from(level_px[off + 2usize]) / 255.0f32,
+    )
+}
+
+// Independent CPU reference implementation of Rain World LevelColor terrain shading for audit comparison.
+pub fn cpu_eval_level_terrain(
+    uv_x: f32,
+    uv_y: f32,
+    lvl_r: u8,
+    lvl_g: u8,
+    lvl_b: u8,
+    level_px: view [u8],
+    level_w: u32,
+    level_h: u32,
+    pal_a: view [u8],
+    pal_b: view [u8],
+    noise_px: view [u8],
+    in u: rwren.RoomUniformData,
+) -> (f32, f32, f32) {
+    let fade = u.palette_fade
+    let darkness = clamp_f32(u.darkness, 0.0f32, 1.0f32)
+    let fog_amt = clamp_f32(u.fog_amount, 0.0f32, 2.0f32)
+    let light_lvl = clamp_f32(u.light_level, 0.0f32, 1.0f32)
+    let fog_pal = sample_pal_dark_cpu(pal_a, pal_b, 1.5f32 / 32.0f32, 0.0f32, fade, darkness)
+
+    let red = f32.from(lvl_r)
+    let b_norm = f32.from(lvl_b) / 255.0f32
+    var green = f32.from(lvl_g)
+    var not_floor_dark = 1.0f32
+    if green >= 15.5f32 {
+        not_floor_dark = 0.0f32
+        green = green - 16.0f32
+    }
+    var is_colored_prop = false
+    if green >= 7.5f32 {
+        green = green - 8.0f32
+        if b_norm > 0.002f32 {
+            is_colored_prop = true
+        }
+    }
+
+    let is_sunlit = red > 90.5f32
+    let r_adj = if is_sunlit { red - 90.0f32 } else { red }
+    let idx = clamp_f32(r_adj - 1.0f32, 0.0f32, 89.0f32)
+    let layer = clamp_f32(math.floor_f32(idx / 30.0f32), 0.0f32, 2.0f32)
+    let depth_i = idx - (layer * 30.0f32)
+
+    let inv_layer = 2.0f32 - layer
+    let row_sun = 2.0f32 + inv_layer
+    let row_shad = 5.0f32 + inv_layer
+    let u_depth = ((depth_i * not_floor_dark) + 0.5f32) / 32.0f32
+
+    let col_sun = sample_pal_dark_cpu(pal_a, pal_b, u_depth, row_sun, fade, darkness)
+    let col_shad = sample_pal_dark_cpu(pal_a, pal_b, u_depth, row_shad, fade, darkness)
+
+    var shadow = 1.0f32
+    if is_sunlit {
+        let rt = u.rain_time
+        let cs = u.clouds_speed
+        let nu = fract_f32((uv_x * 0.5f32) + (rt * 0.1f32 * cs) - (0.003f32 * depth_i))
+        let nv = fract_f32((1.0f32 - (uv_y * 0.5f32)) + (rt * 0.2f32 * cs) - (0.003f32 * depth_i))
+        let n_sh = sample_noise_r_linear_repeat_cpu(noise_px, nu, nv)
+        let wave_sh = 0.5f32 + (math.sin_f32(fract_f32(n_sh + (rt * 0.1f32 * cs) - uv_y) * 6.2831853f32) * 0.5f32)
+        shadow = clamp_f32(((wave_sh - 0.5f32) * 6.0f32) + 0.5f32 - (light_lvl * 4.0f32), 0.0f32, 1.0f32)
+    }
+    var rgb = mix_rgb(col_sun, col_shad, shadow)
+
+    let grime_amt = clamp_f32(u.grime, 0.0f32, 1.0f32)
+    if green >= 3.5f32 {
+        if grime_amt > 0.005f32 {
+            let gn = sample_noise_r_linear_repeat_cpu(noise_px, uv_x * 2.0f32, uv_y * 2.0f32)
+            let rbcol = (math.sin_f32((u.rain_time + (gn * 4.0f32) + (depth_i / 12.0f32)) * 6.2831853f32) * 0.5f32) + 0.5f32
+            let grime_col = sample_pal_dark_cpu(pal_a, pal_b, (5.5f32 + (rbcol * 25.0f32)) / 32.0f32, 1.0f32, fade, darkness)
+            rgb = mix_rgb(rgb, grime_col, 0.2f32 * grime_amt)
+        }
+        green = green - 4.0f32
+    }
+
+    if is_colored_prop {
+        let b_idx = f32.from(lvl_b)
+        let decal_u = clamp_f32((255.5f32 - b_idx) / 1400.0f32, 0.0004f32, 0.9996f32)
+        var decal_col = sample_level_nearest_cpu(level_px, level_w, level_h, decal_u, 0.5f32 / 800.0f32)
+        if layer > 1.5f32 {
+            decal_col = mix_rgb(decal_col, (1.0f32, 1.0f32, 1.0f32), 0.2f32 - (shadow * 0.1f32))
+        }
+        decal_col = mix_rgb(decal_col, fog_pal, clamp_f32(depth_i / 60.0f32, 0.0f32, 1.0f32))
+        let blend_t = mix_f32(0.9f32, 0.3f32 + (0.4f32 * shadow), clamp_f32((depth_i - 3.5f32) * 0.3f32, 0.0f32, 1.0f32))
+        let m1 = mix_rgb(rgb, decal_col, 0.7f32)
+        let m2 = (rgb.0 * decal_col.0 * 1.5f32, rgb.1 * decal_col.1 * 1.5f32, rgb.2 * decal_col.2 * 1.5f32)
+        rgb = mix_rgb(m1, m2, blend_t)
+    } else if (green > 0.5f32) and (green < 2.5f32) and (b_norm > 0.004f32) {
+        let eff_row_near = if green < 1.5f32 { 2.0f32 } else { 4.0f32 }
+        let eff_row_far = eff_row_near + 1.0f32
+        let eff_near_sun = sample_pal_dark_cpu(pal_a, pal_b, 30.5f32 / 32.0f32, eff_row_near, fade, darkness)
+        let eff_near_shad = sample_pal_dark_cpu(pal_a, pal_b, 31.5f32 / 32.0f32, eff_row_near, fade, darkness)
+        let eff_far_sun = sample_pal_dark_cpu(pal_a, pal_b, 30.5f32 / 32.0f32, eff_row_far, fade, darkness)
+        let eff_far_shad = sample_pal_dark_cpu(pal_a, pal_b, 31.5f32 / 32.0f32, eff_row_far, fade, darkness)
+        let eff_near = mix_rgb(eff_near_sun, eff_near_shad, shadow)
+        let eff_far = mix_rgb(eff_far_sun, eff_far_shad, shadow)
+        let eff_col = mix_rgb(eff_near, eff_far, clamp_f32(depth_i / 30.0f32, 0.0f32, 1.0f32))
+        let eff_mix = if green < 1.5f32 { clamp_f32(u.effect_a_mix, 0.0f32, 1.0f32) } else { clamp_f32(u.effect_b_mix, 0.0f32, 1.0f32) }
+        rgb = mix_rgb(rgb, eff_col, clamp_f32(b_norm * eff_mix, 0.0f32, 1.0f32))
+    } else if (green > 2.5f32) and (green < 3.5f32) and (b_norm > 0.004f32) {
+        let hl_shade = (1.0f32 - (shadow * 0.35f32)) * (1.0f32 - (darkness * 0.5f32))
+        rgb = mix_rgb(rgb, (hl_shade, hl_shade, hl_shade), clamp_f32(b_norm, 0.0f32, 1.0f32))
+    }
+
+    let floor_fac = if depth_i < 10.0f32 { mix_f32(not_floor_dark, 1.0f32, 0.5f32) } else { 1.0f32 }
+    let depth_fog = clamp_f32((depth_i * floor_fac * fog_amt) / 30.0f32, 0.0f32, 1.0f32)
+    let lit_rgb = mix_rgb(rgb, fog_pal, depth_fog)
+    let eff_dark = clamp_f32(u.effect_darkness, 0.0f32, 1.0f32)
+    if eff_dark > 0.001f32 {
+        let black_pal = sample_pal_dark_cpu(pal_a, pal_b, 2.5f32 / 32.0f32, 0.0f32, fade, darkness)
+        return mix_rgb(lit_rgb, black_pal, eff_dark * 0.92f32)
+    }
+    lit_rgb
+}
+
+fn fnv1a64_mix_u64(acc: u64, val: u64) -> u64 {
+    var h = acc
+    for b in 0u64..8u64 {
+        let byte = (val >> (b * 8u64)) & 0xFFu64
+        h = (h ^ byte) *% 1099511628211u64
+    }
+    h
+}
+
+fn fmt_hex64_audit(v: u64) -> String needs Alloc {
+    var out = String.from_str("0x")
+    strconv.append_u64_radix(inout out, v, 16u32, false)
+    move out
+}
+
+fn compute_frame_metrics(
+    rgba: view [u8],
+    fb_w: u32,
+    fb_h: u32,
+    level_px: view [u8],
+    level_w: u32,
+    level_h: u32,
+    pal_a: view [u8],
+    pal_b: view [u8],
+    noise_px: view [u8],
+    in cam: rwren.RoomCamera,
+    in rm: pworld.RoomEntry,
+    in u: rwren.RoomUniformData,
+) -> (f64, f64, f64) {
+    let total_px = usize.from(fb_w) * usize.from(fb_h)
+    var black_cnt: usize = 0usize
+    var magenta_cnt: usize = 0usize
+    if (total_px > 0usize) and (Slice.len(rgba) >= (total_px * 4usize)) {
+        for pi in 0usize..total_px {
+            let o = pi * 4usize
+            let r = rgba[o]
+            let g = rgba[o + 1usize]
+            let b = rgba[o + 2usize]
+            if (r < 12u8) and (g < 12u8) and (b < 12u8) {
+                black_cnt = black_cnt + 1usize
+            }
+            if (r > 220u8) and (g < 40u8) and (b > 180u8) {
+                magenta_cnt = magenta_cnt + 1usize
+            }
+        }
+    }
+    let black_pct = if total_px > 0usize { (f64.from(black_cnt) * 100.0) / f64.from(total_px) } else { 0.0 }
+    let magenta_pct = if total_px > 0usize { (f64.from(magenta_cnt) * 100.0) / f64.from(total_px) } else { 0.0 }
+
+    // Strided 32x18 grid comparing GPU output RGB vs independent CPU LevelColor reference on unmasked terrain pixels.
+    let grid_x: usize = 32usize
+    let grid_y: usize = 18usize
+    var err_sum: f64 = 0.0
+    var ref_samples: usize = 0usize
+    let lw = usize.from(level_w)
+    let lh = usize.from(level_h)
+    let cw = if u.cam_rect_w > 0.5f32 { u.cam_rect_w } else { u.screen_w }
+    let ch = if u.cam_rect_h > 0.5f32 { u.cam_rect_h } else { u.screen_h }
+    if (fb_w > 0u32) and (fb_h > 0u32) and (Slice.len(rgba) >= (total_px * 4usize)) and
+        (lw > 0usize) and (lh > 0usize) and (Slice.len(level_px) >= (lw * lh * 4usize)) {
+        for gy in 0usize..grid_y {
+            let frac_y = (f32.from(gy) + 0.5f32) / f32.from(grid_y)
+            let py_i = f32.to_i32_sat(math.floor_f32(frac_y * f32.from(fb_h)))
+            let py = if py_i < 0i32 { 0usize } else if usize.trunc(py_i) >= usize.from(fb_h) { usize.from(fb_h) - 1usize } else { usize.trunc(py_i) }
+            let sy = ((f32.from(py) + 0.5f32) / f32.from(fb_h)) * rwren.CANONICAL_HEIGHT
+            let uv_y = clamp_f32((sy - u.cam_rect_y) / ch, 0.0004f32, 0.9996f32)
+            let ly_i = f32.to_i32_sat(math.floor_f32(uv_y * f32.from(level_h)))
+            let ly = if ly_i < 0i32 { 0usize } else if usize.trunc(ly_i) >= lh { lh - 1usize } else { usize.trunc(ly_i) }
+            for gx in 0usize..grid_x {
+                let frac_x = (f32.from(gx) + 0.5f32) / f32.from(grid_x)
+                let px_i = f32.to_i32_sat(math.floor_f32(frac_x * f32.from(fb_w)))
+                let px = if px_i < 0i32 { 0usize } else if usize.trunc(px_i) >= usize.from(fb_w) { usize.from(fb_w) - 1usize } else { usize.trunc(px_i) }
+                let sx = ((f32.from(px) + 0.5f32) / f32.from(fb_w)) * rwren.CANONICAL_WIDTH
+                if rwren.RoomCamera.audit_pixel_masked(in cam, in rm, sx, sy) {
+                    continue
+                }
+                let uv_x = clamp_f32((sx - u.cam_rect_x) / cw, 0.0004f32, 0.9996f32)
+                let lx_i = f32.to_i32_sat(math.floor_f32(uv_x * f32.from(level_w)))
+                let lx = if lx_i < 0i32 { 0usize } else if usize.trunc(lx_i) >= lw { lw - 1usize } else { usize.trunc(lx_i) }
+                let lo = ((ly * lw) + lx) * 4usize
+                let lr = level_px[lo]
+                let lg = level_px[lo + 1usize]
+                let lb = level_px[lo + 2usize]
+                let is_sky = ((lr >= 254u8) and (lg >= 254u8) and (lb >= 254u8)) or (lr == 0u8)
+                if is_sky {
+                    continue
+                }
+                let ref_rgb = cpu_eval_level_terrain(
+                    uv_x,
+                    uv_y,
+                    lr,
+                    lg,
+                    lb,
+                    level_px,
+                    level_w,
+                    level_h,
+                    pal_a,
+                    pal_b,
+                    noise_px,
+                    in u,
+                )
+                let go = ((py * usize.from(fb_w)) + px) * 4usize
+                let dr = math.abs(f64.from(rgba[go]) - (f64.from(clamp_f32(ref_rgb.0, 0.0f32, 1.0f32)) * 255.0))
+                let dg = math.abs(f64.from(rgba[go + 1usize]) - (f64.from(clamp_f32(ref_rgb.1, 0.0f32, 1.0f32)) * 255.0))
+                let db = math.abs(f64.from(rgba[go + 2usize]) - (f64.from(clamp_f32(ref_rgb.2, 0.0f32, 1.0f32)) * 255.0))
+                err_sum = err_sum + ((dr + dg + db) / 3.0)
+                ref_samples = ref_samples + 1usize
+            }
+        }
+    }
+    let ref_mae = if ref_samples > 0usize { err_sum / f64.from(ref_samples) } else { 0.0 }
+    (ref_mae, magenta_pct, black_pct)
+}
+
+fn pick_top_k_indices(in rows: Vec[AuditRoomRow], by_magenta: bool, k: usize) -> Vec[usize] needs Alloc {
+    let n = Vec.len(rows)
+    var picked = Vec.[usize].with_capacity(k)
+    var used = Vec.[bool].with_capacity(n)
+    Vec.resize(inout used, n, false)
+    let lim = if k < n { k } else { n }
+    for _ in 0usize..lim {
+        var best_i: usize = n
+        var best_v: f64 = -1.0
+        for i in 0usize..n {
+            if used[i] {
+                continue
+            }
+            let v = if by_magenta { rows[i].magenta_pct } else { rows[i].ref_mae }
+            if (best_i == n) or (v > best_v) {
+                best_v = v
+                best_i = i
+            }
+        }
+        if best_i >= n {
+            break
+        }
+        used[best_i] = true
+        Vec.push(inout picked, best_i)
+    }
+    move picked
+}
+
+fn write_audit_tsv(path: Str, in rows: Vec[AuditRoomRow]) needs Alloc fails rwren.RenderError {
+    var out = String.with_capacity((Vec.len(rows) + 1usize) * 80usize)
+    String.push_str(inout out, "room\tcam\thash\tmissing_screen\ttotal_decals\tmissing_decals\tref_mae\tmagenta_pct\tblack_pct\n")
+    for i in 0usize..Vec.len(rows) {
+        let hs = fmt_hex64_audit(rows[i].hash)
+        let ms_s = if rows[i].missing_screen { "1" } else { "0" }
+        let mae_s = strconv.format_f64_fixed(rows[i].ref_mae, 3u32)
+        let mag_s = strconv.format_f64_fixed(rows[i].magenta_pct, 4u32)
+        let blk_s = strconv.format_f64_fixed(rows[i].black_pct, 3u32)
+        let line = String.fmt(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            String.as_str(rows[i].room_name),
+            rows[i].cam_idx,
+            String.as_str(hs),
+            ms_s,
+            rows[i].total_decals,
+            rows[i].missing_decals,
+            String.as_str(mae_s),
+            String.as_str(mag_s),
+            String.as_str(blk_s),
+        )
+        String.push_str(inout out, String.as_str(line))
+    }
+    match fs_path.parent(path) {
+        .Some(parent) => {
+            if Slice.len(parent) > 0usize {
+                fs_ops.mkdir_all(parent) catch |_| { fail rwren.RenderError.IoError }
+            }
+        }
+        .None => {},
+    }
+    let s = String.as_str(out)
+    fs_ops.write_file_atomic(path, s) catch |_| {
+        fail rwren.RenderError.IoError
+    }
+}
+
+pub fn run_audit_rooms(
+    in sc: scen.Scenario,
+    region_filter: Str,
+    region_set: bool,
+    all_cameras: bool,
+    audit_out: Str,
+    width: u32,
+    height: u32,
+) -> i32 needs Alloc {
+    let total_rooms = scen.Scenario.room_count(in sc)
+    var filter_reg_idx: Option[u32] = Option.[u32].None
+    if region_set {
+        match scen.Scenario.find_region(in sc, region_filter) {
+            .Some(ri) => { filter_reg_idx = Option.[u32].Some(ri) }
+            .None => {
+                let err_msg = String.fmt("stria-rw play --audit-rooms: region '{}' not found in pack", region_filter)
+                io.eprintln(String.as_str(err_msg))
+                return 1i32
+            }
+        }
+    }
+
+    let pcfg = papp.PlatformConfig.headless("stria-rw audit-rooms", i32.trunc(width), i32.trunc(height))
+    var plat = papp.Platform.create_headless(in pcfg) catch |e| {
+        let msg = rwren.RenderError.describe(rwren.RenderError.from_platform(move e))
+        let err_msg = String.fmt("stria-rw play --audit-rooms: platform init failed: {}", String.as_str(msg))
+        io.eprintln(String.as_str(err_msg))
+        return 1i32
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    let gpu_name = String.from_str(pgpu.GpuDevice.device_name(in plat.gpu))
+    var renderer = rwren.VulkanStageRenderer.create(in plat.gpu, width, height, papp.Platform.swapchain_format(in plat)) catch |e| {
+        let msg = rwren.RenderError.describe(move e)
+        let err_msg = String.fmt("stria-rw play --audit-rooms: renderer init failed: {}", String.as_str(msg))
+        io.eprintln(String.as_str(err_msg))
+        return 1i32
+    }
+    defer rwren.VulkanStageRenderer.destroy(inout renderer, in plat.gpu)
+
+    var cam = rwren.RoomCamera.new()
+    var stage = rwren.Stage.new()
+    let noise_px = rwren.generate_tiling_noise_rgba8()
+    var level_px = Vec.[u8].new()
+    var pal_a = Vec.[u8].new()
+    var pal_b = Vec.[u8].new()
+    var rows = Vec.[AuditRoomRow].new()
+
+    var combined_hash: u64 = 14695981039346656037u64
+    var missing_screens_total: usize = 0usize
+    var total_decals_sum: usize = 0usize
+    var missing_decals_sum: usize = 0usize
+    var rooms_with_missing_decals: usize = 0usize
+
+    let t0 = instant.Instant.now()
+    for ridx in 0u32..total_rooms {
+        let rm = scen.Scenario.room(in sc, ridx) catch |_| { continue }
+        match filter_reg_idx {
+            .Some(want_reg) => {
+                if rm.region_idx != want_reg {
+                    continue
+                }
+            }
+            .None => {},
+        }
+        let rname = scen.Scenario.room_name(in sc, ridx) catch |_| String.from_str("UNKNOWN")
+        let cam_count = if all_cameras and (rm.camera_count > 1u32) { rm.camera_count } else { 1u32 }
+        for cidx in 0u32..cam_count {
+            rwren.RoomCamera.set_audit_room_camera(inout cam, in sc, ridx, cidx)
+            rwren.RoomCamera.sync_gpu_assets_audit(inout cam, in sc, inout renderer, in plat.gpu, inout level_px, inout pal_a, inout pal_b) catch |e| {
+                let msg = rwren.RenderError.describe(move e)
+                let err_msg = String.fmt("stria-rw play --audit-rooms: sync failed on {} cam {}: {}", String.as_str(rname), cidx, String.as_str(msg))
+                io.eprintln(String.as_str(err_msg))
+                return 1i32
+            }
+            rwren.Stage.begin_frame(inout stage)
+            rwren.RoomCamera.draw_world_audit(inout cam, in rm, inout stage)
+            rwren.Stage.compile_batches(inout stage)
+            let u = rwren.RoomCamera.build_audit_uniforms(in cam)
+            rwren.VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in stage, in u) catch |e| {
+                let msg = rwren.RenderError.describe(move e)
+                let err_msg = String.fmt("stria-rw play --audit-rooms: render failed on {} cam {}: {}", String.as_str(rname), cidx, String.as_str(msg))
+                io.eprintln(String.as_str(err_msg))
+                return 1i32
+            }
+            rwren.VulkanStageRenderer.finish_frame(inout renderer, in plat.gpu) catch |e| {
+                let msg = rwren.RenderError.describe(move e)
+                let err_msg = String.fmt("stria-rw play --audit-rooms: finish failed on {} cam {}: {}", String.as_str(rname), cidx, String.as_str(msg))
+                io.eprintln(String.as_str(err_msg))
+                return 1i32
+            }
+            let rgba = rwren.VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |e| {
+                let msg = rwren.RenderError.describe(move e)
+                let err_msg = String.fmt("stria-rw play --audit-rooms: readback failed on {} cam {}: {}", String.as_str(rname), cidx, String.as_str(msg))
+                io.eprintln(String.as_str(err_msg))
+                return 1i32
+            }
+
+            let h = rwren.framebuffer_hash_fnv1a64(Vec.as_slice(rgba))
+            combined_hash = fnv1a64_mix_u64(combined_hash, (u64.from(ridx) << 32u64) | u64.from(cidx))
+            combined_hash = fnv1a64_mix_u64(combined_hash, h)
+
+            let missing_scr = !rwren.RoomCamera.has_real_screen(in cam)
+            if missing_scr {
+                missing_screens_total = missing_screens_total + 1usize
+            }
+            let (t_dec, m_dec) = rwren.RoomCamera.decal_counts(in cam)
+            if cidx == 0u32 {
+                total_decals_sum = total_decals_sum + t_dec
+                missing_decals_sum = missing_decals_sum + m_dec
+                if m_dec > 0usize {
+                    rooms_with_missing_decals = rooms_with_missing_decals + 1usize
+                }
+            }
+            let (lw, lh) = rwren.RoomCamera.level_tex_dims(in cam)
+            let (ref_mae, mag_pct, blk_pct) = compute_frame_metrics(
+                Vec.as_slice(rgba),
+                width,
+                height,
+                Vec.as_slice(level_px),
+                lw,
+                lh,
+                Vec.as_slice(pal_a),
+                Vec.as_slice(pal_b),
+                Vec.as_slice(noise_px),
+                in cam,
+                in rm,
+                in u,
+            )
+            Vec.push(inout rows, AuditRoomRow.{
+                room_name: String.from_str(String.as_str(rname)),
+                cam_idx: cidx,
+                hash: h,
+                missing_screen: missing_scr,
+                total_decals: t_dec,
+                missing_decals: m_dec,
+                ref_mae: ref_mae,
+                magenta_pct: mag_pct,
+                black_pct: blk_pct,
+            })
+        }
+    }
+
+    let elapsed_ms = f64.from(dur.Duration.as_nanos(instant.Instant.duration_since(instant.Instant.now(), t0))) / 1_000_000.0
+    let ms_s = strconv.format_f64_fixed(elapsed_ms, 1u32)
+    let ch_s = fmt_hex64_audit(combined_hash)
+    let summary = String.fmt(
+        "stria-rw audit-rooms: gpu={} res={}x{} frames={} elapsed_ms={} combined_hash={} missing_screens={} total_decals={} missing_decals={} rooms_with_missing_decals={}",
+        String.as_str(gpu_name),
+        width,
+        height,
+        Vec.len(rows),
+        String.as_str(ms_s),
+        String.as_str(ch_s),
+        missing_screens_total,
+        total_decals_sum,
+        missing_decals_sum,
+        rooms_with_missing_decals,
+    )
+    io.println(String.as_str(summary))
+
+    let top_mae = pick_top_k_indices(in rows, false, 10usize)
+    io.println("Top-10 worst ref_mae:")
+    for ti in 0usize..Vec.len(top_mae) {
+        let idx = top_mae[ti]
+        let mae_s = strconv.format_f64_fixed(rows[idx].ref_mae, 3u32)
+        let mag_s = strconv.format_f64_fixed(rows[idx].magenta_pct, 4u32)
+        let blk_s = strconv.format_f64_fixed(rows[idx].black_pct, 2u32)
+        let hs = fmt_hex64_audit(rows[idx].hash)
+        let line = String.fmt(
+            "  {} cam={} ref_mae={} magenta_pct={} black_pct={} decals={}/{} missing_scr={} hash={}",
+            String.as_str(rows[idx].room_name),
+            rows[idx].cam_idx,
+            String.as_str(mae_s),
+            String.as_str(mag_s),
+            String.as_str(blk_s),
+            rows[idx].missing_decals,
+            rows[idx].total_decals,
+            if rows[idx].missing_screen { 1u32 } else { 0u32 },
+            String.as_str(hs),
+        )
+        io.println(String.as_str(line))
+    }
+
+    let top_mag = pick_top_k_indices(in rows, true, 10usize)
+    io.println("Top-10 highest neon_magenta_pct:")
+    for ti in 0usize..Vec.len(top_mag) {
+        let idx = top_mag[ti]
+        let mae_s = strconv.format_f64_fixed(rows[idx].ref_mae, 3u32)
+        let mag_s = strconv.format_f64_fixed(rows[idx].magenta_pct, 4u32)
+        let blk_s = strconv.format_f64_fixed(rows[idx].black_pct, 2u32)
+        let line = String.fmt(
+            "  {} cam={} magenta_pct={} ref_mae={} black_pct={} decals={}/{} missing_scr={}",
+            String.as_str(rows[idx].room_name),
+            rows[idx].cam_idx,
+            String.as_str(mag_s),
+            String.as_str(mae_s),
+            String.as_str(blk_s),
+            rows[idx].missing_decals,
+            rows[idx].total_decals,
+            if rows[idx].missing_screen { 1u32 } else { 0u32 },
+        )
+        io.println(String.as_str(line))
+    }
+
+    if Slice.len(audit_out) > 0usize {
+        write_audit_tsv(audit_out, in rows) catch |e| {
+            let msg = rwren.RenderError.describe(move e)
+            let err_msg = String.fmt("stria-rw play --audit-rooms: failed to write {}: {}", audit_out, String.as_str(msg))
+            io.eprintln(String.as_str(err_msg))
+            return 1i32
+        }
+        let wrote_msg = String.fmt("stria-rw audit-rooms: wrote {} rows to {}", Vec.len(rows), audit_out)
+        io.println(String.as_str(wrote_msg))
+    }
+    0i32
+}
+
+test "cpu level color reference matches expected green channel decoding" {
+    var pal = Vec.[u8].with_capacity(32usize * 16usize * 4usize)
+    for row in 0usize..16usize {
+        for col in 0usize..32usize {
+            var r: u8 = 50u8
+            var g: u8 = 60u8
+            var b: u8 = 70u8
+            if row == 0usize {
+                r = 30u8
+                g = 80u8
+                b = 140u8
+            } else if ((row == 2usize) or (row == 3usize)) and (col >= 30usize) {
+                r = 20u8
+                g = 240u8
+                b = 40u8
+            }
+            Vec.push(inout pal, r)
+            Vec.push(inout pal, g)
+            Vec.push(inout pal, b)
+            Vec.push(inout pal, 255u8)
+        }
+    }
+    var lvl = Vec.[u8].with_capacity(16usize * 16usize * 4usize)
+    for _ in 0usize..(16usize * 16usize) {
+        Vec.push(inout lvl, 255u8)
+        Vec.push(inout lvl, 0u8)
+        Vec.push(inout lvl, 255u8)
+        Vec.push(inout lvl, 255u8)
+    }
+    let noise = rwren.generate_tiling_noise_rgba8()
+    var u = rwren.RoomUniformData.default_canonical()
+    u.fog_amount = 0.0f32
+    u.darkness = 0.0f32
+    u.grime = 0.0f32
+    u.light_level = 1.0f32
+
+    // g=8, b=0 stays base terrain (50, 60, 70), NOT magenta row 0!
+    let c_sc = cpu_eval_level_terrain(0.5f32, 0.5f32, 91u8, 8u8, 0u8, Vec.as_slice(lvl), 16u32, 16u32, Vec.as_slice(pal), Vec.as_slice(pal), Vec.as_slice(noise), in u)
+    assert((c_sc.0 < 0.25f32) and (c_sc.1 < 0.30f32) and (c_sc.2 < 0.35f32))
+    // g=5, b=255 applies Effect Color A (20, 240, 40)!
+    let c_ea = cpu_eval_level_terrain(0.5f32, 0.5f32, 91u8, 5u8, 255u8, Vec.as_slice(lvl), 16u32, 16u32, Vec.as_slice(pal), Vec.as_slice(pal), Vec.as_slice(noise), in u)
+    assert((c_ea.0 < 0.15f32) and (c_ea.1 > 0.90f32) and (c_ea.2 < 0.22f32))
+    // g=3, b=255 applies Effect Color 3 white highlight!
+    let c_e3 = cpu_eval_level_terrain(0.5f32, 0.5f32, 91u8, 3u8, 255u8, Vec.as_slice(lvl), 16u32, 16u32, Vec.as_slice(pal), Vec.as_slice(pal), Vec.as_slice(noise), in u)
+    assert((c_e3.0 > 0.95f32) and (c_e3.1 > 0.95f32) and (c_e3.2 > 0.95f32))
+}

@@ -6,6 +6,7 @@
 module cli/play
 
 import audio as saudio
+import cli/audit as cli_audit
 import codecs as codecs
 import pack/atlases as patlas
 import pack/audio as paudio
@@ -99,6 +100,9 @@ struct ViewCliOptions {
     out_png: String,
     verify_determinism: bool,
     bench: bool,
+    audit_rooms: bool,
+    all_cameras: bool,
+    audit_out: String,
     showcase: bool,
     show_help: bool,
     enabled_mods: rwsim.EnabledMods,
@@ -138,6 +142,9 @@ impl ViewCliOptions {
             out_png: String.new(),
             verify_determinism: false,
             bench: false,
+            audit_rooms: false,
+            all_cameras: false,
+            audit_out: String.new(),
             showcase: false,
             show_help: false,
             enabled_mods: rwsim.EnabledMods.vanilla(),
@@ -420,6 +427,17 @@ fn parse_args_slice(argv: view [String]) -> ViewCliOptions needs Alloc fails Cli
         } else if arg == "--bench" {
             opts.bench = true
             opts.headless = true
+        } else if arg == "--audit-rooms" {
+            opts.audit_rooms = true
+            opts.headless = true
+        } else if arg == "--all-cameras" {
+            opts.all_cameras = true
+        } else if arg == "--audit-out" {
+            if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--audit-out")) }
+            let val = String.as_str(argv[i + 1usize])
+            if !validate_output_path(val) { fail CliParseError.InvalidValue(String.from_str("--audit-out")) }
+            opts.audit_out = String.from_str(val)
+            i = i + 1usize
         } else if arg == "--showcase" {
             opts.showcase = true
         } else if arg == "--pack-dir" {
@@ -572,11 +590,17 @@ fn parse_args_slice(argv: view [String]) -> ViewCliOptions needs Alloc fails Cli
         }
         i = i + 1usize
     }
-    if opts.live and (explicit_headless or opts.bench or opts.verify_determinism) {
+    if opts.live and (explicit_headless or opts.bench or opts.verify_determinism or opts.audit_rooms) {
         fail CliParseError.InvalidValue(String.from_str("mutually exclusive mode flags"))
     }
     if opts.bench and opts.verify_determinism {
         fail CliParseError.InvalidValue(String.from_str("--bench and --verify-determinism are mutually exclusive"))
+    }
+    if opts.audit_rooms and (opts.bench or opts.verify_determinism) {
+        fail CliParseError.InvalidValue(String.from_str("--audit-rooms is mutually exclusive with --bench and --verify-determinism"))
+    }
+    if (!opts.audit_rooms) and (opts.all_cameras or (String.len(opts.audit_out) > 0usize)) {
+        fail CliParseError.InvalidValue(String.from_str("--all-cameras and --audit-out require --audit-rooms"))
     }
     if play_slugcat_requires_msc(opts.slugcat_class) and (!opts.enabled_mods.msc) {
         fail CliParseError.InvalidValue(String.from_str("Downpour slugcat requires --dlc msc"))
@@ -635,6 +659,9 @@ pub fn print_help() {
     std_io.write_line("  --out-png <path>       Write final RGBA8 framebuffer atomically as PNG")
     std_io.write_line("  --verify-determinism   Render twice headlessly and assert bit-exact RGBA8 FNV-1a64 frame hash")
     std_io.write_line("  --bench                Benchmark 12-layer Stage batching + Vulkan SPIR-V frame throughput")
+    std_io.write_line("  --audit-rooms          Audit all rooms headlessly via Vulkan and compare terrain against CPU LevelColor")
+    std_io.write_line("  --all-cameras          Render every camera in each room during --audit-rooms (default: cam 0 only)")
+    std_io.write_line("  --audit-out <path>     Write per-room TSV metrics from --audit-rooms atomically")
     std_io.write_line("  -h, --help             Show this help message and exit")
 }
 
@@ -2482,6 +2509,9 @@ fn run_benchmark(in opts: ViewCliOptions) -> i32 needs Alloc {
         out_png: String.new(),
         verify_determinism: false,
         bench: true,
+        audit_rooms: false,
+        all_cameras: false,
+        audit_out: String.new(),
         showcase: opts.showcase,
         show_help: false,
         enabled_mods: opts.enabled_mods,
@@ -3911,6 +3941,25 @@ pub fn dispatch_args(in argv: Vec[String]) -> i32 needs Alloc, Threads {
     }
     if opts.bench {
         return run_benchmark(in opts)
+    }
+    if opts.audit_rooms {
+        let (sc_in, _) = load_scenario_for_opts(in opts) catch |e| {
+            let msg = rwren.RenderError.describe(move e)
+            let err_msg = String.fmt("stria-rw play --audit-rooms: scenario load failed: {}", String.as_str(msg))
+            io.eprintln(String.as_str(err_msg))
+            return 1
+        }
+        var sc = move sc_in
+        defer scen.Scenario.close(inout sc)
+        return cli_audit.run_audit_rooms(
+            in sc,
+            String.as_str(opts.region),
+            opts.region_set,
+            opts.all_cameras,
+            String.as_str(opts.audit_out),
+            opts.width,
+            opts.height,
+        )
     }
     if opts.verify_determinism {
         let (_, h1, stats1, grabs, gpu_name) = run_headless_once(in opts) catch |e| {
@@ -5526,4 +5575,53 @@ test "r3-1 canonical rain world bindings device_any opposing key neutralize and 
     let sm_sav = rw_save.SaveState.new_with_mods(6u8, "GATE_OE_SU", in all_m)
     let sm_reg = resolve_story_save_region_idx(in sc_sm_mut, in sm_sav, rwsim.SlugcatClass.Spearmaster, in all_m)
     assert(sm_reg == 1u32)
+}
+
+test "audit-rooms cli flag parsing and mutual exclusion validation" {
+    var argv_ok = Vec.[String].new()
+    Vec.push(inout argv_ok, String.from_str("stria-rw"))
+    Vec.push(inout argv_ok, String.from_str("--audit-rooms"))
+    Vec.push(inout argv_ok, String.from_str("--all-cameras"))
+    Vec.push(inout argv_ok, String.from_str("--region"))
+    Vec.push(inout argv_ok, String.from_str("SU"))
+    Vec.push(inout argv_ok, String.from_str("--audit-out"))
+    Vec.push(inout argv_ok, String.from_str("/tmp/audit.tsv"))
+    let o_ok = parse_args_slice(Vec.as_slice(argv_ok)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(o_ok.audit_rooms and o_ok.all_cameras and o_ok.region_set and o_ok.headless)
+    assert(Str.eq(String.as_str(o_ok.audit_out), "/tmp/audit.tsv"))
+
+    var argv_bad = Vec.[String].new()
+    Vec.push(inout argv_bad, String.from_str("stria-rw"))
+    Vec.push(inout argv_bad, String.from_str("--live"))
+    Vec.push(inout argv_bad, String.from_str("--audit-rooms"))
+    var rejected = false
+    let _ = parse_args_slice(Vec.as_slice(argv_bad)) catch |_| {
+        rejected = true
+        ViewCliOptions.default_opts()
+    }
+    assert(rejected)
+
+    var argv_all_only = Vec.[String].new()
+    Vec.push(inout argv_all_only, String.from_str("stria-rw"))
+    Vec.push(inout argv_all_only, String.from_str("--all-cameras"))
+    var rej_all = false
+    let _ = parse_args_slice(Vec.as_slice(argv_all_only)) catch |_| {
+        rej_all = true
+        ViewCliOptions.default_opts()
+    }
+    assert(rej_all)
+
+    var argv_out_only = Vec.[String].new()
+    Vec.push(inout argv_out_only, String.from_str("stria-rw"))
+    Vec.push(inout argv_out_only, String.from_str("--audit-out"))
+    Vec.push(inout argv_out_only, String.from_str("/tmp/audit.tsv"))
+    var rej_out = false
+    let _ = parse_args_slice(Vec.as_slice(argv_out_only)) catch |_| {
+        rej_out = true
+        ViewCliOptions.default_opts()
+    }
+    assert(rej_out)
 }
