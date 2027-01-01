@@ -5,15 +5,24 @@
 
 module menu/inputopts
 
+import core/error as rerr
 import core/types as ct
 import menu/scene as mscene
 import menu/types as mtypes
 import menu/widgets as mwidgets
 import platform/input/types as pinput
 import stage/stage as stg
+import std/encoding/bin as bin
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/hash/crc32 as crc32
+import std/sys/dirs as dirs
 import std/text/strconv as strconv
 
 pub const INPUT_ACTION_COUNT: usize = 8usize
+pub const INPUT_SETTINGS_MAGIC: u32 = 0x4E49_5752u32 // "RWIN" LE
+pub const INPUT_SETTINGS_VERSION: u32 = 1u32
+pub const INPUT_SETTINGS_FILE_BYTES: usize = 160usize // 16B header + 4 * (4B dev/pad + 32B keys)
 
 @flat
 pub struct PlayerInputBindings {
@@ -84,7 +93,7 @@ impl InputSettingsState {
     }
 
     pub fn apply_rebind(inout self: Self, key_code: u32) -> bool {
-        if (self.listening_action < 0i8) or (key_code == 0u32) {
+        if (self.listening_action < 0i8) or (key_code == 0u32) or (key_code >= u32.trunc(pinput.MAX_KEY_CODES)) {
             return false
         }
         let p = if self.selected_player < 4usize { self.selected_player } else { 0usize }
@@ -94,6 +103,133 @@ impl InputSettingsState {
         }
         self.listening_action = -1i8
         true
+    }
+
+    pub fn sanitize(inout self: Self) {
+        if self.selected_player >= 4usize {
+            self.selected_player = 0usize
+        }
+        self.listening_action = -1i8
+        for pi in 0usize..4usize {
+            if self.players[pi].device_kind > 4u8 {
+                self.players[pi].device_kind = if pi == 0usize { 0u8 } else { u8.trunc(pi) }
+            }
+            for ai in 0usize..INPUT_ACTION_COUNT {
+                if (self.players[pi].keys[ai] == 0u32) or (self.players[pi].keys[ai] >= u32.trunc(pinput.MAX_KEY_CODES)) {
+                    let def_p = PlayerInputBindings.default_for_player(pi)
+                    self.players[pi].keys[ai] = def_p.keys[ai]
+                }
+            }
+        }
+    }
+
+    pub fn encode(in self: Self) -> Vec[u8] needs Alloc {
+        var st = self
+        Self.sanitize(inout st)
+        var buf = Vec.[u8].new()
+        Vec.resize(inout buf, INPUT_SETTINGS_FILE_BYTES, 0u8)
+        var m = Vec.as_mut_slice(inout buf)
+        bin.write_u32_le(inout m, 0usize, INPUT_SETTINGS_MAGIC)
+        bin.write_u32_le(inout m, 4usize, INPUT_SETTINGS_VERSION)
+        bin.write_u32_le(inout m, 8usize, u32.trunc(INPUT_SETTINGS_FILE_BYTES))
+        var off: usize = 16usize
+        for pi in 0usize..4usize {
+            m[off] = st.players[pi].device_kind
+            m[off + 1usize] = 0u8
+            m[off + 2usize] = 0u8
+            m[off + 3usize] = 0u8
+            off = off + 4usize
+            for ai in 0usize..INPUT_ACTION_COUNT {
+                bin.write_u32_le(inout m, off, st.players[pi].keys[ai])
+                off = off + 4usize
+            }
+        }
+        let crc = crc32.ieee(Slice.sub(Vec.as_slice(buf), 16usize, INPUT_SETTINGS_FILE_BYTES))
+        var m2 = Vec.as_mut_slice(inout buf)
+        bin.write_u32_le(inout m2, 12usize, crc)
+        move buf
+    }
+
+    pub fn decode(data: view [u8]) -> Self fails rerr.RenderError {
+        if Slice.len(data) != INPUT_SETTINGS_FILE_BYTES {
+            fail rerr.RenderError.IoError
+        }
+        let magic = bin.read_u32_le(data, 0usize)
+        let ver = bin.read_u32_le(data, 4usize)
+        let sz = bin.read_u32_le(data, 8usize)
+        let expected_crc = bin.read_u32_le(data, 12usize)
+        if (magic != INPUT_SETTINGS_MAGIC) or (ver != INPUT_SETTINGS_VERSION) or (usize.from(sz) != INPUT_SETTINGS_FILE_BYTES) {
+            fail rerr.RenderError.IoError
+        }
+        if crc32.ieee(Slice.sub(data, 16usize, INPUT_SETTINGS_FILE_BYTES)) != expected_crc {
+            fail rerr.RenderError.IoError
+        }
+        var out = Self.default_state()
+        var off: usize = 16usize
+        for pi in 0usize..4usize {
+            let dev = data[off]
+            if dev > 4u8 {
+                fail rerr.RenderError.IoError
+            }
+            out.players[pi].device_kind = dev
+            off = off + 4usize
+            for ai in 0usize..INPUT_ACTION_COUNT {
+                let kc = bin.read_u32_le(data, off)
+                if (kc == 0u32) or (kc >= u32.trunc(pinput.MAX_KEY_CODES)) {
+                    fail rerr.RenderError.IoError
+                }
+                out.players[pi].keys[ai] = kc
+                off = off + 4usize
+            }
+        }
+        out
+    }
+
+    pub fn save_to_file(in self: Self, path: Str) needs Alloc fails rerr.RenderError {
+        validate_input_settings_path(path)?
+        let enc = Self.encode(in self)
+        match fs_path.parent(path) {
+            .Some(parent) => {
+                if Slice.len(parent) > 0usize {
+                    fs_ops.mkdir_all(parent) catch |_| { fail rerr.RenderError.IoError }
+                }
+            }
+            .None => {},
+        }
+        fs_ops.write_file_atomic(path, Vec.as_slice(enc)) catch |_| {
+            fail rerr.RenderError.IoError
+        }
+    }
+
+    pub fn load_from_file(path: Str) -> Self needs Alloc fails rerr.RenderError {
+        validate_input_settings_path(path)?
+        let raw = fs_ops.read_file_bounded(path, 4096usize) catch |_| {
+            fail rerr.RenderError.IoError
+        }
+        Self.decode(Vec.as_slice(raw))?
+    }
+}
+
+fn validate_input_settings_path(path: Str) fails rerr.RenderError {
+    let n = Slice.len(path)
+    if n == 0usize {
+        fail rerr.RenderError.IoError
+    }
+    let last = path[n - 1usize]
+    if (last == 47u8) or (last == 92u8) {
+        fail rerr.RenderError.IoError
+    }
+    for i in 0usize..n {
+        if path[i] == 0u8 {
+            fail rerr.RenderError.IoError
+        }
+    }
+}
+
+pub fn default_input_settings_path() -> String needs Alloc {
+    match dirs.config_home() {
+        .Some(base) => fs_path.join(String.as_str(base), "stria-rw/input.bin"),
+        .None => fs_path.join(".config", "stria-rw/input.bin"),
     }
 }
 
@@ -124,16 +260,66 @@ pub fn key_code_label(k: u32) -> String needs Alloc {
     if k == pinput.KEY_SPACE { return String.from_str("SPACE") }
     if k == pinput.KEY_ENTER { return String.from_str("ENTER") }
     if k == pinput.KEY_TAB { return String.from_str("TAB") }
+    if k == pinput.KEY_BACKSPACE { return String.from_str("BACKSPACE") }
+    if k == pinput.KEY_DELETE { return String.from_str("DELETE") }
+    if k == pinput.KEY_INSERT { return String.from_str("INSERT") }
+    if k == pinput.KEY_HOME { return String.from_str("HOME") }
+    if k == pinput.KEY_END { return String.from_str("END") }
+    if k == pinput.KEY_PAGE_UP { return String.from_str("PG UP") }
+    if k == pinput.KEY_PAGE_DOWN { return String.from_str("PG DN") }
     if k == pinput.KEY_LEFT_SHIFT { return String.from_str("L-SHIFT") }
+    if k == pinput.KEY_RIGHT_SHIFT { return String.from_str("R-SHIFT") }
     if k == pinput.KEY_LEFT_CTRL { return String.from_str("L-CTRL") }
-    if k == pinput.KEY_W { return String.from_str("W") }
+    if k == pinput.KEY_RIGHT_CTRL { return String.from_str("R-CTRL") }
+    if k == pinput.KEY_LEFT_ALT { return String.from_str("L-ALT") }
+    if k == pinput.KEY_RIGHT_ALT { return String.from_str("R-ALT") }
     if k == pinput.KEY_A { return String.from_str("A") }
-    if k == pinput.KEY_S { return String.from_str("S") }
-    if k == pinput.KEY_D { return String.from_str("D") }
-    if k == pinput.KEY_Z { return String.from_str("Z") }
-    if k == pinput.KEY_X { return String.from_str("X") }
+    if k == pinput.KEY_B { return String.from_str("B") }
     if k == pinput.KEY_C { return String.from_str("C") }
+    if k == pinput.KEY_D { return String.from_str("D") }
+    if k == pinput.KEY_E { return String.from_str("E") }
+    if k == pinput.KEY_F { return String.from_str("F") }
+    if k == pinput.KEY_G { return String.from_str("G") }
+    if k == pinput.KEY_H { return String.from_str("H") }
+    if k == pinput.KEY_I { return String.from_str("I") }
+    if k == pinput.KEY_J { return String.from_str("J") }
+    if k == pinput.KEY_K { return String.from_str("K") }
+    if k == pinput.KEY_L { return String.from_str("L") }
     if k == pinput.KEY_M { return String.from_str("M") }
+    if k == pinput.KEY_N { return String.from_str("N") }
+    if k == pinput.KEY_O { return String.from_str("O") }
+    if k == pinput.KEY_P { return String.from_str("P") }
+    if k == pinput.KEY_Q { return String.from_str("Q") }
+    if k == pinput.KEY_R { return String.from_str("R") }
+    if k == pinput.KEY_S { return String.from_str("S") }
+    if k == pinput.KEY_T { return String.from_str("T") }
+    if k == pinput.KEY_U { return String.from_str("U") }
+    if k == pinput.KEY_V { return String.from_str("V") }
+    if k == pinput.KEY_W { return String.from_str("W") }
+    if k == pinput.KEY_X { return String.from_str("X") }
+    if k == pinput.KEY_Y { return String.from_str("Y") }
+    if k == pinput.KEY_Z { return String.from_str("Z") }
+    if k == pinput.KEY_0 { return String.from_str("0") }
+    if k == pinput.KEY_1 { return String.from_str("1") }
+    if k == pinput.KEY_2 { return String.from_str("2") }
+    if k == pinput.KEY_3 { return String.from_str("3") }
+    if k == pinput.KEY_4 { return String.from_str("4") }
+    if k == pinput.KEY_5 { return String.from_str("5") }
+    if k == pinput.KEY_6 { return String.from_str("6") }
+    if k == pinput.KEY_7 { return String.from_str("7") }
+    if k == pinput.KEY_8 { return String.from_str("8") }
+    if k == pinput.KEY_9 { return String.from_str("9") }
+    if k == pinput.KEY_MINUS { return String.from_str("-") }
+    if k == pinput.KEY_EQUAL { return String.from_str("=") }
+    if k == pinput.KEY_LEFT_BRACKET { return String.from_str("[") }
+    if k == pinput.KEY_RIGHT_BRACKET { return String.from_str("]") }
+    if k == pinput.KEY_SEMICOLON { return String.from_str(";") }
+    if k == pinput.KEY_APOSTROPHE { return String.from_str("'") }
+    if k == pinput.KEY_GRAVE { return String.from_str("`") }
+    if k == pinput.KEY_BACKSLASH { return String.from_str("\\") }
+    if k == pinput.KEY_COMMA { return String.from_str(",") }
+    if k == pinput.KEY_PERIOD { return String.from_str(".") }
+    if k == pinput.KEY_SLASH { return String.from_str("/") }
     var out = String.from_str("KEY #")
     strconv.append_u64_radix(inout out, u64.from(k), 10u32, false)
     move out
@@ -182,4 +368,114 @@ pub fn draw_input_options(
         "LEFT/RIGHT: TABS/DEVICE   ENTER: REBIND   ESC: BACK"
     }
     stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 728.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.72f32, 0.76f32, 0.82f32, 0.84f32), hint)
+}
+
+test "input settings atomic persistence roundtrip corruption and key labels" {
+    var st = InputSettingsState.default_state()
+    st.players[0usize].device_kind = 1u8
+    st.players[1usize].device_kind = 0u8
+    st.players[1usize].keys[4usize] = pinput.KEY_SPACE
+    st.players[1usize].keys[5usize] = pinput.KEY_RIGHT_SHIFT
+    st.players[1usize].keys[6usize] = pinput.KEY_BACKSPACE
+    st.players[2usize].keys[0usize] = pinput.KEY_Q
+    st.players[3usize].keys[7usize] = pinput.KEY_9
+
+    let enc = InputSettingsState.encode(in st)
+    assert(Vec.len(enc) == INPUT_SETTINGS_FILE_BYTES)
+    let dec = InputSettingsState.decode(Vec.as_slice(enc)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(dec.players[0usize].device_kind == 1u8)
+    assert(dec.players[1usize].device_kind == 0u8)
+    assert(dec.players[1usize].keys[4usize] == pinput.KEY_SPACE)
+    assert(dec.players[1usize].keys[5usize] == pinput.KEY_RIGHT_SHIFT)
+    assert(dec.players[1usize].keys[6usize] == pinput.KEY_BACKSPACE)
+    assert(dec.players[2usize].keys[0usize] == pinput.KEY_Q)
+    assert(dec.players[3usize].keys[7usize] == pinput.KEY_9)
+
+    // Corrupted byte fails CRC check.
+    var bad = InputSettingsState.encode(in st)
+    bad[20usize] = bad[20usize] ^ 0xFFu8
+    var bad_failed = false
+    let _ = InputSettingsState.decode(Vec.as_slice(bad)) catch |_| {
+        bad_failed = true
+        InputSettingsState.default_state()
+    }
+    assert(bad_failed)
+
+    // Truncated input, unknown version, device_kind > 4, and keycode == 0u32 / >= MAX_KEY_CODES all rejected!
+    var trunc_failed = false
+    let _ = InputSettingsState.decode(Slice.sub(Vec.as_slice(enc), 0usize, 32usize)) catch |_| {
+        trunc_failed = true
+        InputSettingsState.default_state()
+    }
+    assert(trunc_failed)
+
+    var bad_ver = InputSettingsState.encode(in st)
+    var bvm = Vec.as_mut_slice(inout bad_ver)
+    bin.write_u32_le(inout bvm, 4usize, 99u32)
+    var ver_failed = false
+    let _ = InputSettingsState.decode(Vec.as_slice(bad_ver)) catch |_| {
+        ver_failed = true
+        InputSettingsState.default_state()
+    }
+    assert(ver_failed)
+
+    var bad_dev = InputSettingsState.encode(in st)
+    var bdm = Vec.as_mut_slice(inout bad_dev)
+    bdm[16usize] = 5u8
+    let bdcrc = crc32.ieee(Slice.sub(Slice.as_view(bdm), 16usize, INPUT_SETTINGS_FILE_BYTES))
+    bin.write_u32_le(inout bdm, 12usize, bdcrc)
+    var dev_failed = false
+    let _ = InputSettingsState.decode(Vec.as_slice(bad_dev)) catch |_| {
+        dev_failed = true
+        InputSettingsState.default_state()
+    }
+    assert(dev_failed)
+
+    var bad_zero_k = InputSettingsState.encode(in st)
+    var bzm = Vec.as_mut_slice(inout bad_zero_k)
+    bin.write_u32_le(inout bzm, 20usize, 0u32)
+    let bzcrc = crc32.ieee(Slice.sub(Slice.as_view(bzm), 16usize, INPUT_SETTINGS_FILE_BYTES))
+    bin.write_u32_le(inout bzm, 12usize, bzcrc)
+    var zk_failed = false
+    let _ = InputSettingsState.decode(Vec.as_slice(bad_zero_k)) catch |_| {
+        zk_failed = true
+        InputSettingsState.default_state()
+    }
+    assert(zk_failed)
+
+    // apply_rebind rejects 0u32 and >= MAX_KEY_CODES; sanitize restores default for 0u32 and >= MAX_KEY_CODES!
+    var st_san = InputSettingsState.default_state()
+    st_san.listening_action = 0i8
+    assert(!InputSettingsState.apply_rebind(inout st_san, 0u32))
+    assert(!InputSettingsState.apply_rebind(inout st_san, u32.trunc(pinput.MAX_KEY_CODES)))
+    st_san.players[0usize].keys[0usize] = 0u32
+    st_san.players[0usize].keys[1usize] = u32.trunc(pinput.MAX_KEY_CODES)
+    InputSettingsState.sanitize(inout st_san)
+    assert(st_san.players[0usize].keys[0usize] == pinput.KEY_UP)
+    assert(st_san.players[0usize].keys[1usize] == pinput.KEY_DOWN)
+
+    // Atomic file save & reload roundtrip.
+    let tmp_path = "/tmp/stria-rw-test-input-opts.bin"
+    InputSettingsState.save_to_file(in st, tmp_path) catch |_| {
+        assert(false)
+        return
+    }
+    let loaded = InputSettingsState.load_from_file(tmp_path) catch |_| {
+        assert(false)
+        return
+    }
+    let _ = fs_ops.remove_file(tmp_path) catch |_| {}
+    assert(loaded.players[0usize].device_kind == 1u8)
+    assert(loaded.players[1usize].keys[5usize] == pinput.KEY_RIGHT_SHIFT)
+    let lq = key_code_label(pinput.KEY_Q)
+    let l9 = key_code_label(pinput.KEY_9)
+    let lra = key_code_label(pinput.KEY_RIGHT_ALT)
+    let lbs = key_code_label(pinput.KEY_BACKSPACE)
+    assert(String.as_str(lq) == "Q")
+    assert(String.as_str(l9) == "9")
+    assert(String.as_str(lra) == "R-ALT")
+    assert(String.as_str(lbs) == "BACKSPACE")
 }

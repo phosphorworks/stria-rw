@@ -8,8 +8,10 @@ module world
 import error as perr
 import io as pio
 import mmap/blob as mblob
+import std/encoding/bin as bin
 import std/fs/ops as fs_ops
 import std/hash/crc32 as crc32
+import std/math as math
 
 pub const WORLD_SECTION_COUNT: usize = 26usize
 pub const WORLD_SECTION_ENTRY_SIZE: usize = 16usize
@@ -58,7 +60,9 @@ pub const ABSTRACT_NODE_SIZE: usize = 20usize
 pub const PLACED_OBJECT_SIZE: usize = 24usize
 pub const ROOM_EFFECT_SIZE: usize = 28usize
 pub const AMBIENT_SOUND_SIZE: usize = 36usize
-pub const ROOM_SETTINGS_SIZE: usize = 96usize
+pub const MAX_FADE_PALETTE_CAMERAS: usize = 16usize
+pub const ROOM_SETTINGS_SIZE_V1: usize = 96usize
+pub const ROOM_SETTINGS_SIZE: usize = 160usize
 pub const GATE_ENTRY_SIZE: usize = 56usize
 pub const CREATURE_SPAWN_SIZE: usize = 72usize
 pub const DIALOGUE_ENTRY_SIZE: usize = 28usize
@@ -444,6 +448,7 @@ pub struct RoomSettingsEntry {
     random_item_spear_chance: f32,
     reverb: f32,
     water_reflection_alpha: f32,
+    fade_cam_fades: [f32; 16],
 }
 
 impl RoomSettingsEntry {
@@ -475,7 +480,27 @@ impl RoomSettingsEntry {
             random_item_spear_chance: 0.2f32,
             reverb: 0.0f32,
             water_reflection_alpha: 1.0f32,
+            fade_cam_fades: [
+                -1.0f32, -1.0f32, -1.0f32, -1.0f32,
+                -1.0f32, -1.0f32, -1.0f32, -1.0f32,
+                -1.0f32, -1.0f32, -1.0f32, -1.0f32,
+                -1.0f32, -1.0f32, -1.0f32, -1.0f32,
+            ],
         }
+    }
+
+    pub fn fade_strength_for_camera(in self: Self, cam_idx: u32) -> f32 {
+        let ci = usize.from(cam_idx)
+        if ci < MAX_FADE_PALETTE_CAMERAS {
+            let v = self.fade_cam_fades[ci]
+            if math.is_finite_f32(v) and (v >= 0.0f32) {
+                return math.clamp_f32(v, 0.0f32, 1.0f32)
+            }
+        }
+        if math.is_finite_f32(self.fade_strength) {
+            return math.clamp_f32(self.fade_strength, 0.0f32, 1.0f32)
+        }
+        0.0f32
     }
 }
 
@@ -1150,6 +1175,9 @@ impl WorldPackBuilder {
             pio.PackWriter.write_f32(inout w, st.random_item_spear_chance)
             pio.PackWriter.write_f32(inout w, st.reverb)
             pio.PackWriter.write_f32(inout w, st.water_reflection_alpha)
+            for ci in 0usize..MAX_FADE_PALETTE_CAMERAS {
+                pio.PackWriter.write_f32(inout w, st.fade_cam_fades[ci])
+            }
         }
         pio.PackWriter.align(inout w, 8usize)?
 
@@ -1555,7 +1583,12 @@ fn parse_world_header(in blob: mblob.MmapBlob, in limits: perr.PackLimits) -> Pa
         let sec_off = mblob.MmapBlob.read_u64_le(in blob, off)?
         let sec_cnt = mblob.MmapBlob.read_u32_le(in blob, off + 8usize)?
         let sec_stride = mblob.MmapBlob.read_u32_le(in blob, off + 12usize)?
-        if sec_stride != expected_section_stride(i) {
+        let stride_ok = if i == SEC_SETTINGS {
+            (sec_stride == u32.trunc(ROOM_SETTINGS_SIZE_V1)) or (sec_stride == u32.trunc(ROOM_SETTINGS_SIZE))
+        } else {
+            sec_stride == expected_section_stride(i)
+        }
+        if !stride_ok {
             fail perr.PackError.InvalidHeader
         }
         if i == SEC_STRINGS {
@@ -2026,7 +2059,19 @@ impl WorldPack {
         if idx >= self.dirs[SEC_SETTINGS].count {
             fail perr.PackError.OutOfBounds
         }
-        let off = usize.trunc(self.dirs[SEC_SETTINGS].offset) + (usize.from(idx) * ROOM_SETTINGS_SIZE)
+        let stride = usize.from(self.dirs[SEC_SETTINGS].stride)
+        let off = usize.trunc(self.dirs[SEC_SETTINGS].offset) + (usize.from(idx) * stride)
+        var fades: [f32; 16] = [
+            -1.0f32, -1.0f32, -1.0f32, -1.0f32,
+            -1.0f32, -1.0f32, -1.0f32, -1.0f32,
+            -1.0f32, -1.0f32, -1.0f32, -1.0f32,
+            -1.0f32, -1.0f32, -1.0f32, -1.0f32,
+        ]
+        if stride >= ROOM_SETTINGS_SIZE {
+            for ci in 0usize..MAX_FADE_PALETTE_CAMERAS {
+                fades[ci] = mblob.MmapBlob.read_f32_le(in self.blob, off + 96usize + (ci * 4usize))?
+            }
+        }
         RoomSettingsEntry.{
             name_off: mblob.MmapBlob.read_u32_le(in self.blob, off)?,
             name_len: mblob.MmapBlob.read_u32_le(in self.blob, off + 4usize)?,
@@ -2054,6 +2099,7 @@ impl WorldPack {
             random_item_spear_chance: mblob.MmapBlob.read_f32_le(in self.blob, off + 84usize)?,
             reverb: mblob.MmapBlob.read_f32_le(in self.blob, off + 88usize)?,
             water_reflection_alpha: mblob.MmapBlob.read_f32_le(in self.blob, off + 92usize)?,
+            fade_cam_fades: fades,
         }
     }
 
@@ -2754,4 +2800,99 @@ test "world pack triggers map rooms map connections cond rooms and multislider e
     let got_alt = WorldPack.read_string(in wp, got_cr.alt_name_off, got_cr.alt_name_len) catch |_| String.new()
     assert((got_cr.kind == COND_ROOM_REPLACE) and (String.as_str(got_alt) == "SU_A01_ALT"))
     WorldPack.close(inout wp)
+}
+
+test "world pack per-camera fade palette roundtrip and v1 96-byte settings compatibility" {
+    var b = WorldPackBuilder.new()
+    var st = RoomSettingsEntry.default_entry()
+    st.palette = 2i32
+    st.fade_palette = 9i32
+    st.fade_strength = 0.25f32
+    st.fade_cam_fades[0usize] = 0.1f32
+    st.fade_cam_fades[1usize] = 0.65f32
+    st.fade_cam_fades[2usize] = 0.9f32
+    Vec.push(inout b.settings, st)
+
+    let raw = WorldPackBuilder.build(in b) catch |_| Vec.[u8].new()
+    let lim = perr.PackLimits.default_limits()
+    var v1_raw = Vec.[u8].with_capacity(Vec.len(raw))
+    for i in 0usize..Vec.len(raw) { Vec.push(inout v1_raw, raw[i]) }
+    let blob = mblob.MmapBlob.from_vec(move raw, in lim) catch |_| mblob.MmapBlob.empty()
+    var wp = WorldPack.open_blob(move blob, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    let got = WorldPack.settings(in wp, 0u32) catch |_| {
+        assert(false)
+        return
+    }
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in got, 0u32), 0.1f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in got, 1u32), 0.65f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in got, 2u32), 0.9f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in got, 5u32), 0.25f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in got, 16u32), 0.25f32, 1.0e-5f32))
+    WorldPack.close(inout wp)
+
+    // NaN / +Inf / -Inf fade strengths safely clamp/fallback.
+    var bad_st = RoomSettingsEntry.default_entry()
+    bad_st.fade_strength = 0.4f32
+    bad_st.fade_cam_fades[0usize] = 0.0f32 / 0.0f32
+    bad_st.fade_cam_fades[1usize] = 1.0f32 / 0.0f32
+    bad_st.fade_cam_fades[2usize] = -1.0f32 / 0.0f32
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in bad_st, 0u32), 0.4f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in bad_st, 1u32), 0.4f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in bad_st, 2u32), 0.4f32, 1.0e-5f32))
+    bad_st.fade_strength = 0.0f32 / 0.0f32
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in bad_st, 0u32), 0.0f32, 1.0e-5f32))
+
+    // Construct a genuine v1 96-byte-stride SEC_SETTINGS WorldPack blob by stripping the 64-byte fade_cam_fades
+    // tail from SEC_SETTINGS, adjusting subsequent offsets/total_size, setting stride=96, and recomputing body_crc32!
+    let sec13_hdr = WORLD_HEADER_BASE_SIZE + (SEC_SETTINGS * WORLD_SECTION_ENTRY_SIZE)
+    let raw_view = Vec.as_slice(v1_raw)
+    let sec13_off = usize.trunc(bin.read_u64_le(raw_view, sec13_hdr))
+    let delta: usize = ROOM_SETTINGS_SIZE - ROOM_SETTINGS_SIZE_V1 // 64 bytes
+    let cut_start = sec13_off + ROOM_SETTINGS_SIZE_V1
+    let cut_end = sec13_off + ROOM_SETTINGS_SIZE
+    var patched = Vec.[u8].with_capacity(Vec.len(v1_raw) - delta)
+    for bi in 0usize..cut_start { Vec.push(inout patched, v1_raw[bi]) }
+    for bi in cut_end..Vec.len(v1_raw) { Vec.push(inout patched, v1_raw[bi]) }
+    let new_total = Vec.len(patched)
+    let body_start = usize.trunc(bin.read_u64_le(Vec.as_slice(patched), 72usize))
+    var pm = Vec.as_mut_slice(inout patched)
+    bin.write_u64_le(inout pm, 16usize, u64.from(new_total))
+    for h_off_pos in 0usize..4usize {
+        let p = 24usize + (h_off_pos * 8usize)
+        let cur = bin.read_u64_le(Slice.as_view(pm), p)
+        if cur >= u64.from(cut_end) {
+            bin.write_u64_le(inout pm, p, cur - u64.from(delta))
+        }
+    }
+    for si in 0usize..WORLD_SECTION_COUNT {
+        let sh = WORLD_HEADER_BASE_SIZE + (si * WORLD_SECTION_ENTRY_SIZE)
+        let cur_off = bin.read_u64_le(Slice.as_view(pm), sh)
+        if cur_off >= u64.from(cut_end) {
+            bin.write_u64_le(inout pm, sh, cur_off - u64.from(delta))
+        }
+    }
+    bin.write_u32_le(inout pm, sec13_hdr + 12usize, u32.trunc(ROOM_SETTINGS_SIZE_V1))
+    let new_crc = crc32.ieee(Slice.sub(Vec.as_slice(patched), body_start, new_total))
+    var pm2 = Vec.as_mut_slice(inout patched)
+    bin.write_u32_le(inout pm2, 12usize, new_crc)
+
+    let v1_blob = mblob.MmapBlob.from_vec(move patched, in lim) catch |_| mblob.MmapBlob.empty()
+    var wp_v1 = WorldPack.open_blob(move v1_blob, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    let _ = WorldPack.verify_checksum(in wp_v1) catch |_| assert(false)
+    let got_v1 = WorldPack.settings(in wp_v1, 0u32) catch |_| {
+        assert(false)
+        return
+    }
+    assert(got_v1.palette == 2i32)
+    assert(got_v1.fade_palette == 9i32)
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in got_v1, 0u32), 0.25f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in got_v1, 1u32), 0.25f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(RoomSettingsEntry.fade_strength_for_camera(in got_v1, 16u32), 0.25f32, 1.0e-5f32))
+    WorldPack.close(inout wp_v1)
 }
