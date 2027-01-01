@@ -655,8 +655,8 @@ pub fn step_chunk_terrain_with_overrides(
     chunks.contact_y[idx] = cy
 }
 
-// Stage 0 SIMD pass: integrates velocity, gravity, water drag, [-80, 80] clamp, and position across 4 chunks at a time.
-// Bit-exact with scalar step_chunk_terrain_with_overrides (no fused FMA drift; dead/kinematic masked cleanly).
+// Stage 0 SIMD pass: integrates velocity, gravity, water drag, [-80, 80] clamp, and position across 8 chunks at a time
+// (f32x8 AVX2 main loop + f32x4 + scalar tail). Bit-exact with scalar step_chunk_terrain_with_overrides (no fused FMA drift).
 pub fn integrate_chunks_simd(
     inout chunks: BodyChunkTable,
     gravity: f32,
@@ -667,103 +667,233 @@ pub fn integrate_chunks_simd(
     if n == 0usize {
         return
     }
-    let v_grav = f32x4.splat(gravity)
-    let v_one = f32x4.splat(1.0f32)
-    let v_buoy = f32x4.splat(0.75f32)
-    let v_air = f32x4.splat(air_friction)
-    let v_drag_delta = f32x4.splat(water_friction - air_friction)
-    let v_neg80 = f32x4.splat(-80.0f32)
-    let v_pos80 = f32x4.splat(80.0f32)
-    let v_zero = f32x4.splat(0.0f32)
-
+    let drag_delta = water_friction - air_friction
     var i: usize = 0usize
-    loop {
-        if (i + 4usize) > n {
-            break
+
+    // 8-wide AVX2 f32x8 main loop.
+    if n >= 8usize {
+        let v8_grav = f32x8.splat(gravity)
+        let v8_one = f32x8.splat(1.0f32)
+        let v8_buoy = f32x8.splat(0.75f32)
+        let v8_air = f32x8.splat(air_friction)
+        let v8_drag_delta = f32x8.splat(drag_delta)
+        let v8_neg80 = f32x8.splat(-80.0f32)
+        let v8_pos80 = f32x8.splat(80.0f32)
+        let v8_zero = f32x8.splat(0.0f32)
+
+        loop {
+            if (i + 8usize) > n {
+                break
+            }
+            let a0 = chunks.alive[i]
+            let a1 = chunks.alive[i + 1usize]
+            let a2 = chunks.alive[i + 2usize]
+            let a3 = chunks.alive[i + 3usize]
+            let a4 = chunks.alive[i + 4usize]
+            let a5 = chunks.alive[i + 5usize]
+            let a6 = chunks.alive[i + 6usize]
+            let a7 = chunks.alive[i + 7usize]
+            if (!a0) and (!a1) and (!a2) and (!a3) and (!a4) and (!a5) and (!a6) and (!a7) {
+                i = i + 8usize
+                continue
+            }
+            let k0 = chunks.kinematic[i]
+            let k1 = chunks.kinematic[i + 1usize]
+            let k2 = chunks.kinematic[i + 2usize]
+            let k3 = chunks.kinematic[i + 3usize]
+            let k4 = chunks.kinematic[i + 4usize]
+            let k5 = chunks.kinematic[i + 5usize]
+            let k6 = chunks.kinematic[i + 6usize]
+            let k7 = chunks.kinematic[i + 7usize]
+
+            let alive_mask = i32x8.new(
+                if a0 { -1 } else { 0 },
+                if a1 { -1 } else { 0 },
+                if a2 { -1 } else { 0 },
+                if a3 { -1 } else { 0 },
+                if a4 { -1 } else { 0 },
+                if a5 { -1 } else { 0 },
+                if a6 { -1 } else { 0 },
+                if a7 { -1 } else { 0 },
+            )
+            let dyn_mask = i32x8.new(
+                if a0 and (!k0) { -1 } else { 0 },
+                if a1 and (!k1) { -1 } else { 0 },
+                if a2 and (!k2) { -1 } else { 0 },
+                if a3 and (!k3) { -1 } else { 0 },
+                if a4 and (!k4) { -1 } else { 0 },
+                if a5 and (!k5) { -1 } else { 0 },
+                if a6 and (!k6) { -1 } else { 0 },
+                if a7 and (!k7) { -1 } else { 0 },
+            )
+
+            let px = f32x8.load(Vec.as_slice(chunks.pos_x), i)
+            let py = f32x8.load(Vec.as_slice(chunks.pos_y), i)
+            let old_lx = f32x8.load(Vec.as_slice(chunks.last_pos_x), i)
+            let old_ly = f32x8.load(Vec.as_slice(chunks.last_pos_y), i)
+            let vx = f32x8.load(Vec.as_slice(chunks.vel_x), i)
+            let vy = f32x8.load(Vec.as_slice(chunks.vel_y), i)
+            let sub = f32x8.load(Vec.as_slice(chunks.submersion), i)
+
+            let new_lx = vec.select(alive_mask, px, old_lx)
+            let new_ly = vec.select(alive_mask, py, old_ly)
+
+            let eff_grav = v8_grav * (v8_one - (v8_buoy * sub))
+            let vy_g = vy - eff_grav
+            let drag = v8_air + (v8_drag_delta * sub)
+            let dvx = vec.max(v8_neg80, vec.min(v8_pos80, vx * drag))
+            let dvy = vec.max(v8_neg80, vec.min(v8_pos80, vy_g * drag))
+            let dpx = px + dvx
+            let dpy = py + dvy
+
+            let kvx = vec.select(alive_mask, v8_zero, vx)
+            let kvy = vec.select(alive_mask, v8_zero, vy)
+            let final_vx = vec.select(dyn_mask, dvx, kvx)
+            let final_vy = vec.select(dyn_mask, dvy, kvy)
+            let final_px = vec.select(dyn_mask, dpx, px)
+            let final_py = vec.select(dyn_mask, dpy, py)
+
+            let lx_s = Vec.as_mut_slice(inout chunks.last_pos_x)
+            f32x8.store(inout lx_s, i, new_lx)
+            let ly_s = Vec.as_mut_slice(inout chunks.last_pos_y)
+            f32x8.store(inout ly_s, i, new_ly)
+            let vx_s = Vec.as_mut_slice(inout chunks.vel_x)
+            f32x8.store(inout vx_s, i, final_vx)
+            let vy_s = Vec.as_mut_slice(inout chunks.vel_y)
+            f32x8.store(inout vy_s, i, final_vy)
+            let px_s = Vec.as_mut_slice(inout chunks.pos_x)
+            f32x8.store(inout px_s, i, final_px)
+            let py_s = Vec.as_mut_slice(inout chunks.pos_y)
+            f32x8.store(inout py_s, i, final_py)
+
+            if a0 {
+                chunks.contact_x[i] = 0i8
+                chunks.contact_y[i] = 0i8
+            }
+            if a1 {
+                chunks.contact_x[i + 1usize] = 0i8
+                chunks.contact_y[i + 1usize] = 0i8
+            }
+            if a2 {
+                chunks.contact_x[i + 2usize] = 0i8
+                chunks.contact_y[i + 2usize] = 0i8
+            }
+            if a3 {
+                chunks.contact_x[i + 3usize] = 0i8
+                chunks.contact_y[i + 3usize] = 0i8
+            }
+            if a4 {
+                chunks.contact_x[i + 4usize] = 0i8
+                chunks.contact_y[i + 4usize] = 0i8
+            }
+            if a5 {
+                chunks.contact_x[i + 5usize] = 0i8
+                chunks.contact_y[i + 5usize] = 0i8
+            }
+            if a6 {
+                chunks.contact_x[i + 6usize] = 0i8
+                chunks.contact_y[i + 6usize] = 0i8
+            }
+            if a7 {
+                chunks.contact_x[i + 7usize] = 0i8
+                chunks.contact_y[i + 7usize] = 0i8
+            }
+
+            i = i + 8usize
         }
+    }
+
+    // 4-wide f32x4 tail for 4..7 remaining chunks.
+    if (i + 4usize) <= n {
+        let v_grav = f32x4.splat(gravity)
+        let v_one = f32x4.splat(1.0f32)
+        let v_buoy = f32x4.splat(0.75f32)
+        let v_air = f32x4.splat(air_friction)
+        let v_drag_delta = f32x4.splat(drag_delta)
+        let v_neg80 = f32x4.splat(-80.0f32)
+        let v_pos80 = f32x4.splat(80.0f32)
+        let v_zero = f32x4.splat(0.0f32)
+
         let a0 = chunks.alive[i]
         let a1 = chunks.alive[i + 1usize]
         let a2 = chunks.alive[i + 2usize]
         let a3 = chunks.alive[i + 3usize]
-        if (!a0) and (!a1) and (!a2) and (!a3) {
-            i = i + 4usize
-            continue
+        if a0 or a1 or a2 or a3 {
+            let k0 = chunks.kinematic[i]
+            let k1 = chunks.kinematic[i + 1usize]
+            let k2 = chunks.kinematic[i + 2usize]
+            let k3 = chunks.kinematic[i + 3usize]
+
+            let alive_mask = i32x4.new(
+                if a0 { -1 } else { 0 },
+                if a1 { -1 } else { 0 },
+                if a2 { -1 } else { 0 },
+                if a3 { -1 } else { 0 },
+            )
+            let dyn_mask = i32x4.new(
+                if a0 and (!k0) { -1 } else { 0 },
+                if a1 and (!k1) { -1 } else { 0 },
+                if a2 and (!k2) { -1 } else { 0 },
+                if a3 and (!k3) { -1 } else { 0 },
+            )
+
+            let px = f32x4.load(Vec.as_slice(chunks.pos_x), i)
+            let py = f32x4.load(Vec.as_slice(chunks.pos_y), i)
+            let old_lx = f32x4.load(Vec.as_slice(chunks.last_pos_x), i)
+            let old_ly = f32x4.load(Vec.as_slice(chunks.last_pos_y), i)
+            let vx = f32x4.load(Vec.as_slice(chunks.vel_x), i)
+            let vy = f32x4.load(Vec.as_slice(chunks.vel_y), i)
+            let sub = f32x4.load(Vec.as_slice(chunks.submersion), i)
+
+            let new_lx = vec.select(alive_mask, px, old_lx)
+            let new_ly = vec.select(alive_mask, py, old_ly)
+
+            let eff_grav = v_grav * (v_one - (v_buoy * sub))
+            let vy_g = vy - eff_grav
+            let drag = v_air + (v_drag_delta * sub)
+            let dvx = vec.max(v_neg80, vec.min(v_pos80, vx * drag))
+            let dvy = vec.max(v_neg80, vec.min(v_pos80, vy_g * drag))
+            let dpx = px + dvx
+            let dpy = py + dvy
+
+            // Alive kinematic chunks keep pos and zero vel; dead chunks remain untouched.
+            let kvx = vec.select(alive_mask, v_zero, vx)
+            let kvy = vec.select(alive_mask, v_zero, vy)
+            let final_vx = vec.select(dyn_mask, dvx, kvx)
+            let final_vy = vec.select(dyn_mask, dvy, kvy)
+            let final_px = vec.select(dyn_mask, dpx, px)
+            let final_py = vec.select(dyn_mask, dpy, py)
+
+            let lx_s = Vec.as_mut_slice(inout chunks.last_pos_x)
+            f32x4.store(inout lx_s, i, new_lx)
+            let ly_s = Vec.as_mut_slice(inout chunks.last_pos_y)
+            f32x4.store(inout ly_s, i, new_ly)
+            let vx_s = Vec.as_mut_slice(inout chunks.vel_x)
+            f32x4.store(inout vx_s, i, final_vx)
+            let vy_s = Vec.as_mut_slice(inout chunks.vel_y)
+            f32x4.store(inout vy_s, i, final_vy)
+            let px_s = Vec.as_mut_slice(inout chunks.pos_x)
+            f32x4.store(inout px_s, i, final_px)
+            let py_s = Vec.as_mut_slice(inout chunks.pos_y)
+            f32x4.store(inout py_s, i, final_py)
+
+            if a0 {
+                chunks.contact_x[i] = 0i8
+                chunks.contact_y[i] = 0i8
+            }
+            if a1 {
+                chunks.contact_x[i + 1usize] = 0i8
+                chunks.contact_y[i + 1usize] = 0i8
+            }
+            if a2 {
+                chunks.contact_x[i + 2usize] = 0i8
+                chunks.contact_y[i + 2usize] = 0i8
+            }
+            if a3 {
+                chunks.contact_x[i + 3usize] = 0i8
+                chunks.contact_y[i + 3usize] = 0i8
+            }
         }
-        let k0 = chunks.kinematic[i]
-        let k1 = chunks.kinematic[i + 1usize]
-        let k2 = chunks.kinematic[i + 2usize]
-        let k3 = chunks.kinematic[i + 3usize]
-
-        let alive_mask = i32x4.new(
-            if a0 { -1 } else { 0 },
-            if a1 { -1 } else { 0 },
-            if a2 { -1 } else { 0 },
-            if a3 { -1 } else { 0 },
-        )
-        let dyn_mask = i32x4.new(
-            if a0 and (!k0) { -1 } else { 0 },
-            if a1 and (!k1) { -1 } else { 0 },
-            if a2 and (!k2) { -1 } else { 0 },
-            if a3 and (!k3) { -1 } else { 0 },
-        )
-
-        let px = f32x4.load(Vec.as_slice(chunks.pos_x), i)
-        let py = f32x4.load(Vec.as_slice(chunks.pos_y), i)
-        let old_lx = f32x4.load(Vec.as_slice(chunks.last_pos_x), i)
-        let old_ly = f32x4.load(Vec.as_slice(chunks.last_pos_y), i)
-        let vx = f32x4.load(Vec.as_slice(chunks.vel_x), i)
-        let vy = f32x4.load(Vec.as_slice(chunks.vel_y), i)
-        let sub = f32x4.load(Vec.as_slice(chunks.submersion), i)
-
-        let new_lx = vec.select(alive_mask, px, old_lx)
-        let new_ly = vec.select(alive_mask, py, old_ly)
-
-        let eff_grav = v_grav * (v_one - (v_buoy * sub))
-        let vy_g = vy - eff_grav
-        let drag = v_air + (v_drag_delta * sub)
-        let dvx = vec.max(v_neg80, vec.min(v_pos80, vx * drag))
-        let dvy = vec.max(v_neg80, vec.min(v_pos80, vy_g * drag))
-        let dpx = px + dvx
-        let dpy = py + dvy
-
-        // Alive kinematic chunks keep pos and zero vel; dead chunks remain untouched.
-        let kvx = vec.select(alive_mask, v_zero, vx)
-        let kvy = vec.select(alive_mask, v_zero, vy)
-        let final_vx = vec.select(dyn_mask, dvx, kvx)
-        let final_vy = vec.select(dyn_mask, dvy, kvy)
-        let final_px = vec.select(dyn_mask, dpx, px)
-        let final_py = vec.select(dyn_mask, dpy, py)
-
-        let lx_s = Vec.as_mut_slice(inout chunks.last_pos_x)
-        f32x4.store(inout lx_s, i, new_lx)
-        let ly_s = Vec.as_mut_slice(inout chunks.last_pos_y)
-        f32x4.store(inout ly_s, i, new_ly)
-        let vx_s = Vec.as_mut_slice(inout chunks.vel_x)
-        f32x4.store(inout vx_s, i, final_vx)
-        let vy_s = Vec.as_mut_slice(inout chunks.vel_y)
-        f32x4.store(inout vy_s, i, final_vy)
-        let px_s = Vec.as_mut_slice(inout chunks.pos_x)
-        f32x4.store(inout px_s, i, final_px)
-        let py_s = Vec.as_mut_slice(inout chunks.pos_y)
-        f32x4.store(inout py_s, i, final_py)
-
-        if a0 {
-            chunks.contact_x[i] = 0i8
-            chunks.contact_y[i] = 0i8
-        }
-        if a1 {
-            chunks.contact_x[i + 1usize] = 0i8
-            chunks.contact_y[i + 1usize] = 0i8
-        }
-        if a2 {
-            chunks.contact_x[i + 2usize] = 0i8
-            chunks.contact_y[i + 2usize] = 0i8
-        }
-        if a3 {
-            chunks.contact_x[i + 3usize] = 0i8
-            chunks.contact_y[i + 3usize] = 0i8
-        }
-
         i = i + 4usize
     }
 
@@ -2511,4 +2641,102 @@ test "pass 4 sweep and prune chunk collisions parity determinism and NaN safety 
     // X must have been pushed left by B after A pushed B leftward, matching brute-force bit-for-bit!
     assert((c_left.pos_x[usize.from(lx)] < 122.0f32) and (c_left.pos_x[usize.from(lx)] == c_left_ref.pos_x[usize.from(lx)]))
     assert((c_left.pos_x[usize.from(lb)] == c_left_ref.pos_x[usize.from(lb)]) and (c_left.pos_x[usize.from(la)] == c_left_ref.pos_x[usize.from(la)]))
+}
+
+test "pass 5 f32x8 chunk integration bit-exact parity across f32x8 f32x4 and scalar tails" {
+    var wb = pworld.WorldPackBuilder.new()
+    for _ in 0u32..4u32 {
+        Vec.push(inout wb.tiles, pworld.TileCell.air())
+        Vec.push(inout wb.terrain_prox, 4u8)
+        Vec.push(inout wb.aimap, 0u8)
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "P5_F32X8", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: 2u32, height: 2u32, water_level: -1i32, default_water: -1i32, flags: 0u32,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: 4u32,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    var sc = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        pack_empty_atlas(), pack_empty_audio(), pack_empty_images(), pack_empty_screens(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+
+    // Exercise 21 chunks (2 full f32x8 blocks + 1 f32x4 tail + 1 scalar tail) with mixed dead/kinematic/clamped/submerged lanes.
+    var c_simd = BodyChunkTable.new()
+    var c_ref = BodyChunkTable.new()
+    for k in 0u32..21u32 {
+        let fx = 80.0f32 + (f32.from(k) * 13.75f32)
+        let fy = 90.0f32 + (f32.from(k) * 7.5f32)
+        let u0 = usize.from(BodyChunkTable.add_chunk(inout c_simd, fx, fy, 8.0f32, 0.7f32, OWNER_CREATURE, k, 0u8))
+        let u1 = usize.from(BodyChunkTable.add_chunk(inout c_ref, fx, fy, 8.0f32, 0.7f32, OWNER_CREATURE, k, 0u8))
+        let vx = if k == 7u32 { 130.0f32 } else if k == 14u32 { -115.0f32 } else { (f32.from(k) - 9.0f32) * 2.75f32 }
+        let vy = if k == 15u32 { -140.0f32 } else { (f32.from(k) - 10.0f32) * 3.125f32 }
+        let sub = if (k % 3u32) == 0u32 { 0.75f32 } else if (k % 3u32) == 1u32 { 1.0f32 } else { 0.0f32 }
+        c_simd.vel_x[u0] = vx
+        c_simd.vel_y[u0] = vy
+        c_simd.submersion[u0] = sub
+        c_simd.collide_with_terrain[u0] = false
+        c_ref.vel_x[u1] = vx
+        c_ref.vel_y[u1] = vy
+        c_ref.submersion[u1] = sub
+        c_ref.collide_with_terrain[u1] = false
+        if (k == 3u32) or (k == 12u32) or (k == 18u32) {
+            c_simd.kinematic[u0] = true
+            c_ref.kinematic[u1] = true
+        }
+    }
+    // Kill an entire 8-chunk block? Keep slot 5 and slot 17 dead inside active f32x8 and f32x4 blocks.
+    BodyChunkTable.kill_chunk(inout c_simd, 5u32)
+    BodyChunkTable.kill_chunk(inout c_ref, 5u32)
+    BodyChunkTable.kill_chunk(inout c_simd, 17u32)
+    BodyChunkTable.kill_chunk(inout c_ref, 17u32)
+    for _ in 0u32..12u32 {
+        integrate_chunks_simd(inout c_simd, 0.9f32, 0.999f32, 0.86f32)
+        for k in 0usize..21usize {
+            step_chunk_terrain(inout c_ref, k, in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        }
+    }
+    var h_s = rwc.StateHasher.new()
+    var h_r = rwc.StateHasher.new()
+    BodyChunkTable.hash_into(in c_simd, inout h_s)
+    BodyChunkTable.hash_into(in c_ref, inout h_r)
+    assert(rwc.StateHasher.finish(in h_s) == rwc.StateHasher.finish(in h_r))
+
+    // Exhaustive chunk counts 0..19 covering every f32x8 / f32x4 / scalar tail combination.
+    for sz in 0u32..20u32 {
+        var cs = BodyChunkTable.new()
+        var cr = BodyChunkTable.new()
+        for k in 0u32..sz {
+            let a = usize.from(BodyChunkTable.add_chunk(inout cs, 40.0f32 + f32.from(k), 55.0f32, 6.0f32, 0.5f32, OWNER_ITEM, k, 0u8))
+            let b = usize.from(BodyChunkTable.add_chunk(inout cr, 40.0f32 + f32.from(k), 55.0f32, 6.0f32, 0.5f32, OWNER_ITEM, k, 0u8))
+            cs.collide_with_terrain[a] = false
+            cr.collide_with_terrain[b] = false
+            cs.vel_x[a] = f32.from(k) * 1.5f32
+            cr.vel_x[b] = f32.from(k) * 1.5f32
+            cs.submersion[a] = if (k & 1u32) != 0u32 { 0.5f32 } else { 0.0f32 }
+            cr.submersion[b] = if (k & 1u32) != 0u32 { 0.5f32 } else { 0.0f32 }
+        }
+        integrate_chunks_simd(inout cs, 0.9f32, 0.999f32, 0.86f32)
+        for k in 0usize..usize.from(sz) {
+            step_chunk_terrain(inout cr, k, in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        }
+        var hs = rwc.StateHasher.new()
+        var hr = rwc.StateHasher.new()
+        BodyChunkTable.hash_into(in cs, inout hs)
+        BodyChunkTable.hash_into(in cr, inout hr)
+        assert(rwc.StateHasher.finish(in hs) == rwc.StateHasher.finish(in hr))
+    }
+    scen.Scenario.close(inout sc)
 }

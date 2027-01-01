@@ -1305,64 +1305,42 @@ impl RoomSim {
         (target_exit, dest_tx, dest_ty)
     }
 
-    // Off-screen AbstractRoom LOD step called when !self.active:
-    // O(1) per-tick rain/flood/shortcut sync + staggered 1 Hz creature den/timer/bleed/regional migration.
-    pub fn step_abstract(inout self: Self, in scenario: scen.Scenario, in ctx: TickContext) needs Alloc {
-        Vec.clear(inout self.out_cmds)
+    @cold
+    fn step_abstract_shortcut_arrivals(inout self: Self, in shortcuts: env_mod.ShortcutHandler) needs Alloc {
+        var arr_chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
+        var arr_items = core.replace(inout self.items, items_mod.ItemStore.new())
+        var arr_creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
+        creatures_step.apply_shortcut_arrivals(inout arr_creatures, in shortcuts, inout arr_chunks, inout arr_items)
+        self.chunks = move arr_chunks
+        self.items = move arr_items
+        self.creatures = move arr_creatures
+    }
 
+    @cold
+    fn step_abstract_shortcuts(inout self: Self, in scenario: scen.Scenario, in ctx: TickContext) needs Alloc {
         let ridx = self.room_idx
         let rm = self.rm
+        var shortcuts = core.replace(inout self.shortcuts, env_mod.ShortcutHandler.new())
+        var out_cmds = core.replace(inout self.out_cmds, Vec.[rcmd.RoomCmd].new())
+        env_mod.ShortcutHandler.step(
+            inout shortcuts,
+            ridx,
+            ctx.slugcat_mask,
+            in scenario,
+            in rm,
+            inout out_cmds,
+        )
+        if env_mod.ShortcutHandler.arrival_count(in shortcuts) > 0usize {
+            Self.step_abstract_shortcut_arrivals(inout self, in shortcuts)
+        }
+        self.shortcuts = move shortcuts
+        self.out_cmds = move out_cmds
+    }
 
-        // 1. Every tick (O(1)): sync RoomRain, flood water height (calm), and active shortcut vessels/cooldowns.
-        env_mod.RoomRain.step(inout self.rain, in ctx.global_rain)
-        let danger = self.rain.danger_type
-        let shelter_is_broken = match self.shelter {
-            .Some(d) => doors_mod.shelter_door_state_id(d.state) == doors_mod.shelter_door_state_id(doors_mod.ShelterDoorState.Broken),
-            .None => false,
-        }
-        let allow_flood = (!self.rain.is_shelter) or shelter_is_broken
-        if allow_flood and ((danger == pworld.DANGER_FLOOD) or (danger == pworld.DANGER_FLOOD_AND_RAIN)) and (ctx.global_rain.flood > 0.0f32) and (!self.water.enabled) {
-            env_mod.Water.activate_flood_water(inout self.water, rm.width)
-        }
-        if self.water.enabled {
-            if allow_flood {
-                env_mod.Water.sync_flood(inout self.water, danger, ctx.global_rain.flood)
-            }
-            self.water.calm = true
-        }
-
-        let has_vessels = env_mod.ShortcutHandler.has_active_vessels(in self.shortcuts)
-        let has_cooldowns = env_mod.ShortcutHandler.has_active_cooldowns(in self.shortcuts)
-        let has_arrivals = self.shortcuts.arrival_len > 0usize
-        if has_vessels or has_cooldowns or has_arrivals {
-            var shortcuts = core.replace(inout self.shortcuts, env_mod.ShortcutHandler.new())
-            var out_cmds = core.replace(inout self.out_cmds, Vec.[rcmd.RoomCmd].new())
-            env_mod.ShortcutHandler.step(
-                inout shortcuts,
-                ridx,
-                ctx.slugcat_mask,
-                in scenario,
-                in rm,
-                inout out_cmds,
-            )
-            if env_mod.ShortcutHandler.arrival_count(in shortcuts) > 0usize {
-                var arr_chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
-                var arr_items = core.replace(inout self.items, items_mod.ItemStore.new())
-                var arr_creatures = core.replace(inout self.creatures, creatures_mod.CreatureStore.new())
-                creatures_step.apply_shortcut_arrivals(inout arr_creatures, in shortcuts, inout arr_chunks, inout arr_items)
-                self.chunks = move arr_chunks
-                self.items = move arr_items
-                self.creatures = move arr_creatures
-            }
-            self.shortcuts = move shortcuts
-            self.out_cmds = move out_cmds
-        }
-
-        // 2. Staggered 1 Hz abstract creature update: den emergence/retreat, stun/bite/bleed stride 40, regional migration.
-        if (((ctx.tick +% ridx) % 40u32) != 0u32) or (Vec.len(self.creatures.alive) == 0usize) {
-            return
-        }
-
+    @cold
+    fn step_abstract_creatures(inout self: Self, in scenario: scen.Scenario, in ctx: TickContext) needs Alloc {
+        let ridx = self.room_idx
+        let rm = self.rm
         let rain_val = self.rain
         let has_active_v = env_mod.ShortcutHandler.has_active_vessels(in self.shortcuts)
         var chunks = core.replace(inout self.chunks, pchunks.BodyChunkTable.new())
@@ -1472,7 +1450,7 @@ impl RoomSim {
                                 creatures.pending_transfer[i] = true
                                 Vec.push(inout out_cmds, rcmd.RoomCmd.TransferCreatureToRoom(rcmd.TransferCreatureCmd.{
                                     creature_id: cid,
-                                    creature_kind: sw.creature_kind_to_u8(creatures.slots[i].kind),
+                                    creature_kind: creatures.slots[i].kind_id,
                                     pad0: 0u8,
                                     pad1: 0u16,
                                     from_room: ridx,
@@ -1511,7 +1489,7 @@ impl RoomSim {
                             creatures.pending_transfer[i] = true
                             Vec.push(inout out_cmds, rcmd.RoomCmd.TransferCreatureToRoom(rcmd.TransferCreatureCmd.{
                                 creature_id: cid,
-                                creature_kind: sw.creature_kind_to_u8(creatures.slots[i].kind),
+                                creature_kind: creatures.slots[i].kind_id,
                                 pad0: 0u8,
                                 pad1: 0u16,
                                 from_room: ridx,
@@ -1533,17 +1511,58 @@ impl RoomSim {
         self.out_cmds = move out_cmds
     }
 
+    // Off-screen AbstractRoom LOD step called when !self.active:
+    // O(1) per-tick rain/flood/shortcut sync + staggered 1 Hz creature den/timer/bleed/regional migration.
+    // Cold shortcut and 1 Hz creature paths live in separate @cold helpers so this prologue stays tiny.
+    pub fn step_abstract(inout self: Self, in scenario: scen.Scenario, in ctx: TickContext) needs Alloc {
+        Vec.clear(inout self.out_cmds)
+
+        let ridx = self.room_idx
+
+        // 1. Every tick (O(1)): sync RoomRain, flood water height (calm), and active shortcut vessels/cooldowns.
+        env_mod.RoomRain.step(inout self.rain, in ctx.global_rain)
+        let danger = self.rain.danger_type
+        let shelter_is_broken = match self.shelter {
+            .Some(d) => doors_mod.shelter_door_state_id(d.state) == doors_mod.shelter_door_state_id(doors_mod.ShelterDoorState.Broken),
+            .None => false,
+        }
+        let allow_flood = (!self.rain.is_shelter) or shelter_is_broken
+        if allow_flood and ((danger == pworld.DANGER_FLOOD) or (danger == pworld.DANGER_FLOOD_AND_RAIN)) and (ctx.global_rain.flood > 0.0f32) and (!self.water.enabled) {
+            let room_w = self.rm.width
+            env_mod.Water.activate_flood_water(inout self.water, room_w)
+        }
+        if self.water.enabled {
+            if allow_flood {
+                env_mod.Water.sync_flood(inout self.water, danger, ctx.global_rain.flood)
+            }
+            self.water.calm = true
+        }
+
+        let has_vessels = env_mod.ShortcutHandler.has_active_vessels(in self.shortcuts)
+        let has_cooldowns = env_mod.ShortcutHandler.has_active_cooldowns(in self.shortcuts)
+        let has_arrivals = self.shortcuts.arrival_len > 0usize
+        if has_vessels or has_cooldowns or has_arrivals {
+            Self.step_abstract_shortcuts(inout self, in scenario, in ctx)
+        }
+
+        // 2. Staggered 1 Hz abstract creature update: den emergence/retreat, stun/bite/bleed stride 40, regional migration.
+        if (((ctx.tick +% ridx) % 40u32) == 0u32) and (Vec.len(self.creatures.alive) > 0usize) {
+            Self.step_abstract_creatures(inout self, in scenario, in ctx)
+        }
+    }
+
     pub fn step(inout self: Self, in scenario: scen.Scenario, in ctx: TickContext) needs Alloc {
         if !self.active {
             Self.step_abstract(inout self, in scenario, in ctx)
             return
         }
+        Self.step_active(inout self, in scenario, in ctx)
+    }
+
+    fn step_active(inout self: Self, in scenario: scen.Scenario, in ctx: TickContext) needs Alloc {
         Vec.clear(inout self.out_cmds)
 
-        let ridx = self.room_idx
         let rm = self.rm
-        let grav = self.gravity
-        let wfric = self.water_friction
 
         env_mod.RoomRain.step(inout self.rain, in ctx.global_rain)
         let danger = self.rain.danger_type
@@ -1604,6 +1623,41 @@ impl RoomSim {
         if (!has_chunks) and (!has_vessels) and (!has_cooldowns) and (!has_arrivals) and (!has_players) and (!has_items) and (!has_creatures) and (!has_worm_grass) and (!has_shelter) and (!has_gate) and (!has_story) {
             return
         }
+
+        Self.step_active_entities(
+            inout self,
+            in scenario,
+            in ctx,
+            has_chunks,
+            has_vessels,
+            has_cooldowns,
+            has_arrivals,
+            has_players,
+            has_items,
+            has_creatures,
+            has_worm_grass,
+        )
+    }
+
+    fn step_active_entities(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        in ctx: TickContext,
+        has_chunks: bool,
+        has_vessels: bool,
+        has_cooldowns: bool,
+        has_arrivals: bool,
+        has_players: bool,
+        has_items: bool,
+        has_creatures: bool,
+        has_worm_grass: bool,
+    ) needs Alloc {
+        let ridx = self.room_idx
+        let rm = self.rm
+        let danger = self.rain.danger_type
+        let grav = self.gravity
+        let wfric = self.water_friction
+        let tile_overrides = self.tile_overrides
 
         if has_chunks or has_items or has_creatures or has_players {
             rwc.RoomTileGrid.ensure_built(inout self.tile_grid, in scenario, in rm)
@@ -1793,7 +1847,7 @@ impl RoomSim {
                                 Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
                                     room_idx: ridx,
                                     killer_id: thrower,
-                                    victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                                    victim_kind: sw.KID_SLUGCAT,
                                     pad0: 0u8,
                                     pad1: 0u16,
                                 }))
@@ -1846,7 +1900,7 @@ impl RoomSim {
                         Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
                             room_idx: ridx,
                             killer_id: 0xFFFF_FFF9u32,
-                            victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                            victim_kind: sw.KID_SLUGCAT,
                             pad0: 0u8,
                             pad1: 0u16,
                         }))
@@ -1885,7 +1939,7 @@ impl RoomSim {
                                 Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
                                     room_idx: ridx,
                                     killer_id: 0xFFFF_FFFEu32,
-                                    victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                                    victim_kind: sw.KID_SLUGCAT,
                                     pad0: 0u8,
                                     pad1: 0u16,
                                 }))
@@ -2049,7 +2103,7 @@ impl RoomSim {
                         Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
                             room_idx: ridx,
                             killer_id: wormgrass_mod.WORM_GRASS_KILLER_ID,
-                            victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                            victim_kind: sw.KID_SLUGCAT,
                             pad0: 0u8,
                             pad1: 0u16,
                         }))
@@ -2060,8 +2114,8 @@ impl RoomSim {
                 if (!creatures.alive[ci]) or creatures.dead[ci] or creatures.in_den[ci] or creatures.pending_transfer[ci] or creatures.held[ci] or (env_mod.ShortcutHandler.has_active_vessels(in shortcuts) and env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, creatures.creature_id[ci])) {
                     continue
                 }
-                let ckid = sw.creature_kind_to_u8(creatures.kind[ci])
-                if (ckid == sw.creature_kind_to_u8(sw.CreatureKind.PoleMimic)) or (ckid == sw.creature_kind_to_u8(sw.CreatureKind.TentaclePlant)) or (ckid == sw.creature_kind_to_u8(sw.CreatureKind.GarbageWorm)) or (ckid == sw.creature_kind_to_u8(sw.CreatureKind.Deer)) {
+                let ckid = creatures.kind_id[ci]
+                if (ckid == sw.KID_POLE_MIMIC) or (ckid == sw.KID_TENTACLE_PLANT) or (ckid == sw.KID_GARBAGE_WORM) or (ckid == sw.KID_DEER) {
                     continue
                 }
                 let chi = usize.from(creatures.first_chunk[ci])
@@ -2440,10 +2494,10 @@ impl RoomSim {
                     if hcid != player_mod.INVALID_HELD_CREATURE {
                         match creatures_mod.CreatureStore.find_slot_by_id(in creatures, hcid) {
                             .Some(csi) => {
-                                if creatures.slots[csi].health_state.dead and sw.creature_kind_is_scavenger_family(creatures.slots[csi].kind) {
+                                if creatures.slots[csi].health_state.dead and sw.creature_kind_id_is_scavenger_family(creatures.slots[csi].kind_id) {
                                     holding_dead_scav = true
-                                    let sk = sw.creature_kind_to_u8(creatures.slots[csi].kind)
-                                    held_scav_elite = (sk == sw.creature_kind_to_u8(sw.CreatureKind.ScavengerElite)) or (sk == sw.creature_kind_to_u8(sw.CreatureKind.ScavengerKing))
+                                    let sk = creatures.slots[csi].kind_id
+                                    held_scav_elite = (sk == sw.KID_SCAVENGER_ELITE) or (sk == sw.KID_SCAVENGER_KING)
                                 }
                             }
                             .None => {},
@@ -3636,7 +3690,7 @@ impl SimWorld {
                     let ic = editor_icons[ii]
                     if ic.is_creature {
                         let ck = sw.creature_kind_from_u8(ic.creature_kind)
-                        if sw.creature_kind_to_u8(ck) == sw.creature_kind_to_u8(sw.CreatureKind.Slugcat) {
+                        if sw.creature_kind_to_u8(ck) == sw.KID_SLUGCAT {
                             if Vec.len(exit_tiles) > 0usize {
                                 var best_ei: i32 = 0i32
                                 var best_d2: f32 = 1.0e30f32
@@ -4614,7 +4668,7 @@ impl SimWorld {
                                 let msc_on = self.meta.enabled_mods.msc
                                 asess.ArenaSessionState.record_kill(inout self.meta.arena_state[0usize], u8.trunc(c.killer_id), sw.creature_kind_from_u8(c.victim_kind), msc_on)
                             }
-                        } else if c.victim_kind == sw.creature_kind_to_u8(sw.CreatureKind.Slugcat) {
+                        } else if c.victim_kind == sw.KID_SLUGCAT {
                             // In Co-op Expedition, defer permadeath & karma decrement until evaluate_jolly_game_over triggers GameOver.
                             if !self.meta.enabled_mods.jolly {
                                 if is_exp_rk {
@@ -5549,7 +5603,7 @@ impl SimWorld {
             var alive_flies: u32 = 0u32
             for ci in 0usize..Vec.len(self.rooms[0usize].creatures.alive) {
                 if self.rooms[0usize].creatures.alive[ci] and (!self.rooms[0usize].creatures.slots[ci].health_state.dead) {
-                    if sw.creature_kind_to_u8(self.rooms[0usize].creatures.slots[ci].kind) == sw.creature_kind_to_u8(sw.CreatureKind.Fly) {
+                    if sw.creature_kind_to_u8(self.rooms[0usize].creatures.slots[ci].kind) == sw.KID_FLY {
                         alive_flies = alive_flies + 1u32
                     }
                 }
@@ -6927,13 +6981,13 @@ test "game regressions record kill attribution and cross-room creature transfer 
 
     // Finding 24: predator kills Slugcat & Fly -> 0 player kills; player kills PinkLizard -> kill_count==1 & PASSAGE_OUTLAW==1!
     Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
-        room_idx: 0u32, killer_id: 99u32, victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat), pad0: 0u8, pad1: 0u16,
+        room_idx: 0u32, killer_id: 99u32, victim_kind: sw.KID_SLUGCAT, pad0: 0u8, pad1: 0u16,
     }))
     Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
-        room_idx: 0u32, killer_id: 99u32, victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Fly), pad0: 0u8, pad1: 0u16,
+        room_idx: 0u32, killer_id: 99u32, victim_kind: sw.KID_FLY, pad0: 0u8, pad1: 0u16,
     }))
     Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
-        room_idx: 0u32, killer_id: w.meta.player_id, victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.PinkLizard), pad0: 0u8, pad1: 0u16,
+        room_idx: 0u32, killer_id: w.meta.player_id, victim_kind: sw.KID_PINK_LIZARD, pad0: 0u8, pad1: 0u16,
     }))
     SimWorld.commit_all_room_cmds(inout w, in sc)
     assert(w.meta.kill_count == 1u32)
@@ -6956,7 +7010,7 @@ test "game regressions record kill attribution and cross-room creature transfer 
 
     // Transfer into unloaded room 999 -> cancels & restores in room 0!
     Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.TransferCreatureToRoom(rcmd.TransferCreatureCmd.{
-        creature_id: 777u32, creature_kind: sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse), pad0: 0u8, pad1: 0u16,
+        creature_id: 777u32, creature_kind: sw.KID_LANTERN_MOUSE, pad0: 0u8, pad1: 0u16,
         from_room: r0_idx, to_room: 999u32, dest_exit_idx: 0u32, dest_tile_x: 4i32, dest_tile_y: 1i32,
     }))
     SimWorld.commit_all_room_cmds(inout w, in sc)
@@ -6966,7 +7020,7 @@ test "game regressions record kill attribution and cross-room creature transfer 
     // Transfer into empty loaded room 1 -> prewarms flow_cache & retains last_attacker_id!
     assert(w.rooms[1usize].creatures.flow_cache.width == 0u32)
     Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.TransferCreatureToRoom(rcmd.TransferCreatureCmd.{
-        creature_id: 777u32, creature_kind: sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse), pad0: 0u8, pad1: 0u16,
+        creature_id: 777u32, creature_kind: sw.KID_LANTERN_MOUSE, pad0: 0u8, pad1: 0u16,
         from_room: r0_idx, to_room: r1_idx, dest_exit_idx: 0u32, dest_tile_x: 4i32, dest_tile_y: 1i32,
     }))
     SimWorld.commit_all_room_cmds(inout w, in sc)
@@ -7001,7 +7055,7 @@ test "tier1 r1 regression player transfer releases held cicada and clears boost"
 
     // Hold CicadaB on player 0 in room 0 -> active cicada boost!
     w.rooms[0usize].players.players[0usize].held_creature_id = cid
-    w.rooms[0usize].players.players[0usize].held_creature_kind = sw.creature_kind_to_u8(sw.CreatureKind.CicadaB)
+    w.rooms[0usize].players.players[0usize].held_creature_kind = sw.KID_CICADA_B
     w.rooms[0usize].players.players[0usize].held_creature_cicada_boost = true
     w.rooms[0usize].creatures.slots[0usize].held_by_player_id = pid
     let cti = usize.from(w.rooms[0usize].creatures.slots[0usize].tier1_idx)
@@ -7505,9 +7559,9 @@ test "world meta cycle_kills cap 64 passage snapshots and complete_hibernation r
     // Queue 70 player kills across RoomCmds -> cycle_kills caps at 64 while kill_count increments to 70.
     for ki in 0usize..70usize {
         let vk = if (ki % 2usize) == 0usize {
-            sw.creature_kind_to_u8(sw.CreatureKind.PinkLizard)
+            sw.KID_PINK_LIZARD
         } else {
-            sw.creature_kind_to_u8(sw.CreatureKind.Vulture)
+            sw.KID_VULTURE
         }
         Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
             room_idx: 0u32,
@@ -7520,8 +7574,8 @@ test "world meta cycle_kills cap 64 passage snapshots and complete_hibernation r
     SimWorld.commit_all_room_cmds(inout w, in sc)
     assert(w.meta.kill_count == 70u32)
     assert(Vec.len(w.meta.cycle_kills) == MAX_CYCLE_KILLS)
-    assert(w.meta.cycle_kills[0usize] == sw.creature_kind_to_u8(sw.CreatureKind.PinkLizard))
-    assert(w.meta.cycle_kills[1usize] == sw.creature_kind_to_u8(sw.CreatureKind.Vulture))
+    assert(w.meta.cycle_kills[0usize] == sw.KID_PINK_LIZARD)
+    assert(w.meta.cycle_kills[1usize] == sw.KID_VULTURE)
     assert(w.meta.save.passages[save_mod.PASSAGE_OUTLAW] == 70i32)
     assert(w.meta.cycle_start_passages[save_mod.PASSAGE_OUTLAW] == 0i32)
 
@@ -7547,7 +7601,7 @@ test "world meta cycle_kills cap 64 passage snapshots and complete_hibernation r
     Vec.push(inout w.rooms[0usize].out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
         room_idx: 0u32,
         killer_id: 99u32,
-        victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+        victim_kind: sw.KID_SLUGCAT,
         pad0: 0u8,
         pad1: 0u16,
     }))
@@ -7558,12 +7612,12 @@ test "world meta cycle_kills cap 64 passage snapshots and complete_hibernation r
     var sess = StoryGameSession.start_region(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32)
     sess.world.meta.cycle_start_passages[save_mod.PASSAGE_SURVIVOR] = 2i32
     sess.world.meta.cycle_start_msc_passages[0usize] = 1i32
-    Vec.push(inout sess.world.meta.cycle_kills, sw.creature_kind_to_u8(sw.CreatureKind.GreenLizard))
-    Vec.push(inout sess.world.meta.cycle_kills, sw.creature_kind_to_u8(sw.CreatureKind.Vulture))
+    Vec.push(inout sess.world.meta.cycle_kills, sw.KID_GREEN_LIZARD)
+    Vec.push(inout sess.world.meta.cycle_kills, sw.KID_VULTURE)
     StoryGameSession.switch_region(inout sess, in sc, 1u32)
     assert(Vec.len(sess.world.meta.cycle_kills) == 2usize)
-    assert(sess.world.meta.cycle_kills[0usize] == sw.creature_kind_to_u8(sw.CreatureKind.GreenLizard))
-    assert(sess.world.meta.cycle_kills[1usize] == sw.creature_kind_to_u8(sw.CreatureKind.Vulture))
+    assert(sess.world.meta.cycle_kills[0usize] == sw.KID_GREEN_LIZARD)
+    assert(sess.world.meta.cycle_kills[1usize] == sw.KID_VULTURE)
     assert(sess.world.meta.cycle_start_passages[save_mod.PASSAGE_SURVIVOR] == 2i32)
     assert(sess.world.meta.cycle_start_msc_passages[0usize] == 1i32)
 }

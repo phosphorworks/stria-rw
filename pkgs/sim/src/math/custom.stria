@@ -377,6 +377,71 @@ impl RoomTileGrid {
         move g
     }
 
+    fn decode_fast_slices(
+        inout self: Self,
+        raw_tiles: view [u8],
+        raw_prox: view [u8],
+        raw_aim: view [u8],
+        w_us: usize,
+        h_us: usize,
+    ) {
+        for tx in 0usize..w_us {
+            let col_local = tx * h_us
+            for pack_y in 0usize..h_us {
+                let local = col_local + pack_y
+                let sim_ty = (h_us - 1usize) - pack_y
+                let idx = (sim_ty * w_us) + tx
+                let toff = local * 4usize
+                let terr = raw_tiles[toff]
+                let cflags = raw_tiles[toff + 1usize]
+                let packed = u32.from(terr) |
+                (u32.from(cflags) << 8u32) |
+                (u32.from(raw_tiles[toff + 2usize]) << 16u32) |
+                (u32.from(raw_tiles[toff + 3usize]) << 24u32)
+                self.cells[idx] = packed
+                let pr = raw_prox[local]
+                self.prox[idx] = pr
+                if terr == pworld.TERRAIN_SOLID {
+                    self.acc[idx] = 0u16
+                    continue
+                }
+                let aim = raw_aim[local]
+                var flags: u16 = ACC_AIR
+                if ((cflags & pworld.TILE_FLAG_WATER) != 0u8) or ((aim & pworld.AIMAP_WATER) != 0u8) {
+                    flags = flags | ACC_WATER
+                }
+                if ((cflags & pworld.TILE_FLAG_VERTICAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_VERTICAL_POLE) != 0u8) {
+                    flags = flags | ACC_VPOLE
+                }
+                if ((cflags & pworld.TILE_FLAG_HORIZONTAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_HORIZONTAL_POLE) != 0u8) {
+                    flags = flags | ACC_HPOLE
+                }
+                if (terr == pworld.TERRAIN_SHORTCUT_ENTRANCE) or ((aim & pworld.AIMAP_SHORTCUT_ENTRANCE) != 0u8) {
+                    flags = flags | ACC_SHORTCUT
+                }
+                if (cflags & pworld.TILE_FLAG_HIVE) != 0u8 {
+                    flags = flags | ACC_HIVE
+                }
+                if terr == pworld.TERRAIN_SLOPE {
+                    flags = flags | ACC_SLOPE | ACC_FLOOR
+                }
+                if terr == pworld.TERRAIN_FLOOR {
+                    flags = flags | ACC_FLOOR
+                }
+                if (aim & pworld.AIMAP_FLOOR) != 0u8 {
+                    flags = flags | ACC_FLOOR
+                }
+                if (aim & pworld.AIMAP_CORRIDOR) != 0u8 {
+                    flags = flags | ACC_CORRIDOR
+                }
+                if ((cflags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8) or ((aim & pworld.AIMAP_CLIMB) != 0u8) {
+                    flags = flags | ACC_WALL
+                }
+                self.acc[idx] = flags
+            }
+        }
+    }
+
     // Lazily populates packed Y-up cells, proximity, and static accessibility flags ONCE per room.
     pub fn ensure_built(inout self: Self, in scenario: scen.Scenario, in rm: pworld.RoomEntry) needs Alloc {
         let rw = i32.trunc(rm.width)
@@ -414,9 +479,14 @@ impl RoomTileGrid {
         let tile_end_idx = u64.from(rm.tile_offset) + total_u64
         let prox_end_idx = u64.from(rm.terrain_prox_offset) + total_u64
         let aim_end_idx = u64.from(rm.aimap_offset) + total_u64
-        let t_bytes_ok = (t_dir.offset <= blen_u64) and ((tile_end_idx * 4u64) <= (blen_u64 - t_dir.offset))
+        let t_bytes_ok = (t_dir.offset <= blen_u64) and (tile_end_idx <= ((blen_u64 - t_dir.offset) / 4u64))
         let p_bytes_ok = (p_dir.offset <= blen_u64) and (prox_end_idx <= (blen_u64 - p_dir.offset))
         let a_bytes_ok = (a_dir.offset <= blen_u64) and (aim_end_idx <= (blen_u64 - a_dir.offset))
+        let mapped_ok = scenario.world.blob.is_mapped and
+            (scenario.world.blob.mapping.addr != 0u64) and
+            (scenario.world.blob.mapping.len >= scenario.world.blob.byte_len) and
+            ((scenario.world.blob.mapping.prot & mmap.PROT_READ) != 0)
+        let owned_ok = (!scenario.world.blob.is_mapped) and (Vec.len(scenario.world.blob.owned) == scenario.world.blob.byte_len)
         let can_fast = (total_u64 <= u64.from(rm.tile_len)) and
             (tile_end_idx <= u64.from(t_dir.count)) and
             (prox_end_idx <= u64.from(p_dir.count)) and
@@ -424,121 +494,35 @@ impl RoomTileGrid {
             t_bytes_ok and
             p_bytes_ok and
             a_bytes_ok and
-            (scenario.world.blob.is_mapped or (Vec.len(scenario.world.blob.owned) == scenario.world.blob.byte_len))
+            (mapped_ok or owned_ok)
 
         if can_fast {
             let tile_base = usize.trunc(t_dir.offset) + (usize.from(rm.tile_offset) * pworld.TILE_CELL_SIZE)
             let prox_base = usize.trunc(p_dir.offset) + usize.from(rm.terrain_prox_offset)
             let aim_base = usize.trunc(a_dir.offset) + usize.from(rm.aimap_offset)
+            let tile_bytes = total * 4usize
             if scenario.world.blob.is_mapped {
-                for tx in 0usize..w_us {
-                    let col_local = tx * h_us
-                    for pack_y in 0usize..h_us {
-                        let local = col_local + pack_y
-                        let sim_ty = (h_us - 1usize) - pack_y
-                        let idx = (sim_ty * w_us) + tx
-                        let packed = mmap.Mapping.read_u32(in scenario.world.blob.mapping, tile_base + (local * 4usize))
-                        self.cells[idx] = packed
-                        let pr = mmap.Mapping.read_byte(in scenario.world.blob.mapping, prox_base + local)
-                        self.prox[idx] = pr
-                        let terr = u8.trunc(packed & 0xFFu32)
-                        if terr == pworld.TERRAIN_SOLID {
-                            self.acc[idx] = 0u16
-                            continue
-                        }
-                        let cflags = u8.trunc((packed >> 8u32) & 0xFFu32)
-                        let aim = mmap.Mapping.read_byte(in scenario.world.blob.mapping, aim_base + local)
-                        var flags: u16 = ACC_AIR
-                        if ((cflags & pworld.TILE_FLAG_WATER) != 0u8) or ((aim & pworld.AIMAP_WATER) != 0u8) {
-                            flags = flags | ACC_WATER
-                        }
-                        if ((cflags & pworld.TILE_FLAG_VERTICAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_VERTICAL_POLE) != 0u8) {
-                            flags = flags | ACC_VPOLE
-                        }
-                        if ((cflags & pworld.TILE_FLAG_HORIZONTAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_HORIZONTAL_POLE) != 0u8) {
-                            flags = flags | ACC_HPOLE
-                        }
-                        if (terr == pworld.TERRAIN_SHORTCUT_ENTRANCE) or ((aim & pworld.AIMAP_SHORTCUT_ENTRANCE) != 0u8) {
-                            flags = flags | ACC_SHORTCUT
-                        }
-                        if (cflags & pworld.TILE_FLAG_HIVE) != 0u8 {
-                            flags = flags | ACC_HIVE
-                        }
-                        if terr == pworld.TERRAIN_SLOPE {
-                            flags = flags | ACC_SLOPE | ACC_FLOOR
-                        }
-                        if terr == pworld.TERRAIN_FLOOR {
-                            flags = flags | ACC_FLOOR
-                        }
-                        if (aim & pworld.AIMAP_FLOOR) != 0u8 {
-                            flags = flags | ACC_FLOOR
-                        }
-                        if (aim & pworld.AIMAP_CORRIDOR) != 0u8 {
-                            flags = flags | ACC_CORRIDOR
-                        }
-                        if ((cflags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8) or ((aim & pworld.AIMAP_CLIMB) != 0u8) {
-                            flags = flags | ACC_WALL
-                        }
-                        self.acc[idx] = flags
-                    }
-                }
+                // Copy the room's contiguous tile, proximity, and aimap slices in 3 bulk mmap reads
+                // into a single temporary buffer instead of 3*total per-tile rt_memmove calls.
+                var bulk = Vec.[u8].new()
+                Vec.resize(inout bulk, tile_bytes + (total * 2usize), 0u8)
+                var tiles_dst = Slice.sub(Vec.as_mut_slice(inout bulk), 0usize, tile_bytes)
+                mmap.Mapping.copy_out(in scenario.world.blob.mapping, tile_base, inout tiles_dst)
+                var prox_dst = Slice.sub(Vec.as_mut_slice(inout bulk), tile_bytes, tile_bytes + total)
+                mmap.Mapping.copy_out(in scenario.world.blob.mapping, prox_base, inout prox_dst)
+                var aim_dst = Slice.sub(Vec.as_mut_slice(inout bulk), tile_bytes + total, tile_bytes + (total * 2usize))
+                mmap.Mapping.copy_out(in scenario.world.blob.mapping, aim_base, inout aim_dst)
+                let bulk_v = Vec.as_slice(bulk)
+                let raw_tiles = Slice.sub(bulk_v, 0usize, tile_bytes)
+                let raw_prox = Slice.sub(bulk_v, tile_bytes, tile_bytes + total)
+                let raw_aim = Slice.sub(bulk_v, tile_bytes + total, tile_bytes + (total * 2usize))
+                Self.decode_fast_slices(inout self, raw_tiles, raw_prox, raw_aim, w_us, h_us)
             } else {
                 let raw = Vec.as_slice(scenario.world.blob.owned)
-                for tx in 0usize..w_us {
-                    let col_local = tx * h_us
-                    for pack_y in 0usize..h_us {
-                        let local = col_local + pack_y
-                        let sim_ty = (h_us - 1usize) - pack_y
-                        let idx = (sim_ty * w_us) + tx
-                        let toff = tile_base + (local * 4usize)
-                        let terr = raw[toff]
-                        let cflags = raw[toff + 1usize]
-                        let packed = u32.from(terr) |
-                        (u32.from(cflags) << 8u32) |
-                        (u32.from(raw[toff + 2usize]) << 16u32) |
-                        (u32.from(raw[toff + 3usize]) << 24u32)
-                        self.cells[idx] = packed
-                        let pr = raw[prox_base + local]
-                        self.prox[idx] = pr
-                        if terr == pworld.TERRAIN_SOLID {
-                            self.acc[idx] = 0u16
-                            continue
-                        }
-                        let aim = raw[aim_base + local]
-                        var flags: u16 = ACC_AIR
-                        if ((cflags & pworld.TILE_FLAG_WATER) != 0u8) or ((aim & pworld.AIMAP_WATER) != 0u8) {
-                            flags = flags | ACC_WATER
-                        }
-                        if ((cflags & pworld.TILE_FLAG_VERTICAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_VERTICAL_POLE) != 0u8) {
-                            flags = flags | ACC_VPOLE
-                        }
-                        if ((cflags & pworld.TILE_FLAG_HORIZONTAL_BEAM) != 0u8) or ((aim & pworld.AIMAP_HORIZONTAL_POLE) != 0u8) {
-                            flags = flags | ACC_HPOLE
-                        }
-                        if (terr == pworld.TERRAIN_SHORTCUT_ENTRANCE) or ((aim & pworld.AIMAP_SHORTCUT_ENTRANCE) != 0u8) {
-                            flags = flags | ACC_SHORTCUT
-                        }
-                        if (cflags & pworld.TILE_FLAG_HIVE) != 0u8 {
-                            flags = flags | ACC_HIVE
-                        }
-                        if terr == pworld.TERRAIN_SLOPE {
-                            flags = flags | ACC_SLOPE | ACC_FLOOR
-                        }
-                        if terr == pworld.TERRAIN_FLOOR {
-                            flags = flags | ACC_FLOOR
-                        }
-                        if (aim & pworld.AIMAP_FLOOR) != 0u8 {
-                            flags = flags | ACC_FLOOR
-                        }
-                        if (aim & pworld.AIMAP_CORRIDOR) != 0u8 {
-                            flags = flags | ACC_CORRIDOR
-                        }
-                        if ((cflags & pworld.TILE_FLAG_WALL_BEHIND) != 0u8) or ((aim & pworld.AIMAP_CLIMB) != 0u8) {
-                            flags = flags | ACC_WALL
-                        }
-                        self.acc[idx] = flags
-                    }
-                }
+                let raw_tiles = Slice.sub(raw, tile_base, tile_base + tile_bytes)
+                let raw_prox = Slice.sub(raw, prox_base, prox_base + total)
+                let raw_aim = Slice.sub(raw, aim_base, aim_base + total)
+                Self.decode_fast_slices(inout self, raw_tiles, raw_prox, raw_aim, w_us, h_us)
             }
         } else {
             // Safe column-major fallback for truncated or partial synthetic rooms.
@@ -1327,4 +1311,109 @@ test "ray_trace_tiles_for_terrain huge coords clip safely without i32 overflow" 
     assert(RoomTileGrid.ray_trace_tiles_for_terrain(in grid, Vec2.new(50.0f32, 10.0f32), Vec2.new(50.0f32, 70.0f32)))
     assert(!RoomTileGrid.ray_trace_tiles_for_terrain(in grid, Vec2.new(math.nan_f32(), 10.0f32), Vec2.new(50.0f32, 10.0f32)))
     scen.Scenario.close(inout sc)
+}
+
+test "RoomTileGrid bulk mmap copy_out ensure_built matches owned buffer bit-for-bit" {
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 16u32
+    let h: u32 = 10u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            var cell = pworld.TileCell.air()
+            var aim: u8 = 0u8
+            if (x == 0u32) or (x == (w - 1u32)) or (py == (h - 1u32)) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            } else if (x == 4u32) and (py == 4u32) {
+                cell.terrain = pworld.TERRAIN_SLOPE
+                cell.slope_dir = 1u8
+            } else if (x == 7u32) and (py >= 2u32) and (py <= 6u32) {
+                cell.flags = pworld.TILE_FLAG_VERTICAL_BEAM | pworld.TILE_FLAG_WALL_BEHIND
+                aim = pworld.AIMAP_VERTICAL_POLE | pworld.AIMAP_CLIMB
+            } else if (x == 10u32) and (py == 7u32) {
+                cell.terrain = pworld.TERRAIN_SHORTCUT_ENTRANCE
+                cell.shortcut_type = pworld.SHORTCUT_NORMAL
+                aim = pworld.AIMAP_SHORTCUT_ENTRANCE
+            } else if py >= 6u32 {
+                cell.flags = pworld.TILE_FLAG_WATER
+                aim = pworld.AIMAP_WATER
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { u8.trunc((x + py) % 4u32) })
+            Vec.push(inout wb.aimap, aim)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "BULK_MMAP_TEST", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: 3i32, default_water: 3i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    let world_bytes = pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new()
+    let ab = patlas_rwc.AtlasPackBuilder.new()
+    let aub = paudio_rwc.AudioPackBuilder.new()
+    let ib = pimg_rwc.ImagePackBuilder.new()
+    let sb = pscr_rwc.ScreenPackBuilder.new()
+    var sc_owned = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        patlas_rwc.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new(),
+        paudio_rwc.AudioPackBuilder.build(in aub) catch |_| Vec.[u8].new(),
+        pimg_rwc.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new(),
+        pscr_rwc.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    var sc_mapped = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        patlas_rwc.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new(),
+        paudio_rwc.AudioPackBuilder.build(in aub) catch |_| Vec.[u8].new(),
+        pimg_rwc.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new(),
+        pscr_rwc.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new(),
+    ) catch |_| {
+        scen.Scenario.close(inout sc_owned)
+        assert(false)
+        return
+    }
+    // Back sc_mapped.world.blob with a real anonymous mmap mapping to exercise the bulk Mapping.copy_out path.
+    let blen = Vec.len(world_bytes)
+    var mapping = mmap.Mapping.map_anonymous(blen, mmap.PROT_READ | mmap.PROT_WRITE) catch |_| {
+        scen.Scenario.close(inout sc_owned)
+        scen.Scenario.close(inout sc_mapped)
+        assert(false)
+        return
+    }
+    mmap.Mapping.copy_in(inout mapping, 0usize, Vec.as_slice(world_bytes))
+    sc_mapped.world.blob.mapping = mapping
+    sc_mapped.world.blob.is_mapped = true
+    sc_mapped.world.blob.byte_len = blen
+    Vec.clear(inout sc_mapped.world.blob.owned)
+
+    let rm_o = scen.Scenario.room(in sc_owned, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc_owned)
+        scen.Scenario.close(inout sc_mapped)
+        return
+    }
+    let rm_m = scen.Scenario.room(in sc_mapped, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc_owned)
+        scen.Scenario.close(inout sc_mapped)
+        return
+    }
+    let g_owned = RoomTileGrid.from_room(in sc_owned, in rm_o)
+    let g_mapped = RoomTileGrid.from_room(in sc_mapped, in rm_m)
+
+    assert(Vec.len(g_owned.cells) == Vec.len(g_mapped.cells))
+    for i in 0usize..Vec.len(g_owned.cells) {
+        assert(g_owned.cells[i] == g_mapped.cells[i])
+        assert(g_owned.prox[i] == g_mapped.prox[i])
+        assert(g_owned.acc[i] == g_mapped.acc[i])
+    }
+    scen.Scenario.close(inout sc_owned)
+    scen.Scenario.close(inout sc_mapped)
 }
