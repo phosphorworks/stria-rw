@@ -329,6 +329,328 @@ impl RotBody {
         (found, best_x, best_y)
     }
 
+    // Finds a nearby solid/pole/wall anchor using cached RoomTileGrid biased toward goal_pos.
+    fn find_climb_anchor_grid(
+        in grid: rwc.RoomTileGrid,
+        core_pos: rwc.Vec2,
+        goal_pos: rwc.Vec2,
+        reach: f32,
+        angle_offset: f32,
+    ) -> (bool, f32, f32) {
+        let dir0 = rwc.Vec2.normalized(rwc.Vec2.sub(goal_pos, core_pos))
+        let base_dir = if (dir0.x == 0.0f32) and (dir0.y == 0.0f32) {
+            rwc.Vec2.new(math.cos_f32(angle_offset), math.sin_f32(angle_offset))
+        } else {
+            let ca = math.cos_f32(angle_offset)
+            let sa = math.sin_f32(angle_offset)
+            rwc.Vec2.new((dir0.x * ca) - (dir0.y * sa), (dir0.x * sa) + (dir0.y * ca))
+        }
+        let ideal_pt = rwc.Vec2.new(core_pos.x + (base_dir.x * reach * 0.72f32), core_pos.y + (base_dir.y * reach * 0.72f32))
+        let ct = rwc.pos_to_tile(ideal_pt)
+        let rw = grid.width
+        let rh = grid.height
+
+        var found = false
+        var best_score: f32 = 1.0e12f32
+        var best_x: f32 = ideal_pt.x
+        var best_y: f32 = ideal_pt.y
+
+        var dy = -4i32
+        loop {
+            if dy > 4i32 { break }
+            var dx = -4i32
+            loop {
+                if dx > 4i32 { break }
+                let tx = ct.x + dx
+                let ty = ct.y + dy
+                if (tx >= 1i32) and (ty >= 1i32) and (tx < (rw - 1i32)) and (ty < (rh - 1i32)) {
+                    let packed = rwc.RoomTileGrid.cell_packed(in grid, tx, ty)
+                    let terr = u8.trunc(packed & 0xFFu32)
+                    if terr != pworld.TERRAIN_SOLID {
+                        let flags = u8.trunc((packed >> 8u32) & 0xFFu32)
+                        let prox = rwc.RoomTileGrid.prox(in grid, tx, ty)
+                        let has_grip = (prox == 1u8) or
+                            ((flags & (pworld.TILE_FLAG_VERTICAL_BEAM | pworld.TILE_FLAG_HORIZONTAL_BEAM | pworld.TILE_FLAG_WALL_BEHIND)) != 0u8)
+                        if has_grip {
+                            let tc = rwc.tile_center(tx, ty)
+                            let d_core = rwc.dist(core_pos, tc)
+                            if (d_core >= 28.0f32) and (d_core <= reach) {
+                                let score = rwc.dist_sq(tc, ideal_pt)
+                                if score < best_score {
+                                    best_score = score
+                                    best_x = tc.x
+                                    best_y = tc.y
+                                    found = true
+                                }
+                            }
+                        }
+                    }
+                }
+                dx = dx + 1i32
+            }
+            dy = dy + 1i32
+        }
+        (found, best_x, best_y)
+    }
+
+    // Steps all Rot tentacles using cached RoomTileGrid (bit-exact with step_tentacles).
+    pub fn step_tentacles_grid(
+        inout self: Self,
+        room_idx: u32,
+        tick: u32,
+        cid: u32,
+        core_chunk: u32,
+        has_sound_goal: bool,
+        sound_pos: rwc.Vec2,
+        has_prey_cand: bool,
+        prey_type: u8,
+        prey_id: u32,
+        prey_chunk: u32,
+        inout chunks: pchunks.BodyChunkTable,
+        in grid: rwc.RoomTileGrid,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> RotConsumeEvent needs Alloc {
+        if self.move_sound_cooldown > 0u16 {
+            self.move_sound_cooldown = self.move_sound_cooldown - 1u16
+        }
+        let cu = usize.from(core_chunk)
+        if (cu >= Vec.len(chunks.alive)) or (!chunks.alive[cu]) {
+            return RotConsumeEvent.none()
+        }
+        let core_pos = rwc.Vec2.new(chunks.pos_x[cu], chunks.pos_y[cu])
+        if !math.is_finite_f32(core_pos.x) or !math.is_finite_f32(core_pos.y) {
+            return RotConsumeEvent.none()
+        }
+        let core_rad = chunks.rad[cu]
+        let safe_sound_goal = has_sound_goal and math.is_finite_f32(sound_pos.x) and math.is_finite_f32(sound_pos.y)
+
+        var goal_pos = if math.is_finite_f32(self.patrol_x) and math.is_finite_f32(self.patrol_y) {
+            rwc.Vec2.new(self.patrol_x, self.patrol_y)
+        } else {
+            core_pos
+        }
+        if safe_sound_goal {
+            goal_pos = sound_pos
+            self.patrol_x = sound_pos.x
+            self.patrol_y = sound_pos.y
+            self.patrol_timer = 120u16
+        } else {
+            if (self.patrol_timer == 0u16) or rwc.dist_less(core_pos, goal_pos, 40.0f32) {
+                let rw = grid.width
+                let rh = grid.height
+                if (rw > 3i32) and (rh > 3i32) {
+                    let rx = rwc.rng_range_i32(tick, room_idx, cid, 61u32, 1i32, rw - 1i32)
+                    let ry = rwc.rng_range_i32(tick, room_idx, cid, 62u32, 1i32, rh - 1i32)
+                    let pt = rwc.tile_center(rx, ry)
+                    self.patrol_x = pt.x
+                    self.patrol_y = pt.y
+                    goal_pos = pt
+                }
+                self.patrol_timer = 150u16
+            } else {
+                self.patrol_timer = self.patrol_timer - 1u16
+            }
+        }
+
+        chunks.vel_y[cu] = chunks.vel_y[cu] + 0.78f32
+
+        let nt = if usize.from(self.tentacle_count) > MAX_ROT_TENTACLES { MAX_ROT_TENTACLES } else { usize.from(self.tentacle_count) }
+        var total_pull_x: f32 = 0.0f32
+        var total_pull_y: f32 = 0.0f32
+        var any_pull = false
+        var active_reel_type = ROT_GRAB_NONE
+        var active_reel_id: u32 = 0u32
+        var reeled_in_core = false
+
+        let prey_valid = has_prey_cand and (prey_chunk != pchunks.INVALID_CHUNK) and (usize.from(prey_chunk) < Vec.len(chunks.alive)) and chunks.alive[usize.from(prey_chunk)] and (!chunks.kinematic[usize.from(prey_chunk)]) and math.is_finite_f32(chunks.pos_x[usize.from(prey_chunk)]) and math.is_finite_f32(chunks.pos_y[usize.from(prey_chunk)])
+        let prey_pos = if prey_valid {
+            rwc.Vec2.new(chunks.pos_x[usize.from(prey_chunk)], chunks.pos_y[usize.from(prey_chunk)])
+        } else {
+            goal_pos
+        }
+
+        for ti in 0usize..nt {
+            if rot_task_to_u8(self.tentacles[ti].task) == rot_task_to_u8(RotTentacleTask.Stunned) {
+                if self.tentacles[ti].stun_ticks > 0u16 {
+                    self.tentacles[ti].stun_ticks = self.tentacles[ti].stun_ticks - 1u16
+                    self.tentacles[ti].tentacle.limp = true
+                    bp.Tentacle.step_grid(inout self.tentacles[ti].tentacle, in grid, tick, core_pos.x, core_pos.y, 0.5f32)
+                    continue
+                }
+                self.tentacles[ti].tentacle.limp = false
+                self.tentacles[ti].task = RotTentacleTask.Climb
+            }
+
+            let reach_slot = (ti & 1usize) == 1usize
+            if rot_task_to_u8(self.tentacles[ti].task) != rot_task_to_u8(RotTentacleTask.ReelPrey) {
+                let reach_rad = self.tentacles[ti].tentacle.ideal_length * 1.1f32
+                let prey_rad_touch = if prey_valid { chunks.rad[usize.from(prey_chunk)] } else { 8.0f32 }
+                let cur_tip = rwc.Vec2.new(self.tentacles[ti].tentacle.tip_x, self.tentacles[ti].tentacle.tip_y)
+                let core_touch = rwc.dist_less(core_pos, prey_pos, core_rad + prey_rad_touch + 16.0f32) and
+                    rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, core_pos, prey_pos)
+                let tip_touch = rwc.dist_less(cur_tip, prey_pos, prey_rad_touch + 18.0f32) and
+                    rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, cur_tip, prey_pos)
+                let tactile_touch = prey_valid and (core_touch or tip_touch)
+                let sound_in_reach = safe_sound_goal and rwc.dist_less(core_pos, sound_pos, reach_rad)
+                let want_reach = (reach_slot and sound_in_reach) or tactile_touch
+                if want_reach {
+                    self.tentacles[ti].task = RotTentacleTask.ReachForPrey
+                    self.tentacles[ti].tentacle.retract_fac = 0.0f32
+                    let r_tgt = if tactile_touch { prey_pos } else { sound_pos }
+                    bp.Tentacle.set_grab_target(inout self.tentacles[ti].tentacle, r_tgt.x, r_tgt.y)
+                } else {
+                    self.tentacles[ti].task = RotTentacleTask.Climb
+                    self.tentacles[ti].tentacle.retract_fac = 0.0f32
+                    let need_anchor = (!self.tentacles[ti].has_anchor) or
+                        (!rwc.dist_less(core_pos, rwc.Vec2.new(self.tentacles[ti].anchor_x, self.tentacles[ti].anchor_y), self.tentacles[ti].tentacle.ideal_length * 1.05f32)) or
+                        (((tick +% u32.trunc(ti * 13usize)) % 52u32) == 0u32)
+                    if need_anchor {
+                        let spread = (f32.from(u32.trunc(ti)) - (f32.from(u32.trunc(nt)) * 0.5f32)) * 0.65f32
+                        let (ok_a, ax, ay) = Self.find_climb_anchor_grid(
+                            in grid,
+                            core_pos,
+                            goal_pos,
+                            self.tentacles[ti].tentacle.ideal_length,
+                            spread,
+                        )
+                        if ok_a {
+                            self.tentacles[ti].has_anchor = true
+                            self.tentacles[ti].anchor_x = ax
+                            self.tentacles[ti].anchor_y = ay
+                            bp.Tentacle.set_grab_target(inout self.tentacles[ti].tentacle, ax, ay)
+                        } else {
+                            self.tentacles[ti].has_anchor = false
+                            bp.Tentacle.clear_grab(inout self.tentacles[ti].tentacle)
+                        }
+                    } else {
+                        let cur_ax = self.tentacles[ti].anchor_x
+                        let cur_ay = self.tentacles[ti].anchor_y
+                        bp.Tentacle.set_grab_target(inout self.tentacles[ti].tentacle, cur_ax, cur_ay)
+                    }
+                }
+            }
+
+            bp.Tentacle.step_grid(inout self.tentacles[ti].tentacle, in grid, tick, core_pos.x, core_pos.y, 0.25f32)
+
+            let tip = rwc.Vec2.new(self.tentacles[ti].tentacle.tip_x, self.tentacles[ti].tentacle.tip_y)
+
+            match self.tentacles[ti].task {
+                .Climb => {
+                    if prey_valid and rwc.dist_less(tip, prey_pos, chunks.rad[usize.from(prey_chunk)] + 16.0f32) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, tip, prey_pos) {
+                        self.tentacles[ti].task = RotTentacleTask.ReelPrey
+                        self.tentacles[ti].grab_target_type = prey_type
+                        self.tentacles[ti].grab_target_id = prey_id
+                        self.tentacles[ti].tentacle.grab_chunk = prey_chunk
+                    } else if self.tentacles[ti].has_anchor and ((self.tentacles[ti].tentacle.stuck_chunks > 0u8) or rwc.dist_less(tip, rwc.Vec2.new(self.tentacles[ti].anchor_x, self.tentacles[ti].anchor_y), 30.0f32)) {
+                        let pull_str = if self.is_daddy { 0.85f32 } else { 0.68f32 }
+                        let pf = bp.Tentacle.apply_pull_force_grid(
+                            inout self.tentacles[ti].tentacle,
+                            in grid,
+                            tick,
+                            core_pos.x,
+                            core_pos.y,
+                            pull_str,
+                        )
+                        total_pull_x = total_pull_x + pf.x
+                        total_pull_y = total_pull_y + pf.y
+                        any_pull = true
+                    }
+                }
+                .ReachForPrey => {
+                    if prey_valid and rwc.dist_less(tip, prey_pos, chunks.rad[usize.from(prey_chunk)] + 18.0f32) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, tip, prey_pos) {
+                        self.tentacles[ti].task = RotTentacleTask.ReelPrey
+                        self.tentacles[ti].grab_target_type = prey_type
+                        self.tentacles[ti].grab_target_id = prey_id
+                        self.tentacles[ti].tentacle.grab_chunk = prey_chunk
+                    }
+                }
+                .ReelPrey => {
+                    let gc = self.tentacles[ti].tentacle.grab_chunk
+                    let gcu = usize.from(gc)
+                    if (gc == pchunks.INVALID_CHUNK) or (gcu >= Vec.len(chunks.alive)) or (!chunks.alive[gcu]) or chunks.kinematic[gcu] or (!math.is_finite_f32(chunks.pos_x[gcu])) or (!math.is_finite_f32(chunks.pos_y[gcu])) {
+                        self.tentacles[ti].task = RotTentacleTask.Climb
+                        self.tentacles[ti].grab_target_type = ROT_GRAB_NONE
+                        self.tentacles[ti].grab_target_id = 0u32
+                        self.tentacles[ti].tentacle.retract_fac = 0.0f32
+                        bp.Tentacle.clear_grab(inout self.tentacles[ti].tentacle)
+                    } else {
+                        self.tentacles[ti].tentacle.retract_fac = math.min_f32(0.85f32, self.tentacles[ti].tentacle.retract_fac + 0.025f32)
+                        let gpos = rwc.Vec2.new(chunks.pos_x[gcu], chunks.pos_y[gcu])
+                        let to_core = rwc.Vec2.sub(core_pos, gpos)
+                        let d_core = rwc.Vec2.len(to_core)
+                        let reel_spd = if self.is_daddy { 4.2f32 } else { 3.4f32 }
+                        if math.is_finite_f32(d_core) and (d_core > 4.0f32) {
+                            let rdir = rwc.Vec2.normalized(to_core)
+                            chunks.vel_x[gcu] = rwc.lerp(chunks.vel_x[gcu], rdir.x * reel_spd, 0.45f32)
+                            chunks.vel_y[gcu] = rwc.lerp(chunks.vel_y[gcu], rdir.y * reel_spd + 0.55f32, 0.45f32)
+                        }
+                        bp.Tentacle.set_grab_target(inout self.tentacles[ti].tentacle, gpos.x, gpos.y)
+                        if math.is_finite_f32(d_core) and (d_core <= (core_rad + chunks.rad[gcu] + 18.0f32)) {
+                            reeled_in_core = true
+                            active_reel_type = self.tentacles[ti].grab_target_type
+                            active_reel_id = self.tentacles[ti].grab_target_id
+                        }
+                    }
+                }
+                .Stunned => {},
+            }
+        }
+
+        if any_pull {
+            chunks.vel_x[cu] = math.clamp_f32(chunks.vel_x[cu] + total_pull_x, -5.5f32, 5.5f32)
+            chunks.vel_y[cu] = math.clamp_f32(chunks.vel_y[cu] + total_pull_y, -5.5f32, 5.5f32)
+            if self.move_sound_cooldown == 0u16 {
+                self.move_sound_cooldown = 55u16
+                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                    room_idx: room_idx,
+                    sound_kind: rcmd.SOUND_HINT_ROT_MOVE,
+                    pad0: 0u16,
+                    pos_x: core_pos.x,
+                    pos_y: core_pos.y,
+                    volume: 0.7f32,
+                }))
+            }
+        }
+
+        if reeled_in_core and (active_reel_type != ROT_GRAB_NONE) {
+            if (self.consuming_target_type == active_reel_type) and (self.consuming_target_id == active_reel_id) {
+                self.consume_timer = self.consume_timer + 1u16
+            } else {
+                self.consuming_target_type = active_reel_type
+                self.consuming_target_id = active_reel_id
+                self.consume_timer = 1u16
+            }
+            let consume_needed: u16 = if self.is_daddy { 20u16 } else { 28u16 }
+            if self.consume_timer >= consume_needed {
+                let ev = RotConsumeEvent.{
+                    consumed: true,
+                    target_type: active_reel_type,
+                    pad0: 0u16,
+                    target_id: active_reel_id,
+                }
+                self.consume_timer = 0u16
+                self.consuming_target_type = ROT_GRAB_NONE
+                self.consuming_target_id = 0u32
+                for ti in 0usize..nt {
+                    if (self.tentacles[ti].grab_target_type == active_reel_type) and (self.tentacles[ti].grab_target_id == active_reel_id) {
+                        self.tentacles[ti].task = RotTentacleTask.Climb
+                        self.tentacles[ti].grab_target_type = ROT_GRAB_NONE
+                        self.tentacles[ti].grab_target_id = 0u32
+                        self.tentacles[ti].tentacle.retract_fac = 0.0f32
+                        bp.Tentacle.clear_grab(inout self.tentacles[ti].tentacle)
+                    }
+                }
+                return ev
+            }
+        } else {
+            self.consume_timer = 0u16
+            self.consuming_target_type = ROT_GRAB_NONE
+            self.consuming_target_id = 0u32
+        }
+
+        RotConsumeEvent.none()
+    }
+
     // Steps all Rot tentacles (4 for BLL, 6 for DLL) using PullAtTentacle raycast memoization,
     // grabbing contacted prey, reeling prey to core, and consuming prey inside core radius!
     pub fn step_tentacles(

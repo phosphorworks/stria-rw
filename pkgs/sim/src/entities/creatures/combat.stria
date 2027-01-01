@@ -50,6 +50,448 @@ import story/effects as effects_mod
 import world/cmd as rcmd
 import world/environment as env_mod
 
+pub const MAX_CACHED_LIGHTS: usize = 32usize
+
+// Per-room per-tick active light source cache built once in dark rooms (room_darkness > 0.01).
+// Stores indices rather than frozen positions so live chunk motion & death during Phase 3 stay 100% bit-exact.
+@flat
+pub struct RoomLightCache {
+    dark_room: bool,
+    overflow: bool,
+    pad0: u16,
+    base_dark_unlit: f32,
+    base_dark_lit: f32,
+    item_count: u8,
+    creature_count: u8,
+    pad1: u16,
+    item_idx: [u32; 32],
+    item_gen: [u32; 32],
+    item_chunk: [u32; 32],
+    cr_slot: [u32; 32],
+    cr_chunk: [u32; 32],
+    cr_glow_r: [f32; 32],
+}
+
+impl RoomLightCache {
+    @no_drop_alloc
+    pub fn empty() -> Self {
+        let z32: [u32; 32] = [
+            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        ]
+        let f32_0: [f32; 32] = [
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ]
+        Self.{
+            dark_room: false,
+            overflow: false,
+            pad0: 0u16,
+            base_dark_unlit: 0.0f32,
+            base_dark_lit: 0.0f32,
+            item_count: 0u8,
+            creature_count: 0u8,
+            pad1: 0u16,
+            item_idx: z32,
+            item_gen: z32,
+            item_chunk: z32,
+            cr_slot: z32,
+            cr_chunk: z32,
+            cr_glow_r: f32_0,
+        }
+    }
+
+    pub fn build(
+        room_darkness: f32,
+        in items: items_mod.ItemStore,
+        in chunks: pchunks.BodyChunkTable,
+        in store: cstore.CreatureStore,
+        in tier2: cpools.Tier2Pools,
+        in smoke: effects_mod.SmokePool,
+        in shortcuts: env_mod.ShortcutHandler,
+        msc_enabled: bool,
+    ) -> Self {
+        if !math.is_finite_f32(room_darkness) or !(room_darkness > 0.01f32) {
+            return Self.empty()
+        }
+        var d_unlit = math.clamp_f32(room_darkness, 0.0f32, 1.0f32)
+        var d_lit = math.max_f32(0.0f32, d_unlit - 0.60f32)
+        if smoke.active_count > 0u8 {
+            for si in 0usize..effects_mod.MAX_SMOKE_ENTRIES {
+                let se = smoke.entries[si]
+                if se.active and (effects_mod.smoke_kind_to_u8(se.kind) == effects_mod.smoke_kind_to_u8(effects_mod.SmokeKind.FlashBang)) and (se.intensity > 0.1f32) {
+                    d_unlit = math.max_f32(0.0f32, d_unlit - se.intensity)
+                    d_lit = math.max_f32(0.0f32, d_lit - se.intensity)
+                }
+            }
+        }
+        var lc = Self.empty()
+        lc.dark_room = true
+        lc.base_dark_unlit = d_unlit
+        lc.base_dark_lit = d_lit
+        if (!(d_unlit > 0.01f32)) and (!(d_lit > 0.01f32)) {
+            return lc
+        }
+        let ch_n = Vec.len(chunks.alive)
+        let in_n = Vec.len(items.alive)
+        for ii in 0usize..in_n {
+            if !items.alive[ii] {
+                continue
+            }
+            let is_lit = msc_items.item_provides_light(items.kind[ii], msc_enabled) or match items.kind[ii] {
+                .NeuronFly | .GreenNeuron => true,
+                _ => false,
+            }
+            if !is_lit {
+                continue
+            }
+            let ici = items.chunk_idx[ii]
+            if (usize.from(ici) < ch_n) and chunks.alive[usize.from(ici)] {
+                let cnt = usize.from(lc.item_count)
+                if cnt < MAX_CACHED_LIGHTS {
+                    lc.item_idx[cnt] = u32.trunc(ii)
+                    lc.item_gen[cnt] = items.gen[ii]
+                    lc.item_chunk[cnt] = ici
+                    lc.item_count = lc.item_count + 1u8
+                } else {
+                    lc.overflow = true
+                    return lc
+                }
+            }
+        }
+        let cn = Vec.len(store.alive)
+        let lm_u8 = sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse)
+        let fs_u8 = sw.creature_kind_to_u8(sw.CreatureKind.FireSprite)
+        for mi in 0usize..cn {
+            // Keep in-den light creatures in the cache so mid-tick den emergence illuminates later slots on the same tick.
+            if (!store.alive[mi]) or store.dead[mi] or store.pending_transfer[mi] {
+                continue
+            }
+            let mk = sw.creature_kind_to_u8(store.kind[mi])
+            let is_mouse = mk == lm_u8
+            let is_fire_sprite = mk == fs_u8
+            if (!is_mouse) and (!is_fire_sprite) {
+                continue
+            }
+            if env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[mi]) {
+                continue
+            }
+            let mhc = store.first_chunk[mi]
+            if (usize.from(mhc) < ch_n) and chunks.alive[usize.from(mhc)] {
+                var glow_r: f32 = if is_fire_sprite { 175.0f32 } else { 155.0f32 }
+                if is_mouse and (store.slots[mi].tier2_idx != cslot.INVALID_CREATURE) and (usize.from(store.slots[mi].tier2_idx) < Vec.len(tier2.lantern_mice.states)) {
+                    glow_r = tier2.lantern_mice.states[usize.from(store.slots[mi].tier2_idx)].glow_radius
+                }
+                let cnt = usize.from(lc.creature_count)
+                if cnt < MAX_CACHED_LIGHTS {
+                    lc.cr_slot[cnt] = u32.trunc(mi)
+                    lc.cr_chunk[cnt] = mhc
+                    lc.cr_glow_r[cnt] = glow_r
+                    lc.creature_count = lc.creature_count + 1u8
+                } else {
+                    lc.overflow = true
+                    return lc
+                }
+            }
+        }
+        lc
+    }
+}
+
+// Fast cached room-darkness attenuation using RoomLightCache + RoomTileGrid (bit-exact with effective_darkness_at).
+pub fn effective_darkness_at_cached(
+    target_pos: rwc.Vec2,
+    room_darkness: f32,
+    carrying_light: bool,
+    in lcache: RoomLightCache,
+    in items: items_mod.ItemStore,
+    in chunks: pchunks.BodyChunkTable,
+    in store: cstore.CreatureStore,
+    in tier2: cpools.Tier2Pools,
+    in smoke: effects_mod.SmokePool,
+    in shortcuts: env_mod.ShortcutHandler,
+    msc_enabled: bool,
+    in grid: rwc.RoomTileGrid,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+) -> f32 {
+    if !lcache.dark_room {
+        return 0.0f32
+    }
+    if lcache.overflow {
+        return effective_darkness_at(target_pos, room_darkness, carrying_light, in items, in chunks, in store, in tier2, in smoke, in shortcuts, msc_enabled, in scenario, in rm)
+    }
+    var dark = if carrying_light { lcache.base_dark_lit } else { lcache.base_dark_unlit }
+    if !(dark > 0.01f32) {
+        return 0.0f32
+    }
+    if (lcache.item_count == 0u8) and (lcache.creature_count == 0u8) {
+        return dark
+    }
+    let ch_n = Vec.len(chunks.alive)
+    for k in 0usize..usize.from(lcache.item_count) {
+        let ii = usize.from(lcache.item_idx[k])
+        if (ii >= Vec.len(items.alive)) or (!items.alive[ii]) or (items.gen[ii] != lcache.item_gen[k]) or (items.chunk_idx[ii] != lcache.item_chunk[k]) {
+            continue
+        }
+        let ici = usize.from(lcache.item_chunk[k])
+        if (ici < ch_n) and chunks.alive[ici] {
+            let lp = rwc.Vec2.new(chunks.pos_x[ici], chunks.pos_y[ici])
+            let d = rwc.dist(target_pos, lp)
+            if (d < 170.0f32) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, lp, target_pos) {
+                let att = (1.0f32 - (d / 170.0f32)) * 0.72f32
+                dark = math.max_f32(0.0f32, dark - att)
+                if !(dark > 0.01f32) {
+                    return 0.0f32
+                }
+            }
+        }
+    }
+    for k in 0usize..usize.from(lcache.creature_count) {
+        let mi = usize.from(lcache.cr_slot[k])
+        if (mi >= Vec.len(store.alive)) or (!store.alive[mi]) or store.slots[mi].in_den or store.slots[mi].health_state.dead or store.slots[mi].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[mi]) {
+            continue
+        }
+        let mhc = usize.from(lcache.cr_chunk[k])
+        if (mhc < ch_n) and chunks.alive[mhc] {
+            let glow_r = lcache.cr_glow_r[k]
+            let mp = rwc.Vec2.new(chunks.pos_x[mhc], chunks.pos_y[mhc])
+            let d = rwc.dist(target_pos, mp)
+            if (d < glow_r) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, mp, target_pos) {
+                let att = (1.0f32 - (d / glow_r)) * 0.65f32
+                dark = math.max_f32(0.0f32, dark - att)
+                if !(dark > 0.01f32) {
+                    return 0.0f32
+                }
+            }
+        }
+    }
+    dark
+}
+
+// Shared oriented visibility helper using RoomTileGrid + RoomLightCache.
+pub fn observe_player_visibility_grid(
+    observer_pos: rwc.Vec2,
+    observer_facing: i8,
+    water_y: f32,
+    room_darkness: f32,
+    in tpl: sw.CreatureTemplate,
+    in pl: player_mod.Player,
+    in lcache: RoomLightCache,
+    in items: items_mod.ItemStore,
+    in chunks: pchunks.BodyChunkTable,
+    in store: cstore.CreatureStore,
+    in tier2: cpools.Tier2Pools,
+    in smoke: effects_mod.SmokePool,
+    in shortcuts: env_mod.ShortcutHandler,
+    msc_enabled: bool,
+    in grid: rwc.RoomTileGrid,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+) -> (bool, rwc.Vec2, f32) {
+    if (!pl.alive) or pl.dead or pl.pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pl.player_id) {
+        return (false, rwc.Vec2.zero(), 0.0f32)
+    }
+    let pbi = usize.from(pl.body_chunk)
+    if (pbi >= Vec.len(chunks.alive)) or (!chunks.alive[pbi]) {
+        return (false, rwc.Vec2.zero(), 0.0f32)
+    }
+    let p_pos = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+    if pl.watcher.in_ripple_space {
+        return (true, p_pos, 0.0f32)
+    }
+    if !(tpl.visual_radius > 1.0f32) {
+        return (true, p_pos, 0.0f32)
+    }
+    if rwc.dist_sq(observer_pos, p_pos) > (tpl.visual_radius * tpl.visual_radius) {
+        return (true, p_pos, 0.0f32)
+    }
+    if (Vec.len(tier2.hazers.states) > 0usize) and hazer_mod.HazerPool.line_occluded_by_ink(in tier2.hazers, observer_pos, p_pos) {
+        return (true, p_pos, 0.0f32)
+    }
+    let crouching = player_mod.body_mode_to_u8(pl.body_mode) == player_mod.body_mode_to_u8(player_mod.BodyModeIndex.Crawl)
+    let p_dark = if lcache.dark_room {
+        effective_darkness_at_cached(
+            p_pos,
+            room_darkness,
+            pl.carrying_light_source,
+            in lcache,
+            in items,
+            in chunks,
+            in store,
+            in tier2,
+            in smoke,
+            in shortcuts,
+            msc_enabled,
+            in grid,
+            in scenario,
+            in rm,
+        )
+    } else {
+        0.0f32
+    }
+    let sight_scale = if pl.watcher.camo_active { watcher_slug.WATCHER_CAMO_SIGHT_SCALE } else { 1.0f32 }
+    var vis = trackers_mod.CreatureLooker.compute_visibility_oriented_with_scale_grid(
+        in grid,
+        water_y,
+        in tpl,
+        observer_pos,
+        observer_facing,
+        p_pos,
+        crouching,
+        p_dark,
+        sight_scale,
+    )
+    let p_cls_u8 = player_mod.slugcat_class_to_u8(pl.slugcat_class)
+    if ((p_cls_u8 == 8u8) or (p_cls_u8 == 9u8)) and crouching and (vis > 0.0f32) {
+        vis = vis * 0.35f32
+    }
+    (true, p_pos, vis)
+}
+
+// Finds the best visible or recently tracked co-op player using RoomTileGrid + RoomLightCache.
+pub fn find_best_visible_or_tracked_player_grid(
+    in tracker: trackers_mod.Tracker,
+    max_rep_age: u32,
+    max_dist: f32,
+    min_vis: f32,
+    observer_pos: rwc.Vec2,
+    observer_facing: i8,
+    water_y: f32,
+    room_darkness: f32,
+    in tpl: sw.CreatureTemplate,
+    in lcache: RoomLightCache,
+    in players: player_mod.PlayerStore,
+    in items: items_mod.ItemStore,
+    in chunks: pchunks.BodyChunkTable,
+    in store: cstore.CreatureStore,
+    in tier2: cpools.Tier2Pools,
+    in smoke: effects_mod.SmokePool,
+    in shortcuts: env_mod.ShortcutHandler,
+    msc_enabled: bool,
+    in grid: rwc.RoomTileGrid,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+) -> (bool, u32, usize, rwc.Vec2, bool) {
+    let pn = Vec.len(players.players)
+    if pn == 0usize {
+        return (false, 0u32, 0usize, rwc.Vec2.zero(), false)
+    }
+    let max_d2 = max_dist * max_dist
+    var found = false
+    var best_pid: u32 = 0u32
+    var best_pi: usize = pn
+    var best_pos = rwc.Vec2.zero()
+    var best_direct = false
+    var best_d2: f32 = max_d2 + 1.0f32
+
+    for pi in 0usize..pn {
+        let pid = players.players[pi].player_id
+        let (ok_p, p_pos, vis) = observe_player_visibility_grid(
+            observer_pos,
+            observer_facing,
+            water_y,
+            room_darkness,
+            in tpl,
+            in players.players[pi],
+            in lcache,
+            in items,
+            in chunks,
+            in store,
+            in tier2,
+            in smoke,
+            in shortcuts,
+            msc_enabled,
+            in grid,
+            in scenario,
+            in rm,
+        )
+        if !ok_p {
+            continue
+        }
+        if vis > min_vis {
+            let d2 = rwc.dist_sq(observer_pos, p_pos)
+            if (d2 <= max_d2) and ((!best_direct) or (d2 < best_d2)) {
+                found = true
+                best_pid = pid
+                best_pi = pi
+                best_pos = p_pos
+                best_direct = true
+                best_d2 = d2
+            }
+        } else if (!best_direct) and (max_rep_age > 0u32) {
+            let (rep_ok, rep_pos, rep_age) = trackers_mod.Tracker.find_player_rep(in tracker, pid)
+            if rep_ok and (rep_age <= max_rep_age) {
+                let d2 = rwc.dist_sq(observer_pos, rep_pos)
+                if (d2 <= max_d2) and (d2 < best_d2) {
+                    found = true
+                    best_pid = pid
+                    best_pi = pi
+                    best_pos = rep_pos
+                    best_direct = false
+                    best_d2 = d2
+                }
+            }
+        }
+    }
+    (found, best_pid, best_pi, best_pos, best_direct)
+}
+
+pub fn can_strike_live_player_grid(
+    attacker_pos: rwc.Vec2,
+    hit_radius: f32,
+    target_pid: u32,
+    in players: player_mod.PlayerStore,
+    in shortcuts: env_mod.ShortcutHandler,
+    in chunks: pchunks.BodyChunkTable,
+    in grid: rwc.RoomTileGrid,
+) -> (bool, usize) {
+    for pi in 0usize..Vec.len(players.players) {
+        let pid = players.players[pi].player_id
+        if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!players.players[pi].watcher.in_ripple_space) and (pid == target_pid) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid)) {
+            let pbi = usize.from(players.players[pi].body_chunk)
+            if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                let live_pos = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+                if rwc.dist_less(attacker_pos, live_pos, hit_radius) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, attacker_pos, live_pos) {
+                    return (true, pi)
+                }
+            }
+            break
+        }
+    }
+    (false, Vec.len(players.players))
+}
+
+pub fn can_strike_live_creature_grid(
+    attacker_pos: rwc.Vec2,
+    hit_radius: f32,
+    target_cid: u32,
+    in store: cstore.CreatureStore,
+    in shortcuts: env_mod.ShortcutHandler,
+    in chunks: pchunks.BodyChunkTable,
+    in grid: rwc.RoomTileGrid,
+) -> (bool, usize) {
+    match cstore.CreatureStore.find_slot_by_id(in store, target_cid) {
+        .Some(ti) => {
+            if (!store.slots[ti].health_state.dead) and (!store.slots[ti].in_den) and (!store.slots[ti].pending_transfer) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, target_cid)) {
+                let thc = usize.from(store.slots[ti].chunk_indices[0usize])
+                if (thc < Vec.len(chunks.alive)) and chunks.alive[thc] {
+                    let live_pos = rwc.Vec2.new(chunks.pos_x[thc], chunks.pos_y[thc])
+                    if rwc.dist_less(attacker_pos, live_pos, hit_radius) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, attacker_pos, live_pos) {
+                        return (true, ti)
+                    }
+                }
+            }
+        }
+        .None => {},
+    }
+    (false, Vec.len(store.alive))
+}
+
 // Shared room-darkness attenuation helper (lights, LanternMice outside vessels, FlashBang).
 pub fn effective_darkness_at(
     target_pos: rwc.Vec2,
@@ -422,6 +864,7 @@ pub fn step_player_holds_and_catch(
             match cstore.CreatureStore.find_slot_by_id(in store, players.players[pi].dropped_creature_id) {
                 .Some(di) => {
                     store.slots[di].held_by_player_id = cslot.INVALID_CREATURE
+                    store.held[di] = false
                     store.slots[di].gifted_by_player_id = pid
                     let dnc = usize.from(store.slots[di].chunk_count)
                     let fdir = f32.from(players.players[pi].facing)
@@ -755,6 +1198,9 @@ pub fn step_player_holds_and_catch(
                                 store.generations[hi_s] = cslot.next_creature_gen(store.generations[hi_s])
                                 store.first_chunk[hi_s] = pchunks.INVALID_CHUNK
                                 store.in_den[hi_s] = false
+                                store.dead[hi_s] = false
+                                store.pending_transfer[hi_s] = false
+                                store.held[hi_s] = false
                             }
                         } else {
                             players.players[pi].creature_eat_counter = 0i32
@@ -821,6 +1267,7 @@ pub fn step_player_holds_and_catch(
                     players.players[pi].held_creature_id = catch_cid
                     players.players[pi].held_creature_kind = catch_kid
                     store.slots[best_s].held_by_player_id = pid
+                    store.held[best_s] = true
                     if sw.creature_kind_is_cicada(catch_k) and catch_live {
                         let cti = usize.from(store.slots[best_s].tier1_idx)
                         if (store.slots[best_s].tier1_idx != cslot.INVALID_CREATURE) and (cti < Vec.len(cicadas.states)) {
@@ -896,6 +1343,7 @@ pub fn step_shortcuts_and_dens(
             match cstore.CreatureStore.find_slot_by_id(in store, arr.entity_idx) {
                 .Some(i) => {
                     store.slots[i].pending_transfer = false
+                    store.pending_transfer[i] = false
                     let returning = cslot.behavior_state_to_u8(store.slots[i].behavior_state) == cslot.behavior_state_to_u8(cslot.CreatureBehaviorState.ReturnToDen)
                     if (arr.shortcut_type == pworld.SHORTCUT_CREATURE_HOLE) and returning {
                         store.slots[i].in_den = true
@@ -970,6 +1418,7 @@ pub fn step_weapons_and_blasts(
     inout chunks: pchunks.BodyChunkTable,
     inout items: items_mod.ItemStore,
     inout players: player_mod.PlayerStore,
+    in grid: rwc.RoomTileGrid,
     in scenario: scen.Scenario,
     in rm: pworld.RoomEntry,
     inout lizards: lizard_mod.LizardPool,
@@ -1205,7 +1654,7 @@ pub fn step_weapons_and_blasts(
         }
         if is_spear_lodgeable and (!deflected) {
             let spear_dmg_bonus = if math.is_finite_f32(hit.damage_mult) and (hit.damage_mult > 0.0f32) { hit.damage_mult } else { 1.0f32 }
-            let _ = items_mod.ItemStore.lodge_in_creature(
+            let _ = items_mod.ItemStore.lodge_in_creature_grid(
                 inout items,
                 inout chunks,
                 hit.item_idx,
@@ -1214,8 +1663,7 @@ pub fn step_weapons_and_blasts(
                 hit.dir_x,
                 hit.dir_y,
                 spear_dmg_bonus,
-                in scenario,
-                in rm,
+                in grid,
                 in overrides,
             )
         }
@@ -1487,99 +1935,99 @@ pub fn step_weapons_and_blasts(
     }
 
     // 2b. YellowLizard Pack Telepathy: determine pack leader by dominance and relay only fresh direct sightings (no self-sharing/ping-pong)!
-    var pack_count: u32 = 0u32
-    var leader_id: u32 = cslot.INVALID_CREATURE
-    var leader_dom: f32 = -1.0f32
-    var shared_valid = false
-    var shared_is_player = false
-    var shared_id: u32 = 0u32
-    var shared_kind = sw.CreatureKind.Slugcat
-    var shared_pos = rwc.Vec2.zero()
-    var shared_rel = sw.CreatureRelationship.ignores()
-    var shared_vis: f32 = 0.0f32
-    for yi in 0usize..n {
-        if (!store.alive[yi]) or store.slots[yi].in_den or store.slots[yi].health_state.dead or store.slots[yi].pending_transfer or (store.slots[yi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[yi].creature_id) {
-            continue
-        }
-        if sw.creature_kind_to_u8(store.slots[yi].kind) != sw.creature_kind_to_u8(sw.CreatureKind.YellowLizard) {
-            continue
-        }
-        pack_count = pack_count + 1u32
-        let dom = store.slots[yi].personality.dominance
-        let ycid = store.slots[yi].creature_id
-        if (dom > leader_dom) or ((dom == leader_dom) and (ycid < leader_id)) {
-            leader_dom = dom
-            leader_id = ycid
-        }
-        for ei in 0usize..trackers_mod.MAX_TRACKED {
-            let te = store.slots[yi].ai_tracker.entries[ei]
-            if te.valid and (te.ticks_since_seen == 0u32) {
-                let r_id = sw.relationship_type_to_u8(te.relationship.kind)
-                let is_hostile = (r_id == sw.relationship_type_to_u8(sw.RelationshipType.Eats)) or (r_id == sw.relationship_type_to_u8(sw.RelationshipType.Attacks))
-                if is_hostile {
-                    let better_vis = te.chance_to_see > shared_vis
-                    let tie_better = (te.chance_to_see == shared_vis) and (
-                        (!shared_valid) or
-                            (te.is_player and (!shared_is_player)) or
-                            ((te.is_player == shared_is_player) and (te.entity_id < shared_id))
-                    )
-                    if better_vis or tie_better {
-                        shared_valid = true
-                        shared_is_player = te.is_player
-                        shared_id = te.entity_id
-                        shared_kind = te.entity_kind
-                        shared_pos = rwc.Vec2.new(te.last_seen_x, te.last_seen_y)
-                        shared_rel = te.relationship
-                        shared_vis = te.chance_to_see
+    if Vec.len(lizards.states) > 0usize {
+        var pack_count: u32 = 0u32
+        var leader_id: u32 = cslot.INVALID_CREATURE
+        var leader_dom: f32 = -1.0f32
+        var shared_valid = false
+        var shared_is_player = false
+        var shared_id: u32 = 0u32
+        var shared_kind = sw.CreatureKind.Slugcat
+        var shared_pos = rwc.Vec2.zero()
+        var shared_rel = sw.CreatureRelationship.ignores()
+        var shared_vis: f32 = 0.0f32
+        let yl_u8 = sw.creature_kind_to_u8(sw.CreatureKind.YellowLizard)
+        for yi in 0usize..n {
+            if (!store.alive[yi]) or store.in_den[yi] or store.dead[yi] or store.pending_transfer[yi] or (sw.creature_kind_to_u8(store.kind[yi]) != yl_u8) {
+                continue
+            }
+            if (store.slots[yi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[yi]) {
+                continue
+            }
+            pack_count = pack_count + 1u32
+            let dom = store.slots[yi].personality.dominance
+            let ycid = store.creature_id[yi]
+            if (dom > leader_dom) or ((dom == leader_dom) and (ycid < leader_id)) {
+                leader_dom = dom
+                leader_id = ycid
+            }
+            for ei in 0usize..trackers_mod.MAX_TRACKED {
+                let te = store.slots[yi].ai_tracker.entries[ei]
+                if te.valid and (te.ticks_since_seen == 0u32) {
+                    let r_id = sw.relationship_type_to_u8(te.relationship.kind)
+                    let is_hostile = (r_id == sw.relationship_type_to_u8(sw.RelationshipType.Eats)) or (r_id == sw.relationship_type_to_u8(sw.RelationshipType.Attacks))
+                    if is_hostile {
+                        let better_vis = te.chance_to_see > shared_vis
+                        let tie_better = (te.chance_to_see == shared_vis) and (
+                            (!shared_valid) or
+                                (te.is_player and (!shared_is_player)) or
+                                ((te.is_player == shared_is_player) and (te.entity_id < shared_id))
+                        )
+                        if better_vis or tie_better {
+                            shared_valid = true
+                            shared_is_player = te.is_player
+                            shared_id = te.entity_id
+                            shared_kind = te.entity_kind
+                            shared_pos = rwc.Vec2.new(te.last_seen_x, te.last_seen_y)
+                            shared_rel = te.relationship
+                            shared_vis = te.chance_to_see
+                        }
                     }
                 }
             }
         }
-    }
-    if pack_count > 0u32 {
-        for yi in 0usize..n {
-            if (!store.alive[yi]) or store.slots[yi].in_den or store.slots[yi].health_state.dead or store.slots[yi].pending_transfer or (store.slots[yi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[yi].creature_id) {
-                continue
-            }
-            if sw.creature_kind_to_u8(store.slots[yi].kind) != sw.creature_kind_to_u8(sw.CreatureKind.YellowLizard) {
-                continue
-            }
-            let lti_u = store.slots[yi].tier1_idx
-            if (lti_u != cslot.INVALID_CREATURE) and (usize.from(lti_u) < Vec.len(lizards.states)) {
-                let lti = usize.from(lti_u)
-                lizards.states[lti].pack_leader_id = leader_id
-                lizards.states[lti].is_pack_leader = store.slots[yi].creature_id == leader_id
-                if shared_valid and (pack_count > 1u32) {
-                    // Never overwrite a tamed YellowLizard's friendship with pack-shared Eats!
-                    let friend_protected = shared_is_player and (sw.SocialMemory.like_of(in store.slots[yi].social_memory, shared_id) >= 0.5f32)
-                    // Skip packmates that already have a fresh direct or just-relayed sighting (breaks ping-pong!).
-                    var already_fresh = false
-                    for ei in 0usize..trackers_mod.MAX_TRACKED {
-                        let te = store.slots[yi].ai_tracker.entries[ei]
-                        if te.valid and (te.is_player == shared_is_player) and (te.entity_id == shared_id) and (te.ticks_since_seen <= 2u32) {
-                            already_fresh = true
-                            break
-                        }
-                    }
-                    if (!friend_protected) and (!already_fresh) {
-                        trackers_mod.Tracker.observe(
-                            inout store.slots[yi].ai_tracker,
-                            shared_id,
-                            shared_kind,
-                            shared_is_player,
-                            shared_pos,
-                            shared_rel,
-                            math.max_f32(shared_vis * 0.9f32, 0.5f32),
-                        )
-                        // Mark relayed sighting with ticks_since_seen = 1 & visual_contact = false so it never re-broadcasts!
+        if pack_count > 0u32 {
+            for yi in 0usize..n {
+                if (!store.alive[yi]) or store.in_den[yi] or store.dead[yi] or store.pending_transfer[yi] or (sw.creature_kind_to_u8(store.kind[yi]) != yl_u8) {
+                    continue
+                }
+                if (store.slots[yi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[yi]) {
+                    continue
+                }
+                let lti_u = store.slots[yi].tier1_idx
+                if (lti_u != cslot.INVALID_CREATURE) and (usize.from(lti_u) < Vec.len(lizards.states)) {
+                    let lti = usize.from(lti_u)
+                    lizards.states[lti].pack_leader_id = leader_id
+                    lizards.states[lti].is_pack_leader = store.creature_id[yi] == leader_id
+                    if shared_valid and (pack_count > 1u32) {
+                        let friend_protected = shared_is_player and (sw.SocialMemory.like_of(in store.slots[yi].social_memory, shared_id) >= 0.5f32)
+                        var already_fresh = false
                         for ei in 0usize..trackers_mod.MAX_TRACKED {
-                            if store.slots[yi].ai_tracker.entries[ei].valid and (store.slots[yi].ai_tracker.entries[ei].is_player == shared_is_player) and (store.slots[yi].ai_tracker.entries[ei].entity_id == shared_id) {
-                                store.slots[yi].ai_tracker.entries[ei].visual_contact = false
-                                store.slots[yi].ai_tracker.entries[ei].ticks_since_seen = 1u32
+                            let te = store.slots[yi].ai_tracker.entries[ei]
+                            if te.valid and (te.is_player == shared_is_player) and (te.entity_id == shared_id) and (te.ticks_since_seen <= 2u32) {
+                                already_fresh = true
                                 break
                             }
                         }
-                        lizards.states[lti].pack_comm_flicker = 1.0f32
+                        if (!friend_protected) and (!already_fresh) {
+                            trackers_mod.Tracker.observe(
+                                inout store.slots[yi].ai_tracker,
+                                shared_id,
+                                shared_kind,
+                                shared_is_player,
+                                shared_pos,
+                                shared_rel,
+                                math.max_f32(shared_vis * 0.9f32, 0.5f32),
+                            )
+                            for ei in 0usize..trackers_mod.MAX_TRACKED {
+                                if store.slots[yi].ai_tracker.entries[ei].valid and (store.slots[yi].ai_tracker.entries[ei].is_player == shared_is_player) and (store.slots[yi].ai_tracker.entries[ei].entity_id == shared_id) {
+                                    store.slots[yi].ai_tracker.entries[ei].visual_contact = false
+                                    store.slots[yi].ai_tracker.entries[ei].ticks_since_seen = 1u32
+                                    break
+                                }
+                            }
+                            lizards.states[lti].pack_comm_flicker = 1.0f32
+                        }
                     }
                 }
             }
@@ -1598,6 +2046,7 @@ pub fn step_projectiles_social_and_swarms(
     room_darkness: f32,
     in mods: mods_mod.EnabledMods,
     in communities: sw.CreatureCommunities,
+    in lcache: RoomLightCache,
     in smoke: effects_mod.SmokePool,
     inout toll: scav_toll.ScavengerToll,
     inout squad: scav_squad.ScavengerSquad,
@@ -1605,6 +2054,7 @@ pub fn step_projectiles_social_and_swarms(
     inout chunks: pchunks.BodyChunkTable,
     inout items: items_mod.ItemStore,
     inout players: player_mod.PlayerStore,
+    in grid: rwc.RoomTileGrid,
     in scenario: scen.Scenario,
     in rm: pworld.RoomEntry,
     inout lizards: lizard_mod.LizardPool,
@@ -1620,154 +2070,26 @@ pub fn step_projectiles_social_and_swarms(
 ) -> RoomPlayerSnapshot needs Alloc {
     let n = Vec.len(store.alive)
     // 2b2. Step room-level SpitterSpider tranquilizer darts independently of owner stun/death/despawn/transfer!
-    // Uses swept-segment [prev_sp, next_sp] hit detection BEFORE wall termination / final-tick expiry!
-    for di in 0usize..spitter_mod.MAX_SPITTER_DARTS {
-        if !tier2.spitter_darts.darts[di].active {
-            continue
-        }
-        let d_px = tier2.spitter_darts.darts[di].pos_x
-        let d_py = tier2.spitter_darts.darts[di].pos_y
-        let d_vx = tier2.spitter_darts.darts[di].vel_x
-        let d_vy = tier2.spitter_darts.darts[di].vel_y
-        if !math.is_finite_f32(d_px) or !math.is_finite_f32(d_py) or !math.is_finite_f32(d_vx) or !math.is_finite_f32(d_vy) {
-            tier2.spitter_darts.darts[di].active = false
-            continue
-        }
-        let prev_sp = rwc.Vec2.new(d_px, d_py)
-        let next_sp = rwc.Vec2.new(d_px + d_vx, d_py + d_vy)
-        let d_owner = tier2.spitter_darts.darts[di].owner_id
-
-        var best_kind: u8 = 0u8
-        var best_idx: usize = 0usize
-        var best_t: f32 = 2.0f32
-
-        for pi in 0usize..Vec.len(players.players) {
-            let pid_p = players.players[pi].player_id
-            if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!players.players[pi].watcher.in_ripple_space) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_p)) {
-                let pbi = usize.from(players.players[pi].body_chunk)
-                if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
-                    let tpos = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
-                    let (t_seg, d2) = spitter_mod.SpitterDart.closest_t_and_dist_sq(tpos, prev_sp, next_sp)
-                    let hit_r = chunks.rad[pbi] + 10.0f32
-                    if (d2 <= (hit_r * hit_r)) and (t_seg < best_t) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, prev_sp, tpos) {
-                        best_t = t_seg
-                        best_kind = 1u8
-                        best_idx = pi
-                    }
-                }
-            }
-        }
-        for oi in 0usize..n {
-            if (!store.alive[oi]) or store.slots[oi].health_state.dead or store.slots[oi].in_den or store.slots[oi].pending_transfer or (store.slots[oi].held_by_player_id != cslot.INVALID_CREATURE) or (store.slots[oi].creature_id == d_owner) or sw.creature_kind_is_spider(store.slots[oi].kind) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[oi].creature_id) {
+    if tier2.spitter_darts.active_cnt > 0u8 {
+        for di in 0usize..spitter_mod.MAX_SPITTER_DARTS {
+            if !tier2.spitter_darts.darts[di].active {
                 continue
             }
-            let ohc = usize.from(store.slots[oi].chunk_indices[0usize])
-            if (ohc < Vec.len(chunks.alive)) and chunks.alive[ohc] {
-                let tpos = rwc.Vec2.new(chunks.pos_x[ohc], chunks.pos_y[ohc])
-                let (t_seg, d2) = spitter_mod.SpitterDart.closest_t_and_dist_sq(tpos, prev_sp, next_sp)
-                let hit_r = chunks.rad[ohc] + 10.0f32
-                if (d2 <= (hit_r * hit_r)) and (t_seg < best_t) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, prev_sp, tpos) {
-                    best_t = t_seg
-                    best_kind = 2u8
-                    best_idx = oi
-                }
-            }
-        }
-
-        if best_kind == 1u8 {
-            let (next_sed, ko, overdose) = spitter_mod.SpitterDart.apply_sedation_hit(players.players[best_idx].sedation)
-            players.players[best_idx].sedation = next_sed
-            if overdose {
-                players.players[best_idx].dead = true
-                players.players[best_idx].body_mode = player_mod.BodyModeIndex.Dead
-                Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
-                    room_idx: room_idx,
-                    killer_id: d_owner,
-                    victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
-                    pad0: 0u8,
-                    pad1: 0u16,
-                }))
-            } else if ko {
-                if players.players[best_idx].stun_ticks < 95i32 {
-                    players.players[best_idx].stun_ticks = 95i32
-                }
-            } else if players.players[best_idx].stun_ticks < 24i32 {
-                players.players[best_idx].stun_ticks = 24i32
-            }
-            tier2.spitter_darts.darts[di].active = false
-        } else if best_kind == 2u8 {
-            let (next_sed, ko, overdose) = spitter_mod.SpitterDart.apply_sedation_hit(store.slots[best_idx].sedation)
-            store.slots[best_idx].sedation = next_sed
-            if !overdose {
-                if ko {
-                    if store.slots[best_idx].health_state.stun_ticks < 95u16 {
-                        store.slots[best_idx].health_state.stun_ticks = 95u16
-                    }
-                } else if store.slots[best_idx].health_state.stun_ticks < 24u16 {
-                    store.slots[best_idx].health_state.stun_ticks = 24u16
-                }
-            }
-            cstore.finalize_creature_victim_harm(
-                best_idx,
-                overdose,
-                true,
-                false,
-                d_owner,
-                room_idx,
-                inout store,
-                in shortcuts,
-                inout chunks,
-                inout items,
-                inout players,
-                inout lizards,
-                inout centipedes,
-                inout cicadas,
-                inout leeches,
-                inout rot_pool,
-                inout tier2,
-                inout tier3,
-                inout msc,
-                inout watcher,
-                inout out_cmds,
-            )
-            tier2.spitter_darts.darts[di].active = false
-        } else {
-            tier2.spitter_darts.darts[di].pos_x = next_sp.x
-            tier2.spitter_darts.darts[di].pos_y = next_sp.y
-            let ray_ok = rwc.ray_trace_tiles_for_terrain(in scenario, in rm, prev_sp, next_sp)
-            let stile = rwc.pos_to_tile(next_sp)
-            let scell = rwc.query_room_tile(in scenario, in rm, stile.x, stile.y)
-            if (!ray_ok) or (scell.terrain == pworld.TERRAIN_SOLID) or (tier2.spitter_darts.darts[di].life_ticks <= 1u16) {
-                tier2.spitter_darts.darts[di].active = false
-            } else {
-                tier2.spitter_darts.darts[di].life_ticks = tier2.spitter_darts.darts[di].life_ticks - 1u16
-            }
-        }
-    }
-
-    // 2b3. Step room-level KingVulture harpoons independently of owner alive/stun/transfer status!
-    // Uses swept-segment [prev_hp, next_hp] collision BEFORE wall termination / final-tick expiry!
-    for hi_v in 0usize..harpoon_mod.MAX_VULTURE_HARPOONS {
-        if !tier3.vulture_harpoons.harpoons[hi_v].active {
-            continue
-        }
-        let h_state = harpoon_mod.vulture_harpoon_state_to_u8(tier3.vulture_harpoons.harpoons[hi_v].state)
-        let h_owner = tier3.vulture_harpoons.harpoons[hi_v].owner_id
-        if h_state == harpoon_mod.vulture_harpoon_state_to_u8(harpoon_mod.VultureHarpoonState.Flying) {
-            let hpx = tier3.vulture_harpoons.harpoons[hi_v].pos_x
-            let hpy = tier3.vulture_harpoons.harpoons[hi_v].pos_y
-            let hvx = tier3.vulture_harpoons.harpoons[hi_v].vel_x
-            let hvy = tier3.vulture_harpoons.harpoons[hi_v].vel_y
-            if !math.is_finite_f32(hpx) or !math.is_finite_f32(hpy) or !math.is_finite_f32(hvx) or !math.is_finite_f32(hvy) {
-                tier3.vulture_harpoons.harpoons[hi_v] = harpoon_mod.VultureHarpoon.inactive()
+            let d_px = tier2.spitter_darts.darts[di].pos_x
+            let d_py = tier2.spitter_darts.darts[di].pos_y
+            let d_vx = tier2.spitter_darts.darts[di].vel_x
+            let d_vy = tier2.spitter_darts.darts[di].vel_y
+            if !math.is_finite_f32(d_px) or !math.is_finite_f32(d_py) or !math.is_finite_f32(d_vx) or !math.is_finite_f32(d_vy) {
+                spitter_mod.SpitterDartPool.deactivate(inout tier2.spitter_darts, di)
                 continue
             }
-            let prev_hp = rwc.Vec2.new(hpx, hpy)
-            let next_hp = rwc.Vec2.new(hpx + hvx, hpy + hvy)
+            let prev_sp = rwc.Vec2.new(d_px, d_py)
+            let next_sp = rwc.Vec2.new(d_px + d_vx, d_py + d_vy)
+            let d_owner = tier2.spitter_darts.darts[di].owner_id
 
-            var hbest_kind: u8 = 0u8
-            var hbest_idx: usize = 0usize
-            var hbest_t: f32 = 2.0f32
+            var best_kind: u8 = 0u8
+            var best_idx: usize = 0usize
+            var best_t: f32 = 2.0f32
 
             for pi in 0usize..Vec.len(players.players) {
                 let pid_p = players.players[pi].player_id
@@ -1775,58 +2097,72 @@ pub fn step_projectiles_social_and_swarms(
                     let pbi = usize.from(players.players[pi].body_chunk)
                     if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
                         let tpos = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
-                        let (t_seg, d2) = harpoon_mod.VultureHarpoon.closest_t_and_dist_sq(tpos, prev_hp, next_hp)
+                        let (t_seg, d2) = spitter_mod.SpitterDart.closest_t_and_dist_sq(tpos, prev_sp, next_sp)
                         let hit_r = chunks.rad[pbi] + 10.0f32
-                        if (d2 <= (hit_r * hit_r)) and (t_seg < hbest_t) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, prev_hp, tpos) {
-                            hbest_t = t_seg
-                            hbest_kind = 1u8
-                            hbest_idx = pi
+                        if (d2 <= (hit_r * hit_r)) and (t_seg < best_t) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, prev_sp, tpos) {
+                            best_t = t_seg
+                            best_kind = 1u8
+                            best_idx = pi
                         }
                     }
                 }
             }
             for oi in 0usize..n {
-                if (!store.alive[oi]) or store.slots[oi].health_state.dead or store.slots[oi].in_den or store.slots[oi].pending_transfer or (store.slots[oi].held_by_player_id != cslot.INVALID_CREATURE) or (store.slots[oi].creature_id == h_owner) or sw.creature_kind_is_vulture(store.slots[oi].kind) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[oi].creature_id) {
+                if (!store.alive[oi]) or store.dead[oi] or store.in_den[oi] or store.pending_transfer[oi] or store.held[oi] or (store.creature_id[oi] == d_owner) or sw.creature_kind_is_spider(store.kind[oi]) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[oi]) {
                     continue
                 }
-                let ohc = usize.from(store.slots[oi].chunk_indices[0usize])
+                let ohc = usize.from(store.first_chunk[oi])
                 if (ohc < Vec.len(chunks.alive)) and chunks.alive[ohc] {
                     let tpos = rwc.Vec2.new(chunks.pos_x[ohc], chunks.pos_y[ohc])
-                    let (t_seg, d2) = harpoon_mod.VultureHarpoon.closest_t_and_dist_sq(tpos, prev_hp, next_hp)
+                    let (t_seg, d2) = spitter_mod.SpitterDart.closest_t_and_dist_sq(tpos, prev_sp, next_sp)
                     let hit_r = chunks.rad[ohc] + 10.0f32
-                    if (d2 <= (hit_r * hit_r)) and (t_seg < hbest_t) and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, prev_hp, tpos) {
-                        hbest_t = t_seg
-                        hbest_kind = 2u8
-                        hbest_idx = oi
+                    if (d2 <= (hit_r * hit_r)) and (t_seg < best_t) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, prev_sp, tpos) {
+                        best_t = t_seg
+                        best_kind = 2u8
+                        best_idx = oi
                     }
                 }
             }
 
-            if hbest_kind == 1u8 {
-                let pbi = players.players[hbest_idx].body_chunk
-                players.players[hbest_idx].stun_ticks = 60i32
-                tier3.vulture_harpoons.harpoons[hi_v].state = harpoon_mod.VultureHarpoonState.Reeling
-                tier3.vulture_harpoons.harpoons[hi_v].target_is_player = true
-                tier3.vulture_harpoons.harpoons[hi_v].target_id = players.players[hbest_idx].player_id
-                tier3.vulture_harpoons.harpoons[hi_v].target_chunk = pbi
-                tier3.vulture_harpoons.harpoons[hi_v].reel_ticks = 45u16
-                Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
-                    room_idx: room_idx,
-                    sound_kind: rcmd.SOUND_HINT_CREATURE_HIT,
-                    pad0: 0u16,
-                    pos_x: next_hp.x,
-                    pos_y: next_hp.y,
-                    volume: 0.9f32,
-                }))
-            } else if hbest_kind == 2u8 {
-                let otpl = sw.StaticWorld.template(store.slots[hbest_idx].kind)
-                let hk = cslot.HealthState.apply_hit(inout store.slots[hbest_idx].health_state, in otpl, 1.5f32, 60.0f32, h_owner)
+            if best_kind == 1u8 {
+                let (next_sed, ko, overdose) = spitter_mod.SpitterDart.apply_sedation_hit(players.players[best_idx].sedation)
+                players.players[best_idx].sedation = next_sed
+                if overdose {
+                    players.players[best_idx].dead = true
+                    players.players[best_idx].body_mode = player_mod.BodyModeIndex.Dead
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                        room_idx: room_idx,
+                        killer_id: d_owner,
+                        victim_kind: sw.creature_kind_to_u8(sw.CreatureKind.Slugcat),
+                        pad0: 0u8,
+                        pad1: 0u16,
+                    }))
+                } else if ko {
+                    if players.players[best_idx].stun_ticks < 95i32 {
+                        players.players[best_idx].stun_ticks = 95i32
+                    }
+                } else if players.players[best_idx].stun_ticks < 24i32 {
+                    players.players[best_idx].stun_ticks = 24i32
+                }
+                spitter_mod.SpitterDartPool.deactivate(inout tier2.spitter_darts, di)
+            } else if best_kind == 2u8 {
+                let (next_sed, ko, overdose) = spitter_mod.SpitterDart.apply_sedation_hit(store.slots[best_idx].sedation)
+                store.slots[best_idx].sedation = next_sed
+                if !overdose {
+                    if ko {
+                        if store.slots[best_idx].health_state.stun_ticks < 95u16 {
+                            store.slots[best_idx].health_state.stun_ticks = 95u16
+                        }
+                    } else if store.slots[best_idx].health_state.stun_ticks < 24u16 {
+                        store.slots[best_idx].health_state.stun_ticks = 24u16
+                    }
+                }
                 cstore.finalize_creature_victim_harm(
-                    hbest_idx,
-                    hk,
+                    best_idx,
+                    overdose,
                     true,
                     false,
-                    h_owner,
+                    d_owner,
                     room_idx,
                     inout store,
                     in shortcuts,
@@ -1844,97 +2180,210 @@ pub fn step_projectiles_social_and_swarms(
                     inout watcher,
                     inout out_cmds,
                 )
-                if hk {
-                    tier3.vulture_harpoons.harpoons[hi_v] = harpoon_mod.VultureHarpoon.inactive()
+                spitter_mod.SpitterDartPool.deactivate(inout tier2.spitter_darts, di)
+            } else {
+                tier2.spitter_darts.darts[di].pos_x = next_sp.x
+                tier2.spitter_darts.darts[di].pos_y = next_sp.y
+                let ray_ok = rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, prev_sp, next_sp)
+                let stile = rwc.pos_to_tile(next_sp)
+                if (!ray_ok) or (rwc.RoomTileGrid.terrain(in grid, stile.x, stile.y) == pworld.TERRAIN_SOLID) or (tier2.spitter_darts.darts[di].life_ticks <= 1u16) {
+                    spitter_mod.SpitterDartPool.deactivate(inout tier2.spitter_darts, di)
                 } else {
+                    tier2.spitter_darts.darts[di].life_ticks = tier2.spitter_darts.darts[di].life_ticks - 1u16
+                }
+            }
+        }
+    }
+
+    // 2b3. Step room-level KingVulture harpoons independently of owner alive/stun/transfer status!
+    if tier3.vulture_harpoons.active_cnt > 0u8 {
+        for hi_v in 0usize..harpoon_mod.MAX_VULTURE_HARPOONS {
+            if !tier3.vulture_harpoons.harpoons[hi_v].active {
+                continue
+            }
+            let h_state = harpoon_mod.vulture_harpoon_state_to_u8(tier3.vulture_harpoons.harpoons[hi_v].state)
+            let h_owner = tier3.vulture_harpoons.harpoons[hi_v].owner_id
+            if h_state == harpoon_mod.vulture_harpoon_state_to_u8(harpoon_mod.VultureHarpoonState.Flying) {
+                let hpx = tier3.vulture_harpoons.harpoons[hi_v].pos_x
+                let hpy = tier3.vulture_harpoons.harpoons[hi_v].pos_y
+                let hvx = tier3.vulture_harpoons.harpoons[hi_v].vel_x
+                let hvy = tier3.vulture_harpoons.harpoons[hi_v].vel_y
+                if !math.is_finite_f32(hpx) or !math.is_finite_f32(hpy) or !math.is_finite_f32(hvx) or !math.is_finite_f32(hvy) {
+                    harpoon_mod.VultureHarpoonPool.deactivate(inout tier3.vulture_harpoons, hi_v)
+                    continue
+                }
+                let prev_hp = rwc.Vec2.new(hpx, hpy)
+                let next_hp = rwc.Vec2.new(hpx + hvx, hpy + hvy)
+
+                var hbest_kind: u8 = 0u8
+                var hbest_idx: usize = 0usize
+                var hbest_t: f32 = 2.0f32
+
+                for pi in 0usize..Vec.len(players.players) {
+                    let pid_p = players.players[pi].player_id
+                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and (!players.players[pi].watcher.in_ripple_space) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, pid_p)) {
+                        let pbi = usize.from(players.players[pi].body_chunk)
+                        if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] {
+                            let tpos = rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi])
+                            let (t_seg, d2) = harpoon_mod.VultureHarpoon.closest_t_and_dist_sq(tpos, prev_hp, next_hp)
+                            let hit_r = chunks.rad[pbi] + 10.0f32
+                            if (d2 <= (hit_r * hit_r)) and (t_seg < hbest_t) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, prev_hp, tpos) {
+                                hbest_t = t_seg
+                                hbest_kind = 1u8
+                                hbest_idx = pi
+                            }
+                        }
+                    }
+                }
+                for oi in 0usize..n {
+                    if (!store.alive[oi]) or store.dead[oi] or store.in_den[oi] or store.pending_transfer[oi] or store.held[oi] or (store.creature_id[oi] == h_owner) or sw.creature_kind_is_vulture(store.kind[oi]) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[oi]) {
+                        continue
+                    }
+                    let ohc = usize.from(store.first_chunk[oi])
+                    if (ohc < Vec.len(chunks.alive)) and chunks.alive[ohc] {
+                        let tpos = rwc.Vec2.new(chunks.pos_x[ohc], chunks.pos_y[ohc])
+                        let (t_seg, d2) = harpoon_mod.VultureHarpoon.closest_t_and_dist_sq(tpos, prev_hp, next_hp)
+                        let hit_r = chunks.rad[ohc] + 10.0f32
+                        if (d2 <= (hit_r * hit_r)) and (t_seg < hbest_t) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, prev_hp, tpos) {
+                            hbest_t = t_seg
+                            hbest_kind = 2u8
+                            hbest_idx = oi
+                        }
+                    }
+                }
+
+                if hbest_kind == 1u8 {
+                    let pbi = players.players[hbest_idx].body_chunk
+                    players.players[hbest_idx].stun_ticks = 60i32
                     tier3.vulture_harpoons.harpoons[hi_v].state = harpoon_mod.VultureHarpoonState.Reeling
-                    tier3.vulture_harpoons.harpoons[hi_v].target_is_player = false
-                    tier3.vulture_harpoons.harpoons[hi_v].target_id = store.slots[hbest_idx].creature_id
-                    tier3.vulture_harpoons.harpoons[hi_v].target_chunk = store.slots[hbest_idx].chunk_indices[0usize]
+                    tier3.vulture_harpoons.harpoons[hi_v].target_is_player = true
+                    tier3.vulture_harpoons.harpoons[hi_v].target_id = players.players[hbest_idx].player_id
+                    tier3.vulture_harpoons.harpoons[hi_v].target_chunk = pbi
                     tier3.vulture_harpoons.harpoons[hi_v].reel_ticks = 45u16
-                }
-            } else {
-                tier3.vulture_harpoons.harpoons[hi_v].pos_x = next_hp.x
-                tier3.vulture_harpoons.harpoons[hi_v].pos_y = next_hp.y
-                let ray_ok = rwc.ray_trace_tiles_for_terrain(in scenario, in rm, prev_hp, next_hp)
-                let htile = rwc.pos_to_tile(next_hp)
-                let hcell = rwc.query_room_tile(in scenario, in rm, htile.x, htile.y)
-                if (!ray_ok) or (hcell.terrain == pworld.TERRAIN_SOLID) or (tier3.vulture_harpoons.harpoons[hi_v].life_ticks <= 1u16) {
-                    tier3.vulture_harpoons.harpoons[hi_v] = harpoon_mod.VultureHarpoon.inactive()
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_CREATURE_HIT,
+                        pad0: 0u16,
+                        pos_x: next_hp.x,
+                        pos_y: next_hp.y,
+                        volume: 0.9f32,
+                    }))
+                } else if hbest_kind == 2u8 {
+                    let otpl = sw.StaticWorld.template(store.slots[hbest_idx].kind)
+                    let hk = cslot.HealthState.apply_hit(inout store.slots[hbest_idx].health_state, in otpl, 1.5f32, 60.0f32, h_owner)
+                    cstore.finalize_creature_victim_harm(
+                        hbest_idx,
+                        hk,
+                        true,
+                        false,
+                        h_owner,
+                        room_idx,
+                        inout store,
+                        in shortcuts,
+                        inout chunks,
+                        inout items,
+                        inout players,
+                        inout lizards,
+                        inout centipedes,
+                        inout cicadas,
+                        inout leeches,
+                        inout rot_pool,
+                        inout tier2,
+                        inout tier3,
+                        inout msc,
+                        inout watcher,
+                        inout out_cmds,
+                    )
+                    if hk {
+                        harpoon_mod.VultureHarpoonPool.deactivate(inout tier3.vulture_harpoons, hi_v)
+                    } else {
+                        tier3.vulture_harpoons.harpoons[hi_v].state = harpoon_mod.VultureHarpoonState.Reeling
+                        tier3.vulture_harpoons.harpoons[hi_v].target_is_player = false
+                        tier3.vulture_harpoons.harpoons[hi_v].target_id = store.slots[hbest_idx].creature_id
+                        tier3.vulture_harpoons.harpoons[hi_v].target_chunk = store.slots[hbest_idx].chunk_indices[0usize]
+                        tier3.vulture_harpoons.harpoons[hi_v].reel_ticks = 45u16
+                    }
                 } else {
-                    tier3.vulture_harpoons.harpoons[hi_v].life_ticks = tier3.vulture_harpoons.harpoons[hi_v].life_ticks - 1u16
+                    tier3.vulture_harpoons.harpoons[hi_v].pos_x = next_hp.x
+                    tier3.vulture_harpoons.harpoons[hi_v].pos_y = next_hp.y
+                    let ray_ok = rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, prev_hp, next_hp)
+                    let htile = rwc.pos_to_tile(next_hp)
+                    if (!ray_ok) or (rwc.RoomTileGrid.terrain(in grid, htile.x, htile.y) == pworld.TERRAIN_SOLID) or (tier3.vulture_harpoons.harpoons[hi_v].life_ticks <= 1u16) {
+                        harpoon_mod.VultureHarpoonPool.deactivate(inout tier3.vulture_harpoons, hi_v)
+                    } else {
+                        tier3.vulture_harpoons.harpoons[hi_v].life_ticks = tier3.vulture_harpoons.harpoons[hi_v].life_ticks - 1u16
+                    }
                 }
-            }
-        } else if h_state == harpoon_mod.vulture_harpoon_state_to_u8(harpoon_mod.VultureHarpoonState.Reeling) {
-            // Tether reel-in toward firing KingVulture while owner AND victim remain valid, unstunned, in-room & non-OffscreenSky!
-            var owner_alive_ok = false
-            var owner_pos = rwc.Vec2.zero()
-            match cstore.CreatureStore.find_slot_by_id(in store, h_owner) {
-                .Some(osi) => {
-                    let o_in_v = env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, h_owner)
-                    var o_flight_ok = true
-                    if sw.creature_kind_is_vulture(store.slots[osi].kind) and (store.slots[osi].tier3_idx != cslot.INVALID_CREATURE) {
-                        let oti = usize.from(store.slots[osi].tier3_idx)
-                        if oti < Vec.len(tier3.vultures.states) {
-                            let fs = vulture_mod.vulture_flight_state_to_u8(tier3.vultures.states[oti].flight_state)
-                            if (fs == vulture_mod.vulture_flight_state_to_u8(vulture_mod.VultureFlightState.OffscreenSky)) or (fs == vulture_mod.vulture_flight_state_to_u8(vulture_mod.VultureFlightState.Dead)) {
-                                o_flight_ok = false
+            } else if h_state == harpoon_mod.vulture_harpoon_state_to_u8(harpoon_mod.VultureHarpoonState.Reeling) {
+                var owner_alive_ok = false
+                var owner_pos = rwc.Vec2.zero()
+                match cstore.CreatureStore.find_slot_by_id(in store, h_owner) {
+                    .Some(osi) => {
+                        let o_in_v = env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, h_owner)
+                        var o_flight_ok = true
+                        if sw.creature_kind_is_vulture(store.slots[osi].kind) and (store.slots[osi].tier3_idx != cslot.INVALID_CREATURE) {
+                            let oti = usize.from(store.slots[osi].tier3_idx)
+                            if oti < Vec.len(tier3.vultures.states) {
+                                let fs = vulture_mod.vulture_flight_state_to_u8(tier3.vultures.states[oti].flight_state)
+                                if (fs == vulture_mod.vulture_flight_state_to_u8(vulture_mod.VultureFlightState.OffscreenSky)) or (fs == vulture_mod.vulture_flight_state_to_u8(vulture_mod.VultureFlightState.Dead)) {
+                                    o_flight_ok = false
+                                }
+                            }
+                        }
+                        if (!store.slots[osi].health_state.dead) and (store.slots[osi].health_state.stun_ticks == 0u16) and (!store.slots[osi].in_den) and (!store.slots[osi].pending_transfer) and (!o_in_v) and o_flight_ok {
+                            let ohc = usize.from(store.slots[osi].chunk_indices[0usize])
+                            if (ohc < Vec.len(chunks.alive)) and chunks.alive[ohc] {
+                                let ox = chunks.pos_x[ohc]
+                                let oy = chunks.pos_y[ohc]
+                                if math.is_finite_f32(ox) and math.is_finite_f32(oy) {
+                                    owner_alive_ok = true
+                                    owner_pos = rwc.Vec2.new(ox, oy)
+                                }
                             }
                         }
                     }
-                    if (!store.slots[osi].health_state.dead) and (store.slots[osi].health_state.stun_ticks == 0u16) and (!store.slots[osi].in_den) and (!store.slots[osi].pending_transfer) and (!o_in_v) and o_flight_ok {
-                        let ohc = usize.from(store.slots[osi].chunk_indices[0usize])
-                        if (ohc < Vec.len(chunks.alive)) and chunks.alive[ohc] {
-                            let ox = chunks.pos_x[ohc]
-                            let oy = chunks.pos_y[ohc]
-                            if math.is_finite_f32(ox) and math.is_finite_f32(oy) {
-                                owner_alive_ok = true
-                                owner_pos = rwc.Vec2.new(ox, oy)
-                            }
-                        }
-                    }
+                    .None => {},
                 }
-                .None => {},
-            }
-            let tc = tier3.vulture_harpoons.harpoons[hi_v].target_chunk
-            let tu = usize.from(tc)
-            let t_is_p = tier3.vulture_harpoons.harpoons[hi_v].target_is_player
-            let t_id = tier3.vulture_harpoons.harpoons[hi_v].target_id
-            var victim_valid = false
-            if owner_alive_ok and (tc != pchunks.INVALID_CHUNK) and (tu < Vec.len(chunks.alive)) and chunks.alive[tu] and (!chunks.kinematic[tu]) and (tier3.vulture_harpoons.harpoons[hi_v].reel_ticks > 1u16) {
-                if t_is_p {
-                    for pi_r in 0usize..Vec.len(players.players) {
-                        if players.players[pi_r].alive and (!players.players[pi_r].dead) and (!players.players[pi_r].pending_transfer) and (players.players[pi_r].player_id == t_id) and (players.players[pi_r].body_chunk == tc) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, t_id)) {
-                            victim_valid = true
-                            break
-                        }
-                    }
-                } else {
-                    match cstore.CreatureStore.find_slot_by_id(in store, t_id) {
-                        .Some(vsi) => {
-                            if (!store.slots[vsi].health_state.dead) and (!store.slots[vsi].in_den) and (!store.slots[vsi].pending_transfer) and (store.slots[vsi].held_by_player_id == cslot.INVALID_CREATURE) and (store.slots[vsi].chunk_indices[0usize] == tc) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, t_id)) {
+                let tc = tier3.vulture_harpoons.harpoons[hi_v].target_chunk
+                let tu = usize.from(tc)
+                let t_is_p = tier3.vulture_harpoons.harpoons[hi_v].target_is_player
+                let t_id = tier3.vulture_harpoons.harpoons[hi_v].target_id
+                var victim_valid = false
+                if owner_alive_ok and (tc != pchunks.INVALID_CHUNK) and (tu < Vec.len(chunks.alive)) and chunks.alive[tu] and (!chunks.kinematic[tu]) and (tier3.vulture_harpoons.harpoons[hi_v].reel_ticks > 1u16) {
+                    if t_is_p {
+                        for pi_r in 0usize..Vec.len(players.players) {
+                            if players.players[pi_r].alive and (!players.players[pi_r].dead) and (!players.players[pi_r].pending_transfer) and (players.players[pi_r].player_id == t_id) and (players.players[pi_r].body_chunk == tc) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, t_id)) {
                                 victim_valid = true
+                                break
                             }
                         }
-                        .None => {},
+                    } else {
+                        match cstore.CreatureStore.find_slot_by_id(in store, t_id) {
+                            .Some(vsi) => {
+                                if (!store.slots[vsi].health_state.dead) and (!store.slots[vsi].in_den) and (!store.slots[vsi].pending_transfer) and (store.slots[vsi].held_by_player_id == cslot.INVALID_CREATURE) and (store.slots[vsi].chunk_indices[0usize] == tc) and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, t_id)) {
+                                    victim_valid = true
+                                }
+                            }
+                            .None => {},
+                        }
                     }
                 }
-            }
-            if !victim_valid {
-                tier3.vulture_harpoons.harpoons[hi_v] = harpoon_mod.VultureHarpoon.inactive()
-            } else {
-                let tx = chunks.pos_x[tu]
-                let ty = chunks.pos_y[tu]
-                if !math.is_finite_f32(tx) or !math.is_finite_f32(ty) {
-                    tier3.vulture_harpoons.harpoons[hi_v] = harpoon_mod.VultureHarpoon.inactive()
+                if !victim_valid {
+                    harpoon_mod.VultureHarpoonPool.deactivate(inout tier3.vulture_harpoons, hi_v)
                 } else {
-                    let tpos = rwc.Vec2.new(tx, ty)
-                    tier3.vulture_harpoons.harpoons[hi_v].pos_x = tpos.x
-                    tier3.vulture_harpoons.harpoons[hi_v].pos_y = tpos.y
-                    let dir = rwc.Vec2.normalized(rwc.Vec2.sub(owner_pos, tpos))
-                    chunks.vel_x[tu] = chunks.vel_x[tu] + (dir.x * 4.5f32)
-                    chunks.vel_y[tu] = chunks.vel_y[tu] + (dir.y * 4.5f32) + 0.6f32
-                    tier3.vulture_harpoons.harpoons[hi_v].reel_ticks = tier3.vulture_harpoons.harpoons[hi_v].reel_ticks - 1u16
+                    let tx = chunks.pos_x[tu]
+                    let ty = chunks.pos_y[tu]
+                    if !math.is_finite_f32(tx) or !math.is_finite_f32(ty) {
+                        harpoon_mod.VultureHarpoonPool.deactivate(inout tier3.vulture_harpoons, hi_v)
+                    } else {
+                        let tpos = rwc.Vec2.new(tx, ty)
+                        tier3.vulture_harpoons.harpoons[hi_v].pos_x = tpos.x
+                        tier3.vulture_harpoons.harpoons[hi_v].pos_y = tpos.y
+                        let dir = rwc.Vec2.normalized(rwc.Vec2.sub(owner_pos, tpos))
+                        chunks.vel_x[tu] = chunks.vel_x[tu] + (dir.x * 4.5f32)
+                        chunks.vel_y[tu] = chunks.vel_y[tu] + (dir.y * 4.5f32) + 0.6f32
+                        tier3.vulture_harpoons.harpoons[hi_v].reel_ticks = tier3.vulture_harpoons.harpoons[hi_v].reel_ticks - 1u16
+                    }
                 }
             }
         }
@@ -1989,52 +2438,64 @@ pub fn step_projectiles_social_and_swarms(
     var squad_target_present = false
     var squad_target_pid: u32 = 0u32
     var squad_target_pos = rwc.Vec2.zero()
-    let scav_tpl = sw.StaticWorld.template(sw.CreatureKind.Scavenger)
-    for sci in 0usize..n {
-        if (!store.alive[sci]) or store.slots[sci].in_den or store.slots[sci].health_state.dead or store.slots[sci].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[sci].creature_id) {
-            continue
-        }
-        let skind_u = sw.creature_kind_to_u8(store.slots[sci].kind)
-        let is_scav_member = (skind_u == sw.creature_kind_to_u8(sw.CreatureKind.Scavenger)) or
-            (skind_u == sw.creature_kind_to_u8(sw.CreatureKind.ScavengerElite))
-        if skind_u == sw.creature_kind_to_u8(sw.CreatureKind.Scavenger) {
-            if scav_count < 255u8 { scav_count = scav_count + 1u8 }
-            let dom = store.slots[sci].personality.dominance
-            let scid = store.slots[sci].creature_id
-            if (dom > scav_leader_dom) or ((dom == scav_leader_dom) and (scid < scav_leader_id)) {
-                scav_leader_dom = dom
-                scav_leader_id = scid
+    let has_scavs = (Vec.len(tier3.scavengers.states) > 0usize) or (Vec.len(msc.elite_scavs) > 0usize)
+    if has_scavs {
+        let scav_tpl = sw.StaticWorld.template(sw.CreatureKind.Scavenger)
+        let scav_u8 = sw.creature_kind_to_u8(sw.CreatureKind.Scavenger)
+        let elite_u8 = sw.creature_kind_to_u8(sw.CreatureKind.ScavengerElite)
+        for sci in 0usize..n {
+            if (!store.alive[sci]) or store.in_den[sci] or store.dead[sci] or store.pending_transfer[sci] {
+                continue
             }
-        }
-        if is_scav_member and (!squad_target_present) {
-            let shc_q = usize.from(store.slots[sci].chunk_indices[0usize])
-            if (shc_q < Vec.len(chunks.alive)) and chunks.alive[shc_q] {
-                let spos_q = rwc.Vec2.new(chunks.pos_x[shc_q], chunks.pos_y[shc_q])
-                let (s_ok, s_pid, _, s_pos, _) = find_best_visible_or_tracked_player(
-                    in store.slots[sci].ai_tracker,
-                    60u32,
-                    scav_tpl.visual_radius,
-                    0.12f32,
-                    spos_q,
-                    store.slots[sci].facing,
-                    water_y,
-                    room_darkness,
-                    in scav_tpl,
-                    in players,
-                    in items,
-                    in chunks,
-                    in store,
-                    in tier2,
-                    in smoke,
-                    in shortcuts,
-                    mods.msc,
-                    in scenario,
-                    in rm,
-                )
-                if s_ok {
-                    squad_target_present = true
-                    squad_target_pid = s_pid
-                    squad_target_pos = s_pos
+            let skind_u = sw.creature_kind_to_u8(store.kind[sci])
+            let is_scav_member = (skind_u == scav_u8) or (skind_u == elite_u8)
+            if !is_scav_member {
+                continue
+            }
+            if env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[sci]) {
+                continue
+            }
+            if skind_u == scav_u8 {
+                if scav_count < 255u8 { scav_count = scav_count + 1u8 }
+                let dom = store.slots[sci].personality.dominance
+                let scid = store.creature_id[sci]
+                if (dom > scav_leader_dom) or ((dom == scav_leader_dom) and (scid < scav_leader_id)) {
+                    scav_leader_dom = dom
+                    scav_leader_id = scid
+                }
+            }
+            if (!squad_target_present) and (Vec.len(players.players) > 0usize) {
+                let shc_q = usize.from(store.first_chunk[sci])
+                if (shc_q < Vec.len(chunks.alive)) and chunks.alive[shc_q] {
+                    let spos_q = rwc.Vec2.new(chunks.pos_x[shc_q], chunks.pos_y[shc_q])
+                    let (s_ok, s_pid, _, s_pos, _) = find_best_visible_or_tracked_player_grid(
+                        in store.slots[sci].ai_tracker,
+                        60u32,
+                        scav_tpl.visual_radius,
+                        0.12f32,
+                        spos_q,
+                        store.slots[sci].facing,
+                        water_y,
+                        room_darkness,
+                        in scav_tpl,
+                        in lcache,
+                        in players,
+                        in items,
+                        in chunks,
+                        in store,
+                        in tier2,
+                        in smoke,
+                        in shortcuts,
+                        mods.msc,
+                        in grid,
+                        in scenario,
+                        in rm,
+                    )
+                    if s_ok {
+                        squad_target_present = true
+                        squad_target_pid = s_pid
+                        squad_target_pos = s_pos
+                    }
                 }
             }
         }
@@ -2050,175 +2511,238 @@ pub fn step_projectiles_social_and_swarms(
         squad_target_pos.y,
     )
     // Assign Scavenger roles (TollGuard / SquadLeader / SquadGuard) and pick up player-dropped valuable gifts/toll payments!
-    for sci in 0usize..n {
-        if (!store.alive[sci]) or store.slots[sci].in_den or store.slots[sci].health_state.dead or store.slots[sci].pending_transfer or (store.slots[sci].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[sci].creature_id) {
-            continue
-        }
-        if sw.creature_kind_to_u8(store.slots[sci].kind) != sw.creature_kind_to_u8(sw.CreatureKind.Scavenger) {
-            continue
-        }
-        let st3_u = store.slots[sci].tier3_idx
-        if (st3_u == cslot.INVALID_CREATURE) or (usize.from(st3_u) >= Vec.len(tier3.scavengers.states)) {
-            continue
-        }
-        let st3 = usize.from(st3_u)
-        if squad.kill_squad {
-            tier3.scavengers.states[st3].role = if store.slots[sci].creature_id == scav_leader_id {
-                scav_ai.ScavengerRole.SquadLeader
-            } else {
-                scav_ai.ScavengerRole.SquadGuard
-            }
-        } else if toll.enabled {
-            tier3.scavengers.states[st3].role = scav_ai.ScavengerRole.TollGuard
-        } else {
-            tier3.scavengers.states[st3].role = scav_ai.ScavengerRole.Wanderer
-        }
-        let shc = usize.from(store.slots[sci].chunk_indices[0usize])
-        if (shc >= Vec.len(chunks.alive)) or (!chunks.alive[shc]) {
-            continue
-        }
-        let spos = rwc.Vec2.new(chunks.pos_x[shc], chunks.pos_y[shc])
-        // Check player-dropped valuable items near this Scavenger (or near the Toll line, bounded vertically & horizontally)!
-        for ii in 0usize..Vec.len(items.alive) {
-            if (!items.alive[ii]) or (items.dropped_by_player_id[ii] == items_mod.INVALID_ITEM) or items.scav_claimed[ii] {
+    if Vec.len(tier3.scavengers.states) > 0usize {
+        let scav_u8_2 = sw.creature_kind_to_u8(sw.CreatureKind.Scavenger)
+        for sci in 0usize..n {
+            if (!store.alive[sci]) or store.in_den[sci] or store.dead[sci] or store.pending_transfer[sci] or (sw.creature_kind_to_u8(store.kind[sci]) != scav_u8_2) {
                 continue
             }
-            if items_mod.item_mode_to_u8(items.mode[ii]) != items_mod.item_mode_to_u8(items_mod.ItemMode.Free) {
+            if (store.slots[sci].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[sci]) {
                 continue
             }
-            let ival = scav_ai.scavenger_item_value(items.kind[ii])
-            if ival <= 0i32 {
+            let st3_u = store.slots[sci].tier3_idx
+            if (st3_u == cslot.INVALID_CREATURE) or (usize.from(st3_u) >= Vec.len(tier3.scavengers.states)) {
                 continue
             }
-            let ici = usize.from(items.chunk_idx[ii])
-            if (ici >= Vec.len(chunks.alive)) or (!chunks.alive[ici]) {
-                continue
-            }
-            let ipos = rwc.Vec2.new(chunks.pos_x[ici], chunks.pos_y[ici])
-            let near_scav = rwc.dist_less(spos, ipos, 95.0f32)
-            let near_toll = toll.enabled and (math.abs_f32(ipos.x - toll.toll_x) <= 95.0f32) and (math.abs_f32(ipos.y - spos.y) <= 95.0f32) and rwc.dist_less(spos, ipos, 240.0f32)
-            if near_scav or near_toll {
-                let giver = items.dropped_by_player_id[ii]
-                let gkind = items.kind[ii]
-                items.dropped_by_player_id[ii] = items_mod.INVALID_ITEM
-                items.scav_claimed[ii] = true
-                let _ = scav_ai.ScavengerState.accept_player_gift(
-                    inout tier3.scavengers.states[st3],
-                    gkind,
-                    giver,
-                    rm.region_idx,
-                    inout store.slots[sci].social_memory,
-                    inout out_cmds,
-                )
-                if toll.enabled {
-                    let _ = scav_toll.ScavengerToll.record_payment(inout toll, room_idx, rm.region_idx, ival, inout out_cmds)
-                }
-                // Scavenger picks up the gifted item into its hand (or consumes if hand occupied)!
-                if !items_mod.ItemStore.is_handle_mode(in items, tier3.scavengers.states[st3].held_item, items_mod.ItemMode.Carried) {
-                    items_mod.ItemStore.set_carried(inout items, inout chunks, u32.trunc(ii))
-                    tier3.scavengers.states[st3].held_item = items_mod.ItemStore.handle_of(in items, u32.trunc(ii))
+            let st3 = usize.from(st3_u)
+            if squad.kill_squad {
+                tier3.scavengers.states[st3].role = if store.creature_id[sci] == scav_leader_id {
+                    scav_ai.ScavengerRole.SquadLeader
                 } else {
-                    items_mod.ItemStore.despawn(inout items, inout chunks, u32.trunc(ii))
+                    scav_ai.ScavengerRole.SquadGuard
                 }
-                break
+            } else if toll.enabled {
+                tier3.scavengers.states[st3].role = scav_ai.ScavengerRole.TollGuard
+            } else {
+                tier3.scavengers.states[st3].role = scav_ai.ScavengerRole.Wanderer
+            }
+            let shc = usize.from(store.first_chunk[sci])
+            if (shc >= Vec.len(chunks.alive)) or (!chunks.alive[shc]) {
+                continue
+            }
+            let spos = rwc.Vec2.new(chunks.pos_x[shc], chunks.pos_y[shc])
+            for ii in 0usize..Vec.len(items.alive) {
+                if (!items.alive[ii]) or (items.dropped_by_player_id[ii] == items_mod.INVALID_ITEM) or items.scav_claimed[ii] {
+                    continue
+                }
+                if items_mod.item_mode_to_u8(items.mode[ii]) != items_mod.item_mode_to_u8(items_mod.ItemMode.Free) {
+                    continue
+                }
+                let ival = scav_ai.scavenger_item_value(items.kind[ii])
+                if ival <= 0i32 {
+                    continue
+                }
+                let ici = usize.from(items.chunk_idx[ii])
+                if (ici >= Vec.len(chunks.alive)) or (!chunks.alive[ici]) {
+                    continue
+                }
+                let ipos = rwc.Vec2.new(chunks.pos_x[ici], chunks.pos_y[ici])
+                let near_scav = rwc.dist_less(spos, ipos, 95.0f32)
+                let near_toll = toll.enabled and (math.abs_f32(ipos.x - toll.toll_x) <= 95.0f32) and (math.abs_f32(ipos.y - spos.y) <= 95.0f32) and rwc.dist_less(spos, ipos, 240.0f32)
+                if near_scav or near_toll {
+                    let giver = items.dropped_by_player_id[ii]
+                    let gkind = items.kind[ii]
+                    items.dropped_by_player_id[ii] = items_mod.INVALID_ITEM
+                    items.scav_claimed[ii] = true
+                    let _ = scav_ai.ScavengerState.accept_player_gift(
+                        inout tier3.scavengers.states[st3],
+                        gkind,
+                        giver,
+                        rm.region_idx,
+                        inout store.slots[sci].social_memory,
+                        inout out_cmds,
+                    )
+                    if toll.enabled {
+                        let _ = scav_toll.ScavengerToll.record_payment(inout toll, room_idx, rm.region_idx, ival, inout out_cmds)
+                    }
+                    if !items_mod.ItemStore.is_handle_mode(in items, tier3.scavengers.states[st3].held_item, items_mod.ItemMode.Carried) {
+                        items_mod.ItemStore.set_carried(inout items, inout chunks, u32.trunc(ii))
+                        tier3.scavengers.states[st3].held_item = items_mod.ItemStore.handle_of(in items, u32.trunc(ii))
+                    } else {
+                        items_mod.ItemStore.despawn(inout items, inout chunks, u32.trunc(ii))
+                    }
+                    break
+                }
             }
         }
     }
 
     // 2c. Step active Hazer ink clouds (independent of Hazer stun/death) and update dark Coalescipede spider chains!
     hazer_mod.HazerPool.step_all_clouds(inout tier2.hazers)
-    // Pass 1: classify dark vs light-fleeing Coalescipedes and initialize connected-component leader = store.creature_id.
-    for spi in 0usize..n {
-        if (!store.alive[spi]) or store.slots[spi].in_den or store.slots[spi].health_state.dead or store.slots[spi].pending_transfer or (store.slots[spi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[spi].creature_id) {
-            continue
-        }
-        if sw.creature_kind_to_u8(store.slots[spi].kind) != sw.creature_kind_to_u8(sw.CreatureKind.Spider) {
-            continue
-        }
-        let spti_u = store.slots[spi].tier2_idx
-        if (spti_u == cslot.INVALID_CREATURE) or (usize.from(spti_u) >= Vec.len(tier2.spiders.states)) {
-            continue
-        }
-        let spti = usize.from(spti_u)
-        let shc = usize.from(store.slots[spi].chunk_indices[0usize])
-        if (shc >= Vec.len(chunks.alive)) or (!chunks.alive[shc]) {
-            continue
-        }
-        let spos = rwc.Vec2.new(chunks.pos_x[shc], chunks.pos_y[shc])
-        // Check light sources: FlashBang burst, ItemKind.Lantern, LanternMouse, or player carrying_light_source.
-        var in_light = effects_mod.SmokePool.active_flash_intensity_at(in smoke, spos, 280.0f32) > 0.1f32
-        if in_light and (store.slots[spi].health_state.stun_ticks < 24u16) {
-            store.slots[spi].health_state.stun_ticks = 24u16
-        }
-        if !in_light {
-            for ii in 0usize..Vec.len(items.alive) {
-                if !items.alive[ii] { continue }
-                if msc_items.item_provides_light(items.kind[ii], mods.msc) {
-                    let ici = usize.from(items.chunk_idx[ii])
-                    if (ici < Vec.len(chunks.alive)) and chunks.alive[ici] and rwc.dist_less(spos, rwc.Vec2.new(chunks.pos_x[ici], chunks.pos_y[ici]), 165.0f32) {
-                        in_light = true
-                        break
-                    }
-                }
-            }
-        }
-        if !in_light {
-            for pi in 0usize..Vec.len(players.players) {
-                if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and players.players[pi].carrying_light_source and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, players.players[pi].player_id)) {
-                    let pbi = usize.from(players.players[pi].body_chunk)
-                    if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] and rwc.dist_less(spos, rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi]), 165.0f32) {
-                        in_light = true
-                        break
-                    }
-                }
-            }
-        }
-        if !in_light {
-            for mi in 0usize..n {
-                if (!store.alive[mi]) or store.slots[mi].in_den or store.slots[mi].health_state.dead or store.slots[mi].pending_transfer or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[mi].creature_id) {
-                    continue
-                }
-                if sw.creature_kind_to_u8(store.slots[mi].kind) == sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse) {
-                    let mhc = usize.from(store.slots[mi].chunk_indices[0usize])
-                    var glow_r: f32 = 155.0f32
-                    if (store.slots[mi].tier2_idx != cslot.INVALID_CREATURE) and (usize.from(store.slots[mi].tier2_idx) < Vec.len(tier2.lantern_mice.states)) {
-                        glow_r = tier2.lantern_mice.states[usize.from(store.slots[mi].tier2_idx)].glow_radius
-                    }
-                    if (mhc < Vec.len(chunks.alive)) and chunks.alive[mhc] and rwc.dist_less(spos, rwc.Vec2.new(chunks.pos_x[mhc], chunks.pos_y[mhc]), glow_r) {
-                        in_light = true
-                        break
-                    }
-                } else if mods.watcher and (sw.creature_kind_to_u8(store.slots[mi].kind) == sw.creature_kind_to_u8(sw.CreatureKind.FireSprite)) {
-                    let mhc = usize.from(store.slots[mi].chunk_indices[0usize])
-                    var glow_r: f32 = 175.0f32
-                    if (store.slots[mi].watcher_idx != cslot.INVALID_CREATURE) and (usize.from(store.slots[mi].watcher_idx) < Vec.len(watcher.fire_sprites)) {
-                        glow_r = watcher.fire_sprites[usize.from(store.slots[mi].watcher_idx)].glow_radius
-                    }
-                    if (mhc < Vec.len(chunks.alive)) and chunks.alive[mhc] and rwc.dist_less(spos, rwc.Vec2.new(chunks.pos_x[mhc], chunks.pos_y[mhc]), glow_r) {
-                        in_light = true
-                        break
-                    }
-                }
-            }
-        }
-        if in_light {
-            tier2.spiders.states[spti].fleeing_light = true
-            coal_mod.CoalescipedeState.break_chain(inout tier2.spiders.states[spti])
-        } else {
-            tier2.spiders.states[spti].fleeing_light = false
-            tier2.spiders.states[spti].chain_leader_id = store.slots[spi].creature_id
-            tier2.spiders.states[spti].chain_rank = 0u8
-            tier2.spiders.states[spti].chain_size = 1u8
-        }
-    }
-    // Pass 2: deterministic in-place connected-component min-leader propagation across dark Spider edges (< 130px)!
-    for _iter in 0usize..12usize {
-        var changed = false
+    if Vec.len(tier2.spiders.states) > 0usize {
+        let sp_u8 = sw.creature_kind_to_u8(sw.CreatureKind.Spider)
+        // Pass 1: classify dark vs light-fleeing Coalescipedes and initialize connected-component leader = store.creature_id.
         for spi in 0usize..n {
-            if (!store.alive[spi]) or store.slots[spi].in_den or store.slots[spi].health_state.dead or store.slots[spi].pending_transfer or (store.slots[spi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[spi].creature_id) {
+            if (!store.alive[spi]) or store.in_den[spi] or store.dead[spi] or store.pending_transfer[spi] or (sw.creature_kind_to_u8(store.kind[spi]) != sp_u8) {
                 continue
             }
-            if sw.creature_kind_to_u8(store.slots[spi].kind) != sw.creature_kind_to_u8(sw.CreatureKind.Spider) {
+            if (store.slots[spi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[spi]) {
+                continue
+            }
+            let spti_u = store.slots[spi].tier2_idx
+            if (spti_u == cslot.INVALID_CREATURE) or (usize.from(spti_u) >= Vec.len(tier2.spiders.states)) {
+                continue
+            }
+            let spti = usize.from(spti_u)
+            let shc = usize.from(store.first_chunk[spi])
+            if (shc >= Vec.len(chunks.alive)) or (!chunks.alive[shc]) {
+                continue
+            }
+            let spos = rwc.Vec2.new(chunks.pos_x[shc], chunks.pos_y[shc])
+            var in_light = effects_mod.SmokePool.active_flash_intensity_at(in smoke, spos, 280.0f32) > 0.1f32
+            if in_light and (store.slots[spi].health_state.stun_ticks < 24u16) {
+                store.slots[spi].health_state.stun_ticks = 24u16
+            }
+            if !in_light {
+                for ii in 0usize..Vec.len(items.alive) {
+                    if !items.alive[ii] { continue }
+                    if msc_items.item_provides_light(items.kind[ii], mods.msc) {
+                        let ici = usize.from(items.chunk_idx[ii])
+                        if (ici < Vec.len(chunks.alive)) and chunks.alive[ici] and rwc.dist_less(spos, rwc.Vec2.new(chunks.pos_x[ici], chunks.pos_y[ici]), 165.0f32) {
+                            in_light = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !in_light {
+                for pi in 0usize..Vec.len(players.players) {
+                    if players.players[pi].alive and (!players.players[pi].dead) and (!players.players[pi].pending_transfer) and players.players[pi].carrying_light_source and (!env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_PLAYER, players.players[pi].player_id)) {
+                        let pbi = usize.from(players.players[pi].body_chunk)
+                        if (pbi < Vec.len(chunks.alive)) and chunks.alive[pbi] and rwc.dist_less(spos, rwc.Vec2.new(chunks.pos_x[pbi], chunks.pos_y[pbi]), 165.0f32) {
+                            in_light = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !in_light {
+                for mi in 0usize..n {
+                    if (!store.alive[mi]) or store.in_den[mi] or store.dead[mi] or store.pending_transfer[mi] {
+                        continue
+                    }
+                    let mk_s = sw.creature_kind_to_u8(store.kind[mi])
+                    if (mk_s != sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse)) and (!(mods.watcher and (mk_s == sw.creature_kind_to_u8(sw.CreatureKind.FireSprite)))) {
+                        continue
+                    }
+                    if env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[mi]) {
+                        continue
+                    }
+                    if mk_s == sw.creature_kind_to_u8(sw.CreatureKind.LanternMouse) {
+                        let mhc = usize.from(store.first_chunk[mi])
+                        var glow_r: f32 = 155.0f32
+                        if (store.slots[mi].tier2_idx != cslot.INVALID_CREATURE) and (usize.from(store.slots[mi].tier2_idx) < Vec.len(tier2.lantern_mice.states)) {
+                            glow_r = tier2.lantern_mice.states[usize.from(store.slots[mi].tier2_idx)].glow_radius
+                        }
+                        if (mhc < Vec.len(chunks.alive)) and chunks.alive[mhc] and rwc.dist_less(spos, rwc.Vec2.new(chunks.pos_x[mhc], chunks.pos_y[mhc]), glow_r) {
+                            in_light = true
+                            break
+                        }
+                    } else {
+                        let mhc = usize.from(store.first_chunk[mi])
+                        var glow_r: f32 = 175.0f32
+                        if (store.slots[mi].watcher_idx != cslot.INVALID_CREATURE) and (usize.from(store.slots[mi].watcher_idx) < Vec.len(watcher.fire_sprites)) {
+                            glow_r = watcher.fire_sprites[usize.from(store.slots[mi].watcher_idx)].glow_radius
+                        }
+                        if (mhc < Vec.len(chunks.alive)) and chunks.alive[mhc] and rwc.dist_less(spos, rwc.Vec2.new(chunks.pos_x[mhc], chunks.pos_y[mhc]), glow_r) {
+                            in_light = true
+                            break
+                        }
+                    }
+                }
+            }
+            if in_light {
+                tier2.spiders.states[spti].fleeing_light = true
+                coal_mod.CoalescipedeState.break_chain(inout tier2.spiders.states[spti])
+            } else {
+                tier2.spiders.states[spti].fleeing_light = false
+                tier2.spiders.states[spti].chain_leader_id = store.creature_id[spi]
+                tier2.spiders.states[spti].chain_rank = 0u8
+                tier2.spiders.states[spti].chain_size = 1u8
+            }
+        }
+        // Pass 2: deterministic in-place connected-component min-leader propagation across dark Spider edges (< 130px)!
+        for _iter in 0usize..12usize {
+            var changed = false
+            for spi in 0usize..n {
+                if (!store.alive[spi]) or store.in_den[spi] or store.dead[spi] or store.pending_transfer[spi] or (sw.creature_kind_to_u8(store.kind[spi]) != sp_u8) {
+                    continue
+                }
+                if (store.slots[spi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[spi]) {
+                    continue
+                }
+                let spti_u = store.slots[spi].tier2_idx
+                if (spti_u == cslot.INVALID_CREATURE) or (usize.from(spti_u) >= Vec.len(tier2.spiders.states)) {
+                    continue
+                }
+                let spti = usize.from(spti_u)
+                if tier2.spiders.states[spti].fleeing_light {
+                    continue
+                }
+                let shc = usize.from(store.first_chunk[spi])
+                if (shc >= Vec.len(chunks.alive)) or (!chunks.alive[shc]) {
+                    continue
+                }
+                let spos = rwc.Vec2.new(chunks.pos_x[shc], chunks.pos_y[shc])
+                for sj in (spi + 1usize)..n {
+                    if (!store.alive[sj]) or store.in_den[sj] or store.dead[sj] or store.pending_transfer[sj] or (sw.creature_kind_to_u8(store.kind[sj]) != sp_u8) {
+                        continue
+                    }
+                    if (store.slots[sj].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[sj]) {
+                        continue
+                    }
+                    let sj_ti_u = store.slots[sj].tier2_idx
+                    if (sj_ti_u == cslot.INVALID_CREATURE) or (usize.from(sj_ti_u) >= Vec.len(tier2.spiders.states)) {
+                        continue
+                    }
+                    let sj_ti = usize.from(sj_ti_u)
+                    if tier2.spiders.states[sj_ti].fleeing_light {
+                        continue
+                    }
+                    let sj_hc = usize.from(store.first_chunk[sj])
+                    if (sj_hc < Vec.len(chunks.alive)) and chunks.alive[sj_hc] and rwc.dist_less(spos, rwc.Vec2.new(chunks.pos_x[sj_hc], chunks.pos_y[sj_hc]), 130.0f32) {
+                        let li = tier2.spiders.states[spti].chain_leader_id
+                        let lj = tier2.spiders.states[sj_ti].chain_leader_id
+                        if lj < li {
+                            tier2.spiders.states[spti].chain_leader_id = lj
+                            changed = true
+                        } else if li < lj {
+                            tier2.spiders.states[sj_ti].chain_leader_id = li
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break
+            }
+        }
+        // Pass 3: compute exact component chain_size and contiguous ascending-creature_id chain_rank per connected component!
+        for spi in 0usize..n {
+            if (!store.alive[spi]) or store.in_den[spi] or store.dead[spi] or store.pending_transfer[spi] or (sw.creature_kind_to_u8(store.kind[spi]) != sp_u8) {
+                continue
+            }
+            if (store.slots[spi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[spi]) {
                 continue
             }
             let spti_u = store.slots[spi].tier2_idx
@@ -2229,16 +2753,15 @@ pub fn step_projectiles_social_and_swarms(
             if tier2.spiders.states[spti].fleeing_light {
                 continue
             }
-            let shc = usize.from(store.slots[spi].chunk_indices[0usize])
-            if (shc >= Vec.len(chunks.alive)) or (!chunks.alive[shc]) {
-                continue
-            }
-            let spos = rwc.Vec2.new(chunks.pos_x[shc], chunks.pos_y[shc])
-            for sj in (spi + 1usize)..n {
-                if (!store.alive[sj]) or store.slots[sj].in_den or store.slots[sj].health_state.dead or store.slots[sj].pending_transfer or (store.slots[sj].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[sj].creature_id) {
+            let my_leader = tier2.spiders.states[spti].chain_leader_id
+            let my_cid = store.creature_id[spi]
+            var rank: u8 = 0u8
+            var csize: u8 = 0u8
+            for sj in 0usize..n {
+                if (!store.alive[sj]) or store.in_den[sj] or store.dead[sj] or store.pending_transfer[sj] or (sw.creature_kind_to_u8(store.kind[sj]) != sp_u8) {
                     continue
                 }
-                if sw.creature_kind_to_u8(store.slots[sj].kind) != sw.creature_kind_to_u8(sw.CreatureKind.Spider) {
+                if (store.slots[sj].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.creature_id[sj]) {
                     continue
                 }
                 let sj_ti_u = store.slots[sj].tier2_idx
@@ -2246,70 +2769,18 @@ pub fn step_projectiles_social_and_swarms(
                     continue
                 }
                 let sj_ti = usize.from(sj_ti_u)
-                if tier2.spiders.states[sj_ti].fleeing_light {
-                    continue
-                }
-                let sj_hc = usize.from(store.slots[sj].chunk_indices[0usize])
-                if (sj_hc < Vec.len(chunks.alive)) and chunks.alive[sj_hc] and rwc.dist_less(spos, rwc.Vec2.new(chunks.pos_x[sj_hc], chunks.pos_y[sj_hc]), 130.0f32) {
-                    let li = tier2.spiders.states[spti].chain_leader_id
-                    let lj = tier2.spiders.states[sj_ti].chain_leader_id
-                    if lj < li {
-                        tier2.spiders.states[spti].chain_leader_id = lj
-                        changed = true
-                    } else if li < lj {
-                        tier2.spiders.states[sj_ti].chain_leader_id = li
-                        changed = true
+                if (!tier2.spiders.states[sj_ti].fleeing_light) and (tier2.spiders.states[sj_ti].chain_leader_id == my_leader) {
+                    if csize < 16u8 {
+                        csize = csize + 1u8
+                    }
+                    if (store.creature_id[sj] < my_cid) and (rank < 15u8) {
+                        rank = rank + 1u8
                     }
                 }
             }
+            tier2.spiders.states[spti].chain_rank = rank
+            tier2.spiders.states[spti].chain_size = csize
         }
-        if !changed {
-            break
-        }
-    }
-    // Pass 3: compute exact component chain_size and contiguous ascending-creature_id chain_rank per connected component!
-    for spi in 0usize..n {
-        if (!store.alive[spi]) or store.slots[spi].in_den or store.slots[spi].health_state.dead or store.slots[spi].pending_transfer or (store.slots[spi].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[spi].creature_id) {
-            continue
-        }
-        if sw.creature_kind_to_u8(store.slots[spi].kind) != sw.creature_kind_to_u8(sw.CreatureKind.Spider) {
-            continue
-        }
-        let spti_u = store.slots[spi].tier2_idx
-        if (spti_u == cslot.INVALID_CREATURE) or (usize.from(spti_u) >= Vec.len(tier2.spiders.states)) {
-            continue
-        }
-        let spti = usize.from(spti_u)
-        if tier2.spiders.states[spti].fleeing_light {
-            continue
-        }
-        let my_leader = tier2.spiders.states[spti].chain_leader_id
-        let my_cid = store.slots[spi].creature_id
-        var rank: u8 = 0u8
-        var csize: u8 = 0u8
-        for sj in 0usize..n {
-            if (!store.alive[sj]) or store.slots[sj].in_den or store.slots[sj].health_state.dead or store.slots[sj].pending_transfer or (store.slots[sj].health_state.stun_ticks > 0u16) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[sj].creature_id) {
-                continue
-            }
-            if sw.creature_kind_to_u8(store.slots[sj].kind) != sw.creature_kind_to_u8(sw.CreatureKind.Spider) {
-                continue
-            }
-            let sj_ti_u = store.slots[sj].tier2_idx
-            if (sj_ti_u == cslot.INVALID_CREATURE) or (usize.from(sj_ti_u) >= Vec.len(tier2.spiders.states)) {
-                continue
-            }
-            let sj_ti = usize.from(sj_ti_u)
-            if (!tier2.spiders.states[sj_ti].fleeing_light) and (tier2.spiders.states[sj_ti].chain_leader_id == my_leader) {
-                if csize < 16u8 {
-                    csize = csize + 1u8
-                }
-                if (store.slots[sj].creature_id < my_cid) and (rank < 15u8) {
-                    rank = rank + 1u8
-                }
-            }
-        }
-        tier2.spiders.states[spti].chain_rank = rank
-        tier2.spiders.states[spti].chain_size = csize
     }
 
     // 2d. Toxic SporeCloud insect poisoning (kills/poisons Spider, BigSpider, SpitterSpider, Centipedes, Fly, EggBug)!

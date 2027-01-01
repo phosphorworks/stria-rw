@@ -269,11 +269,64 @@ impl RoomRain {
     }
 
     pub fn step(inout self: Self, in global: GlobalRain) {
+        if (global.intensity == 0.0f32) and (self.intensity == 0.0f32) {
+            return
+        }
         if self.is_shelter or (self.danger_type == pworld.DANGER_NONE) or (self.danger_type == pworld.DANGER_FLOOD) or (self.danger_type == pworld.DANGER_BLIZZARD) {
             self.intensity = 0.0f32
             return
         }
         self.intensity = math.clamp_f32(global.intensity * self.base_rain_mult, 0.0f32, 1.0f32)
+    }
+
+    // Fast grid-backed ceiling sky-exposure trace (bit-exact with is_tile_exposed_to_sky).
+    @no_drop_alloc
+    pub fn is_tile_exposed_to_sky_grid(in grid: rwc.RoomTileGrid, tx: i32, ty: i32) -> bool {
+        if (tx < 0i32) or (tx >= grid.width) {
+            return false
+        }
+        var check_y = if ty < -1i32 { 0i32 } else { ty + 1i32 }
+        loop {
+            if check_y >= grid.height {
+                break
+            }
+            if rwc.RoomTileGrid.terrain(in grid, tx, check_y) == pworld.TERRAIN_SOLID {
+                return false
+            }
+            check_y = check_y + 1i32
+        }
+        true
+    }
+
+    // Fast grid-backed downward rain crush force pass.
+    pub fn apply_to_chunks_grid(
+        in self: Self,
+        inout chunks: pchunks.BodyChunkTable,
+        in grid: rwc.RoomTileGrid,
+    ) {
+        if (self.intensity < 0.35f32) or self.is_shelter {
+            return
+        }
+        if (self.danger_type != pworld.DANGER_RAIN) and (self.danger_type != pworld.DANGER_FLOOD_AND_RAIN) {
+            return
+        }
+        let n = Vec.len(chunks.alive)
+        if n == 0usize {
+            return
+        }
+        let base_push = (self.intensity - 0.3f32) * 2.8f32
+        for i in 0usize..n {
+            if (!chunks.alive[i]) or chunks.kinematic[i] {
+                continue
+            }
+            let tx = f32.to_i32_sat(math.floor_f32(chunks.pos_x[i] * rwc.INV_TILE_SIZE))
+            let ty = f32.to_i32_sat(math.floor_f32(chunks.pos_y[i] * rwc.INV_TILE_SIZE))
+            if Self.is_tile_exposed_to_sky_grid(in grid, tx, ty) {
+                let m = math.max_f32(chunks.mass[i], 0.25f32)
+                let push = math.min_f32(base_push / m, 18.0f32)
+                chunks.vel_y[i] = chunks.vel_y[i] - push
+            }
+        }
     }
 
     // Traces upward to the full room ceiling (no 12-tile cap, matching RoomRain.cs GenerateShelterTex rainReach).
@@ -387,6 +440,7 @@ pub fn water_wave_height_kernel(gid: u32, p: WaterWavePush, vels: view [f32], he
 
 pub struct Water {
     enabled: bool,
+    calm: bool,
     base_level: f32,
     current_level: f32,
     heights: Vec[f32],
@@ -399,6 +453,7 @@ impl Water {
     pub fn none() -> Self {
         Self.{
             enabled: false,
+            calm: true,
             base_level: -10000.0f32,
             current_level: -10000.0f32,
             heights: Vec.[f32].new(),
@@ -422,6 +477,7 @@ impl Water {
         let ws = math.clamp_f32(if wave_speed <= 0.0f32 { 0.22f32 } else { wave_speed * 0.25f32 }, 0.05f32, 0.35f32)
         Self.{
             enabled: true,
+            calm: true,
             base_level: lvl,
             current_level: lvl,
             heights: move hs,
@@ -434,6 +490,9 @@ impl Water {
     pub fn surface_y_at(in self: Self, x: f32) -> f32 {
         if !self.enabled {
             return -10000.0f32
+        }
+        if self.calm {
+            return self.current_level
         }
         let n = Vec.len(self.heights)
         if n == 0usize {
@@ -455,6 +514,9 @@ impl Water {
         let fi = f32.to_i32_sat(math.floor_f32(x * rwc.INV_TILE_SIZE))
         let idx = if fi < 0i32 { 0usize } else if usize.trunc(fi) >= n { n - 1usize } else { usize.trunc(fi) }
         let clamped_f = math.clamp_f32(force, -25.0f32, 25.0f32)
+        if clamped_f != 0.0f32 {
+            self.calm = false
+        }
         self.vels[idx] = self.vels[idx] + clamped_f
         if idx > 0usize {
             self.vels[idx - 1usize] = self.vels[idx - 1usize] + (clamped_f * 0.45f32)
@@ -491,6 +553,7 @@ impl Water {
         Vec.resize(inout hs, count, 0.0f32)
         Vec.resize(inout vs, count, 0.0f32)
         self.enabled = true
+        self.calm = true
         self.base_level = -200.0f32
         self.current_level = -200.0f32
         self.heights = move hs
@@ -513,7 +576,7 @@ impl Water {
 
     // Vectorized f32x4 SoA 1D spring-wave surface integration (bit-exact with scalar & @compute(fp = .exact) kernels).
     pub fn step(inout self: Self) {
-        if !self.enabled {
+        if (!self.enabled) or self.calm {
             return
         }
         let n = Vec.len(self.heights)
@@ -588,6 +651,15 @@ impl Water {
             self.heights[j] = math.min_f32(40.0f32, math.max_f32(-40.0f32, self.heights[j] + self.vels[j]))
             j = j + 1usize
         }
+        // Return to calm fast-path only when every height and velocity is exact 0.0f32 (bit-exact!).
+        var is_calm = true
+        for k in 0usize..n {
+            if (self.heights[k] != 0.0f32) or (self.vels[k] != 0.0f32) {
+                is_calm = false
+                break
+            }
+        }
+        self.calm = is_calm
     }
 
     // Steps the 1D wave grid through Stria's @compute(wg = (4, 1, 1), fp = .exact) kernels via Shader.dispatch_cpu.
@@ -765,6 +837,10 @@ pub struct ShortcutHandler {
     cooldowns: Vec[ShortcutCooldown],
     arrivals: Vec[ShortcutArrival],
     arrival_len: usize,
+    active_vessels: u32,
+    active_cooldowns: u32,
+    tracked_vessel_len: usize,
+    tracked_cooldown_len: usize,
 }
 
 impl ShortcutHandler {
@@ -774,6 +850,10 @@ impl ShortcutHandler {
             cooldowns: Vec.[ShortcutCooldown].new(),
             arrivals: Vec.[ShortcutArrival].new(),
             arrival_len: 0usize,
+            active_vessels: 0u32,
+            active_cooldowns: 0u32,
+            tracked_vessel_len: 0usize,
+            tracked_cooldown_len: 0usize,
         }
     }
 
@@ -789,7 +869,20 @@ impl ShortcutHandler {
         }
     }
 
+    @no_drop_alloc
+    pub fn has_active_vessels(in self: Self) -> bool {
+        (self.active_vessels > 0u32) or (Vec.len(self.vessels) != self.tracked_vessel_len)
+    }
+
+    @no_drop_alloc
+    pub fn has_active_cooldowns(in self: Self) -> bool {
+        (self.active_cooldowns > 0u32) or (Vec.len(self.cooldowns) != self.tracked_cooldown_len)
+    }
+
     pub fn is_on_cooldown(in self: Self, entity_kind: u8, entity_idx: u32) -> bool {
+        if !Self.has_active_cooldowns(in self) {
+            return false
+        }
         let n = Vec.len(self.cooldowns)
         for i in 0usize..n {
             let c = self.cooldowns[i]
@@ -801,6 +894,9 @@ impl ShortcutHandler {
     }
 
     pub fn is_in_vessel(in self: Self, entity_kind: u8, entity_idx: u32) -> bool {
+        if !Self.has_active_vessels(in self) {
+            return false
+        }
         let n = Vec.len(self.vessels)
         for i in 0usize..n {
             let v = self.vessels[i]
@@ -811,13 +907,48 @@ impl ShortcutHandler {
         false
     }
 
+    fn sync_external_cooldowns(inout self: Self) {
+        if Vec.len(self.cooldowns) != self.tracked_cooldown_len {
+            var c_act: u32 = 0u32
+            for ci in 0usize..Vec.len(self.cooldowns) {
+                if self.cooldowns[ci].ticks > 0u16 {
+                    c_act = c_act + 1u32
+                }
+            }
+            self.active_cooldowns = c_act
+            self.tracked_cooldown_len = Vec.len(self.cooldowns)
+        }
+    }
+
+    fn sync_external_vessels(inout self: Self) {
+        if Vec.len(self.vessels) != self.tracked_vessel_len {
+            var v_act: u32 = 0u32
+            for vi in 0usize..Vec.len(self.vessels) {
+                if self.vessels[vi].active {
+                    v_act = v_act + 1u32
+                }
+            }
+            self.active_vessels = v_act
+            self.tracked_vessel_len = Vec.len(self.vessels)
+        }
+    }
+
     pub fn set_cooldown(inout self: Self, entity_kind: u8, entity_idx: u32, ticks: u16) needs Alloc {
+        Self.sync_external_cooldowns(inout self)
         let n = Vec.len(self.cooldowns)
         for i in 0usize..n {
             if (self.cooldowns[i].entity_kind == entity_kind) and (self.cooldowns[i].entity_idx == entity_idx) {
+                if (self.cooldowns[i].ticks == 0u16) and (ticks > 0u16) {
+                    self.active_cooldowns = self.active_cooldowns + 1u32
+                } else if (self.cooldowns[i].ticks > 0u16) and (ticks == 0u16) and (self.active_cooldowns > 0u32) {
+                    self.active_cooldowns = self.active_cooldowns - 1u32
+                }
                 self.cooldowns[i].ticks = ticks
                 return
             }
+        }
+        if ticks > 0u16 {
+            self.active_cooldowns = self.active_cooldowns + 1u32
         }
         for i in 0usize..n {
             if self.cooldowns[i].ticks == 0u16 {
@@ -834,6 +965,7 @@ impl ShortcutHandler {
             entity_idx: entity_idx,
             ticks: ticks,
         })
+        self.tracked_cooldown_len = Vec.len(self.cooldowns)
     }
 
     // Attempts to enter a shortcut whose entrance is at simulation Y-up tile (sim_tx, sim_ty).
@@ -849,6 +981,8 @@ impl ShortcutHandler {
         sim_tx: i32,
         sim_ty: i32,
     ) -> (bool, bool) needs Alloc {
+        Self.sync_external_cooldowns(inout self)
+        Self.sync_external_vessels(inout self)
         if Self.is_on_cooldown(in self, entity_kind, entity_idx) or Self.is_in_vessel(in self, entity_kind, entity_idx) {
             return (false, false)
         }
@@ -885,6 +1019,7 @@ impl ShortcutHandler {
                     dest_node_idx: sp.dest_node_idx,
                 }
                 let vn = Vec.len(self.vessels)
+                self.active_vessels = self.active_vessels + 1u32
                 for vi in 0usize..vn {
                     if !self.vessels[vi].active {
                         self.vessels[vi] = vessel
@@ -892,6 +1027,7 @@ impl ShortcutHandler {
                     }
                 }
                 Vec.push(inout self.vessels, vessel)
+                self.tracked_vessel_len = Vec.len(self.vessels)
                 return (true, is_exit)
             }
         }
@@ -940,14 +1076,24 @@ impl ShortcutHandler {
         self.arrival_len = 0usize
 
         // Tick down cooldowns.
-        let cn = Vec.len(self.cooldowns)
-        for ci in 0usize..cn {
-            if self.cooldowns[ci].ticks > 0u16 {
-                self.cooldowns[ci].ticks = self.cooldowns[ci].ticks - 1u16
+        Self.sync_external_cooldowns(inout self)
+        if self.active_cooldowns > 0u32 {
+            let cn = Vec.len(self.cooldowns)
+            for ci in 0usize..cn {
+                if self.cooldowns[ci].ticks > 0u16 {
+                    self.cooldowns[ci].ticks = self.cooldowns[ci].ticks - 1u16
+                    if (self.cooldowns[ci].ticks == 0u16) and (self.active_cooldowns > 0u32) {
+                        self.active_cooldowns = self.active_cooldowns - 1u32
+                    }
+                }
             }
         }
 
         // Advance active vessels along their ShortcutPath coordinates (2 ticks per pipe tile, Rain World standard).
+        Self.sync_external_vessels(inout self)
+        if self.active_vessels == 0u32 {
+            return
+        }
         let vn = Vec.len(self.vessels)
         for vi in 0usize..vn {
             if !self.vessels[vi].active {
@@ -970,6 +1116,9 @@ impl ShortcutHandler {
             // Reached shortcut destination!
             let v = self.vessels[vi]
             self.vessels[vi].active = false
+            if self.active_vessels > 0u32 {
+                self.active_vessels = self.active_vessels - 1u32
+            }
             Self.set_cooldown(inout self, v.entity_kind, v.entity_idx, 20u16)
 
             if (v.shortcut_type == pworld.SHORTCUT_ROOM_EXIT) and (v.dest_node_idx >= 0i32) {
@@ -1619,7 +1768,9 @@ test "m7 simd water wave step matches @compute(fp = .exact) dispatch_cpu bit-for
         var ws = Water.new_for_room(in rm_s, 0.88f32)
         var wk = Water.new_for_room(in rm_s, 0.88f32)
         ws.heights[usize.from(w_sz - 1u32)] = math.nan_f32()
+        ws.calm = false
         wk.heights[usize.from(w_sz - 1u32)] = math.nan_f32()
+        wk.calm = false
         Water.step(inout ws)
         Water.step_compute_cpu(inout wk)
         var hs = rwc.StateHasher.new()
@@ -1628,4 +1779,106 @@ test "m7 simd water wave step matches @compute(fp = .exact) dispatch_cpu bit-for
         Water.hash_into(in wk, inout hk)
         assert(rwc.StateHasher.finish(in hs) == rwc.StateHasher.finish(in hk))
     }
+}
+
+test "shortcut handler external push resyncs active vessels and cooldowns before entry and set_cooldown" {
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 8u32
+    let h: u32 = 6u32
+    for _ in 0u32..(w * h) {
+        Vec.push(inout wb.tiles, pworld.TileCell.air())
+        Vec.push(inout wb.terrain_prox, 1u8)
+        Vec.push(inout wb.aimap, 0u8)
+    }
+    let pf = u32.trunc(Vec.len(wb.shortcut_coords))
+    Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: 2i16, y: 4i16 })
+    Vec.push(inout wb.shortcut_coords, pworld.TileCoord.{ x: 5i16, y: 4i16 })
+    let sc_first = u32.trunc(Vec.len(wb.shortcuts))
+    Vec.push(inout wb.shortcuts, pworld.ShortcutPath.{
+        start_x: 2i32,
+        start_y: 4i32,
+        dest_x: 5i32,
+        dest_y: 4i32,
+        shortcut_type: pworld.SHORTCUT_NORMAL,
+        pad0: 0u8,
+        pad1: 0u16,
+        dest_node_idx: -1i32,
+        path_first: pf,
+        path_len: 2u32,
+    })
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SYN_SC", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32, flags: 0u32,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: sc_first, shortcut_count: 1u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    var sc = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        empty_atlas_e(), empty_audio_e(), empty_images_e(), empty_screens_e(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+
+    var sh = ShortcutHandler.new()
+    // Direct external push into vessels + cooldowns without going through ShortcutHandler API.
+    Vec.push(inout sh.vessels, ShortcutVessel.{
+        active: true,
+        entity_kind: VESSEL_ENTITY_CREATURE,
+        item_kind: 0u8,
+        item_bites: 0u8,
+        entity_idx: 77u32,
+        shortcut_idx: 0u32,
+        shortcut_type: pworld.SHORTCUT_NORMAL,
+        pad0: 0u8,
+        pad1: 0u16,
+        path_first: pf,
+        path_len: 2u32,
+        path_pos: 0u32,
+        wait_ticks: 2u8,
+        pad2: 0u8,
+        pad3: 0u16,
+        dest_x: 5i32,
+        dest_y: 4i32,
+        dest_node_idx: -1i32,
+    })
+    Vec.push(inout sh.cooldowns, ShortcutCooldown.{
+        entity_kind: VESSEL_ENTITY_CREATURE,
+        entity_idx: 88u32,
+        ticks: 5u16,
+    })
+
+    // Calling try_enter_at_tile_full & set_cooldown must resync active counts before appending.
+    let sim_ty = rwc.pack_y_to_sim_ty(4i32, h)
+    let (entered, _) = ShortcutHandler.try_enter_at_tile_full(inout sh, in sc, in rm, VESSEL_ENTITY_PLAYER, 1u32, 0u8, 0u8, 2i32, sim_ty)
+    assert(entered)
+    assert(sh.active_vessels == 2u32)
+    assert(ShortcutHandler.is_in_vessel(in sh, VESSEL_ENTITY_CREATURE, 77u32))
+    assert(ShortcutHandler.is_in_vessel(in sh, VESSEL_ENTITY_PLAYER, 1u32))
+
+    ShortcutHandler.set_cooldown(inout sh, VESSEL_ENTITY_PLAYER, 2u32, 3u16)
+    assert(sh.active_cooldowns == 2u32)
+    assert(ShortcutHandler.is_on_cooldown(in sh, VESSEL_ENTITY_CREATURE, 88u32))
+    assert(ShortcutHandler.is_on_cooldown(in sh, VESSEL_ENTITY_PLAYER, 2u32))
+
+    // Stepping drains both vessels (which set 20-tick arrival cooldowns) and then all cooldowns cleanly to 0.
+    var cmds = Vec.[rcmd.RoomCmd].new()
+    for _ in 0u32..30u32 {
+        ShortcutHandler.step(inout sh, 0u32, 1u64, in sc, in rm, inout cmds)
+    }
+    assert(sh.active_vessels == 0u32)
+    assert(sh.active_cooldowns == 0u32)
+    assert(!ShortcutHandler.is_in_vessel(in sh, VESSEL_ENTITY_CREATURE, 77u32))
+    assert(!ShortcutHandler.is_on_cooldown(in sh, VESSEL_ENTITY_CREATURE, 88u32))
+
+    scen.Scenario.close(inout sc)
 }
