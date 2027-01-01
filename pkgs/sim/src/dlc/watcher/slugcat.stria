@@ -6,6 +6,7 @@
 
 module dlc/watcher/slugcat
 
+import ai/world as sw
 import dlc/mods as mods_mod
 import entities/items as items_mod
 import entities/player as player_mod
@@ -15,13 +16,40 @@ import std/math as math
 import world/cmd as rcmd
 import world/environment as env_mod
 
-pub const WATCHER_RIPPLE_SPACE_THRESHOLD: f32 = 3.0f32
+// Cleanly separated Ripple ability thresholds matching Player.cs:2521-2588, 13767:
+pub const WATCHER_DYNAMIC_WARP_RIPPLE: f32 = 2.0f32
+pub const WATCHER_LEVITATION_RIPPLE: f32 = 3.0f32
+pub const WATCHER_RIPPLE_SPACE_THRESHOLD: f32 = 5.0f32
 pub const WATCHER_CAMO_SIGHT_SCALE: f32 = 0.2f32
-pub const WATCHER_CAMO_DRAIN_RATE: f32 = 0.008f32
 pub const WATCHER_CAMO_RECHARGE_RATE: f32 = 0.012f32
+pub const WATCHER_WARP_FATIGUE_DECAY: f32 = 0.0005f32
 pub const WATCHER_WARP_CREATE_TICKS: u16 = 24u16
 
-// Steps Active Camouflage, Ripple Space, dynamic Warp Point creation trigger, and BigMoth glide lift for Watcher players.
+// Exact ripple-scaled camoLimit in ticks from Player.cs:2570-2588.
+@no_drop_alloc
+pub fn watcher_camo_limit_ticks(ripple_level: f32) -> f32 {
+    if ripple_level >= 5.0f32 {
+        return 4800.0f32
+    }
+    if ripple_level >= 4.0f32 {
+        return 3600.0f32
+    }
+    if ripple_level >= 2.0f32 {
+        return 2400.0f32
+    }
+    1600.0f32
+}
+
+// Effective camo limit reduced by warpFatigue (Player.cs:2590-2609).
+@no_drop_alloc
+pub fn watcher_usable_camo_limit(ripple_level: f32, warp_fatigue: f32) -> f32 {
+    let base_lim = watcher_camo_limit_ticks(ripple_level)
+    let fat = if math.is_finite_f32(warp_fatigue) { math.clamp_f32(warp_fatigue, 0.0f32, 1.0f32) } else { 0.0f32 }
+    math.max_f32(200.0f32, base_lim * (1.0f32 - (fat * 0.75f32)))
+}
+
+// Steps Active Camouflage (via dedicated spec input), Levitation (>=3.0), Ripple Space (>=5.0),
+// Dynamic Warp (>=2.0), WarpFatigue, Poison/Brine liquid hazards, Sentient Rot, and BigMoth glide.
 // Strictly no-op when mods.watcher == false!
 pub fn step_room_watcher_players(
     in mods: mods_mod.EnabledMods,
@@ -34,11 +62,39 @@ pub fn step_room_watcher_players(
     in shortcuts: env_mod.ShortcutHandler,
     inout out_cmds: Vec[rcmd.RoomCmd],
 ) needs Alloc {
+    step_room_watcher_players_with_hazards(
+        in mods,
+        room_idx,
+        gravity,
+        ripple_level,
+        env_mod.LIQUID_WATER,
+        0.0f32,
+        inout players,
+        inout chunks,
+        inout items,
+        in shortcuts,
+        inout out_cmds,
+    )
+}
+
+pub fn step_room_watcher_players_with_hazards(
+    in mods: mods_mod.EnabledMods,
+    room_idx: u32,
+    gravity: f32,
+    ripple_level: f32,
+    liquid_kind: u8,
+    sentient_rot: f32,
+    inout players: player_mod.PlayerStore,
+    inout chunks: pchunks.BodyChunkTable,
+    inout items: items_mod.ItemStore,
+    in shortcuts: env_mod.ShortcutHandler,
+    inout out_cmds: Vec[rcmd.RoomCmd],
+) needs Alloc {
     if !mods.watcher {
         return
     }
     let safe_grav = if math.is_finite_f32(gravity) { math.clamp_f32(gravity, 0.0f32, 3.0f32) } else { 0.9f32 }
-    let safe_ripple = if math.is_finite_f32(ripple_level) { math.clamp_f32(ripple_level, 1.0f32, 5.0f32) } else { 1.0f32 }
+    let safe_ripple = if math.is_finite_f32(ripple_level) { math.clamp_f32(ripple_level, 0.0f32, 5.0f32) } else { 0.0f32 }
     let n = Vec.len(players.players)
 
     for i in 0usize..n {
@@ -53,12 +109,75 @@ pub fn step_room_watcher_players(
 
         players.players[i].watcher.warp_create_triggered = false
 
-        if players.players[i].dead or players.players[i].pending_transfer or (players.players[i].stun_ticks > 0i32) or in_vessel or (!chunks_ok) {
+        if players.players[i].dead or players.players[i].pending_transfer or in_vessel or (!chunks_ok) {
             player_mod.WatcherPlayerState.clear_active_abilities(inout players.players[i].watcher)
             if chunks_ok and (!in_vessel) and (!players.players[i].pending_transfer) {
                 chunks.collide_with_objects[hi] = true
                 chunks.collide_with_objects[bi] = true
             }
+            continue
+        }
+
+        // Poison & Brine liquid hazards and Sentient Rot room drag apply even while stunned (so Brine stun doesn't stop Brine damage!).
+        if !players.players[i].watcher.in_ripple_space {
+            let sub = math.max_f32(chunks.submersion[hi], chunks.submersion[bi])
+            if (liquid_kind == env_mod.LIQUID_POISON) and (sub > 0.25f32) {
+                let cur_p = if math.is_finite_f32(players.players[i].watcher.poison_level) { players.players[i].watcher.poison_level } else { 0.0f32 }
+                let next_p = math.min_f32(1.0f32, cur_p + (sub * 0.025f32))
+                players.players[i].watcher.poison_level = next_p
+                if players.players[i].watcher.slow_ticks < 20u16 {
+                    players.players[i].watcher.slow_ticks = 20u16
+                }
+                if next_p >= 1.0f32 {
+                    players.players[i].dead = true
+                    players.players[i].body_mode = player_mod.BodyModeIndex.Dead
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                        room_idx: room_idx,
+                        killer_id: 0xFFFF_FFF9u32,
+                        victim_kind: sw.KID_SLUGCAT,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                    }))
+                    continue
+                }
+            } else if players.players[i].watcher.poison_level > 0.0f32 {
+                players.players[i].watcher.poison_level = math.max_f32(0.0f32, players.players[i].watcher.poison_level - 0.004f32)
+            }
+
+            if (liquid_kind == env_mod.LIQUID_BRINE) and (sub > 0.2f32) {
+                let cur_b = if math.is_finite_f32(players.players[i].watcher.brine_damage) { players.players[i].watcher.brine_damage } else { 0.0f32 }
+                let next_b = math.min_f32(1.0f32, cur_b + (sub * 0.06f32))
+                players.players[i].watcher.brine_damage = next_b
+                if players.players[i].stun_ticks < 15i32 {
+                    players.players[i].stun_ticks = 15i32
+                }
+                if next_b >= 1.0f32 {
+                    players.players[i].dead = true
+                    players.players[i].body_mode = player_mod.BodyModeIndex.Dead
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.RecordKill(rcmd.RecordKillCmd.{
+                        room_idx: room_idx,
+                        killer_id: 0xFFFF_FFF8u32,
+                        victim_kind: sw.KID_SLUGCAT,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                    }))
+                    continue
+                }
+            } else if players.players[i].watcher.brine_damage > 0.0f32 {
+                players.players[i].watcher.brine_damage = math.max_f32(0.0f32, players.players[i].watcher.brine_damage - 0.01f32)
+            }
+
+            if math.is_finite_f32(sentient_rot) and (sentient_rot > 0.1f32) {
+                let drag = math.clamp_f32(1.0f32 - (sentient_rot * 0.08f32), 0.85f32, 1.0f32)
+                chunks.vel_x[bi] = chunks.vel_x[bi] * drag
+                chunks.vel_x[hi] = chunks.vel_x[hi] * drag
+            }
+        }
+
+        if players.players[i].stun_ticks > 0i32 {
+            player_mod.WatcherPlayerState.clear_active_abilities(inout players.players[i].watcher)
+            chunks.collide_with_objects[hi] = true
+            chunks.collide_with_objects[bi] = true
             continue
         }
 
@@ -95,27 +214,74 @@ pub fn step_room_watcher_players(
             players.players[i].watcher.camo_cooldown = players.players[i].watcher.camo_cooldown - 1u16
         }
 
+        // Decay warp_fatigue slowly when not actively camouflaged.
+        let cur_fat = if math.is_finite_f32(players.players[i].watcher.warp_fatigue) {
+            math.clamp_f32(players.players[i].watcher.warp_fatigue, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        players.players[i].watcher.warp_fatigue = if !players.players[i].watcher.camo_active {
+            math.max_f32(0.0f32, cur_fat - WATCHER_WARP_FATIGUE_DECAY)
+        } else {
+            cur_fat
+        }
+
         let prev_camo = players.players[i].watcher.camo_active
         let prev_ripple = players.players[i].watcher.in_ripple_space
-        let mp_down = players.players[i].input.mp
+        // Dedicated spec input triggers Watcher abilities (Player.cs:2615, 2640) — NOT map button (mp)!
+        let spec_down = players.players[i].input.spec
         let cur_charge = if math.is_finite_f32(players.players[i].watcher.camo_charge) {
             math.clamp_f32(players.players[i].watcher.camo_charge, 0.0f32, 1.0f32)
         } else {
             0.0f32
         }
 
-        // Active Camouflage: hold mp (map/ability) while charge > 0.05 and off cooldown.
-        if mp_down and (players.players[i].watcher.camo_cooldown == 0u16) and (cur_charge > 0.05f32) {
+        // Dynamic Warp Creation (ripple >= 2.0 OR carrying KarmaFlower): hold spec + Up while grounded, swimming, or zero-G
+        // and not mid-air levitating/camouflaged (Player.cs:2611-2621, 2640)!
+        var flower_slot: usize = 2usize
+        for g in 0usize..2usize {
+            let gh = players.players[i].grasps[g]
+            if items_mod.ItemStore.is_handle_mode(in items, gh, items_mod.ItemMode.Carried) {
+                if items_mod.item_kind_to_u8(items.kind[usize.from(gh.idx)]) == items_mod.item_kind_to_u8(items_mod.ItemKind.KarmaFlower) {
+                    flower_slot = g
+                    break
+                }
+            }
+        }
+        let grounded_or_swim = (chunks.contact_y[bi] == -1i8) or (chunks.contact_y[hi] == -1i8) or (chunks.submersion[bi] > 0.3f32) or (safe_grav <= 0.15f32)
+        let can_create_warp = (safe_ripple >= WATCHER_DYNAMIC_WARP_RIPPLE) or (flower_slot < 2usize)
+        let wants_dynamic_warp = can_create_warp and grounded_or_swim and (!prev_camo) and spec_down and (players.players[i].input.y > 0i8) and (players.players[i].input.x == 0i8)
+        if wants_dynamic_warp {
+            players.players[i].watcher.warp_hold_ticks = players.players[i].watcher.warp_hold_ticks + 1u16
+            if players.players[i].watcher.warp_hold_ticks >= WATCHER_WARP_CREATE_TICKS {
+                players.players[i].watcher.warp_hold_ticks = 0u16
+                players.players[i].watcher.warp_create_triggered = true
+                // Creating a dynamic warp adds warp_fatigue (Player.cs:2598-2606).
+                players.players[i].watcher.warp_fatigue = math.min_f32(1.0f32, players.players[i].watcher.warp_fatigue + 0.35f32)
+                if (safe_ripple < WATCHER_DYNAMIC_WARP_RIPPLE) and (flower_slot < 2usize) {
+                    let fh = players.players[i].grasps[flower_slot]
+                    items_mod.ItemStore.despawn(inout items, inout chunks, fh.idx)
+                    players.players[i].grasps[flower_slot] = items_mod.ItemHandle.invalid()
+                }
+            }
+        } else {
+            players.players[i].watcher.warp_hold_ticks = 0u16
+        }
+
+        // Active Camouflage: hold spec (when not charging a grounded Dynamic Warp) while charge > 0.05 and off cooldown.
+        if spec_down and (!wants_dynamic_warp) and (players.players[i].watcher.camo_cooldown == 0u16) and (cur_charge > 0.05f32) {
             players.players[i].watcher.camo_active = true
-        } else if (!mp_down) or (cur_charge <= 0.01f32) {
+        } else if (!spec_down) or wants_dynamic_warp or (cur_charge <= 0.01f32) {
             if prev_camo and (cur_charge <= 0.01f32) {
                 players.players[i].watcher.camo_cooldown = 32u16
             }
             players.players[i].watcher.camo_active = false
         }
 
+        let usable_lim = watcher_usable_camo_limit(safe_ripple, players.players[i].watcher.warp_fatigue)
+        let drain_rate = 16.0f32 / usable_lim
         if players.players[i].watcher.camo_active {
-            players.players[i].watcher.camo_charge = math.max_f32(0.0f32, cur_charge - WATCHER_CAMO_DRAIN_RATE)
+            players.players[i].watcher.camo_charge = math.max_f32(0.0f32, cur_charge - drain_rate)
             if players.players[i].watcher.camo_charge <= 0.0f32 {
                 players.players[i].watcher.camo_active = false
                 players.players[i].watcher.camo_cooldown = 32u16
@@ -145,8 +311,12 @@ pub fn step_room_watcher_players(
             }))
         }
 
-        // Ripple Space activates while camouflaged at ripple_level >= 3.0!
+        // Separated Ripple thresholds:
+        // - Levitation: ripple >= 3.0 while camouflaged (Player.cs:2521 CanLevitate)
+        // - Ripple Space: ripple >= 5.0 while camouflaged (Player.cs:13767)
+        let now_lev = players.players[i].watcher.camo_active and (safe_ripple >= WATCHER_LEVITATION_RIPPLE)
         let now_ripple = players.players[i].watcher.camo_active and (safe_ripple >= WATCHER_RIPPLE_SPACE_THRESHOLD)
+        players.players[i].watcher.levitating = now_lev
         players.players[i].watcher.in_ripple_space = now_ripple
         if now_ripple and (!prev_ripple) {
             Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
@@ -174,52 +344,27 @@ pub fn step_room_watcher_players(
         }
         players.players[i].watcher.camo_alpha = rwc.lerp(cur_alpha, target_alpha, 0.28f32)
 
-        // Ripple Space physics: 0.25x gravity levitation (+0.75 * grav counter-lift) and phasing past physical creatures!
-        if now_ripple {
+        // Levitation physics (ripple >= 3.0): 0.25x gravity counter-lift!
+        if now_lev {
             let anti_grav = safe_grav * 0.75f32
             let lift_ctrl = f32.from(players.players[i].input.y) * 0.55f32
             let hvy = if math.is_finite_f32(chunks.vel_y[hi]) { chunks.vel_y[hi] } else { 0.0f32 }
             let bvy = if math.is_finite_f32(chunks.vel_y[bi]) { chunks.vel_y[bi] } else { 0.0f32 }
             chunks.vel_y[hi] = math.clamp_f32(hvy + anti_grav + lift_ctrl, -6.0f32, 8.0f32)
             chunks.vel_y[bi] = math.clamp_f32(bvy + anti_grav + lift_ctrl, -6.0f32, 8.0f32)
+        }
+        // Ripple Space phasing (ripple >= 5.0): phase past physical creatures!
+        if now_ripple {
             chunks.collide_with_objects[hi] = false
             chunks.collide_with_objects[bi] = false
         } else {
             chunks.collide_with_objects[hi] = true
             chunks.collide_with_objects[bi] = true
         }
-
-        // Dynamic Warp Creation: hold Up + Grab + Ability while in Ripple Space OR carrying a KarmaFlower!
-        var flower_slot: usize = 2usize
-        for g in 0usize..2usize {
-            let gh = players.players[i].grasps[g]
-            if items_mod.ItemStore.is_handle_mode(in items, gh, items_mod.ItemMode.Carried) {
-                if items_mod.item_kind_to_u8(items.kind[usize.from(gh.idx)]) == items_mod.item_kind_to_u8(items_mod.ItemKind.KarmaFlower) {
-                    flower_slot = g
-                    break
-                }
-            }
-        }
-        let can_create_warp = now_ripple or (flower_slot < 2usize)
-        if can_create_warp and mp_down and players.players[i].input.pckp and (players.players[i].input.y > 0i8) {
-            players.players[i].watcher.warp_hold_ticks = players.players[i].watcher.warp_hold_ticks + 1u16
-            if players.players[i].watcher.warp_hold_ticks >= WATCHER_WARP_CREATE_TICKS {
-                players.players[i].watcher.warp_hold_ticks = 0u16
-                players.players[i].watcher.warp_create_triggered = true
-                // Consume KarmaFlower if creating a dynamic warp below Ripple Space level!
-                if (!now_ripple) and (flower_slot < 2usize) {
-                    let fh = players.players[i].grasps[flower_slot]
-                    items_mod.ItemStore.despawn(inout items, inout chunks, fh.idx)
-                    players.players[i].grasps[flower_slot] = items_mod.ItemHandle.invalid()
-                }
-            }
-        } else {
-            players.players[i].watcher.warp_hold_ticks = 0u16
-        }
     }
 }
 
-test "watcher camo charge ripple space levitation phasing dynamic warp creation and gating" {
+test "watcher camo via spec ripple thresholds 2 3 5 warp fatigue and gating" {
     var chunks = pchunks.BodyChunkTable.new()
     var items = items_mod.ItemStore.new()
     var players = player_mod.PlayerStore.new()
@@ -227,45 +372,68 @@ test "watcher camo charge ripple space levitation phasing dynamic warp creation 
     var cmds = Vec.[rcmd.RoomCmd].new()
 
     let pi = player_mod.PlayerStore.spawn(inout players, inout chunks, 0u32, player_mod.SlugcatClass.Watcher, 120.0f32, 80.0f32, 2i32)
-    players.players[pi].input.mp = true
 
-    // 1. Strictly no-op when mods.watcher == false!
+    // 1. Holding map (mp=true) must NOT trigger camo; only spec triggers camo!
+    let w_mods = mods_mod.EnabledMods.watcher()
+    players.players[pi].input.mp = true
+    players.players[pi].input.spec = false
+    step_room_watcher_players(in w_mods, 0u32, 0.9f32, 5.0f32, inout players, inout chunks, inout items, in shortcuts, inout cmds)
+    assert((!players.players[pi].watcher.camo_active) and (!players.players[pi].watcher.levitating) and (!players.players[pi].watcher.in_ripple_space))
+    players.players[pi].input.mp = false
+    players.players[pi].input.spec = true
+
+    // 2. Strictly no-op when mods.watcher == false!
     let off_mods = mods_mod.EnabledMods.vanilla()
-    step_room_watcher_players(in off_mods, 0u32, 0.9f32, 4.0f32, inout players, inout chunks, inout items, in shortcuts, inout cmds)
+    step_room_watcher_players(in off_mods, 0u32, 0.9f32, 5.0f32, inout players, inout chunks, inout items, in shortcuts, inout cmds)
     assert((!players.players[pi].watcher.camo_active) and (!players.players[pi].watcher.in_ripple_space) and (Vec.len(cmds) == 0usize))
 
-    // 2. Active Camouflage at ripple 1.5 drains charge and lowers camo_alpha without entering Ripple Space!
-    let w_mods = mods_mod.EnabledMods.watcher()
+    // 3. Ripple 1.5: camo active, NO dynamic warp, NO levitation, NO Ripple Space!
     for _ in 0u32..15u32 {
         step_room_watcher_players(in w_mods, 0u32, 0.9f32, 1.5f32, inout players, inout chunks, inout items, in shortcuts, inout cmds)
     }
-    assert(players.players[pi].watcher.camo_active and (!players.players[pi].watcher.in_ripple_space))
-    assert((players.players[pi].watcher.camo_charge < 0.9f32) and (players.players[pi].watcher.camo_alpha < 0.35f32))
+    assert(players.players[pi].watcher.camo_active and (!players.players[pi].watcher.levitating) and (!players.players[pi].watcher.in_ripple_space))
+    assert((players.players[pi].watcher.camo_charge < 0.95f32) and (players.players[pi].watcher.camo_alpha < 0.35f32))
 
-    // 3. At ripple >= 3.0 enters Ripple Space: levitation velocity + creature phasing (collide_with_objects == false)!
+    // 4. Ripple 2.0: Grounded spec + Up (when not camouflaged) triggers Dynamic Warp and builds warp_fatigue,
+    // without entering Camo, Levitation, or Ripple Space!
     let bi = usize.from(players.players[pi].body_chunk)
-    chunks.vel_y[bi] = 0.0f32
+    players.players[pi].input.spec = false
+    step_room_watcher_players(in w_mods, 0u32, 0.9f32, 2.0f32, inout players, inout chunks, inout items, in shortcuts, inout cmds)
+    chunks.contact_y[bi] = -1i8
+    players.players[pi].input.spec = true
     players.players[pi].input.y = 1i8
-    players.players[pi].input.pckp = true
     var saw_warp_trigger = false
-    for _ in 0u32..30u32 {
-        step_room_watcher_players(in w_mods, 0u32, 0.9f32, 3.5f32, inout players, inout chunks, inout items, in shortcuts, inout cmds)
+    for _ in 0u32..26u32 {
+        step_room_watcher_players(in w_mods, 0u32, 0.9f32, 2.0f32, inout players, inout chunks, inout items, in shortcuts, inout cmds)
         if players.players[pi].watcher.warp_create_triggered {
             saw_warp_trigger = true
         }
     }
-    assert(players.players[pi].watcher.in_ripple_space)
-    assert((!chunks.collide_with_objects[bi]) and (chunks.vel_y[bi] > 0.5f32))
-    assert(saw_warp_trigger)
+    assert(saw_warp_trigger and (players.players[pi].watcher.warp_fatigue >= 0.3f32))
+    assert((!players.players[pi].watcher.camo_active) and (!players.players[pi].watcher.levitating) and (!players.players[pi].watcher.in_ripple_space))
+    assert(watcher_usable_camo_limit(2.0f32, players.players[pi].watcher.warp_fatigue) < watcher_camo_limit_ticks(2.0f32))
 
-    // 4. Releasing mp exits camo & restores collide_with_objects + recharges camo_charge!
+    // 5. Ripple 3.0 mid-air (contact_y == 0): spec + Up activates Camo + Levitation (NOT Dynamic Warp!), STILL NOT Ripple Space!
+    chunks.contact_y[bi] = 0i8
+    chunks.vel_y[bi] = 0.0f32
+    players.players[pi].input.y = 1i8
+    step_room_watcher_players(in w_mods, 0u32, 0.9f32, 3.0f32, inout players, inout chunks, inout items, in shortcuts, inout cmds)
+    assert(players.players[pi].watcher.levitating and (!players.players[pi].watcher.in_ripple_space) and (players.players[pi].watcher.warp_hold_ticks == 0u16))
+    assert(chunks.collide_with_objects[bi] and (chunks.vel_y[bi] > 0.5f32))
+
+    // 6. Ripple 5.0: Ripple Space activates with creature phasing (collide_with_objects == false)!
+    step_room_watcher_players(in w_mods, 0u32, 0.9f32, 5.0f32, inout players, inout chunks, inout items, in shortcuts, inout cmds)
+    assert(players.players[pi].watcher.levitating and players.players[pi].watcher.in_ripple_space)
+    assert(!chunks.collide_with_objects[bi])
+
+    // 7. Releasing spec exits camo & restores collide_with_objects + recharges camo_charge & decays warp_fatigue!
     let c_before = players.players[pi].watcher.camo_charge
-    players.players[pi].input.mp = false
-    players.players[pi].input.pckp = false
+    let f_before = players.players[pi].watcher.warp_fatigue
+    players.players[pi].input.spec = false
     players.players[pi].input.y = 0i8
     for _ in 0u32..10u32 {
-        step_room_watcher_players(in w_mods, 0u32, 0.9f32, 3.5f32, inout players, inout chunks, inout items, in shortcuts, inout cmds)
+        step_room_watcher_players(in w_mods, 0u32, 0.9f32, 5.0f32, inout players, inout chunks, inout items, in shortcuts, inout cmds)
     }
-    assert((!players.players[pi].watcher.camo_active) and (!players.players[pi].watcher.in_ripple_space))
-    assert(chunks.collide_with_objects[bi] and (players.players[pi].watcher.camo_charge > c_before))
+    assert((!players.players[pi].watcher.camo_active) and (!players.players[pi].watcher.levitating) and (!players.players[pi].watcher.in_ripple_space))
+    assert(chunks.collide_with_objects[bi] and (players.players[pi].watcher.camo_charge > c_before) and (players.players[pi].watcher.warp_fatigue < f_before))
 }

@@ -1,0 +1,1094 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Room world visuals (Track 3 parity): zero-steady-state-allocation rendering passes for
+// CustomDecal quads, CoralStem/CoralNeuron/CoralCircuit iterator organisms, SkyDandelion drifting
+// seeds, Snow/Blizzard weather particles, and BackgroundScene parallax silhouette layers.
+
+module world/visuals
+
+import core/types as ct
+import creatures/helpers as cr_h
+import pack/atlases as patlas
+import pack/audio as paudio
+import pack/images as pimg
+import pack/screens as pscr
+import pack/world as pworld
+import scenario as scen
+import sim/math/custom as rwc
+import stage/stage as stg
+import std/math as math
+import std/mem as mem
+import std/text/str as str_mod
+
+pub const CORAL_KIND_STEM: u8 = 0u8
+pub const CORAL_KIND_NEURON: u8 = 1u8
+pub const CORAL_KIND_CIRCUIT: u8 = 2u8
+pub const CORAL_KIND_MYCELIA: u8 = 3u8
+
+pub const BG_SCENE_NONE: u8 = 0u8
+pub const BG_SCENE_ABOVE_CLOUDS: u8 = 1u8
+pub const BG_SCENE_ROOFTOP: u8 = 2u8
+pub const BG_SCENE_DEEP_PROCESSING: u8 = 3u8
+pub const BG_SCENE_ANCIENT_URBAN: u8 = 4u8
+pub const BG_SCENE_HORIZON: u8 = 5u8
+
+pub const MAX_SKY_DANDELIONS: usize = 32usize
+pub const MAX_SNOW_PARTICLES: usize = 64usize
+pub const MAX_ROOM_DECALS: usize = 128usize
+pub const MAX_ROOM_CORALS: usize = 128usize
+pub const MAX_ROOM_SNOW_ZONES: usize = 64usize
+pub const MAX_ROOM_PO_SCAN: u32 = 2048u32
+pub const MAX_ROOM_EFFECT_SCAN: usize = 256usize
+
+@flat
+pub struct CachedCustomDecal {
+    p0_x: f32,
+    p0_y: f32,
+    p1_x: f32,
+    p1_y: f32,
+    p2_x: f32,
+    p2_y: f32,
+    p3_x: f32,
+    p3_y: f32,
+    v_alpha: [f32; 4],
+    v_depth: [f32; 4],
+    from_depth: f32,
+    to_depth: f32,
+    noise: f32,
+    tint_seed: u32,
+}
+
+@flat
+pub struct CachedCoralNode {
+    kind: u8,
+    pad0: u8,
+    pad1: u16,
+    x: f32,
+    y_up: f32,
+    hx: f32,
+    hy: f32,
+    radius: f32,
+    seed: u32,
+}
+
+@flat
+pub struct CachedSnowZone {
+    x: f32,
+    y_up: f32,
+    radius: f32,
+    intensity: f32,
+    is_blizzard: bool,
+    pad0: u8,
+    pad1: u16,
+}
+
+pub struct RoomWorldVisuals {
+    decals: Vec[CachedCustomDecal],
+    corals: Vec[CachedCoralNode],
+    snow_zones: Vec[CachedSnowZone],
+    sky_dandelion_intensity: f32,
+    snow_intensity: f32,
+    blizzard_intensity: f32,
+    bg_scene_kind: u8,
+    bg_clouds_amount: f32,
+    bg_horizon_y: f32,
+    room_seed: u32,
+    room_w_px: f32,
+    room_h_px: f32,
+}
+
+fn vis_tilde_field(s: Str, field_idx: usize) -> Str {
+    let n = Slice.len(s)
+    var cur: usize = 0usize
+    var start: usize = 0usize
+    var i: usize = 0usize
+    loop {
+        if i > n { break }
+        if (i == n) or (s[i] == 126u8) {
+            if cur == field_idx {
+                return str_mod.trim(Slice.sub(s, start, i))
+            }
+            cur = cur + 1usize
+            start = i + 1usize
+        }
+        i = i + 1usize
+    }
+    ""
+}
+
+fn vis_parse_f32(s: Str, fallback: f32) -> f32 {
+    let n = Slice.len(s)
+    if n == 0usize { return fallback }
+    var idx: usize = 0usize
+    var neg = false
+    if s[0usize] == 45u8 {
+        neg = true
+        idx = 1usize
+    } else if s[0usize] == 43u8 {
+        idx = 1usize
+    }
+    var int_p: f64 = 0.0
+    var frac_p: f64 = 0.0
+    var frac_div: f64 = 1.0
+    var in_frac = false
+    var digits: usize = 0usize
+    loop {
+        if idx >= n { break }
+        let c = s[idx]
+        if (c >= 48u8) and (c <= 57u8) {
+            let d = f64.from(c - 48u8)
+            if in_frac {
+                frac_div = frac_div * 10.0
+                frac_p = frac_p + (d / frac_div)
+            } else {
+                int_p = (int_p * 10.0) + d
+            }
+            digits = digits + 1usize
+        } else if (c == 46u8) and (!in_frac) {
+            in_frac = true
+        } else {
+            break
+        }
+        idx = idx + 1usize
+    }
+    if digits == 0usize { return fallback }
+    let v = f32.trunc(int_p + frac_p)
+    if !math.is_finite_f32(v) { return fallback }
+    if neg { -v } else { v }
+}
+
+fn hash_str_u32(s: Str) -> u32 {
+    var h: u32 = 2166136261u32
+    for i in 0usize..Slice.len(s) {
+        h = (h ^ u32.from(s[i])) *% 16777619u32
+    }
+    h
+}
+
+fn wrap_unit(v: f32) -> f32 {
+    if !math.is_finite_f32(v) {
+        return 0.0f32
+    }
+    let f = v - math.floor_f32(v)
+    if f < 0.0f32 { f + 1.0f32 } else { f }
+}
+
+// Parses CustomDecal PlacedObject data matching PlacedObject.cs:804-916:
+// h0x~h0y~h1x~h1y~h2x~h2y~panelX~panelY~fromDepth~toDepth~noise~imageName~v0a~v0d~v1a~v1d~v2a~v2d~v3a~v3d
+pub fn parse_custom_decal(po_x: f32, po_y: f32, params: Str) -> CachedCustomDecal {
+    let sx = if math.is_finite_f32(po_x) { po_x } else { 0.0f32 }
+    let sy = if math.is_finite_f32(po_y) { po_y } else { 0.0f32 }
+    let h0x = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 0usize), 0.0f32), -4096.0f32, 4096.0f32)
+    let h0y = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 1usize), 80.0f32), -4096.0f32, 4096.0f32)
+    let h1x = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 2usize), 80.0f32), -4096.0f32, 4096.0f32)
+    let h1y = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 3usize), 80.0f32), -4096.0f32, 4096.0f32)
+    let h2x = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 4usize), 80.0f32), -4096.0f32, 4096.0f32)
+    let h2y = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 5usize), 0.0f32), -4096.0f32, 4096.0f32)
+    let p1x = if math.is_finite_f32(sx + h0x) { sx + h0x } else { sx }
+    let p1y = if math.is_finite_f32(sy + h0y) { sy + h0y } else { sy }
+    let p2x = if math.is_finite_f32(sx + h1x) { sx + h1x } else { sx }
+    let p2y = if math.is_finite_f32(sy + h1y) { sy + h1y } else { sy }
+    let p3x = if math.is_finite_f32(sx + h2x) { sx + h2x } else { sx }
+    let p3y = if math.is_finite_f32(sy + h2y) { sy + h2y } else { sy }
+    let from_d = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 8usize), 0.0f32), 0.0f32, 1.0f32)
+    let raw_to_d = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 9usize), 1.0f32), 0.0f32, 1.0f32)
+    let to_d = math.max_f32(from_d, raw_to_d)
+    let noise = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 10usize), 0.0f32), 0.0f32, 1.0f32)
+    let img_name = vis_tilde_field(params, 11usize)
+    let v0a = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 12usize), 0.85f32), 0.0f32, 1.0f32)
+    let v0d = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 13usize), from_d), 0.0f32, 1.0f32)
+    let v1a = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 14usize), 0.85f32), 0.0f32, 1.0f32)
+    let v1d = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 15usize), from_d), 0.0f32, 1.0f32)
+    let v2a = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 16usize), 0.85f32), 0.0f32, 1.0f32)
+    let v2d = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 17usize), to_d), 0.0f32, 1.0f32)
+    let v3a = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 18usize), 0.85f32), 0.0f32, 1.0f32)
+    let v3d = math.clamp_f32(vis_parse_f32(vis_tilde_field(params, 19usize), to_d), 0.0f32, 1.0f32)
+
+    CachedCustomDecal.{
+        p0_x: sx,
+        p0_y: sy,
+        p1_x: p1x,
+        p1_y: p1y,
+        p2_x: p2x,
+        p2_y: p2y,
+        p3_x: p3x,
+        p3_y: p3y,
+        v_alpha: [v0a, v1a, v2a, v3a],
+        v_depth: [v0d, v1d, v2d, v3d],
+        from_depth: from_d,
+        to_depth: to_d,
+        noise: noise,
+        tint_seed: hash_str_u32(img_name),
+    }
+}
+
+impl RoomWorldVisuals {
+    pub fn new() -> Self {
+        Self.{
+            decals: Vec.[CachedCustomDecal].new(),
+            corals: Vec.[CachedCoralNode].new(),
+            snow_zones: Vec.[CachedSnowZone].new(),
+            sky_dandelion_intensity: 0.0f32,
+            snow_intensity: 0.0f32,
+            blizzard_intensity: 0.0f32,
+            bg_scene_kind: BG_SCENE_NONE,
+            bg_clouds_amount: 0.0f32,
+            bg_horizon_y: 420.0f32,
+            room_seed: 1u32,
+            room_w_px: ct.CANONICAL_WIDTH,
+            room_h_px: ct.CANONICAL_HEIGHT,
+        }
+    }
+
+    pub fn clear(inout self: Self) {
+        Vec.clear(inout self.decals)
+        Vec.clear(inout self.corals)
+        Vec.clear(inout self.snow_zones)
+        self.sky_dandelion_intensity = 0.0f32
+        self.snow_intensity = 0.0f32
+        self.blizzard_intensity = 0.0f32
+        self.bg_scene_kind = BG_SCENE_NONE
+        self.bg_clouds_amount = 0.0f32
+        self.bg_horizon_y = 420.0f32
+    }
+
+    // Rebuilds all static room visual caches once on room load (zero allocs during draw_*!).
+    pub fn rebuild_for_room(
+        inout self: Self,
+        in scenario: scen.Scenario,
+        room_idx: u32,
+        in rm: pworld.RoomEntry,
+        in settings: pworld.RoomSettingsEntry,
+    ) needs Alloc {
+        Self.clear(inout self)
+        self.room_seed = rwc.lowbias32(room_idx ^ 0x5649_5355u32)
+        self.room_w_px = math.max_f32(rwc.TILE_SIZE, f32.from(rm.width) * rwc.TILE_SIZE)
+        self.room_h_px = math.max_f32(rwc.TILE_SIZE, f32.from(rm.height) * rwc.TILE_SIZE)
+        self.bg_clouds_amount = if math.is_finite_f32(settings.clouds) { math.clamp_f32(settings.clouds, 0.0f32, 1.0f32) } else { 0.0f32 }
+
+        if settings.danger_type == pworld.DANGER_BLIZZARD {
+            let ri = if math.is_finite_f32(settings.rain_intensity) { math.clamp_f32(settings.rain_intensity, 0.25f32, 1.0f32) } else { 0.65f32 }
+            self.blizzard_intensity = math.max_f32(self.blizzard_intensity, ri)
+            self.snow_intensity = math.max_f32(self.snow_intensity, 0.45f32)
+        }
+
+        // 1. Parse RoomEffects for SkyDandelions, Snow, Blizzard, and BackgroundScene cues.
+        if rm.effect_count > 0u32 {
+            let effs = scen.Scenario.room_effects(in scenario, room_idx) catch |_| Vec.[pworld.RoomEffectEntry].new()
+            let eff_lim = if Vec.len(effs) > MAX_ROOM_EFFECT_SCAN { MAX_ROOM_EFFECT_SCAN } else { Vec.len(effs) }
+            for ei in 0usize..eff_lim {
+                let eff = effs[ei]
+                let amt = if math.is_finite_f32(eff.amount) { math.clamp_f32(eff.amount, 0.0f32, 1.0f32) } else { 0.0f32 }
+                if amt <= 0.001f32 { continue }
+                let ename_s = scen.Scenario.world_string(in scenario, eff.type_name_off, eff.type_name_len) catch |_| String.new()
+                let es = String.as_str(ename_s)
+                if str_mod.eq_ignore_ascii_case(es, "SkyDandelions") {
+                    self.sky_dandelion_intensity = math.max_f32(self.sky_dandelion_intensity, amt)
+                } else if str_mod.eq_ignore_ascii_case(es, "Snow") or str_mod.eq_ignore_ascii_case(es, "SnowFall") or str_mod.eq_ignore_ascii_case(es, "LightSnow") {
+                    self.snow_intensity = math.max_f32(self.snow_intensity, amt)
+                } else if str_mod.eq_ignore_ascii_case(es, "Blizzard") or str_mod.eq_ignore_ascii_case(es, "LocalBlizzard") or str_mod.eq_ignore_ascii_case(es, "HeavySnow") {
+                    self.blizzard_intensity = math.max_f32(self.blizzard_intensity, amt)
+                    self.snow_intensity = math.max_f32(self.snow_intensity, amt * 0.8f32)
+                } else if str_mod.eq_ignore_ascii_case(es, "AboveCloudsView") {
+                    self.bg_scene_kind = BG_SCENE_ABOVE_CLOUDS
+                } else if str_mod.eq_ignore_ascii_case(es, "RoofTopView") {
+                    self.bg_scene_kind = BG_SCENE_ROOFTOP
+                }
+            }
+        }
+
+        // 2. Parse PlacedObjects: CustomDecal, CoralStem/CoralNeuron/CoralCircuit, DandelionPatch, SnowSource/LocalBlizzard, BackgroundScene triggers.
+        let po_lim = if rm.placed_obj_count > MAX_ROOM_PO_SCAN { MAX_ROOM_PO_SCAN } else { rm.placed_obj_count }
+        for pi in 0u32..po_lim {
+            let po = scen.Scenario.placed_object(in scenario, rm.placed_obj_first + pi) catch |_| { continue }
+            if (!math.is_finite_f32(po.x)) or (!math.is_finite_f32(po.y)) { continue }
+            let tname_s = scen.Scenario.world_string(in scenario, po.type_name_off, po.type_name_len) catch |_| String.new()
+            let ts = String.as_str(tname_s)
+            let pstr_s = if po.params_len > 0u32 {
+                scen.Scenario.world_string(in scenario, po.params_off, po.params_len) catch |_| String.new()
+            } else {
+                String.new()
+            }
+            let ps = String.as_str(pstr_s)
+
+            if str_mod.eq_ignore_ascii_case(ts, "CustomDecal") {
+                if Vec.len(self.decals) < MAX_ROOM_DECALS {
+                    Vec.push(inout self.decals, parse_custom_decal(po.x, po.y, ps))
+                }
+            } else if str_mod.eq_ignore_ascii_case(ts, "CoralStem") or str_mod.eq_ignore_ascii_case(ts, "CoralStemWithNeurons") {
+                if Vec.len(self.corals) < MAX_ROOM_CORALS {
+                    let hx = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 0usize), 0.0f32), -360.0f32, 360.0f32)
+                    let hy = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 1usize), 96.0f32), -360.0f32, 360.0f32)
+                    let rad = math.clamp_f32(math.sqrt_f32((hx * hx) + (hy * hy)), 28.0f32, 360.0f32)
+                    Vec.push(inout self.corals, CachedCoralNode.{
+                        kind: CORAL_KIND_STEM,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                        x: po.x,
+                        y_up: po.y,
+                        hx: hx,
+                        hy: hy,
+                        radius: rad,
+                        seed: rwc.lowbias32(self.room_seed ^ pi),
+                    })
+                }
+            } else if str_mod.eq_ignore_ascii_case(ts, "CoralNeuron") {
+                if Vec.len(self.corals) < MAX_ROOM_CORALS {
+                    let hx = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 0usize), 0.0f32), -360.0f32, 360.0f32)
+                    let hy = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 1usize), 64.0f32), -360.0f32, 360.0f32)
+                    let rad = math.clamp_f32(math.sqrt_f32((hx * hx) + (hy * hy)), 24.0f32, 280.0f32)
+                    Vec.push(inout self.corals, CachedCoralNode.{
+                        kind: CORAL_KIND_NEURON,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                        x: po.x,
+                        y_up: po.y,
+                        hx: hx,
+                        hy: hy,
+                        radius: rad,
+                        seed: rwc.lowbias32(self.room_seed ^ (pi *% 37u32)),
+                    })
+                }
+            } else if str_mod.eq_ignore_ascii_case(ts, "CoralCircuit") {
+                if Vec.len(self.corals) < MAX_ROOM_CORALS {
+                    let hx = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 0usize), 72.0f32), -360.0f32, 360.0f32)
+                    let hy = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 1usize), 48.0f32), -360.0f32, 360.0f32)
+                    let rad = math.clamp_f32(math.sqrt_f32((hx * hx) + (hy * hy)), 28.0f32, 320.0f32)
+                    Vec.push(inout self.corals, CachedCoralNode.{
+                        kind: CORAL_KIND_CIRCUIT,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                        x: po.x,
+                        y_up: po.y,
+                        hx: hx,
+                        hy: hy,
+                        radius: rad,
+                        seed: rwc.lowbias32(self.room_seed ^ (pi *% 73u32)),
+                    })
+                }
+            } else if str_mod.eq_ignore_ascii_case(ts, "WallMycelia") {
+                if Vec.len(self.corals) < MAX_ROOM_CORALS {
+                    let hx = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 0usize), 0.0f32), -360.0f32, 360.0f32)
+                    let hy = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 1usize), 60.0f32), -360.0f32, 360.0f32)
+                    let rad = math.clamp_f32(math.sqrt_f32((hx * hx) + (hy * hy)), 20.0f32, 240.0f32)
+                    Vec.push(inout self.corals, CachedCoralNode.{
+                        kind: CORAL_KIND_MYCELIA,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                        x: po.x,
+                        y_up: po.y,
+                        hx: hx,
+                        hy: hy,
+                        radius: rad,
+                        seed: rwc.lowbias32(self.room_seed ^ (pi *% 101u32)),
+                    })
+                }
+            } else if str_mod.eq_ignore_ascii_case(ts, "DandelionPatch") or str_mod.eq_ignore_ascii_case(ts, "SkyDandelion") {
+                self.sky_dandelion_intensity = math.max_f32(self.sky_dandelion_intensity, 0.65f32)
+            } else if str_mod.eq_ignore_ascii_case(ts, "SnowSource") or str_mod.eq_ignore_ascii_case(ts, "LocalBlizzard") {
+                let is_bliz = str_mod.eq_ignore_ascii_case(ts, "LocalBlizzard")
+                let hx = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 0usize), 140.0f32), -640.0f32, 640.0f32)
+                let hy = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 1usize), 0.0f32), -640.0f32, 640.0f32)
+                let rad = math.clamp_f32(math.sqrt_f32((hx * hx) + (hy * hy)), 60.0f32, 640.0f32)
+                let inten = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 2usize), if is_bliz { 0.8f32 } else { 0.55f32 }), 0.1f32, 1.0f32)
+                if Vec.len(self.snow_zones) < MAX_ROOM_SNOW_ZONES {
+                    Vec.push(inout self.snow_zones, CachedSnowZone.{
+                        x: po.x,
+                        y_up: po.y,
+                        radius: rad,
+                        intensity: inten,
+                        is_blizzard: is_bliz,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                    })
+                }
+                if is_bliz {
+                    self.blizzard_intensity = math.max_f32(self.blizzard_intensity, inten * 0.85f32)
+                }
+                self.snow_intensity = math.max_f32(self.snow_intensity, inten * 0.7f32)
+            } else if str_mod.eq_ignore_ascii_case(ts, "AboveCloudsView") {
+                self.bg_scene_kind = BG_SCENE_ABOVE_CLOUDS
+                self.bg_horizon_y = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 0usize), 440.0f32), 180.0f32, 680.0f32)
+            } else if str_mod.eq_ignore_ascii_case(ts, "RoofTopView") {
+                self.bg_scene_kind = BG_SCENE_ROOFTOP
+                self.bg_horizon_y = math.clamp_f32(vis_parse_f32(vis_tilde_field(ps, 0usize), 410.0f32), 180.0f32, 680.0f32)
+            } else if str_mod.eq_ignore_ascii_case(ts, "DeepProcessing") {
+                self.bg_scene_kind = BG_SCENE_DEEP_PROCESSING
+                self.bg_horizon_y = 480.0f32
+            } else if str_mod.eq_ignore_ascii_case(ts, "AncientUrbanView") or str_mod.eq_ignore_ascii_case(ts, "OuterRimView") {
+                self.bg_scene_kind = BG_SCENE_ANCIENT_URBAN
+                self.bg_horizon_y = 430.0f32
+            } else if str_mod.eq_ignore_ascii_case(ts, "BackgroundScene") {
+                if self.bg_scene_kind == BG_SCENE_NONE {
+                    self.bg_scene_kind = BG_SCENE_HORIZON
+                }
+            }
+        }
+
+        if (self.bg_scene_kind == BG_SCENE_NONE) and (self.bg_clouds_amount > 0.08f32) {
+            self.bg_scene_kind = BG_SCENE_HORIZON
+        }
+    }
+
+    pub fn decal_count(in self: Self) -> usize {
+        Vec.len(self.decals)
+    }
+
+    pub fn coral_count(in self: Self) -> usize {
+        Vec.len(self.corals)
+    }
+
+    pub fn snow_zone_count(in self: Self) -> usize {
+        Vec.len(self.snow_zones)
+    }
+
+    // ---- Pass 5: BackgroundScene Parallax Layers (Sky-clipped via ShaderId.Background on ContainerLayer.Background) ----
+    pub fn draw_background_scene(
+        in self: Self,
+        in ctx: cr_h.DrawCtx,
+        inout stage: stg.Stage,
+    ) needs Alloc {
+        if self.bg_scene_kind == BG_SCENE_NONE {
+            return
+        }
+        let sky = ctx.palette.sky_color
+        let fog = ctx.palette.fog_color
+        let dark_sil = ct.Color4.lerp(ctx.palette.black_color, fog, 0.38f32)
+        let mid_sil = ct.Color4.lerp(ctx.palette.black_color, fog, 0.58f32)
+        let far_sil = ct.Color4.lerp(sky, fog, 0.65f32)
+        let t = cr_h.safe_f32(ctx.time_sec, 0.0f32)
+        let cam_x = cr_h.safe_f32(ctx.cam_x, 0.0f32)
+        let cam_y = cr_h.safe_f32(ctx.cam_y, 0.0f32)
+
+        // 1. Horizon atmospheric gradient band clipped to open sky pixels (min_depth = 0.98).
+        let hor_y = math.clamp_f32(self.bg_horizon_y - (cam_y * 0.06f32), 140.0f32, 660.0f32)
+        let top_col = ct.Color4.with_alpha(ct.Color4.lerp(sky, fog, 0.25f32), 0.55f32)
+        let bot_col = ct.Color4.with_alpha(ct.Color4.lerp(fog, ct.Color4.white(), 0.18f32), 0.72f32)
+        stg.Stage.begin_scratch_mesh(inout stage)
+        let g0 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(0.0f32, 0.0f32, 0.0f32, 0.0f32, top_col, [0.98f32, 0.1f32, 0.0f32, 0.0f32]))
+        let g1 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(ct.CANONICAL_WIDTH, 0.0f32, 1.0f32, 0.0f32, top_col, [0.98f32, 0.1f32, 0.0f32, 0.0f32]))
+        let g2 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(ct.CANONICAL_WIDTH, hor_y, 1.0f32, 1.0f32, bot_col, [0.98f32, 0.2f32, 0.0f32, 0.0f32]))
+        let g3 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(0.0f32, hor_y, 0.0f32, 1.0f32, bot_col, [0.98f32, 0.2f32, 0.0f32, 0.0f32]))
+        stg.Stage.push_scratch_tri(inout stage, g0, g1, g2)
+        stg.Stage.push_scratch_tri(inout stage, g0, g2, g3)
+        stg.Stage.end_scratch_mesh(inout stage, ct.ContainerLayer.Background, ct.ShaderId.Background, ct.TEX_WHITE)
+
+        // 2. Three parallax distant silhouette layers (far iterators/spires, mid superstructure, near cloud deck).
+        for layer_i in 0u32..3u32 {
+            let par_x: f32 = if layer_i == 0u32 { 0.04f32 } else if layer_i == 1u32 { 0.09f32 } else { 0.16f32 }
+            let par_y: f32 = if layer_i == 0u32 { 0.03f32 } else if layer_i == 1u32 { 0.06f32 } else { 0.10f32 }
+            let fog_w: f32 = if layer_i == 0u32 { 0.65f32 } else if layer_i == 1u32 { 0.42f32 } else { 0.24f32 }
+            let base_y = hor_y + (f32.from(layer_i) * 44.0f32) - (cam_y * par_y)
+            let layer_col = if layer_i == 0u32 {
+                ct.Color4.with_alpha(far_sil, 0.72f32)
+            } else if layer_i == 1u32 {
+                ct.Color4.with_alpha(mid_sil, 0.80f32)
+            } else {
+                ct.Color4.with_alpha(dark_sil, 0.86f32)
+            }
+
+            let drift = if (self.bg_scene_kind == BG_SCENE_ABOVE_CLOUDS) and (layer_i == 2u32) {
+                t * 10.0f32 * math.max_f32(0.25f32, self.bg_clouds_amount)
+            } else {
+                0.0f32
+            }
+            let scroll = (cam_x * par_x) + drift
+            let cols: u32 = 12u32
+            let span_w = ct.CANONICAL_WIDTH / f32.from(cols - 2u32)
+            let base_col_idx = f32.to_i32_sat(math.floor_f32(scroll / span_w))
+            let sub_off = scroll - (f32.from(base_col_idx) * span_w)
+
+            stg.Stage.begin_scratch_mesh(inout stage)
+            for ci in 0u32..cols {
+                let world_ci = u32.trunc(base_col_idx) +% ci
+                let h_hash = rwc.lowbias32((world_ci *% 0x9E37_79B9u32) ^ (layer_i *% 131u32) ^ u32.from(self.bg_scene_kind))
+                let h_norm = f32.from(h_hash & 255u32) / 255.0f32
+                let tower_h = if self.bg_scene_kind == BG_SCENE_DEEP_PROCESSING {
+                    60.0f32 + (h_norm * 180.0f32)
+                } else if self.bg_scene_kind == BG_SCENE_ROOFTOP or (self.bg_scene_kind == BG_SCENE_ANCIENT_URBAN) {
+                    45.0f32 + (h_norm * 145.0f32)
+                } else {
+                    28.0f32 + (h_norm * 95.0f32)
+                }
+                let x0 = (f32.from(ci) * span_w) - sub_off - span_w
+                let w_bar = span_w * (0.58f32 + (f32.from((h_hash >> 8u32) & 63u32) / 160.0f32))
+                let x1 = x0 + w_bar
+                let y0 = base_y - tower_h
+                let y1 = ct.CANONICAL_HEIGHT + 24.0f32
+                let v0 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(x0, y0, 0.0f32, 0.0f32, layer_col, [0.98f32, fog_w, 0.0f32, 0.0f32]))
+                let v1 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(x1, y0, 1.0f32, 0.0f32, layer_col, [0.98f32, fog_w, 0.0f32, 0.0f32]))
+                let v2 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(x1, y1, 1.0f32, 1.0f32, layer_col, [0.98f32, fog_w, 0.0f32, 0.0f32]))
+                let v3 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(x0, y1, 0.0f32, 1.0f32, layer_col, [0.98f32, fog_w, 0.0f32, 0.0f32]))
+                stg.Stage.push_scratch_tri(inout stage, v0, v1, v2)
+                stg.Stage.push_scratch_tri(inout stage, v0, v2, v3)
+            }
+            stg.Stage.end_scratch_mesh(inout stage, ct.ContainerLayer.Background, ct.ShaderId.Background, ct.TEX_WHITE)
+        }
+    }
+
+    // ---- Pass 1: CustomDecal Quads (PlacedObject vertex offsets, per-vertex alpha & depth) ----
+    pub fn draw_custom_decals(
+        in self: Self,
+        in ctx: cr_h.DrawCtx,
+        eff_a_color: ct.Color4,
+        eff_b_color: ct.Color4,
+        inout stage: stg.Stage,
+    ) needs Alloc {
+        let n = Vec.len(self.decals)
+        if n == 0usize {
+            return
+        }
+        for di in 0usize..n {
+            let d = self.decals[di]
+            let s0 = cr_h.DrawCtx.world_to_screen(in ctx, d.p0_x, d.p0_y)
+            let s1 = cr_h.DrawCtx.world_to_screen(in ctx, d.p1_x, d.p1_y)
+            let s2 = cr_h.DrawCtx.world_to_screen(in ctx, d.p2_x, d.p2_y)
+            let s3 = cr_h.DrawCtx.world_to_screen(in ctx, d.p3_x, d.p3_y)
+            if (!cr_h.is_finite_pt(s0)) or (!cr_h.is_finite_pt(s1)) or (!cr_h.is_finite_pt(s2)) or (!cr_h.is_finite_pt(s3)) {
+                continue
+            }
+            let max_va = math.max_f32(
+                math.max_f32(cr_h.safe_f32(d.v_alpha[0usize], 0.0f32), cr_h.safe_f32(d.v_alpha[1usize], 0.0f32)),
+                math.max_f32(cr_h.safe_f32(d.v_alpha[2usize], 0.0f32), cr_h.safe_f32(d.v_alpha[3usize], 0.0f32)),
+            )
+            if max_va <= 0.004f32 {
+                continue
+            }
+            let area1 = math.abs_f32(((s1.x - s0.x) * (s2.y - s0.y)) - ((s1.y - s0.y) * (s2.x - s0.x)))
+            let area2 = math.abs_f32(((s2.x - s0.x) * (s3.y - s0.y)) - ((s2.y - s0.y) * (s3.x - s0.x)))
+            if (!math.is_finite_f32(area1 + area2)) or ((area1 + area2) <= 1.0e-2f32) {
+                continue
+            }
+            let min_x = math.min_f32(math.min_f32(s0.x, s1.x), math.min_f32(s2.x, s3.x))
+            let max_x = math.max_f32(math.max_f32(s0.x, s1.x), math.max_f32(s2.x, s3.x))
+            let min_y = math.min_f32(math.min_f32(s0.y, s1.y), math.min_f32(s2.y, s3.y))
+            let max_y = math.max_f32(math.max_f32(s0.y, s1.y), math.max_f32(s2.y, s3.y))
+            if (max_x < -32.0f32) or (min_x > (ct.CANONICAL_WIDTH + 32.0f32)) or (max_y < -32.0f32) or (min_y > (ct.CANONICAL_HEIGHT + 32.0f32)) {
+                continue
+            }
+            let mix_t = f32.from(d.tint_seed & 255u32) / 255.0f32
+            let base_c = cr_h.RoomPalette.shade_color(in ctx.palette, ct.Color4.lerp(eff_a_color, eff_b_color, mix_t), 0.55f32)
+            let c0 = ct.Color4.with_alpha(ct.Color4.lerp(base_c, ctx.palette.fog_color, math.clamp_f32(cr_h.safe_f32(d.v_depth[0usize], 0.0f32), 0.0f32, 1.0f32) * 0.45f32), math.clamp_f32(cr_h.safe_f32(d.v_alpha[0usize], 0.0f32), 0.0f32, 1.0f32) * 0.72f32)
+            let c1 = ct.Color4.with_alpha(ct.Color4.lerp(base_c, ctx.palette.fog_color, math.clamp_f32(cr_h.safe_f32(d.v_depth[1usize], 0.0f32), 0.0f32, 1.0f32) * 0.45f32), math.clamp_f32(cr_h.safe_f32(d.v_alpha[1usize], 0.0f32), 0.0f32, 1.0f32) * 0.72f32)
+            let c2 = ct.Color4.with_alpha(ct.Color4.lerp(base_c, ctx.palette.fog_color, math.clamp_f32(cr_h.safe_f32(d.v_depth[2usize], 0.0f32), 0.0f32, 1.0f32) * 0.45f32), math.clamp_f32(cr_h.safe_f32(d.v_alpha[2usize], 0.0f32), 0.0f32, 1.0f32) * 0.72f32)
+            let c3 = ct.Color4.with_alpha(ct.Color4.lerp(base_c, ctx.palette.fog_color, math.clamp_f32(cr_h.safe_f32(d.v_depth[3usize], 0.0f32), 0.0f32, 1.0f32) * 0.45f32), math.clamp_f32(cr_h.safe_f32(d.v_alpha[3usize], 0.0f32), 0.0f32, 1.0f32) * 0.72f32)
+
+            let depth_min = math.clamp_f32(cr_h.safe_f32(d.from_depth, 0.0f32), 0.0f32, 0.95f32)
+            let depth_max = math.clamp_f32(math.max_f32(depth_min, cr_h.safe_f32(d.to_depth, 0.97f32)), depth_min, 0.97f32)
+            let use_bg = depth_min > 0.25f32
+            let layer = if use_bg { ct.ContainerLayer.Background } else { ct.ContainerLayer.Midground }
+            // CustomDepth clips both [from_depth, to_depth] against _LevelTex so murals never paint over open sky (depth >= 0.98).
+            let shader = ct.ShaderId.CustomDepth
+
+            stg.Stage.begin_scratch_mesh(inout stage)
+            let i0 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(s0.x, s0.y, 0.0f32, 1.0f32, c0, [depth_min, depth_max, d.noise * 0.25f32, 0.0f32]))
+            let i1 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(s1.x, s1.y, 0.0f32, 0.0f32, c1, [depth_min, depth_max, d.noise * 0.25f32, 0.0f32]))
+            let i2 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(s2.x, s2.y, 1.0f32, 0.0f32, c2, [depth_min, depth_max, d.noise * 0.25f32, 0.0f32]))
+            let i3 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(s3.x, s3.y, 1.0f32, 1.0f32, c3, [depth_min, depth_max, d.noise * 0.25f32, 0.0f32]))
+            stg.Stage.push_scratch_tri(inout stage, i0, i1, i2)
+            stg.Stage.push_scratch_tri(inout stage, i0, i2, i3)
+            stg.Stage.end_scratch_mesh(inout stage, layer, shader, ct.TEX_WHITE)
+        }
+    }
+
+    // ---- Pass 2: CoralStem / CoralNeuron / CoralCircuit (Iterator Interior Organisms) ----
+    pub fn draw_coral_visuals(
+        in self: Self,
+        in ctx: cr_h.DrawCtx,
+        eff_a_color: ct.Color4,
+        inout stage: stg.Stage,
+    ) needs Alloc {
+        let n = Vec.len(self.corals)
+        if n == 0usize {
+            return
+        }
+        let t = cr_h.safe_f32(ctx.time_sec, 0.0f32)
+        for ci in 0usize..n {
+            let cn = self.corals[ci]
+            let root = cr_h.DrawCtx.world_to_screen(in ctx, cn.x, cn.y_up)
+            if !cr_h.DrawCtx.in_view(root, cn.radius + 48.0f32) {
+                continue
+            }
+            let ph = f32.from(cn.seed & 1023u32) * 0.01f32
+            let pulse = 0.68f32 + (0.32f32 * math.sin_f32((t * 2.4f32) + ph))
+            if (cn.kind == CORAL_KIND_STEM) or (cn.kind == CORAL_KIND_MYCELIA) {
+                let tip_w = cr_h.DrawCtx.world_to_screen(in ctx, cn.x + cn.hx, cn.y_up + cn.hy)
+                let strand_c = ct.Color4.with_alpha(ct.Color4.lerp(ct.Color4.rgba(0.28f32, 0.86f32, 0.96f32, 1.0f32), eff_a_color, 0.4f32), 0.78f32)
+                let tip_c = ct.Color4.rgba(0.75f32, 0.95f32, 1.0f32, 0.9f32 * pulse)
+                let segs: u32 = 5u32
+                var prev = root
+                for si in 1u32..(segs + 1u32) {
+                    let u = f32.from(si) / f32.from(segs)
+                    let sway = math.sin_f32((t * 1.9f32) + ph + (u * 3.1f32)) * (12.0f32 * u)
+                    let cur = ct.Vec2F.new(
+                        root.x + ((tip_w.x - root.x) * u) + sway,
+                        root.y + ((tip_w.y - root.y) * u),
+                    )
+                    let thick = math.max_f32(1.4f32, (1.0f32 - (u * 0.65f32)) * 4.2f32)
+                    stg.Stage.add_line(inout stage, ct.ContainerLayer.Midground, ct.ShaderId.Basic, prev.x, prev.y, cur.x, cur.y, thick, strand_c)
+                    prev = cur
+                }
+                stg.Stage.add_circle(inout stage, ct.ContainerLayer.ForegroundLights, ct.ShaderId.BasicAdditive, prev.x, prev.y, 3.2f32 + pulse, 8u32, tip_c)
+            } else if cn.kind == CORAL_KIND_NEURON {
+                let core_c = ct.Color4.rgba(0.45f32, 0.92f32, 1.0f32, 0.88f32 * pulse)
+                let fil_c = ct.Color4.rgba(0.32f32, 0.74f32, 0.96f32, 0.58f32)
+                for bi in 0u32..4u32 {
+                    let ang = (f32.from(bi) * 1.5707963f32) + (ph * 0.5f32) + (math.sin_f32(t + ph) * 0.18f32)
+                    let arm_len = math.min_f32(cn.radius * 0.45f32, 54.0f32)
+                    let ex = root.x + (math.cos_f32(ang) * arm_len)
+                    let ey = root.y + (math.sin_f32(ang) * arm_len)
+                    stg.Stage.add_line(inout stage, ct.ContainerLayer.Midground, ct.ShaderId.Basic, root.x, root.y, ex, ey, 1.6f32, fil_c)
+                    stg.Stage.add_circle(inout stage, ct.ContainerLayer.ForegroundLights, ct.ShaderId.BasicAdditive, ex, ey, 2.2f32, 6u32, core_c)
+                }
+                cr_h.draw_soft_glow(inout stage, ct.ContainerLayer.ForegroundLights, root.x, root.y, 24.0f32 * pulse, ct.Color4.with_alpha(core_c, 0.42f32))
+                stg.Stage.add_circle(inout stage, ct.ContainerLayer.ForegroundLights, ct.ShaderId.BasicAdditive, root.x, root.y, 4.2f32, 10u32, ct.Color4.white())
+            } else if cn.kind == CORAL_KIND_CIRCUIT {
+                let trace_c = ct.Color4.rgba(0.36f32, 0.86f32, 0.92f32, 0.52f32)
+                let node_c = ct.Color4.rgba(0.82f32, 0.96f32, 1.0f32, 0.85f32 * pulse)
+                let span = math.min_f32(cn.radius * 0.5f32, 72.0f32)
+                let mid = ct.Vec2F.new(root.x + span, root.y)
+                let end_p = ct.Vec2F.new(root.x + span, root.y - (span * 0.65f32))
+                stg.Stage.add_line(inout stage, ct.ContainerLayer.Midground, ct.ShaderId.Basic, root.x, root.y, mid.x, mid.y, 1.8f32, trace_c)
+                stg.Stage.add_line(inout stage, ct.ContainerLayer.Midground, ct.ShaderId.Basic, mid.x, mid.y, end_p.x, end_p.y, 1.8f32, trace_c)
+                stg.Stage.add_rect(inout stage, ct.ContainerLayer.ForegroundLights, ct.ShaderId.BasicAdditive, root.x - 2.5f32, root.y - 2.5f32, 5.0f32, 5.0f32, node_c)
+                stg.Stage.add_rect(inout stage, ct.ContainerLayer.ForegroundLights, ct.ShaderId.BasicAdditive, mid.x - 2.5f32, mid.y - 2.5f32, 5.0f32, 5.0f32, node_c)
+                stg.Stage.add_rect(inout stage, ct.ContainerLayer.ForegroundLights, ct.ShaderId.BasicAdditive, end_p.x - 2.5f32, end_p.y - 2.5f32, 5.0f32, 5.0f32, node_c)
+            }
+        }
+    }
+
+    // ---- Pass 3: SkyDandelion Drifting Seed Particles (Zero allocs, stateless deterministic drift) ----
+    pub fn draw_sky_dandelions(
+        in self: Self,
+        in ctx: cr_h.DrawCtx,
+        inout stage: stg.Stage,
+    ) needs Alloc {
+        if self.sky_dandelion_intensity <= 0.01f32 {
+            return
+        }
+        let raw_cnt = f32.to_i32_sat(math.floor_f32((self.sky_dandelion_intensity * 28.0f32) + 0.5f32))
+        let count: usize = if raw_cnt < 4i32 {
+            4usize
+        } else if usize.trunc(raw_cnt) > MAX_SKY_DANDELIONS {
+            MAX_SKY_DANDELIONS
+        } else {
+            usize.trunc(raw_cnt)
+        }
+        let t = cr_h.safe_f32(ctx.time_sec, 0.0f32)
+        let cam_x = cr_h.safe_f32(ctx.cam_x, 0.0f32)
+        let cam_y = cr_h.safe_f32(ctx.cam_y, 0.0f32)
+        let puff_c = ct.Color4.with_alpha(ct.Color4.lerp(ct.Color4.white(), ctx.palette.sky_color, 0.22f32), 0.82f32)
+        let stem_c = ct.Color4.with_alpha(ctx.palette.black_color, 0.55f32)
+        let halo_c = ct.Color4.rgba(0.95f32, 0.98f32, 1.0f32, 0.26f32)
+
+        for i in 0usize..count {
+            let iu = u32.trunc(i)
+            let h0 = rwc.lowbias32(self.room_seed ^ (iu *% 0x45D9_F3Bu32))
+            let h1 = rwc.lowbias32(h0 ^ 0x27D4_EB2Du32)
+            let u0 = f32.from(h0 & 1023u32) / 1024.0f32
+            let v0 = f32.from((h0 >> 10u32) & 1023u32) / 1024.0f32
+            let spd = 16.0f32 + (f32.from(h1 & 255u32) / 255.0f32 * 22.0f32)
+            let phase = f32.from((h1 >> 8u32) & 255u32) * 0.025f32
+
+            let nx = wrap_unit(u0 + (((t * spd) - (cam_x * 0.45f32)) / (ct.CANONICAL_WIDTH + 64.0f32)))
+            let ny = wrap_unit(v0 + (((t * (spd * 0.35f32)) - (cam_y * 0.45f32)) / (ct.CANONICAL_HEIGHT + 64.0f32)))
+            let sway_x = math.sin_f32((t * 2.1f32) + phase) * 9.0f32
+            let sway_y = math.cos_f32((t * 1.5f32) + phase) * 5.0f32
+            let sx = (nx * (ct.CANONICAL_WIDTH + 64.0f32)) - 32.0f32 + sway_x
+            let sy = (ny * (ct.CANONICAL_HEIGHT + 64.0f32)) - 32.0f32 + sway_y
+
+            stg.Stage.add_line(inout stage, ct.ContainerLayer.Midground, ct.ShaderId.Basic, sx, sy, sx - (sway_x * 0.15f32), sy + 6.5f32, 1.0f32, stem_c)
+            stg.Stage.add_circle(inout stage, ct.ContainerLayer.Midground, ct.ShaderId.Basic, sx, sy, 2.8f32, 6u32, puff_c)
+            cr_h.draw_soft_glow(inout stage, ct.ContainerLayer.ForegroundLights, sx, sy, 10.0f32, halo_c)
+        }
+    }
+
+    // ---- Pass 4: Snow / Blizzard Weather Particles (Single batched scratch mesh, zero allocs) ----
+    pub fn draw_weather_particles(
+        in self: Self,
+        in ctx: cr_h.DrawCtx,
+        global_rain_intensity: f32,
+        room_rain_intensity: f32,
+        inout stage: stg.Stage,
+    ) needs Alloc {
+        let g_rain = cr_h.safe_f32(global_rain_intensity, 0.0f32)
+        let r_rain = cr_h.safe_f32(room_rain_intensity, 0.0f32)
+        let rain_scale = math.clamp_f32(math.max_f32(g_rain, r_rain), 0.0f32, 1.0f32)
+        let base_bliz = cr_h.safe_f32(self.blizzard_intensity, 0.0f32)
+        let base_snow = cr_h.safe_f32(self.snow_intensity, 0.0f32)
+        let eff_bliz = math.clamp_f32(base_bliz * (0.45f32 + (rain_scale * 0.85f32)), 0.0f32, 1.0f32)
+        let eff_snow = math.clamp_f32(math.max_f32(base_snow, eff_bliz), 0.0f32, 1.0f32)
+        let has_zones = Vec.len(self.snow_zones) > 0usize
+        if (!math.is_finite_f32(eff_snow)) or ((eff_snow <= 0.01f32) and (!has_zones)) {
+            return
+        }
+        let raw_n = f32.to_i32_sat(math.floor_f32((eff_snow * 56.0f32) + 8.0f32))
+        let max_global: usize = if has_zones { MAX_SNOW_PARTICLES - 16usize } else { MAX_SNOW_PARTICLES }
+        let count: usize = if eff_snow <= 0.01f32 {
+            0usize
+        } else if raw_n < 8i32 {
+            8usize
+        } else if usize.trunc(raw_n) > max_global {
+            max_global
+        } else {
+            usize.trunc(raw_n)
+        }
+        let t = cr_h.safe_f32(ctx.time_sec, 0.0f32)
+        let cam_x = cr_h.safe_f32(ctx.cam_x, 0.0f32)
+        let cam_y = cr_h.safe_f32(ctx.cam_y, 0.0f32)
+        let wind_vx = 35.0f32 + (eff_bliz * 320.0f32)
+        let fall_vy = 75.0f32 + (eff_bliz * 190.0f32)
+        let streak_len = 3.5f32 + (eff_bliz * 22.0f32)
+        let inv_spd = 1.0f32 / math.max_f32(1.0f32, math.sqrt_f32((wind_vx * wind_vx) + (fall_vy * fall_vy)))
+        let dir_x = wind_vx * inv_spd
+        let dir_y = fall_vy * inv_spd
+        let perp_x = -dir_y
+        let perp_y = dir_x
+
+        let base_snow_col = ct.Color4.lerp(ct.Color4.rgba(0.92f32, 0.96f32, 1.0f32, 1.0f32), ctx.palette.fog_color, 0.2f32)
+        let alpha = math.clamp_f32(0.35f32 + (eff_snow * 0.55f32), 0.25f32, 0.9f32)
+
+        stg.Stage.begin_scratch_mesh(inout stage)
+        for i in 0usize..count {
+            let iu = u32.trunc(i)
+            let h0 = rwc.lowbias32((self.room_seed ^ 0x534E_4F57u32) +% (iu *% 0x9E37_79B9u32))
+            let u0 = f32.from(h0 & 1023u32) / 1024.0f32
+            let v0 = f32.from((h0 >> 10u32) & 1023u32) / 1024.0f32
+            let depth_s = 0.55f32 + (f32.from((h0 >> 20u32) & 255u32) / 255.0f32 * 0.75f32)
+
+            let nx = wrap_unit(u0 + ((((t * wind_vx * depth_s) - (cam_x * 0.6f32))) / (ct.CANONICAL_WIDTH + 64.0f32)))
+            let ny = wrap_unit(v0 + ((((t * fall_vy * depth_s) - (cam_y * 0.6f32))) / (ct.CANONICAL_HEIGHT + 64.0f32)))
+            let sx = (nx * (ct.CANONICAL_WIDTH + 64.0f32)) - 32.0f32
+            let sy = (ny * (ct.CANONICAL_HEIGHT + 64.0f32)) - 32.0f32
+
+            let len_i = streak_len * depth_s
+            let hw = (1.1f32 + (0.6f32 * depth_s))
+            let ex = sx - (dir_x * len_i)
+            let ey = sy - (dir_y * len_i)
+            let p_a = math.clamp_f32(alpha * depth_s, 0.0f32, 1.0f32)
+            let tail_a = math.clamp_f32(alpha * depth_s * 0.25f32, 0.0f32, 1.0f32)
+            let p_col = ct.Color4.with_alpha(base_snow_col, p_a)
+            let tail_col = ct.Color4.with_alpha(base_snow_col, tail_a)
+
+            let i0 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(sx + (perp_x * hw), sy + (perp_y * hw), 0.0f32, 0.0f32, p_col, [0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+            let i1 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(sx - (perp_x * hw), sy - (perp_y * hw), 1.0f32, 0.0f32, p_col, [0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+            let i2 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(ex - (perp_x * hw), ey - (perp_y * hw), 1.0f32, 1.0f32, tail_col, [0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+            let i3 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(ex + (perp_x * hw), ey + (perp_y * hw), 0.0f32, 1.0f32, tail_col, [0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+            stg.Stage.push_scratch_tri(inout stage, i0, i1, i2)
+            stg.Stage.push_scratch_tri(inout stage, i0, i2, i3)
+        }
+        // Localized snow bursts from visible SnowSource / LocalBlizzard zones (zero allocs, capped to MAX_SNOW_PARTICLES total).
+        var emitted = count
+        for zi in 0usize..Vec.len(self.snow_zones) {
+            if emitted >= MAX_SNOW_PARTICLES { break }
+            let sz = self.snow_zones[zi]
+            let z_scr = cr_h.DrawCtx.world_to_screen(in ctx, sz.x, sz.y_up)
+            if !cr_h.DrawCtx.in_view(z_scr, sz.radius + 64.0f32) { continue }
+            let z_inten = math.clamp_f32(cr_h.safe_f32(sz.intensity, 0.5f32), 0.1f32, 1.0f32)
+            let z_vx = if sz.is_blizzard { 140.0f32 + (z_inten * 220.0f32) } else { 30.0f32 + (z_inten * 60.0f32) }
+            let z_vy = if sz.is_blizzard { 120.0f32 + (z_inten * 150.0f32) } else { 65.0f32 + (z_inten * 85.0f32) }
+            let z_len = if sz.is_blizzard { 8.0f32 + (z_inten * 14.0f32) } else { 3.5f32 + (z_inten * 5.0f32) }
+            let z_inv = 1.0f32 / math.max_f32(1.0f32, math.sqrt_f32((z_vx * z_vx) + (z_vy * z_vy)))
+            let zdx = z_vx * z_inv
+            let zdy = z_vy * z_inv
+            let zpx = -zdy
+            let zpy = zdx
+            let span = math.max_f32(48.0f32, sz.radius * 2.0f32)
+            for li in 0usize..8usize {
+                if emitted >= MAX_SNOW_PARTICLES { break }
+                let h_z = rwc.lowbias32((self.room_seed ^ 0x5A4F_4E45u32) +% (u32.trunc(zi) *% 97u32) +% (u32.trunc(li) *% 0x9E37_79B9u32))
+                let zu = wrap_unit((f32.from(h_z & 1023u32) / 1024.0f32) + ((t * z_vx) / span))
+                let zv = wrap_unit((f32.from((h_z >> 10u32) & 1023u32) / 1024.0f32) + ((t * z_vy) / span))
+                let sx = (z_scr.x - sz.radius) + (zu * span)
+                let sy = (z_scr.y - (sz.radius * 0.5f32)) + (zv * span)
+                let ex = sx - (zdx * z_len)
+                let ey = sy - (zdy * z_len)
+                let hw = 1.4f32
+                let pa = math.clamp_f32(0.45f32 + (z_inten * 0.45f32), 0.0f32, 1.0f32)
+                let p_col = ct.Color4.with_alpha(base_snow_col, pa)
+                let t_col = ct.Color4.with_alpha(base_snow_col, pa * 0.25f32)
+                let i0 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(sx + (zpx * hw), sy + (zpy * hw), 0.0f32, 0.0f32, p_col, [0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+                let i1 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(sx - (zpx * hw), sy - (zpy * hw), 1.0f32, 0.0f32, p_col, [0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+                let i2 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(ex - (zpx * hw), ey - (zpy * hw), 1.0f32, 1.0f32, t_col, [0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+                let i3 = stg.Stage.push_scratch_vertex(inout stage, ct.StageVertex.new(ex + (zpx * hw), ey + (zpy * hw), 0.0f32, 1.0f32, t_col, [0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+                stg.Stage.push_scratch_tri(inout stage, i0, i1, i2)
+                stg.Stage.push_scratch_tri(inout stage, i0, i2, i3)
+                emitted = emitted + 1usize
+            }
+        }
+        stg.Stage.end_scratch_mesh(inout stage, ct.ContainerLayer.GrabShaders, ct.ShaderId.Basic, ct.TEX_WHITE)
+    }
+}
+
+fn push_test_po(inout wb: pworld.WorldPackBuilder, tname: Str, params: Str, x: f32, y: f32) needs Alloc {
+    let tref = pworld.WorldPackBuilder.intern(inout wb, tname) catch |_| { return }
+    let pref = pworld.WorldPackBuilder.intern(inout wb, params) catch |_| { return }
+    Vec.push(inout wb.placed_objects, pworld.PlacedObjectEntry.{
+        type_name_off: tref.off,
+        type_name_len: tref.len,
+        x: x,
+        y: y,
+        params_off: pref.off,
+        params_len: pref.len,
+    })
+}
+
+fn push_test_eff(inout wb: pworld.WorldPackBuilder, tname: Str, amt: f32) needs Alloc {
+    let tref = pworld.WorldPackBuilder.intern(inout wb, tname) catch |_| { return }
+    Vec.push(inout wb.effects, pworld.RoomEffectEntry.{
+        type_name_off: tref.off,
+        type_name_len: tref.len,
+        amount: amt,
+        panel_x: 0.0f32,
+        panel_y: 0.0f32,
+        extra_off: 0u32,
+        extra_len: 0u32,
+    })
+}
+
+fn build_visuals_test_scenario() -> scen.Scenario needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let _ = pworld.WorldPackBuilder.add_region(inout wb, "SI", pworld.RegionEntry.{
+        code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+        default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+        first_room: 0u32, room_count: 1u32, first_gate: 0u32, gate_count: 0u32,
+        first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+        first_template: 0u32, template_count: 0u32,
+    }) catch |_| 0u32
+    let w: u32 = 40u32
+    let h: u32 = 24u32
+    let toff = u32.trunc(Vec.len(wb.tiles))
+    for _ in 0u32..(w * h) {
+        Vec.push(inout wb.tiles, pworld.TileCell.air())
+    }
+    let po_first = u32.trunc(Vec.len(wb.placed_objects))
+    push_test_po(inout wb, "CustomDecal", "0~90~120~90~120~0~0~0~0.1~0.8~0.2~mural~0.9~0.1~0.8~0.2~0.7~0.6~0.9~0.5", 160.0f32, 120.0f32)
+    push_test_po(inout wb, "CoralStem", "12~95", 240.0f32, 110.0f32)
+    push_test_po(inout wb, "CoralNeuron", "45~45", 320.0f32, 180.0f32)
+    push_test_po(inout wb, "CoralCircuit", "64~40", 410.0f32, 160.0f32)
+    push_test_po(inout wb, "SnowSource", "140~0~0.75", 300.0f32, 200.0f32)
+    push_test_po(inout wb, "AboveCloudsView", "420", 100.0f32, 100.0f32)
+    let po_cnt = u32.trunc(Vec.len(wb.placed_objects)) - po_first
+
+    let eff_first = u32.trunc(Vec.len(wb.effects))
+    push_test_eff(inout wb, "SkyDandelions", 0.8f32)
+    push_test_eff(inout wb, "Blizzard", 0.7f32)
+    let eff_cnt = u32.trunc(Vec.len(wb.effects)) - eff_first
+
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SI_VIS01", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32, flags: 0u32,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: toff, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: po_first, placed_obj_count: po_cnt,
+        effect_first: eff_first, effect_count: eff_cnt, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: toff, aimap_offset: toff, reserved: 0u32,
+    }) catch |_| 0u32
+    let wb_bytes = pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new()
+    let ab = patlas.AtlasPackBuilder.build(in patlas.AtlasPackBuilder.new()) catch |_| Vec.[u8].new()
+    let aub = paudio.AudioPackBuilder.build(in paudio.AudioPackBuilder.new()) catch |_| Vec.[u8].new()
+    let ib = pimg.ImagePackBuilder.build(in pimg.ImagePackBuilder.new()) catch |_| Vec.[u8].new()
+    let sb = pscr.ScreenPackBuilder.build(in pscr.ScreenPackBuilder.new()) catch |_| Vec.[u8].new()
+    scen.Scenario.from_buffers(move wb_bytes, move ab, move aub, move ib, move sb) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+fn run_world_visuals_frames(frames: u32) -> (usize, usize, usize, usize, bool) needs Alloc {
+    var sc = build_visuals_test_scenario()
+    defer scen.Scenario.close(inout sc)
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        return (0usize, 0usize, 0usize, 0usize, false)
+    }
+    var set = pworld.RoomSettingsEntry.default_entry()
+    set.danger_type = pworld.DANGER_BLIZZARD
+    var vis = RoomWorldVisuals.new()
+    RoomWorldVisuals.rebuild_for_room(inout vis, in sc, 0u32, in rm, in set)
+
+    let pal = cr_h.RoomPalette.default_palette()
+    let eff_a = ct.Color4.rgba(0.32f32, 0.74f32, 0.36f32, 1.0f32)
+    let eff_b = ct.Color4.rgba(0.84f32, 0.42f32, 0.34f32, 1.0f32)
+    var st = stg.Stage.new()
+    var verts: usize = 0usize
+    for fi in 0u32..frames {
+        let ctx = cr_h.DrawCtx.{
+            cam_x: f32.from(fi) * 4.0f32,
+            cam_y: 0.0f32,
+            ov_x: 0.0f32,
+            ov_y: 0.0f32,
+            room_h_px: f32.from(rm.height) * rwc.TILE_SIZE,
+            time_sec: f32.from(fi) * 0.025f32,
+            darkness: 0.1f32,
+            has_mark_of_communication: true,
+            palette: pal,
+        }
+        stg.Stage.begin_frame(inout st)
+        RoomWorldVisuals.draw_background_scene(in vis, in ctx, inout st)
+        RoomWorldVisuals.draw_custom_decals(in vis, in ctx, eff_a, eff_b, inout st)
+        RoomWorldVisuals.draw_coral_visuals(in vis, in ctx, eff_a, inout st)
+        RoomWorldVisuals.draw_sky_dandelions(in vis, in ctx, inout st)
+        RoomWorldVisuals.draw_weather_particles(in vis, in ctx, 0.5f32, 0.5f32, inout st)
+        stg.Stage.compile_batches(inout st)
+        verts = stg.Stage.vertex_count(in st)
+    }
+    let ok = (vis.bg_scene_kind == BG_SCENE_ABOVE_CLOUDS) and (vis.sky_dandelion_intensity >= 0.79f32) and (vis.blizzard_intensity >= 0.69f32)
+    (RoomWorldVisuals.decal_count(in vis), RoomWorldVisuals.coral_count(in vis), RoomWorldVisuals.snow_zone_count(in vis), verts, ok)
+}
+
+test "world visuals parse all 5 passes and draw with strict zero steady-state allocations" {
+    var ta_short = mem.TestingAllocator.with_capacity(8388608usize, 16384usize)
+    var v_short: usize = 0usize
+    var ok_s = false
+    with Alloc = ta_short {
+        let (dc, cc, sc, v, ok) = run_world_visuals_frames(2u32)
+        assert(dc == 1usize)
+        assert(cc == 3usize)
+        assert(sc == 1usize)
+        v_short = v
+        ok_s = ok
+    }
+    var ta_long = mem.TestingAllocator.with_capacity(8388608usize, 16384usize)
+    var v_long: usize = 0usize
+    var ok_l = false
+    with Alloc = ta_long {
+        let (dc, cc, sc, v, ok) = run_world_visuals_frames(10u32)
+        assert(dc == 1usize)
+        assert(cc == 3usize)
+        assert(sc == 1usize)
+        v_long = v
+        ok_l = ok
+    }
+    assert(ok_s and ok_l and (v_short > 250usize) and (v_short == v_long))
+    let s_short = mem.TestingAllocator.stats(in ta_short)
+    let s_long = mem.TestingAllocator.stats(in ta_long)
+    assert(s_long.alloc_count == s_short.alloc_count)
+    assert((s_long.live_allocs == 0usize) and (s_long.live_bytes == 0usize))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_short) catch |_| assert(false))
+    let _ = (mem.TestingAllocator.check_leaks(in ta_long) catch |_| assert(false))
+}
+
+test "world visuals regression guards nan degenerate decals per room caps wall mycelia bg decals and localized snow zones" {
+    // 1. parse_custom_decal clamps extreme handles to [-4096, 4096] and preserves finite coordinates.
+    let clamped = parse_custom_decal(100.0f32, 100.0f32, "99999~-99999~0~0~0~0~0~0~0.5~0.2~0.1~tex~1~0~1~0~1~0~1~0")
+    assert((clamped.p1_x <= 4200.0f32) and (clamped.p1_y >= -4000.0f32) and (clamped.to_depth >= clamped.from_depth))
+
+    let pal = cr_h.RoomPalette.default_palette()
+    let eff_a = ct.Color4.rgba(0.32f32, 0.74f32, 0.36f32, 1.0f32)
+    let eff_b = ct.Color4.rgba(0.84f32, 0.42f32, 0.34f32, 1.0f32)
+    let ctx = cr_h.DrawCtx.{
+        cam_x: 0.0f32,
+        cam_y: 0.0f32,
+        ov_x: 0.0f32,
+        ov_y: 0.0f32,
+        room_h_px: 480.0f32,
+        time_sec: 1.0f32,
+        darkness: 0.0f32,
+        has_mark_of_communication: true,
+        palette: pal,
+    }
+
+    // 2. Degenerate (zero-area), zero-alpha, and NaN decals emit ZERO vertices!
+    var vis_bad = RoomWorldVisuals.new()
+    Vec.push(inout vis_bad.decals, CachedCustomDecal.{
+        p0_x: 100.0f32, p0_y: 100.0f32,
+        p1_x: 100.0f32, p1_y: 100.0f32,
+        p2_x: 100.0f32, p2_y: 100.0f32,
+        p3_x: 100.0f32, p3_y: 100.0f32,
+        v_alpha: [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        v_depth: [0.2f32, 0.2f32, 0.2f32, 0.2f32],
+        from_depth: 0.1f32, to_depth: 0.8f32, noise: 0.0f32, tint_seed: 1u32,
+    })
+    Vec.push(inout vis_bad.decals, CachedCustomDecal.{
+        p0_x: 100.0f32, p0_y: 100.0f32,
+        p1_x: 100.0f32, p1_y: 200.0f32,
+        p2_x: 200.0f32, p2_y: 200.0f32,
+        p3_x: 200.0f32, p3_y: 100.0f32,
+        v_alpha: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        v_depth: [0.2f32, 0.2f32, 0.2f32, 0.2f32],
+        from_depth: 0.1f32, to_depth: 0.8f32, noise: 0.0f32, tint_seed: 2u32,
+    })
+    Vec.push(inout vis_bad.decals, CachedCustomDecal.{
+        p0_x: math.nan_f32(), p0_y: 100.0f32,
+        p1_x: 100.0f32, p1_y: 200.0f32,
+        p2_x: 200.0f32, p2_y: 200.0f32,
+        p3_x: 200.0f32, p3_y: 100.0f32,
+        v_alpha: [0.9f32, 0.9f32, 0.9f32, 0.9f32],
+        v_depth: [0.2f32, 0.2f32, 0.2f32, 0.2f32],
+        from_depth: 0.1f32, to_depth: 0.8f32, noise: 0.0f32, tint_seed: 3u32,
+    })
+    var st = stg.Stage.new()
+    stg.Stage.begin_frame(inout st)
+    RoomWorldVisuals.draw_custom_decals(in vis_bad, in ctx, eff_a, eff_b, inout st)
+    stg.Stage.compile_batches(inout st)
+    assert(stg.Stage.vertex_count(in st) == 0usize)
+
+    // 3. Background decal (from_depth > 0.25 -> ContainerLayer.Background + ShaderId.CustomDepth) + WallMycelia + localized snow zone with NaN rain!
+    var vis_ok = RoomWorldVisuals.new()
+    Vec.push(inout vis_ok.decals, parse_custom_decal(120.0f32, 120.0f32, "0~80~80~80~80~0~0~0~0.4~0.85~0.1~bg~0.9~0.4~0.9~0.4~0.9~0.8~0.9~0.8"))
+    Vec.push(inout vis_ok.corals, CachedCoralNode.{
+        kind: CORAL_KIND_MYCELIA, pad0: 0u8, pad1: 0u16,
+        x: 220.0f32, y_up: 140.0f32, hx: 10.0f32, hy: 50.0f32, radius: 55.0f32, seed: 7u32,
+    })
+    Vec.push(inout vis_ok.snow_zones, CachedSnowZone.{
+        x: 300.0f32, y_up: 180.0f32, radius: 120.0f32, intensity: 0.8f32, is_blizzard: true, pad0: 0u8, pad1: 0u16,
+    })
+    stg.Stage.begin_frame(inout st)
+    RoomWorldVisuals.draw_custom_decals(in vis_ok, in ctx, eff_a, eff_b, inout st)
+    RoomWorldVisuals.draw_coral_visuals(in vis_ok, in ctx, eff_a, inout st)
+    // Even with global snow_intensity == 0 and NaN rain inputs, localized snow_zones emit finite particles!
+    RoomWorldVisuals.draw_weather_particles(in vis_ok, in ctx, math.nan_f32(), math.nan_f32(), inout st)
+    stg.Stage.compile_batches(inout st)
+    assert(stg.Stage.vertex_count(in st) >= 40usize)
+
+    // 4. Per-room caps enforce MAX_ROOM_DECALS (128), MAX_ROOM_CORALS (128), MAX_ROOM_SNOW_ZONES (64)!
+    var wb = pworld.WorldPackBuilder.new()
+    let _ = pworld.WorldPackBuilder.add_region(inout wb, "SI", pworld.RegionEntry.{
+        code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+        default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+        first_room: 0u32, room_count: 1u32, first_gate: 0u32, gate_count: 0u32,
+        first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+        first_template: 0u32, template_count: 0u32,
+    }) catch |_| 0u32
+    let toff = u32.trunc(Vec.len(wb.tiles))
+    for _ in 0u32..(16u32 * 16u32) { Vec.push(inout wb.tiles, pworld.TileCell.air()) }
+    let po_first = u32.trunc(Vec.len(wb.placed_objects))
+    for _ in 0u32..140u32 { push_test_po(inout wb, "CustomDecal", "0~40~40~40~40~0", 100.0f32, 100.0f32) }
+    for _ in 0u32..140u32 { push_test_po(inout wb, "WallMycelia", "0~40", 100.0f32, 100.0f32) }
+    for _ in 0u32..80u32 { push_test_po(inout wb, "SnowSource", "100~0~0.5", 100.0f32, 100.0f32) }
+    let po_cnt = u32.trunc(Vec.len(wb.placed_objects)) - po_first
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SI_CAP01", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: 16u32, height: 16u32, water_level: -1i32, default_water: -1i32, flags: 0u32,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: toff, tile_len: 256u32,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: po_first, placed_obj_count: po_cnt,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: toff, aimap_offset: toff, reserved: 0u32,
+    }) catch |_| 0u32
+    var sc_cap = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        patlas.AtlasPackBuilder.build(in patlas.AtlasPackBuilder.new()) catch |_| Vec.[u8].new(),
+        paudio.AudioPackBuilder.build(in paudio.AudioPackBuilder.new()) catch |_| Vec.[u8].new(),
+        pimg.ImagePackBuilder.build(in pimg.ImagePackBuilder.new()) catch |_| Vec.[u8].new(),
+        pscr.ScreenPackBuilder.build(in pscr.ScreenPackBuilder.new()) catch |_| Vec.[u8].new(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc_cap)
+    let rm_cap = scen.Scenario.room(in sc_cap, 0u32) catch |_| {
+        assert(false)
+        return
+    }
+    let set_cap = pworld.RoomSettingsEntry.default_entry()
+    var vis_cap = RoomWorldVisuals.new()
+    RoomWorldVisuals.rebuild_for_room(inout vis_cap, in sc_cap, 0u32, in rm_cap, in set_cap)
+    assert(RoomWorldVisuals.decal_count(in vis_cap) == MAX_ROOM_DECALS)
+    assert(RoomWorldVisuals.coral_count(in vis_cap) == MAX_ROOM_CORALS)
+    assert(RoomWorldVisuals.snow_zone_count(in vis_cap) == MAX_ROOM_SNOW_ZONES)
+}

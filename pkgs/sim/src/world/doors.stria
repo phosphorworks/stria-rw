@@ -9,6 +9,7 @@ import math/custom as rwc
 import pack/world as pworld
 import scenario as scen
 import std/math as math
+import std/text/str as str_mod
 import world/cmd as rcmd
 
 // ---- ShelterDoor ----
@@ -349,9 +350,38 @@ pub fn region_gate_mode_id(m: RegionGateMode) -> u8 {
     }
 }
 
+pub const GATE_LOCK_KARMA: u8 = 0u8
+pub const GATE_LOCK_ROBO: u8 = 1u8
+pub const GATE_LOCK_OE: u8 = 2u8
+pub const GATE_LOCK_DEMO: u8 = 3u8
+
+@no_drop_alloc
+pub fn parse_gate_lock_kind(karma_str: Str, gate_room_name: Str) -> u8 {
+    if str_mod.eq_ignore_ascii_case(karma_str, "RoboLock") or
+        str_mod.eq_ignore_ascii_case(karma_str, "R") or
+        str_mod.eq_ignore_ascii_case(karma_str, "uwlc") or
+        str_mod.eq_ignore_ascii_case(gate_room_name, "GATE_UW_LC") {
+        return GATE_LOCK_ROBO
+    }
+    if str_mod.eq_ignore_ascii_case(karma_str, "OELock") or
+        str_mod.eq_ignore_ascii_case(karma_str, "L") or
+        str_mod.eq_ignore_ascii_case(karma_str, "oe") or
+        str_mod.eq_ignore_ascii_case(gate_room_name, "GATE_SB_OE") {
+        return GATE_LOCK_OE
+    }
+    if str_mod.eq_ignore_ascii_case(karma_str, "DemoLock") or
+        str_mod.eq_ignore_ascii_case(karma_str, "D") {
+        return GATE_LOCK_DEMO
+    }
+    GATE_LOCK_KARMA
+}
+
 @flat
 pub struct RegionGate {
     mode: RegionGateMode,
+    left_lock_kind: u8,
+    right_lock_kind: u8,
+    unlocked: bool,
     left_karma_req: i32,
     right_karma_req: i32,
     left_region_idx: u32,
@@ -374,8 +404,22 @@ impl RegionGate {
         left_region_idx: u32,
         right_region_idx: u32,
     ) -> Self {
+        Self.from_entry_with_locks(in gate, in rm, left_region_idx, right_region_idx, GATE_LOCK_KARMA, GATE_LOCK_KARMA)
+    }
+
+    pub fn from_entry_with_locks(
+        in gate: pworld.GateEntry,
+        in rm: pworld.RoomEntry,
+        left_region_idx: u32,
+        right_region_idx: u32,
+        left_lock_kind: u8,
+        right_lock_kind: u8,
+    ) -> Self {
         Self.{
             mode: RegionGateMode.MiddleClosed,
+            left_lock_kind: left_lock_kind,
+            right_lock_kind: right_lock_kind,
+            unlocked: false,
             left_karma_req: gate.left_karma_num,
             right_karma_req: gate.right_karma_num,
             left_region_idx: left_region_idx,
@@ -394,6 +438,90 @@ impl RegionGate {
 
     pub fn required_karma(in self: Self, from_left: bool) -> i32 {
         if from_left { self.left_karma_req } else { self.right_karma_req }
+    }
+
+    pub fn lock_kind(in self: Self, from_left: bool) -> u8 {
+        if from_left { self.left_lock_kind } else { self.right_lock_kind }
+    }
+
+    // Evaluates RegionGate.MeetRequirement (RegionGate.cs:140-177, 674-699):
+    // - Watcher with max_ripple_level >= 1.0 cannot open standard region gates.
+    // - RoboLock (GATE_UW_LC) requires save.has_robo AND save.has_mark_of_communication.
+    // - OELock (GATE_SB_OE): Gourmand requires has_mark_of_communication (or oe_unlocked), Survivor/Monk require oe_unlocked,
+    //   other slugcats are denied; once unlocked, karma requirement (if req >= 1) still applies unless gate_already_unlocked!
+    // - Monk persistent unlocked_gates bypasses karma requirement on subsequent crossings.
+    @no_drop_alloc
+    pub fn meets_requirement(
+        in self: Self,
+        from_left: bool,
+        player_karma: i32,
+        slugcat_class: u8,
+        has_robo: bool,
+        oe_unlocked: bool,
+        gate_already_unlocked: bool,
+        watcher_ripple_blocked: bool,
+    ) -> bool {
+        Self.meets_requirement_full(
+            in self,
+            from_left,
+            player_karma,
+            slugcat_class,
+            has_robo,
+            true,
+            oe_unlocked,
+            gate_already_unlocked,
+            watcher_ripple_blocked,
+        )
+    }
+
+    @no_drop_alloc
+    pub fn meets_requirement_full(
+        in self: Self,
+        from_left: bool,
+        player_karma: i32,
+        slugcat_class: u8,
+        has_robo: bool,
+        has_mark: bool,
+        oe_unlocked: bool,
+        gate_already_unlocked: bool,
+        watcher_ripple_blocked: bool,
+    ) -> bool {
+        if watcher_ripple_blocked {
+            return false
+        }
+        let lkind = Self.lock_kind(in self, from_left)
+        if lkind == GATE_LOCK_DEMO {
+            return false
+        }
+        if lkind == GATE_LOCK_ROBO {
+            return has_robo and has_mark
+        }
+        if lkind == GATE_LOCK_OE {
+            let oe_access = if slugcat_class == 3u8 {
+                has_mark or oe_unlocked or gate_already_unlocked or self.unlocked
+            } else if (slugcat_class == 0u8) or (slugcat_class == 1u8) {
+                oe_unlocked or gate_already_unlocked or self.unlocked
+            } else {
+                false
+            }
+            if !oe_access {
+                return false
+            }
+            if gate_already_unlocked or self.unlocked {
+                return true
+            }
+            let req_oe = Self.required_karma(in self, from_left)
+            if req_oe >= 1i32 {
+                return player_karma >= (req_oe - 1i32)
+            }
+            return true
+        }
+        if gate_already_unlocked or self.unlocked {
+            return true
+        }
+        let req = Self.required_karma(in self, from_left)
+        // locks.txt karma levels are 1-indexed (1..5), whereas SaveState.karma is 0-indexed (0..9).
+        (req >= 1i32) and (player_karma >= (req - 1i32))
     }
 
     // Computes physical solid tile barriers for the 3 gate doors matching RegionGate.cs:650 ChangeDoorStatus.
@@ -438,6 +566,71 @@ impl RegionGate {
         player_karma: i32,
         inout out_cmds: Vec[rcmd.RoomCmd],
     ) needs Alloc {
+        Self.step_with_locks(
+            inout self,
+            room_idx,
+            player_present,
+            player_x,
+            player_still,
+            player_karma,
+            0u8,
+            false,
+            false,
+            false,
+            false,
+            inout out_cmds,
+        )
+    }
+
+    pub fn step_with_locks(
+        inout self: Self,
+        room_idx: u32,
+        player_present: bool,
+        player_x: f32,
+        player_still: bool,
+        player_karma: i32,
+        slugcat_class: u8,
+        has_robo: bool,
+        oe_unlocked: bool,
+        gate_already_unlocked: bool,
+        watcher_ripple_blocked: bool,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        Self.step_with_locks_and_mark(
+            inout self,
+            room_idx,
+            player_present,
+            player_x,
+            player_still,
+            player_karma,
+            slugcat_class,
+            has_robo,
+            true,
+            oe_unlocked,
+            gate_already_unlocked,
+            watcher_ripple_blocked,
+            inout out_cmds,
+        )
+    }
+
+    pub fn step_with_locks_and_mark(
+        inout self: Self,
+        room_idx: u32,
+        player_present: bool,
+        player_x: f32,
+        player_still: bool,
+        player_karma: i32,
+        slugcat_class: u8,
+        has_robo: bool,
+        has_mark: bool,
+        oe_unlocked: bool,
+        gate_already_unlocked: bool,
+        watcher_ripple_blocked: bool,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        if gate_already_unlocked {
+            self.unlocked = true
+        }
         let prev_mode = region_gate_mode_id(self.mode)
         match self.mode {
             .MiddleClosed => {
@@ -445,9 +638,18 @@ impl RegionGate {
                 self.middle_open_fac = 0.0f32
                 if player_present and player_still {
                     let from_left = player_x <= self.mid_x
-                    let req = Self.required_karma(in self, from_left)
-                    // locks.txt karma levels are 1-indexed (1..5), whereas SaveState.karma is 0-indexed (0..9).
-                    if (req >= 1i32) and (player_karma >= (req - 1i32)) {
+                    let met = Self.meets_requirement_full(
+                        in self,
+                        from_left,
+                        player_karma,
+                        slugcat_class,
+                        has_robo,
+                        has_mark,
+                        oe_unlocked,
+                        gate_already_unlocked,
+                        watcher_ripple_blocked,
+                    )
+                    if met {
                         self.wait_ticks = self.wait_ticks + 1u32
                         if self.wait_ticks >= 30u32 {
                             self.entering_from_left = from_left
@@ -531,6 +733,11 @@ impl RegionGate {
 
     pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
         rwc.StateHasher.write_u8(inout h, region_gate_mode_id(self.mode))
+        if (self.left_lock_kind != GATE_LOCK_KARMA) or (self.right_lock_kind != GATE_LOCK_KARMA) or self.unlocked {
+            rwc.StateHasher.write_u8(inout h, self.left_lock_kind)
+            rwc.StateHasher.write_u8(inout h, self.right_lock_kind)
+            rwc.StateHasher.write_bool(inout h, self.unlocked)
+        }
         rwc.StateHasher.write_f32(inout h, self.airlock_closed_fac)
         rwc.StateHasher.write_f32(inout h, self.middle_open_fac)
         rwc.StateHasher.write_f32(inout h, self.water_level)
@@ -665,4 +872,60 @@ test "shelter hibernation and karma gate state machines" {
         }
     }
     assert(saw_gate)
+}
+
+test "region gate robo lock oe lock watcher ripple block and monk persistence" {
+    let g_entry = pworld.GateEntry.{
+        room_name_off: 0u32, room_name_len: 0u32, room_idx: 12u32,
+        left_karma_off: 0u32, left_karma_len: 0u32, right_karma_off: 0u32, right_karma_len: 0u32,
+        left_karma_num: 5i32, right_karma_num: 5i32,
+        left_region_off: 0u32, left_region_len: 0u32, right_region_off: 0u32, right_region_len: 0u32,
+        flags: 0u32,
+    }
+    let rm = pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: 40u32, height: 20u32, water_level: -1i32, default_water: -1i32,
+        flags: pworld.ROOM_FLAG_IS_GATE,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: 0u32,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }
+
+    // 1. RoboLock ("R" or GATE_UW_LC) requires has_robo AND has_mark_of_communication (RegionGate.cs:674-680)!
+    assert(parse_gate_lock_kind("R", "GATE_CUSTOM") == GATE_LOCK_ROBO)
+    assert(parse_gate_lock_kind("5", "GATE_UW_LC") == GATE_LOCK_ROBO)
+    var robo_g = RegionGate.from_entry_with_locks(in g_entry, in rm, 0u32, 1u32, GATE_LOCK_ROBO, GATE_LOCK_ROBO)
+    assert(!RegionGate.meets_requirement_full(in robo_g, true, 9i32, 4u8, false, false, false, false, false))
+    assert(!RegionGate.meets_requirement_full(in robo_g, true, 9i32, 4u8, true, false, false, false, false))
+    assert(RegionGate.meets_requirement_full(in robo_g, true, 0i32, 4u8, true, true, false, false, false))
+
+    // 2. OELock ("L" or GATE_SB_OE, NOT blanket GATE_OE_SU!) enforces Gourmand/Survivor/Monk rules + karma (RegionGate.cs:682-699)!
+    assert(parse_gate_lock_kind("L", "GATE_CUSTOM") == GATE_LOCK_OE)
+    assert(parse_gate_lock_kind("5", "GATE_SB_OE") == GATE_LOCK_OE)
+    assert(parse_gate_lock_kind("1", "GATE_OE_SU") == GATE_LOCK_KARMA)
+    let oe_g = RegionGate.from_entry_with_locks(in g_entry, in rm, 0u32, 1u32, GATE_LOCK_OE, GATE_LOCK_OE)
+    // Survivor (0) without oe_unlocked is blocked even at max karma.
+    assert(!RegionGate.meets_requirement_full(in oe_g, true, 9i32, 0u8, false, true, false, false, false))
+    // Gourmand (3) without mark and without oe_unlocked is blocked; with mark (and karma 4 for req 5) opens!
+    assert(!RegionGate.meets_requirement_full(in oe_g, true, 4i32, 3u8, false, false, false, false, false))
+    assert(!RegionGate.meets_requirement_full(in oe_g, true, 2i32, 3u8, false, true, false, false, false))
+    assert(RegionGate.meets_requirement_full(in oe_g, true, 4i32, 3u8, false, true, false, false, false))
+    // Spearmaster (6) and Hunter (2) are denied GATE_SB_OE even when oe_unlocked == true!
+    assert(!RegionGate.meets_requirement_full(in oe_g, true, 9i32, 6u8, false, true, true, false, false))
+    assert(!RegionGate.meets_requirement_full(in oe_g, true, 9i32, 2u8, false, true, true, false, false))
+    // Survivor (0) with oe_unlocked == true passes once karma requirement (5 -> 4) is met!
+    assert(!RegionGate.meets_requirement_full(in oe_g, true, 2i32, 0u8, false, true, true, false, false))
+    assert(RegionGate.meets_requirement_full(in oe_g, true, 4i32, 0u8, false, true, true, false, false))
+
+    // 3. Watcher ripple block refuses standard karma gates even at max karma!
+    let std_g = RegionGate.from_entry(in g_entry, in rm, 0u32, 1u32)
+    assert(!RegionGate.meets_requirement_full(in std_g, true, 9i32, 9u8, false, true, false, false, true))
+    assert(RegionGate.meets_requirement_full(in std_g, true, 4i32, 0u8, false, false, false, false, false))
+
+    // 4. Monk already-unlocked gate bypasses karma 5 requirement at karma 0!
+    assert(!RegionGate.meets_requirement_full(in std_g, true, 0i32, 1u8, false, false, false, false, false))
+    assert(RegionGate.meets_requirement_full(in std_g, true, 0i32, 1u8, false, false, false, true, false))
 }
