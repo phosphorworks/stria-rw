@@ -2074,6 +2074,118 @@ fn apply_live_gate_transition(
     switched
 }
 
+fn apply_live_warp_transition(
+    inout world: rwsim.SimWorld,
+    inout overworld: rwsim.OverWorld,
+    in sc: scen.Scenario,
+    inout cam: rwren.RoomCamera,
+    inout hud: rwren.HudState,
+    inout menus: rwren.MenuManager,
+    inout audio_sys: rwa.RwAudioSystem,
+    activate_neighbors: bool,
+) -> bool needs Alloc {
+    if !world.meta.warp_transition_pending {
+        return false
+    }
+    match world.meta.session_mode {
+        .ArenaCompetitive | .ArenaSandbox => {
+            world.meta.warp_transition_pending = false
+            return false
+        }
+        _ => {},
+    }
+    let target = world.meta.pending_warp_target_region
+    let dest_room = world.meta.pending_warp_dest_room
+    let dest_x = world.meta.pending_warp_pos_x
+    let dest_y = world.meta.pending_warp_pos_y
+    let switched = match world.meta.mode {
+        .ActiveRegion => {
+            if target < scen.Scenario.region_count(in sc) {
+                rwsim.OverWorld.world_loaded_for_warp(inout overworld, inout world, in sc)
+                sync_active_rooms(inout world, in sc, activate_neighbors)
+                true
+            } else {
+                world.meta.warp_transition_pending = false
+                false
+            }
+        }
+        .WholeWorld => {
+            world.meta.warp_transition_pending = false
+            if dest_room < scen.Scenario.room_count(in sc) {
+                let from_r = world.meta.player_room_idx
+                let dest_rm_w = scen.Scenario.room(in sc, dest_room) catch |_| world.rooms[0usize].rm
+                let max_tx = if dest_rm_w.width > 2u32 { i32.trunc(dest_rm_w.width - 2u32) } else { 1i32 }
+                let max_ty = if dest_rm_w.height > 2u32 { i32.trunc(dest_rm_w.height - 2u32) } else { 1i32 }
+                let raw_tx = f32.to_i32_sat(math.floor_f32(dest_x * 0.05f32))
+                let raw_ty = f32.to_i32_sat(math.floor_f32(dest_y * 0.05f32))
+                let tx = if raw_tx < 1i32 { 1i32 } else if raw_tx > max_tx { max_tx } else { raw_tx }
+                let ty = if raw_ty < 1i32 { 1i32 } else if raw_ty > max_ty { max_ty } else { raw_ty }
+                let pid = world.meta.player_id
+                rwsim.SimWorld.transfer_player_room(inout world, in sc, pid, from_r, dest_room, tx, ty)
+                let p_cnt = if world.meta.player_count > 4u8 { 4u32 } else { u32.from(world.meta.player_count) }
+                for extra_p in 0u32..p_cnt {
+                    if extra_p == pid {
+                        continue
+                    }
+                    var extra_from_r = 0xFFFF_FFFFu32
+                    for r_si in 0usize..Vec.len(world.rooms) {
+                        let p_len = Vec.len(world.rooms[r_si].players.players)
+                        for p_i in 0usize..p_len {
+                            if world.rooms[r_si].players.players[p_i].alive and (world.rooms[r_si].players.players[p_i].player_id == extra_p) {
+                                extra_from_r = world.rooms[r_si].room_idx
+                                break
+                            }
+                        }
+                        if extra_from_r != 0xFFFF_FFFFu32 {
+                            break
+                        }
+                    }
+                    if (extra_from_r != 0xFFFF_FFFFu32) and (extra_from_r != dest_room) {
+                        rwsim.SimWorld.transfer_player_room(inout world, in sc, extra_p, extra_from_r, dest_room, tx, ty)
+                    }
+                }
+                match rwsim.SimWorld.room_slot(in world, dest_room) {
+                    .Some(ds) => {
+                        if world.rooms[ds].warp_point.enabled {
+                            world.rooms[ds].warp_point.cooldown = 60u16
+                        }
+                    }
+                    .None => {},
+                }
+                let reg_changed = (target < scen.Scenario.region_count(in sc)) and (target != world.meta.loaded_region_idx)
+                let eff_reg = if target < scen.Scenario.region_count(in sc) { target } else { dest_rm_w.region_idx }
+                let dest_rcode = scen.Scenario.region_code(in sc, eff_reg) catch |_| String.from_str("SU")
+                let ri_w = rwsim.SaveState.find_or_add_region(inout world.meta.save, String.as_str(dest_rcode))
+                rwsim.RegionState.mark_room_visited(inout world.meta.save.regions[ri_w], dest_room)
+                if reg_changed {
+                    world.meta.loaded_region_idx = target
+                    overworld.active_region_idx = target
+                    overworld.region_switch_count = overworld.region_switch_count + 1u32
+                    match world.meta.expedition_state {
+                        .Some(ev) => {
+                            var e_mut = ev
+                            rwsim.PursuedTracker.on_region_switched(inout e_mut.pursued, String.as_str(dest_rcode))
+                            world.meta.expedition_state = Option.[rwsim.ExpeditionSessionState].Some(e_mut)
+                        }
+                        .None => {},
+                    }
+                }
+                sync_active_rooms(inout world, in sc, activate_neighbors)
+                true
+            } else {
+                false
+            }
+        }
+    }
+    rwa.RwAudioSystem.on_gate_transition(inout audio_sys)
+    if switched {
+        rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
+        rwren.HudState.sync_scenario(inout hud, in world, in sc)
+        rwren.MenuManager.populate_from_scenario(inout menus, in sc, in world.meta.save)
+    }
+    switched
+}
+
 fn step_headless_frame(
     in sc: scen.Scenario,
     in opts: ViewCliOptions,
@@ -2381,7 +2493,7 @@ fn run_benchmark(in opts: ViewCliOptions) -> i32 needs Alloc {
     0
 }
 
-fn poll_player_input_with_bindings(in inp: pstate.InputState, in bind: rwren.PlayerInputBindings) -> rwsim.PlayerInput {
+fn poll_player_input_with_bindings_slot(in inp: pstate.InputState, in bind: rwren.PlayerInputBindings, is_p0: bool) -> rwsim.PlayerInput {
     if bind.device_kind >= 1u8 {
         return poll_gamepad_player_input(in inp, usize.from(bind.device_kind - 1u8))
     }
@@ -2405,7 +2517,12 @@ fn poll_player_input_with_bindings(in inp: pstate.InputState, in bind: rwren.Pla
     pi.pckp = pstate.InputState.is_key_down(in inp, pck_k) or ((pck_k == pinput.KEY_X) and pstate.InputState.is_key_down(in inp, pinput.KEY_LEFT_SHIFT))
     pi.thrw = pstate.InputState.is_key_down(in inp, thr_k) or ((thr_k == pinput.KEY_C) and pstate.InputState.is_key_down(in inp, pinput.KEY_LEFT_CTRL))
     pi.mp = pstate.InputState.is_key_down(in inp, map_k) or ((map_k == pinput.KEY_M) and pstate.InputState.is_key_down(in inp, pinput.KEY_TAB))
+    pi.spec = is_p0 and (pstate.InputState.is_key_down(in inp, pinput.KEY_V) or pstate.InputState.is_key_down(in inp, pinput.KEY_LEFT_ALT))
     pi
+}
+
+fn poll_player_input_with_bindings(in inp: pstate.InputState, in bind: rwren.PlayerInputBindings) -> rwsim.PlayerInput {
+    poll_player_input_with_bindings_slot(in inp, in bind, true)
 }
 
 fn poll_player_input(in inp: pstate.InputState) -> rwsim.PlayerInput {
@@ -2426,6 +2543,7 @@ fn poll_gamepad_player_input(in inp: pstate.InputState, pad_idx: usize) -> rwsim
     pi.pckp = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.West)
     pi.thrw = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.East)
     pi.mp = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.LeftBumper)
+    pi.spec = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.RightBumper)
     pi
 }
 
@@ -2441,6 +2559,8 @@ fn sim_input_for_map_standstill(in p: rwsim.PlayerInput) -> rwsim.PlayerInput {
         thrw: false,
         pckp: false,
         mp: true,
+        spec: false,
+        pad0: 0u8,
     }
 }
 
@@ -2450,14 +2570,14 @@ fn poll_multi_player_inputs_with_settings(
     in settings: rwren.InputSettingsState,
 ) -> [rwsim.PlayerInput; 4] {
     var out: [rwsim.PlayerInput; 4] = [
-        poll_player_input_with_bindings(in inp, in settings.players[0usize]),
+        poll_player_input_with_bindings_slot(in inp, in settings.players[0usize], true),
         rwsim.PlayerInput.neutral(),
         rwsim.PlayerInput.neutral(),
         rwsim.PlayerInput.neutral(),
     ]
     let cnt = if usize.from(player_count) > 4usize { 4usize } else { usize.from(player_count) }
     for pi in 1usize..cnt {
-        out[pi] = poll_player_input_with_bindings(in inp, in settings.players[pi])
+        out[pi] = poll_player_input_with_bindings_slot(in inp, in settings.players[pi], false)
     }
     out
 }
@@ -3409,6 +3529,8 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                 }
                 if world.meta.gate_transition_pending {
                     let _ = apply_live_gate_transition(inout world, inout overworld, in sc, inout cam, inout hud, inout menus, inout audio_sys, true)
+                } else if world.meta.warp_transition_pending {
+                    let _ = apply_live_warp_transition(inout world, inout overworld, in sc, inout cam, inout hud, inout menus, inout audio_sys, true)
                 } else if (world.meta.player_room_idx != prev_r) or (world.meta.player_count > 1u8) {
                     sync_active_rooms(inout world, in sc, true)
                 }
@@ -4940,4 +5062,64 @@ test "r2-3 cli jolly precedence over jolly.bin and expedition win core progressi
     j_bin.difficulty = rw_jolly.JollyDifficulty.Hard
     let w_jb = setup_world_for_opts_with_jolly(in sc, in opts_j, in j_bin, false)
     assert((w_jb.meta.player_count == 3u8) and (match w_jb.meta.jolly_options.difficulty { .Hard => true, _ => false }))
+}
+
+test "r2-4 live warp transition and spec input binding" {
+    // 1. KEY_V and KEY_LEFT_ALT set pi.spec without setting pi.mp; Gamepad RightBumper sets pi.spec!
+    var inp_v = pstate.InputState.new()
+    pstate.InputState.begin_frame(inout inp_v)
+    pstate.InputState.apply_event(inout inp_v, pinput.Event.KeyDown(pinput.KeyEventData.{
+        key: pinput.KeyCode.from_raw(pinput.KEY_V),
+        keysym: 0u32,
+        mods: pinput.KeyMods.empty(),
+        repeat: false,
+        timestamp_ms: 0u32,
+    }))
+    let pi_v = poll_player_input(in inp_v)
+    assert(pi_v.spec and (!pi_v.mp))
+    // Regression (T2 #8): P1 keyboard bindings (non-P0) must NOT receive P0's KEY_V spec trigger!
+    var inp_set = rwren.MenuManager.new(rwren.MenuScreen.Hidden).input_settings
+    inp_set.players[1usize].device_kind = 0u8
+    let all_pi = poll_multi_player_inputs_with_settings(in inp_v, 2u8, in inp_set)
+    assert(all_pi[0usize].spec and (!all_pi[1usize].spec))
+
+    var inp_gp = pstate.InputState.new()
+    pstate.InputState.begin_frame(inout inp_gp)
+    pstate.InputState.apply_event(inout inp_gp, pinput.Event.GamepadButtonDown(pinput.GamepadButtonData.{
+        gamepad_id: 0u32,
+        button: pinput.GamepadButton.RightBumper,
+    }))
+    let pi_gp = poll_gamepad_player_input(in inp_gp, 0usize)
+    assert(pi_gp.spec and (!pi_gp.mp))
+
+    // 2. apply_live_warp_transition executes cross-region warp cleanly, preserving SaveState and syncing camera/HUD/menus!
+    var sc = rwren.build_synthetic_demo_scenario() catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc)
+    let wmods = rwsim.EnabledMods.watcher()
+    var world = rwsim.SimWorld.load_region_with_mods(in sc, 0u32, rwsim.SlugcatClass.Watcher, 1200i32, in wmods)
+    world.meta.save.prince_encounters = 2u8
+    world.meta.warp_transition_pending = true
+    world.meta.pending_warp_room = world.meta.player_room_idx
+    world.meta.pending_warp_target_region = 0u32
+    world.meta.pending_warp_dest_room = world.meta.player_room_idx
+    world.meta.pending_warp_pos_x = 140.0f32
+    world.meta.pending_warp_pos_y = 90.0f32
+
+    var ow = rwsim.OverWorld.new(0u32)
+    var cam = rwren.RoomCamera.new()
+    var hud = rwren.HudState.new(rwsim.SlugcatClass.Watcher)
+    var menus = rwren.MenuManager.new(rwren.MenuScreen.Hidden)
+    var audio_sys = rwa.RwAudioSystem.new_offline(rwa.RwAudioConfig.offline_compact(48000u32)) catch |_| {
+        assert(false)
+        return
+    }
+    defer rwa.RwAudioSystem.shutdown(inout audio_sys)
+    let warped = apply_live_warp_transition(inout world, inout ow, in sc, inout cam, inout hud, inout menus, inout audio_sys, true)
+    assert(warped)
+    assert(!world.meta.warp_transition_pending)
+    assert(world.meta.save.prince_encounters == 2u8)
+    assert(ow.region_switch_count == 1u32)
 }
