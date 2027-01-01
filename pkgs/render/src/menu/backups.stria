@@ -1,0 +1,460 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Rain World BackupManager screen and atomic filesystem backup create/restore/delete operations
+// powered by std/fs/ops.write_file_atomic.
+
+module menu/backups
+
+import core/error as rerr
+import core/types as ct
+import menu/scene as mscene
+import menu/types as mtypes
+import menu/widgets as mwidgets
+import stage/stage as stg
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/mem as mem
+import std/strconv as strconv
+import std/text/str as str_mod
+
+pub const BACKUPS_PER_PAGE: usize = 15usize
+pub const BACKUP_CONFIRM_NONE: u8 = 0u8
+pub const BACKUP_CONFIRM_RESTORE: u8 = 1u8
+pub const BACKUP_CONFIRM_DELETE: u8 = 2u8
+const MAX_BACKUP_FILE_BYTES: usize = 8388608usize
+
+pub struct BackupEntry {
+    name: String,
+    file_count: u32,
+    total_bytes: u64,
+}
+
+pub struct BackupManagerState {
+    entries: Vec[BackupEntry],
+    page: usize,
+    selected_idx: usize,
+    confirm_mode: u8,
+    confirm_btn: usize,
+    status_msg: String,
+}
+
+fn is_backup_candidate_file(name: Str) -> bool {
+    if str_mod.eq_ignore_ascii_case(name, "expcore.bin") or str_mod.eq_ignore_ascii_case(name, "progression.bin") {
+        return true
+    }
+    if str_mod.starts_with(name, "save_slot_") {
+        let n = Slice.len(name)
+        if (n > 4usize) and str_mod.eq_ignore_ascii_case(Slice.sub(name, n - 4usize, n), ".bin") {
+            return true
+        }
+        if (n > 7usize) and str_mod.eq_ignore_ascii_case(Slice.sub(name, n - 7usize, n), ".rwsave") {
+            return true
+        }
+    }
+    false
+}
+
+fn is_safe_entry_name(name: Str) -> bool {
+    let n = Slice.len(name)
+    if (n == 0usize) or (n > 128usize) {
+        return false
+    }
+    if (name[0usize] == 46u8) or str_mod.contains(name, "/") or str_mod.contains(name, "\\") or str_mod.contains(name, "..") {
+        return false
+    }
+    for i in 0usize..n {
+        if name[i] == 0u8 { return false }
+    }
+    true
+}
+
+fn is_direct_child_name(name: Str) -> bool {
+    let n = Slice.len(name)
+    if (n == 0usize) or (n > 255usize) {
+        return false
+    }
+    if Str.eq(name, ".") or Str.eq(name, "..") {
+        return false
+    }
+    if str_mod.contains(name, "/") or str_mod.contains(name, "\\") {
+        return false
+    }
+    for i in 0usize..n {
+        if name[i] == 0u8 { return false }
+    }
+    true
+}
+
+fn is_dir_kind(k: fs_ops.FileKind) -> bool {
+    match k {
+        .Directory => true,
+        _ => false,
+    }
+}
+
+fn is_regular_kind(k: fs_ops.FileKind) -> bool {
+    match k {
+        .Regular => true,
+        _ => false,
+    }
+}
+
+fn is_symlink_kind(k: fs_ops.FileKind) -> bool {
+    match k {
+        .Symlink => true,
+        _ => false,
+    }
+}
+
+fn require_real_dir(p: Str) fails rerr.RenderError {
+    let meta = fs_ops.symlink_metadata(p) catch |_| {
+        fail rerr.RenderError.IoError
+    }
+    if !is_dir_kind(meta.kind) {
+        fail rerr.RenderError.IoError
+    }
+}
+
+fn require_real_dir_or_missing(p: Str) fails rerr.RenderError {
+    var exists_flag = true
+    let meta = fs_ops.symlink_metadata(p) catch |e| {
+        match e {
+            .NotFound => {
+                exists_flag = false
+                fs_ops.Metadata.{ kind: fs_ops.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+            }
+            _ => fail rerr.RenderError.IoError,
+        }
+    }
+    if exists_flag and (!is_dir_kind(meta.kind)) {
+        fail rerr.RenderError.IoError
+    }
+}
+
+// Atomically copies save_slot_*.{bin,rwsave}, expcore.bin, and progression.bin into <save_dir>/backup/<tag>_USR/.
+pub fn create_backup_dir(save_dir: Str, timestamp_tag: Str) -> String needs Alloc fails rerr.RenderError {
+    if (Slice.len(save_dir) == 0usize) or (!is_safe_entry_name(timestamp_tag)) {
+        fail rerr.RenderError.IoError
+    }
+    var folder_name = String.from_str(timestamp_tag)
+    if !str_mod.ends_with(timestamp_tag, "_USR") {
+        String.push_str(inout folder_name, "_USR")
+    }
+    if !is_safe_entry_name(String.as_str(folder_name)) {
+        fail rerr.RenderError.IoError
+    }
+    require_real_dir(save_dir)?
+    let backup_root = fs_path.join(save_dir, "backup")
+    require_real_dir_or_missing(String.as_str(backup_root))?
+    let dest_dir = fs_path.join(String.as_str(backup_root), String.as_str(folder_name))
+    require_real_dir_or_missing(String.as_str(dest_dir))?
+    fs_ops.mkdir_all(String.as_str(dest_dir)) catch |_| {
+        fail rerr.RenderError.IoError
+    }
+    require_real_dir(String.as_str(backup_root))?
+    require_real_dir(String.as_str(dest_dir))?
+
+    let entries = fs_ops.read_dir(save_dir) catch |_| Vec.[String].new()
+    for i in 0usize..Vec.len(entries) {
+        let fname = String.as_str(entries[i])
+        if !is_backup_candidate_file(fname) {
+            continue
+        }
+        let src_path = fs_path.join(save_dir, fname)
+        var meta_ok = true
+        let fmeta = fs_ops.symlink_metadata(String.as_str(src_path)) catch |_| {
+            meta_ok = false
+            fs_ops.Metadata.{ kind: fs_ops.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+        }
+        if (!meta_ok) or (!is_regular_kind(fmeta.kind)) {
+            continue
+        }
+        let raw = fs_ops.read_file_bounded(String.as_str(src_path), MAX_BACKUP_FILE_BYTES) catch |_| {
+            continue
+        }
+        let dst_path = fs_path.join(String.as_str(dest_dir), fname)
+        fs_ops.write_file_atomic(String.as_str(dst_path), Vec.as_slice(raw)) catch |_| {
+            fail rerr.RenderError.IoError
+        }
+    }
+    move folder_name
+}
+
+// Atomically restores all saved candidate files from <save_dir>/backup/<backup_name>/ into <save_dir>/.
+pub fn restore_backup_dir(save_dir: Str, backup_name: Str) -> u32 needs Alloc fails rerr.RenderError {
+    if (Slice.len(save_dir) == 0usize) or (!is_safe_entry_name(backup_name)) {
+        fail rerr.RenderError.IoError
+    }
+    require_real_dir_or_missing(save_dir)?
+    let backup_root = fs_path.join(save_dir, "backup")
+    require_real_dir(String.as_str(backup_root))?
+    let src_dir = fs_path.join(String.as_str(backup_root), backup_name)
+    require_real_dir(String.as_str(src_dir))?
+    let entries = fs_ops.read_dir(String.as_str(src_dir)) catch |_| {
+        fail rerr.RenderError.IoError
+    }
+    fs_ops.mkdir_all(save_dir) catch |_| {
+        fail rerr.RenderError.IoError
+    }
+    require_real_dir(save_dir)?
+    var restored: u32 = 0u32
+    for i in 0usize..Vec.len(entries) {
+        let fname = String.as_str(entries[i])
+        if !is_backup_candidate_file(fname) {
+            continue
+        }
+        let src_path = fs_path.join(String.as_str(src_dir), fname)
+        let fmeta = fs_ops.symlink_metadata(String.as_str(src_path)) catch |_| {
+            fail rerr.RenderError.IoError
+        }
+        if !is_regular_kind(fmeta.kind) {
+            fail rerr.RenderError.IoError
+        }
+        let raw = fs_ops.read_file_bounded(String.as_str(src_path), MAX_BACKUP_FILE_BYTES) catch |_| {
+            fail rerr.RenderError.IoError
+        }
+        let dst_path = fs_path.join(save_dir, fname)
+        fs_ops.write_file_atomic(String.as_str(dst_path), Vec.as_slice(raw)) catch |_| {
+            fail rerr.RenderError.IoError
+        }
+        restored = restored + 1u32
+    }
+    restored
+}
+
+// Deletes <save_dir>/backup/<backup_name>/ and all direct child files/symlinks inside it.
+pub fn delete_backup_dir(save_dir: Str, backup_name: Str) needs Alloc fails rerr.RenderError {
+    if (Slice.len(save_dir) == 0usize) or (!is_safe_entry_name(backup_name)) {
+        fail rerr.RenderError.IoError
+    }
+    let backup_root = fs_path.join(save_dir, "backup")
+    require_real_dir(String.as_str(backup_root))?
+    let target_dir = fs_path.join(String.as_str(backup_root), backup_name)
+    require_real_dir(String.as_str(target_dir))?
+    let entries = fs_ops.read_dir(String.as_str(target_dir)) catch |_| {
+        fail rerr.RenderError.IoError
+    }
+    for i in 0usize..Vec.len(entries) {
+        let fname = String.as_str(entries[i])
+        if !is_direct_child_name(fname) {
+            continue
+        }
+        let fpath = fs_path.join(String.as_str(target_dir), fname)
+        var meta_ok = true
+        let fmeta = fs_ops.symlink_metadata(String.as_str(fpath)) catch |_| {
+            meta_ok = false
+            fs_ops.Metadata.{ kind: fs_ops.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+        }
+        if meta_ok and (is_regular_kind(fmeta.kind) or is_symlink_kind(fmeta.kind)) {
+            let _ = fs_ops.remove_file(String.as_str(fpath)) catch |_| {}
+        }
+    }
+    fs_ops.remove_dir(String.as_str(target_dir)) catch |_| {
+        fail rerr.RenderError.IoError
+    }
+}
+
+impl BackupManagerState {
+    pub fn new() -> Self {
+        Self.{
+            entries: Vec.[BackupEntry].new(),
+            page: 0usize,
+            selected_idx: 0usize,
+            confirm_mode: BACKUP_CONFIRM_NONE,
+            confirm_btn: 1usize,
+            status_msg: String.new(),
+        }
+    }
+
+    pub fn entry_count(in self: Self) -> usize {
+        Vec.len(self.entries)
+    }
+
+    pub fn page_count(in self: Self) -> usize {
+        let n = Vec.len(self.entries)
+        if n == 0usize { return 1usize }
+        ((n - 1usize) / BACKUPS_PER_PAGE) + 1usize
+    }
+
+    pub fn selected_backup_name(in self: Self) -> Option[Str] {
+        if self.selected_idx < Vec.len(self.entries) {
+            return Option.[Str].Some(String.as_str(self.entries[self.selected_idx].name))
+        }
+        Option.[Str].None
+    }
+
+    pub fn backup_name_at(in self: Self, idx: usize) -> Option[Str] {
+        if idx < Vec.len(self.entries) {
+            return Option.[Str].Some(String.as_str(self.entries[idx].name))
+        }
+        Option.[Str].None
+    }
+
+    pub fn clamp_selection(inout self: Self) {
+        let n = Vec.len(self.entries)
+        if n == 0usize {
+            self.page = 0usize
+            self.selected_idx = 0usize
+        } else {
+            if self.selected_idx >= n { self.selected_idx = n - 1usize }
+            let pc = Self.page_count(in self)
+            if self.page >= pc { self.page = pc - 1usize }
+        }
+    }
+
+    // Scans <save_dir>/backup/ subdirectories sorted newest-first (descending lexicographical timestamp order).
+    pub fn scan_backups(inout self: Self, save_dir: Str) needs Alloc {
+        Vec.clear(inout self.entries)
+        if Slice.len(save_dir) == 0usize {
+            Self.clamp_selection(inout self)
+            return
+        }
+        let backup_root = fs_path.join(save_dir, "backup")
+        var root_ok = true
+        let rmeta = fs_ops.symlink_metadata(String.as_str(backup_root)) catch |_| {
+            root_ok = false
+            fs_ops.Metadata.{ kind: fs_ops.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+        }
+        if (!root_ok) or (!is_dir_kind(rmeta.kind)) {
+            Self.clamp_selection(inout self)
+            return
+        }
+        let names = fs_ops.read_dir(String.as_str(backup_root)) catch |_| {
+            Self.clamp_selection(inout self)
+            return
+        }
+        let n = Vec.len(names)
+        if n == 0usize {
+            Self.clamp_selection(inout self)
+            return
+        }
+        var order = Vec.[usize].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout order, i)
+        }
+        // Descending sort (newest-first).
+        for i in 1usize..n {
+            let key_idx = order[i]
+            var j = i
+            loop {
+                if j == 0usize { break }
+                let prev_idx = order[j - 1usize]
+                if mem.compare_bytes(String.as_str(names[prev_idx]), String.as_str(names[key_idx])) >= 0i32 {
+                    break
+                }
+                order[j] = prev_idx
+                j = j - 1usize
+            }
+            order[j] = key_idx
+        }
+
+        for oi in 0usize..n {
+            let sub = String.as_str(names[order[oi]])
+            if !is_safe_entry_name(sub) {
+                continue
+            }
+            let sub_path = fs_path.join(String.as_str(backup_root), sub)
+            var sub_ok = true
+            let smeta = fs_ops.symlink_metadata(String.as_str(sub_path)) catch |_| {
+                sub_ok = false
+                fs_ops.Metadata.{ kind: fs_ops.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+            }
+            if (!sub_ok) or (!is_dir_kind(smeta.kind)) {
+                continue
+            }
+            let files = fs_ops.read_dir(String.as_str(sub_path)) catch |_| {
+                continue
+            }
+            var fcnt: u32 = 0u32
+            var tbytes: u64 = 0u64
+            for fi in 0usize..Vec.len(files) {
+                let fn_s = String.as_str(files[fi])
+                if is_backup_candidate_file(fn_s) {
+                    let fp = fs_path.join(String.as_str(sub_path), fn_s)
+                    var fm_ok = true
+                    let fmeta = fs_ops.symlink_metadata(String.as_str(fp)) catch |_| {
+                        fm_ok = false
+                        fs_ops.Metadata.{ kind: fs_ops.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+                    }
+                    if fm_ok and is_regular_kind(fmeta.kind) {
+                        fcnt = fcnt + 1u32
+                        tbytes = tbytes + fmeta.size
+                    }
+                }
+            }
+            Vec.push(inout self.entries, BackupEntry.{
+                name: String.from_str(sub),
+                file_count: fcnt,
+                total_bytes: tbytes,
+            })
+        }
+        Self.clamp_selection(inout self)
+    }
+}
+
+pub fn draw_backup_manager(
+    in state: BackupManagerState,
+    in scene: mscene.MenuScene,
+    focus_idx: usize,
+    anim_time: f32,
+    inout stage: stg.Stage,
+) needs Alloc {
+    mwidgets.draw_scene_or_backdrop(in scene, inout stage)
+    mwidgets.draw_dark_scrim(inout stage, 0.84f32)
+
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.MenuText, ct.CANONICAL_WIDTH * 0.5f32, 42.0f32, 30.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.white(), "BACKUP MANAGER")
+
+    var sub_lbl = String.from_str("PAGE ")
+    strconv.append_u64_radix(inout sub_lbl, u64.from(state.page + 1usize), 10u32, false)
+    String.push_str(inout sub_lbl, " / ")
+    strconv.append_u64_radix(inout sub_lbl, u64.from(BackupManagerState.page_count(in state)), 10u32, false)
+    String.push_str(inout sub_lbl, "   BACKUPS: ")
+    strconv.append_u64_radix(inout sub_lbl, u64.from(Vec.len(state.entries)), 10u32, false)
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 84.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.76f32, 0.82f32, 0.90f32, 0.92f32), String.as_str(sub_lbl))
+
+    let start = state.page * BACKUPS_PER_PAGE
+    let total = Vec.len(state.entries)
+    if total == 0usize {
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 320.0f32, 18.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.68f32, 0.72f32, 0.78f32, 0.88f32), "NO BACKUPS FOUND")
+    } else {
+        for slot in 0usize..BACKUPS_PER_PAGE {
+            let eidx = start + slot
+            if eidx >= total { break }
+            let r = mtypes.button_rect(mtypes.MenuScreen.BackupManager, slot)
+            let is_sel = eidx == state.selected_idx
+            let is_foc = focus_idx == slot
+            let bg = if is_sel { ct.Color4.rgba(0.10f32, 0.14f32, 0.20f32, 0.94f32) } else { ct.Color4.rgba(0.03f32, 0.04f32, 0.06f32, 0.86f32) }
+            let border = if is_foc or is_sel { ct.Color4.rgba(0.95f32, 0.95f32, 0.98f32, 0.95f32) } else { ct.Color4.rgba(0.46f32, 0.50f32, 0.58f32, 0.70f32) }
+            stg.Stage.add_rounded_box(inout stage, ct.ContainerLayer.Hud, r, if is_foc { 2.2f32 } else { 1.4f32 }, bg, border)
+            stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, r.x + 14.0f32, r.y + 14.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.white(), String.as_str(state.entries[eidx].name))
+            var meta = String.new()
+            strconv.append_u64_radix(inout meta, u64.from(state.entries[eidx].file_count), 10u32, false)
+            String.push_str(inout meta, " FILES   ")
+            strconv.append_u64_radix(inout meta, state.entries[eidx].total_bytes, 10u32, false)
+            String.push_str(inout meta, " B")
+            stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, r.x + 14.0f32, r.y + 42.0f32, 12.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.72f32, 0.78f32, 0.84f32, 0.88f32), String.as_str(meta))
+        }
+    }
+
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.BackupManager, 15usize), "< PREV", focus_idx == 15usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.BackupManager, 16usize), "NEXT >", focus_idx == 16usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.BackupManager, 17usize), "CREATE BACKUP", focus_idx == 17usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.BackupManager, 18usize), "RESTORE", focus_idx == 18usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.BackupManager, 19usize), "DELETE", focus_idx == 19usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.BackupManager, 20usize), "BACK", focus_idx == 20usize, anim_time * 4.0f32)
+
+    if String.len(state.status_msg) > 0usize {
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 662.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.rgba(0.86f32, 0.94f32, 0.78f32, 0.95f32), String.as_str(state.status_msg))
+    }
+
+    if state.confirm_mode != BACKUP_CONFIRM_NONE {
+        mwidgets.draw_dark_scrim(inout stage, 0.60f32)
+        let dlg = ct.RectF.new(433.0f32, 290.0f32, 500.0f32, 210.0f32)
+        stg.Stage.add_rounded_box(inout stage, ct.ContainerLayer.Hud, dlg, 2.0f32, ct.Color4.rgba(0.04f32, 0.05f32, 0.08f32, 0.96f32), ct.Color4.rgba(0.92f32, 0.56f32, 0.48f32, 0.92f32))
+        let prompt = if state.confirm_mode == BACKUP_CONFIRM_RESTORE { "RESTORE SELECTED BACKUP?" } else { "DELETE SELECTED BACKUP?" }
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 336.0f32, 18.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.white(), prompt)
+        mwidgets.draw_menu_button(inout stage, mtypes.pause_confirm_rect(0usize), "YES", state.confirm_btn == 0usize, anim_time * 4.0f32)
+        mwidgets.draw_menu_button(inout stage, mtypes.pause_confirm_rect(1usize), "NO", state.confirm_btn == 1usize, anim_time * 4.0f32)
+    }
+}
