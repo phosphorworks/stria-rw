@@ -50,6 +50,110 @@ import story/effects as effects_mod
 import world/cmd as rcmd
 import world/environment as env_mod
 
+// Calls pchunks.connect_chunks only when both chunks are alive and non-kinematic (never mutates kinematic chunks).
+fn connect_chunks_dynamic(
+    inout chunks: pchunks.BodyChunkTable,
+    a: u32,
+    b: u32,
+    target_dist: f32,
+    elasticity: f32,
+    weight_ratio: f32,
+) {
+    let ia = usize.from(a)
+    let ib = usize.from(b)
+    if (ia == ib) or (ia >= Vec.len(chunks.alive)) or (ib >= Vec.len(chunks.alive)) {
+        return
+    }
+    if (!chunks.alive[ia]) or (!chunks.alive[ib]) or chunks.kinematic[ia] or chunks.kinematic[ib] {
+        return
+    }
+    pchunks.connect_chunks(inout chunks, a, b, target_dist, elasticity, weight_ratio)
+}
+
+// One-way Push BodyChunkConnection (pushes chunks apart only when closer than min_dist; BodyChunkConnection.Type.Push).
+fn connect_chunks_push(
+    inout chunks: pchunks.BodyChunkTable,
+    a: u32,
+    b: u32,
+    min_dist: f32,
+    elasticity: f32,
+    weight_ratio: f32,
+) {
+    let ia = usize.from(a)
+    let ib = usize.from(b)
+    if (ia == ib) or (ia >= Vec.len(chunks.alive)) or (ib >= Vec.len(chunks.alive)) {
+        return
+    }
+    if (!chunks.alive[ia]) or (!chunks.alive[ib]) or (chunks.kinematic[ia] and chunks.kinematic[ib]) {
+        return
+    }
+    let dx = chunks.pos_x[ib] - chunks.pos_x[ia]
+    let dy = chunks.pos_y[ib] - chunks.pos_y[ia]
+    let d2 = (dx * dx) + (dy * dy)
+    if (!math.is_finite_f32(d2)) or (d2 >= (min_dist * min_dist)) {
+        return
+    }
+    let d = math.sqrt_f32(d2)
+    let (nx, ny) = if d > 1.0e-5f32 { (dx / d, dy / d) } else { (1.0f32, 0.0f32) }
+    let diff = (d - min_dist) * elasticity
+    let wa = if chunks.kinematic[ia] { 0.0f32 } else if chunks.kinematic[ib] { 1.0f32 } else { math.clamp_f32(weight_ratio, 0.0f32, 1.0f32) }
+    let wb = if chunks.kinematic[ib] { 0.0f32 } else { 1.0f32 - wa }
+    let ox = nx * diff
+    let oy = ny * diff
+    chunks.pos_x[ia] = chunks.pos_x[ia] + (ox * wa)
+    chunks.pos_y[ia] = chunks.pos_y[ia] + (oy * wa)
+    chunks.vel_x[ia] = chunks.vel_x[ia] + (ox * wa)
+    chunks.vel_y[ia] = chunks.vel_y[ia] + (oy * wa)
+    chunks.pos_x[ib] = chunks.pos_x[ib] - (ox * wb)
+    chunks.pos_y[ib] = chunks.pos_y[ib] - (oy * wb)
+    chunks.vel_x[ib] = chunks.vel_x[ib] - (ox * wb)
+    chunks.vel_y[ib] = chunks.vel_y[ib] - (oy * wb)
+}
+
+// One-way Pull BodyChunkConnection (pulls chunks together only when farther than max_dist; BodyChunkConnection.Type.Pull).
+fn connect_chunks_pull(
+    inout chunks: pchunks.BodyChunkTable,
+    a: u32,
+    b: u32,
+    max_dist: f32,
+    elasticity: f32,
+    weight_ratio: f32,
+) {
+    let ia = usize.from(a)
+    let ib = usize.from(b)
+    if (ia == ib) or (ia >= Vec.len(chunks.alive)) or (ib >= Vec.len(chunks.alive)) {
+        return
+    }
+    if (!chunks.alive[ia]) or (!chunks.alive[ib]) or (chunks.kinematic[ia] and chunks.kinematic[ib]) {
+        return
+    }
+    let dx = chunks.pos_x[ib] - chunks.pos_x[ia]
+    let dy = chunks.pos_y[ib] - chunks.pos_y[ia]
+    let d2 = (dx * dx) + (dy * dy)
+    if (!math.is_finite_f32(d2)) or (d2 <= (max_dist * max_dist)) {
+        return
+    }
+    let d = math.sqrt_f32(d2)
+    if d <= 1.0e-5f32 {
+        return
+    }
+    let nx = dx / d
+    let ny = dy / d
+    let diff = (d - max_dist) * elasticity
+    let wa = if chunks.kinematic[ia] { 0.0f32 } else if chunks.kinematic[ib] { 1.0f32 } else { math.clamp_f32(weight_ratio, 0.0f32, 1.0f32) }
+    let wb = if chunks.kinematic[ib] { 0.0f32 } else { 1.0f32 - wa }
+    let ox = nx * diff
+    let oy = ny * diff
+    chunks.pos_x[ia] = chunks.pos_x[ia] + (ox * wa)
+    chunks.pos_y[ia] = chunks.pos_y[ia] + (oy * wa)
+    chunks.vel_x[ia] = chunks.vel_x[ia] + (ox * wa)
+    chunks.vel_y[ia] = chunks.vel_y[ia] + (oy * wa)
+    chunks.pos_x[ib] = chunks.pos_x[ib] - (ox * wb)
+    chunks.pos_y[ib] = chunks.pos_y[ib] - (oy * wb)
+    chunks.vel_x[ib] = chunks.vel_x[ib] - (ox * wb)
+    chunks.vel_y[ib] = chunks.vel_y[ib] - (oy * wb)
+}
+
 // Applies internal shortcut and den-hole arrivals to creatures (used by both active rooms and off-screen abstract LOD).
 pub fn apply_shortcut_arrivals(
     inout store: cstore.CreatureStore,
@@ -1072,19 +1176,77 @@ pub fn step_full_with_env_perks_coop_karma_grid(
             (cur_kid == sw.KID_TENTACLE_PLANT) or
             (cur_kid == sw.KID_GARBAGE_WORM)
 
-        // Enforce multi-chunk spine spring constraints (skip for rooted Tier 2 plants/worms that manage stalk/tentacle chunk positions!).
+        // Enforce species-authentic multi-chunk anatomy constraints (skip for rooted Tier 2 plants/worms and OffscreenSky Vultures!).
         let n_c = usize.from(store.slots[i].chunk_count)
-        if !is_rooted_t2 {
+        if (!is_rooted_t2) and (n_c >= 2usize) and (!cpools.is_sky_offscreen(in store.slots[i], in tier3, in msc)) {
             let spacing = math.max_f32(tpl.body_chunk_radius * 1.45f32, 8.0f32)
-            for ci in 1usize..n_c {
-                pchunks.connect_chunks(
-                    inout chunks,
-                    store.slots[i].chunk_indices[ci - 1usize],
-                    store.slots[i].chunk_indices[ci],
-                    spacing,
-                    0.82f32,
-                    0.5f32,
-                )
+            let c_arr_k = store.slots[i].chunk_indices
+            if sw.creature_kind_id_is_vulture(cur_kid) and (n_c >= 5usize) {
+                // Vulture.cs:419-445: rigid 6-strut diamond torso/wing truss (chunks 0..3) + Pull neck/head (0 <-> 4).
+                // Per-strut elasticity 0.52 keeps degree-3 truss vertices unconditionally stable (3 * 0.52 * 0.5 = 0.78 < 1.0).
+                let d01 = spacing * 1.15f32
+                let d23 = spacing * 1.75f32
+                let wing_half = d23 * 0.5f32
+                let rear_off = d01 * 0.45f32
+                let front_off = d01 - rear_off
+                let diag_rear = math.sqrt_f32((rear_off * rear_off) + (wing_half * wing_half))
+                let diag_front = math.sqrt_f32((front_off * front_off) + (wing_half * wing_half))
+                connect_chunks_dynamic(inout chunks, c_arr_k[0usize], c_arr_k[1usize], d01, 0.52f32, 0.5f32)
+                connect_chunks_dynamic(inout chunks, c_arr_k[2usize], c_arr_k[3usize], d23, 0.52f32, 0.5f32)
+                connect_chunks_dynamic(inout chunks, c_arr_k[2usize], c_arr_k[1usize], diag_rear, 0.52f32, 0.5f32)
+                connect_chunks_dynamic(inout chunks, c_arr_k[1usize], c_arr_k[3usize], diag_rear, 0.52f32, 0.5f32)
+                connect_chunks_dynamic(inout chunks, c_arr_k[2usize], c_arr_k[0usize], diag_front, 0.52f32, 0.5f32)
+                connect_chunks_dynamic(inout chunks, c_arr_k[3usize], c_arr_k[0usize], diag_front, 0.52f32, 0.5f32)
+                let neck_max = if cur_kid == sw.KID_KING_VULTURE { spacing * 2.8f32 } else { spacing * 2.5f32 }
+                connect_chunks_pull(inout chunks, c_arr_k[0usize], c_arr_k[4usize], neck_max, 0.55f32, 0.15f32)
+            } else if sw.creature_kind_id_is_lizard(cur_kid) {
+                // Lizard.cs:676-679: spine Normal links + Push stiffness rod between chunk[0] and chunk[2] so Lizards never fold in half.
+                for ci in 1usize..n_c {
+                    connect_chunks_dynamic(inout chunks, c_arr_k[ci - 1usize], c_arr_k[ci], spacing, 0.82f32, 0.5f32)
+                }
+                let conscious_lz = (!store.slots[i].health_state.dead) and (store.slots[i].health_state.stun_ticks == 0u16)
+                if conscious_lz and (n_c >= 3usize) {
+                    let stiff_dist = spacing * 1.48f32
+                    connect_chunks_push(inout chunks, c_arr_k[0usize], c_arr_k[2usize], stiff_dist, 0.24f32, 0.5f32)
+                    if n_c >= 4usize {
+                        connect_chunks_push(inout chunks, c_arr_k[1usize], c_arr_k[3usize], stiff_dist, 0.24f32, 0.5f32)
+                    }
+                }
+            } else if sw.creature_kind_id_is_centipede(cur_kid) {
+                // Centipede.cs:305-316: adjacent spine + next-nearest-neighbor Push anti-collapse stiffness (ci <-> ci+2).
+                for ci in 1usize..n_c {
+                    connect_chunks_dynamic(inout chunks, c_arr_k[ci - 1usize], c_arr_k[ci], spacing, 0.82f32, 0.5f32)
+                }
+                let push_el: f32 = if cur_kid == sw.KID_AQUAPEDE { 0.28f32 } else { 0.42f32 }
+                let skip_min = spacing * 1.55f32
+                var ci_s: usize = 0usize
+                loop {
+                    if (ci_s + 2usize) >= n_c {
+                        break
+                    }
+                    connect_chunks_push(inout chunks, c_arr_k[ci_s], c_arr_k[ci_s + 2usize], skip_min, push_el, 0.5f32)
+                    ci_s = ci_s + 1usize
+                }
+            } else if sw.creature_kind_id_is_rot(cur_kid) and (n_c >= 3usize) and (!store.slots[i].health_state.dead) {
+                // Compact globular core truss for living DaddyLongLegs / BrotherLongLegs / TerrorLongLegs.
+                let core_dist = spacing * 0.72f32
+                for ci in 1usize..n_c {
+                    connect_chunks_dynamic(inout chunks, c_arr_k[0usize], c_arr_k[ci], core_dist, 0.42f32, 0.5f32)
+                    if ci >= 2usize {
+                        connect_chunks_dynamic(inout chunks, c_arr_k[ci - 1usize], c_arr_k[ci], core_dist, 0.38f32, 0.5f32)
+                    }
+                }
+            } else {
+                for ci in 1usize..n_c {
+                    connect_chunks_dynamic(
+                        inout chunks,
+                        c_arr_k[ci - 1usize],
+                        c_arr_k[ci],
+                        spacing,
+                        0.82f32,
+                        0.5f32,
+                    )
+                }
             }
         }
 
@@ -1824,17 +1986,33 @@ pub fn step_full_with_env_perks_coop_karma_grid(
             _ => {},
         }
 
-        // 3f. Follow path & apply locomotion forces (staggered flow lookup every 4 ticks, reuse last step between ticks!).
+        // 3f. Follow path & apply locomotion forces: staggered lookup every 4 ticks, PLUS immediate refresh
+        // whenever crossing into a new tile OR colliding with a wall opposing the cached step (eliminates 3-tick corner slamming!).
+        let prev_dx = store.slots[i].pather.last_move_dx
+        let prev_dy = store.slots[i].pather.last_move_dy
+        let hit_wall_x = (chunks.contact_x[head_u] != 0i8) and
+            (((chunks.contact_x[head_u] > 0i8) and (prev_dx > 0i8)) or
+                ((chunks.contact_x[head_u] < 0i8) and (prev_dx < 0i8)))
+        let hit_wall_y = (chunks.contact_y[head_u] != 0i8) and
+            (((chunks.contact_y[head_u] > 0i8) and (prev_dy > 0i8)) or
+                ((chunks.contact_y[head_u] < 0i8) and (prev_dy < 0i8)))
+        let crossed_tile = (head_tile.x != store.slots[i].last_path_tile_x) or (head_tile.y != store.slots[i].last_path_tile_y)
+        if hit_wall_x or hit_wall_y {
+            store.slots[i].pather.last_move_dx = 0i8
+            store.slots[i].pather.last_move_dy = 0i8
+            store.slots[i].pather.last_move_kind = aimap_mod.MOVE_KIND_NONE
+        }
         var step = aimap_mod.PathStep.{
-            valid: (store.slots[i].pather.last_move_dx != 0i8) or (store.slots[i].pather.last_move_dy != 0i8),
-            dx: store.slots[i].pather.last_move_dx,
-            dy: store.slots[i].pather.last_move_dy,
-            move_kind: store.slots[i].pather.last_move_kind,
+            valid: wants_move and ((store.slots[i].pather.last_move_dx != 0i8) or (store.slots[i].pather.last_move_dy != 0i8)),
+            dx: if wants_move { store.slots[i].pather.last_move_dx } else { 0i8 },
+            dy: if wants_move { store.slots[i].pather.last_move_dy } else { 0i8 },
+            move_kind: if wants_move { store.slots[i].pather.last_move_kind } else { aimap_mod.MOVE_KIND_NONE },
             enter_shortcut: false,
             pad0: 0u8,
             pad1: 0u16,
         }
-        if wants_move and (((tick +% u32.trunc(i)) & 3u32) == 0u32) {
+        let refresh_path = wants_move and ((((tick +% u32.trunc(i)) & 3u32) == 0u32) or crossed_tile or hit_wall_x or hit_wall_y)
+        if refresh_path {
             step = aimap_mod.StandardPather.follow_path_grid(
                 inout store.slots[i].pather,
                 inout fcache,
@@ -1849,6 +2027,8 @@ pub fn step_full_with_env_perks_coop_karma_grid(
                 head_tile.y,
                 tick,
             )
+            store.slots[i].last_path_tile_x = head_tile.x
+            store.slots[i].last_path_tile_y = head_tile.y
         }
 
         // Enter shortcut if pathfinder wants room exit OR returning to den at a creature hole.
@@ -1975,7 +2155,14 @@ pub fn step_full_with_env_perks_coop_karma_grid(
             }
         }
 
-        if (!is_rooted_t2) and wants_move and step.valid {
+        let is_vulture_ctrl = sw.creature_kind_id_is_vulture(cur_kid) and (store.slots[i].tier3_idx != cslot.INVALID_CREATURE)
+        let is_rot_ctrl = sw.creature_kind_id_is_rot(cur_kid) and (store.slots[i].tier1_idx != cslot.INVALID_CREATURE)
+        let is_centi_ctrl = sw.creature_kind_id_is_centipede(cur_kid) and (store.slots[i].tier1_idx != cslot.INVALID_CREATURE)
+        let is_lizard_ctrl = sw.creature_kind_id_is_lizard(cur_kid) and (store.slots[i].tier1_idx != cslot.INVALID_CREATURE)
+        let is_scav_ctrl = ((cur_kid == sw.KID_SCAVENGER) or (cur_kid == sw.KID_SCAVENGER_TEMPLAR) or (cur_kid == sw.KID_SCAVENGER_DISCIPLE)) and (store.slots[i].tier3_idx != cslot.INVALID_CREATURE)
+        let skip_generic_loco = is_rooted_t2 or is_vulture_ctrl or is_rot_ctrl or is_centi_ctrl
+
+        if (!skip_generic_loco) and wants_move and step.valid {
             let spd = tpl.tile_costs.move_speed * (0.85f32 + (store.slots[i].personality.energy * 0.3f32))
             let fx = f32.from(step.dx)
             let fy = f32.from(step.dy)
@@ -1986,16 +2173,59 @@ pub fn step_full_with_env_perks_coop_karma_grid(
                 chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd, 0.25f32)
                 chunks.vel_y[head_u] = rwc.lerp(chunks.vel_y[head_u], (fy * spd) + 0.9f32, 0.25f32)
             } else if (step.move_kind == aimap_mod.MOVE_KIND_SWIM) and (chunks.submersion[head_u] > 0.2f32) {
-                chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd, 0.28f32)
-                chunks.vel_y[head_u] = rwc.lerp(chunks.vel_y[head_u], (fy * spd) + 0.25f32, 0.28f32)
+                if !is_scav_ctrl {
+                    chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd, 0.28f32)
+                    chunks.vel_y[head_u] = rwc.lerp(chunks.vel_y[head_u], (fy * spd) + 0.25f32, 0.28f32)
+                }
             } else if step.move_kind == aimap_mod.MOVE_KIND_CLIMB {
-                chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd * 0.75f32, 0.35f32)
-                chunks.vel_y[head_u] = rwc.lerp(chunks.vel_y[head_u], (fy * spd * 0.75f32) + 0.9f32, 0.35f32)
+                // Dedicated Lizard & Scavenger controllers own their climbing anti-gravity cleanly (no double +0.9 stacking!).
+                if (!is_lizard_ctrl) and (!is_scav_ctrl) {
+                    let climb_vx = fx * spd * 0.75f32
+                    let climb_vy = fy * spd * 0.75f32
+                    for ci in 0usize..n_c {
+                        let cu = usize.from(store.slots[i].chunk_indices[ci])
+                        if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] and (!chunks.kinematic[cu]) {
+                            let w = if ci == 0usize { 1.0f32 } else { 0.85f32 }
+                            let alpha = if ci == 0usize { 0.35f32 } else { 0.28f32 }
+                            chunks.vel_x[cu] = rwc.lerp(chunks.vel_x[cu] * 0.85f32, climb_vx * w, alpha)
+                            chunks.vel_y[cu] = rwc.lerp(chunks.vel_y[cu] * 0.85f32, climb_vy * w, alpha) + 0.9f32
+                        }
+                    }
+                }
             } else if step.move_kind == aimap_mod.MOVE_KIND_JUMP {
-                chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd * 1.15f32, 0.35f32)
-                let can_launch = (chunks.contact_y[head_u] == -1i8) or (chunks.contact_x[head_u] != 0i8) or tpl.can_climb_poles
+                let head_cell_j = u8.trunc((rwc.RoomTileGrid.cell_packed(in grid, head_tile.x, head_tile.y) >> 8u32) & 0xFFu32)
+                let head_acc_j = rwc.RoomTileGrid.acc(in grid, head_tile.x, head_tile.y)
+                let on_pole_j = tpl.can_climb_poles and ((head_cell_j & (pworld.TILE_FLAG_VERTICAL_BEAM | pworld.TILE_FLAG_HORIZONTAL_BEAM)) != 0u8)
+                let in_corridor_j = (head_acc_j & rwc.ACC_CORRIDOR) != 0u16
+                var can_launch = (chunks.contact_y[head_u] == -1i8) or (chunks.contact_x[head_u] != 0i8) or on_pole_j or in_corridor_j
+                if !can_launch {
+                    for ci in 1usize..n_c {
+                        let cu = usize.from(store.slots[i].chunk_indices[ci])
+                        if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] and ((chunks.contact_y[cu] == -1i8) or (chunks.contact_x[cu] != 0i8)) {
+                            can_launch = true
+                            break
+                        }
+                    }
+                }
+                let jump_vx = fx * spd * 1.15f32
                 if can_launch and (chunks.vel_y[head_u] < 3.5f32) {
-                    chunks.vel_y[head_u] = if step.dy > 0i8 { 7.4f32 } else { 6.5f32 }
+                    let jump_vy = if step.dy > 0i8 { 7.4f32 } else { 6.5f32 }
+                    for ci in 0usize..n_c {
+                        let cu = usize.from(store.slots[i].chunk_indices[ci])
+                        if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] and (!chunks.kinematic[cu]) {
+                            let follow = if ci == 0usize { 1.0f32 } else { 0.92f32 }
+                            chunks.vel_x[cu] = rwc.lerp(chunks.vel_x[cu], jump_vx * follow, 0.45f32)
+                            chunks.vel_y[cu] = math.max_f32(chunks.vel_y[cu], jump_vy * follow)
+                        }
+                    }
+                } else {
+                    for ci in 0usize..n_c {
+                        let cu = usize.from(store.slots[i].chunk_indices[ci])
+                        if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] and (!chunks.kinematic[cu]) {
+                            let alpha = if ci == 0usize { 0.28f32 } else { 0.14f32 }
+                            chunks.vel_x[cu] = rwc.lerp(chunks.vel_x[cu], jump_vx, alpha)
+                        }
+                    }
                 }
             } else if step.move_kind == aimap_mod.MOVE_KIND_DROP {
                 chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd, 0.30f32)
@@ -2003,9 +2233,26 @@ pub fn step_full_with_env_perks_coop_karma_grid(
                     chunks.vel_y[head_u] = math.min_f32(chunks.vel_y[head_u], -1.2f32)
                 }
             } else {
-                chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * spd, 0.28f32)
+                var walk_alpha = 0.28f32
+                var walk_spd = spd
+                if is_lizard_ctrl {
+                    let lti_w = usize.from(store.slots[i].tier1_idx)
+                    if lti_w < Vec.len(lizards.states) {
+                        let gfac = lizard_mod.LizardState.grip_traction_factor(in lizards.states[lti_w])
+                        let eff_grip = if gfac > 0.0f32 {
+                            gfac
+                        } else if chunks.contact_y[head_u] == -1i8 {
+                            0.35f32
+                        } else {
+                            0.15f32
+                        }
+                        walk_alpha = 0.28f32 * eff_grip
+                        walk_spd = spd * eff_grip
+                    }
+                }
+                chunks.vel_x[head_u] = rwc.lerp(chunks.vel_x[head_u], fx * walk_spd, walk_alpha)
             }
-        } else if (!is_rooted_t2) and wants_move and trackers_mod.StuckTracker.is_stuck(in store.slots[i].stuck_tracker) {
+        } else if (!skip_generic_loco) and wants_move and trackers_mod.StuckTracker.is_stuck(in store.slots[i].stuck_tracker) {
             // Deterministic unstuck hop!
             let jdir: f32 = if (rwc.rng_u32(tick, room_idx, cid, 77u32) & 1u32) == 0u32 { 1.0f32 } else { -1.0f32 }
             chunks.vel_x[head_u] = chunks.vel_x[head_u] + (jdir * 2.5f32)
