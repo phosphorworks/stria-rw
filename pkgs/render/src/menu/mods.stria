@@ -12,6 +12,7 @@ import sim/dlc/mods as rw_mods
 import std/env as env
 import std/fs/ops as fs_ops
 import std/fs/path as fs_path
+import std/json as json
 import std/text/str as str_mod
 
 pub const MAX_DISCOVERED_MODS: usize = 256usize
@@ -521,15 +522,7 @@ pub fn default_enabled_mods_path() -> String needs Alloc {
     resolve_enabled_mods_path(xdg_s, home_s)
 }
 
-// ---- Bounded Top-Level JSON String Field Extractor for modinfo.json ----
-
-fn is_json_ws(b: u8) -> bool {
-    (b == 32u8) or (b == 9u8) or (b == 10u8) or (b == 13u8)
-}
-
-fn is_hex_digit(b: u8) -> bool {
-    ((b >= 48u8) and (b <= 57u8)) or ((b >= 65u8) and (b <= 70u8)) or ((b >= 97u8) and (b <= 102u8))
-}
+// ---- modinfo.json Loader (backed by std/json) ----
 
 fn utf8_char_len(lead: u8) -> usize {
     if (lead & 0x80u8) == 0u8 { return 1usize }
@@ -539,135 +532,38 @@ fn utf8_char_len(lead: u8) -> usize {
     1usize
 }
 
-// Reads a JSON string starting at opening quote `pos` into `out`, returning next_pos or None on malformed input.
-fn parse_json_string_into(src: Str, pos: usize, inout out: String) -> Option[usize] needs Alloc {
-    String.clear(inout out)
-    let n = Slice.len(src)
-    if (pos >= n) or (src[pos] != 34u8) {
-        return Option.[usize].None
-    }
-    var i = pos + 1usize
+fn sanitize_mod_field(raw: Str) -> String needs Alloc {
+    let n = Slice.len(raw)
+    var out = String.with_capacity(if n < MAX_MOD_FIELD_BYTES { n } else { MAX_MOD_FIELD_BYTES })
+    var i: usize = 0usize
     loop {
         if i >= n {
-            return Option.[usize].None
+            break
         }
-        let b = src[i]
-        if b == 34u8 {
-            return Option.[usize].Some(i + 1usize)
-        }
-        if b == 92u8 {
-            i = i + 1usize
-            if i >= n {
-                return Option.[usize].None
-            }
-            let esc = src[i]
-            if esc == 117u8 {
-                // Validate all 4 hex digits on \uXXXX even when output is already at MAX_MOD_FIELD_BYTES.
-                if (i + 4usize) >= n {
-                    return Option.[usize].None
-                }
-                if (!is_hex_digit(src[i + 1usize])) or (!is_hex_digit(src[i + 2usize])) or
-                    (!is_hex_digit(src[i + 3usize])) or (!is_hex_digit(src[i + 4usize]))
-                {
-                    return Option.[usize].None
-                }
-                i = i + 5usize
-                continue
-            }
+        let b = raw[i]
+        if (b == 10u8) or (b == 9u8) {
             if String.len(out) < MAX_MOD_FIELD_BYTES {
-                if esc == 110u8 { String.push_str(inout out, " ") }
-                else if esc == 114u8 { }
-                else if esc == 116u8 { String.push_str(inout out, " ") }
-                else if esc == 34u8 { String.push_str(inout out, "\"") }
-                else if esc == 92u8 { String.push_str(inout out, "\\") }
-                else if esc == 47u8 { String.push_str(inout out, "/") }
-                else if (esc == 98u8) or (esc == 102u8) { }
-                else {
-                    return Option.[usize].None
-                }
-            } else if (esc != 110u8) and (esc != 114u8) and (esc != 116u8) and (esc != 34u8) and (esc != 92u8) and (esc != 47u8) and (esc != 98u8) and (esc != 102u8) {
-                return Option.[usize].None
+                String.push_str(inout out, " ")
             }
+            i = i + 1usize
+        } else if (b < 32u8) or (b == 127u8) {
             i = i + 1usize
         } else {
             let clen = utf8_char_len(b)
             let end_c = if (i + clen) <= n { i + clen } else { n }
-            if (b == 10u8) or (b == 13u8) {
-                if String.len(out) < MAX_MOD_FIELD_BYTES {
-                    String.push_str(inout out, " ")
-                }
-            } else if (String.len(out) + (end_c - i)) <= MAX_MOD_FIELD_BYTES {
-                String.push_str(inout out, Slice.sub(src, i, end_c))
+            if (String.len(out) + (end_c - i)) > MAX_MOD_FIELD_BYTES {
+                break
             }
+            String.push_str(inout out, Slice.sub(raw, i, end_c))
             i = end_c
         }
     }
+    move out
 }
 
-fn skip_json_value(src: Str, start: usize) -> Option[usize] {
-    let n = Slice.len(src)
-    var i = start
-    loop {
-        if (i >= n) or (!is_json_ws(src[i])) { break }
-        i = i + 1usize
-    }
-    if i >= n { return Option.[usize].None }
-    let first = src[i]
-    if first == 34u8 {
-        i = i + 1usize
-        loop {
-            if i >= n { return Option.[usize].None }
-            if src[i] == 92u8 {
-                if (i + 1usize) >= n { return Option.[usize].None }
-                i = i + 2usize
-                continue
-            }
-            if src[i] == 34u8 { return Option.[usize].Some(i + 1usize) }
-            i = i + 1usize
-        }
-    }
-    if (first == 123u8) or (first == 91u8) {
-        var depth: i32 = 0i32
-        var in_str = false
-        loop {
-            if i >= n { return Option.[usize].None }
-            let b = src[i]
-            if in_str {
-                if b == 92u8 {
-                    if (i + 1usize) >= n { return Option.[usize].None }
-                    i = i + 2usize
-                    continue
-                }
-                if b == 34u8 { in_str = false }
-            } else {
-                if b == 34u8 { in_str = true }
-                else if (b == 123u8) or (b == 91u8) { depth = depth + 1i32 }
-                else if (b == 125u8) or (b == 93u8) {
-                    depth = depth - 1i32
-                    if depth <= 0i32 { return Option.[usize].Some(i + 1usize) }
-                }
-            }
-            i = i + 1usize
-        }
-    }
-    let val_start = i
-    loop {
-        if i >= n { break }
-        let b = src[i]
-        if (b == 44u8) or (b == 125u8) or (b == 93u8) or is_json_ws(b) {
-            break
-        }
-        i = i + 1usize
-    }
-    if i == val_start {
-        return Option.[usize].None
-    }
-    Option.[usize].Some(i)
-}
-
-// Parses a Rain World modinfo.json payload into a ModManifest (bounded, strict syntax validation).
-pub fn parse_modinfo_json(json: Str, mod_path: Str) -> Option[ModManifest] needs Alloc {
-    var src = json
+// Parses a Rain World modinfo.json payload into a ModManifest using std/json.
+pub fn parse_modinfo_json(input: Str, mod_path: Str) -> Option[ModManifest] needs Alloc {
+    var src = input
     let raw_n = Slice.len(src)
     if (raw_n == 0usize) or (raw_n > MAX_MODINFO_BYTES) {
         return Option.[ModManifest].None
@@ -675,117 +571,38 @@ pub fn parse_modinfo_json(json: Str, mod_path: Str) -> Option[ModManifest] needs
     if (raw_n >= 3usize) and (src[0usize] == 0xEFu8) and (src[1usize] == 0xBBu8) and (src[2usize] == 0xBFu8) {
         src = Slice.sub(src, 3usize, raw_n)
     }
-    let n = Slice.len(src)
-    var i: usize = 0usize
-    loop {
-        if (i >= n) or (!is_json_ws(src[i])) { break }
-        i = i + 1usize
-    }
-    if (i >= n) or (src[i] != 123u8) {
+    let doc = json.parse(src) catch |_| {
         return Option.[ModManifest].None
     }
-    i = i + 1usize
+    let root = json.JsonDoc.root(in doc)
+    match json.JsonDoc.node_kind(in doc, root) {
+        .Object => {},
+        _ => { return Option.[ModManifest].None }
+    }
 
     var id = String.new()
     var name = String.new()
     var version = String.new()
     var authors = String.new()
     var description = String.new()
-    var key_buf = String.new()
-    var val_buf = String.new()
-
-    var fields_seen: usize = 0usize
-    var closed_ok = false
+    var cur = json.JsonDoc.object_head(in doc, root)
     loop {
-        if fields_seen >= 64usize {
-            return Option.[ModManifest].None
-        }
-        loop {
-            if (i >= n) or (!is_json_ws(src[i])) { break }
-            i = i + 1usize
-        }
-        if i >= n {
-            return Option.[ModManifest].None
-        }
-        if src[i] == 125u8 {
-            closed_ok = true
-            i = i + 1usize
+        if cur == json.JSON_NONE {
             break
         }
-        if fields_seen > 0usize {
-            if src[i] != 44u8 {
-                return Option.[ModManifest].None
+        let ks = json.JsonDoc.object_entry_key(in doc, cur)
+        let vid = json.JsonDoc.object_entry_val(in doc, cur)
+        match json.JsonDoc.as_str(in doc, vid) {
+            .Some(vs) => {
+                if str_mod.eq_ignore_ascii_case(ks, "id") { id = sanitize_mod_field(vs) }
+                else if str_mod.eq_ignore_ascii_case(ks, "name") { name = sanitize_mod_field(vs) }
+                else if str_mod.eq_ignore_ascii_case(ks, "version") { version = sanitize_mod_field(vs) }
+                else if str_mod.eq_ignore_ascii_case(ks, "authors") { authors = sanitize_mod_field(vs) }
+                else if str_mod.eq_ignore_ascii_case(ks, "description") { description = sanitize_mod_field(vs) }
             }
-            i = i + 1usize
-            loop {
-                if (i >= n) or (!is_json_ws(src[i])) { break }
-                i = i + 1usize
-            }
-            if i >= n {
-                return Option.[ModManifest].None
-            }
-            if src[i] == 125u8 {
-                // Allow trailing comma cleanly only if closing brace follows immediately.
-                closed_ok = true
-                i = i + 1usize
-                break
-            }
+            .None => {},
         }
-        if src[i] != 34u8 {
-            return Option.[ModManifest].None
-        }
-        let next_k = match parse_json_string_into(src, i, inout key_buf) {
-            .Some(nk) => nk,
-            .None => { return Option.[ModManifest].None }
-        }
-        i = next_k
-        loop {
-            if (i >= n) or (!is_json_ws(src[i])) { break }
-            i = i + 1usize
-        }
-        if (i >= n) or (src[i] != 58u8) {
-            return Option.[ModManifest].None
-        }
-        i = i + 1usize
-        loop {
-            if (i >= n) or (!is_json_ws(src[i])) { break }
-            i = i + 1usize
-        }
-        if i >= n {
-            return Option.[ModManifest].None
-        }
-        fields_seen = fields_seen + 1usize
-        let ks = String.as_str(key_buf)
-        if src[i] == 34u8 {
-            match parse_json_string_into(src, i, inout val_buf) {
-                .Some(next_v) => {
-                    i = next_v
-                    let vs = String.as_str(val_buf)
-                    if str_mod.eq_ignore_ascii_case(ks, "id") { id = String.from_str(vs) }
-                    else if str_mod.eq_ignore_ascii_case(ks, "name") { name = String.from_str(vs) }
-                    else if str_mod.eq_ignore_ascii_case(ks, "version") { version = String.from_str(vs) }
-                    else if str_mod.eq_ignore_ascii_case(ks, "authors") { authors = String.from_str(vs) }
-                    else if str_mod.eq_ignore_ascii_case(ks, "description") { description = String.from_str(vs) }
-                }
-                .None => { return Option.[ModManifest].None }
-            }
-        } else {
-            match skip_json_value(src, i) {
-                .Some(next_v) => { i = next_v }
-                .None => { return Option.[ModManifest].None }
-            }
-        }
-    }
-
-    if !closed_ok {
-        return Option.[ModManifest].None
-    }
-    loop {
-        if (i >= n) or (!is_json_ws(src[i])) { break }
-        i = i + 1usize
-    }
-    if i < n {
-        return Option.[ModManifest].None
+        cur = json.JsonDoc.object_entry_next(in doc, cur)
     }
 
     let id_trim = str_mod.trim(String.as_str(id))
