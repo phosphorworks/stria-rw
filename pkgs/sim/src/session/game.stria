@@ -36,6 +36,7 @@ import pack/screens as ps_g
 import pack/world as pworld
 import physics/chunks as pchunks
 import scenario as scen
+import session/intros as intros_mod
 import session/save as save_mod
 import std/core as core
 import std/math as math
@@ -3022,6 +3023,8 @@ pub struct WorldMeta {
     game_over_prompt_sound_played: bool,
     game_over_ticks: u16,
     pending_death_process_state: ProcessState,
+    intro_script: intros_mod.CampaignIntroState,
+    intro_camera_idx: i32,
 }
 
 pub const MAX_CYCLE_KILLS: usize = 64usize
@@ -3110,6 +3113,11 @@ impl WorldMeta {
                 }
                 .None => rwc.StateHasher.write_u8(inout h, 0u8),
             }
+        }
+        if intros_mod.CampaignIntroState.is_non_default(in self.intro_script) or (self.intro_camera_idx != intros_mod.INTRO_CAMERA_NONE) {
+            rwc.StateHasher.write_u8(inout h, 0x49u8)
+            intros_mod.CampaignIntroState.hash_into(in self.intro_script, inout h)
+            rwc.StateHasher.write_i32(inout h, self.intro_camera_idx)
         }
     }
 }
@@ -4523,6 +4531,8 @@ impl SimWorld {
                 game_over_prompt_sound_played: false,
                 game_over_ticks: 0u16,
                 pending_death_process_state: ProcessState.DeathScreen,
+                intro_script: intros_mod.CampaignIntroState.none(),
+                intro_camera_idx: intros_mod.INTRO_CAMERA_NONE,
             },
             rooms: move rms,
             room_to_slot: move room_to_slot,
@@ -4547,6 +4557,9 @@ impl SimWorld {
             }
         }
         Self.sync_room_names_from_save(inout w_out, in scenario)
+        if (!from_existing_save) or restore_shelter_items {
+            Self.init_campaign_intro(inout w_out, in scenario)
+        }
         move w_out
     }
 
@@ -4668,6 +4681,17 @@ impl SimWorld {
                             if bci < Vec.len(w.rooms[sidx].chunks.mass) { w.rooms[sidx].chunks.mass[bci] = mp }
                         }
                         spawned_id = spawned_id + 1u32
+                    }
+                    if w.meta.intro_script.active and (w.meta.intro_script.room_idx == start_r) {
+                        var intro_j = w.meta.intro_script
+                        let rm_j = w.rooms[sidx].rm
+                        var players_j = core.replace(inout w.rooms[sidx].players, player_mod.PlayerStore.new())
+                        var chunks_j = core.replace(inout w.rooms[sidx].chunks, pchunks.BodyChunkTable.new())
+                        intros_mod.sync_coop_players_for_intro(inout intro_j, in scenario, in rm_j, inout players_j, inout chunks_j)
+                        w.rooms[sidx].players = move players_j
+                        w.rooms[sidx].chunks = move chunks_j
+                        w.meta.intro_script = intro_j
+                        w.meta.intro_camera_idx = intro_j.intro_camera_idx
                     }
                 }
             }
@@ -5088,6 +5112,8 @@ impl SimWorld {
                 game_over_prompt_sound_played: false,
                 game_over_ticks: 0u16,
                 pending_death_process_state: ProcessState.DeathScreen,
+                intro_script: intros_mod.CampaignIntroState.none(),
+                intro_camera_idx: intros_mod.INTRO_CAMERA_NONE,
             },
             rooms: move rooms,
             room_to_slot: move room_to_slot,
@@ -5299,6 +5325,8 @@ impl SimWorld {
         next_w.meta.session_mode = mods_mod.SessionMode.Expedition
         next_w.meta.expedition_state = prev_exp
         next_w.meta.process_state = ProcessState.Game
+        next_w.meta.intro_script = intros_mod.CampaignIntroState.none()
+        next_w.meta.intro_camera_idx = intros_mod.INTRO_CAMERA_NONE
         // Re-apply passive PERK_GLOW on reloaded players.
         match next_w.meta.expedition_state {
             .Some(e_st) => {
@@ -5672,6 +5700,11 @@ impl SimWorld {
         self.meta.game_over_mode = false
         self.meta.game_over_ticks = 0u16
         self.meta.game_over_prompt_sound_played = false
+        if self.meta.intro_script.active {
+            Self.finish_active_intro(inout self)
+        } else {
+            self.meta.intro_camera_idx = intros_mod.INTRO_CAMERA_NONE
+        }
         WorldMeta.reset_cycle_tracking(inout self.meta)
         self.meta.process_state = ProcessState.Game
     }
@@ -6539,6 +6572,11 @@ impl SimWorld {
         if (process_state_id(self.meta.process_state) != process_state_id(ProcessState.Game)) or self.meta.game_over_mode {
             return
         }
+        if self.meta.intro_script.active {
+            Self.finish_active_intro(inout self)
+        } else {
+            self.meta.intro_camera_idx = intros_mod.INTRO_CAMERA_NONE
+        }
         // Emit canonical Slugcat_Die SFX hint at the player's death coordinates (Player.cs:6742).
         var dx: f32 = 80.0f32
         var dy: f32 = 40.0f32
@@ -6729,6 +6767,11 @@ impl SimWorld {
         }
         match creatures_mod.CreatureStore.snapshot_abstract(in self.rooms[from_slot].creatures, creature_id) {
             .Some(ac) => {
+                if intros_mod.should_block_creature_entry(in self.meta.intro_script, to_room, ac.kind) {
+                    RoomSim.restore_cancelled_creature(inout self.rooms[from_slot], creature_id)
+                    env_mod.ShortcutHandler.set_cooldown(inout self.rooms[from_slot].shortcuts, env_mod.VESSEL_ENTITY_CREATURE, creature_id, 30u16)
+                    return
+                }
                 RoomSim.despawn_creature_by_id(inout self.rooms[from_slot], creature_id)
                 let dest = rwc.tile_center(dest_tile_x, dest_tile_y)
                 RoomSim.spawn_creature_from_abstract(inout self.rooms[to_slot], in ac, dest.x, dest.y)
@@ -7853,12 +7896,171 @@ impl SimWorld {
         }
     }
 
+    fn init_campaign_intro(inout w: Self, in scenario: scen.Scenario) needs Alloc {
+        let start_r = w.meta.player_room_idx
+        if start_r == INVALID_ROOM {
+            return
+        }
+        let sidx = match Self.room_slot(in w, start_r) {
+            .Some(s) => s,
+            .None => { return }
+        }
+        let rname_s = scen.Scenario.room_name(in scenario, start_r) catch |_| String.new()
+        let kind = intros_mod.detect_campaign_intro(
+            w.meta.session_mode,
+            true,
+            String.as_str(rname_s),
+            String.as_str(w.meta.save.den_room_name),
+            w.meta.slugcat_class,
+            in w.meta.enabled_mods,
+            w.meta.cycle_number,
+            w.meta.save.has_robo,
+            in scenario,
+            in w.rooms[sidx].rm,
+        )
+        if intros_mod.intro_kind_to_u8(kind) == 0u8 {
+            return
+        }
+        RoomSim.prewarm_buffers(inout w.rooms[sidx])
+        var intro = w.meta.intro_script
+        var next_cid = w.meta.next_creature_id
+        var players = core.replace(inout w.rooms[sidx].players, player_mod.PlayerStore.new())
+        var chunks = core.replace(inout w.rooms[sidx].chunks, pchunks.BodyChunkTable.new())
+        var items = core.replace(inout w.rooms[sidx].items, items_mod.ItemStore.new())
+        var creatures = core.replace(inout w.rooms[sidx].creatures, creatures_mod.CreatureStore.new())
+        intros_mod.init_campaign_intro(
+            inout intro,
+            kind,
+            start_r,
+            in scenario,
+            in w.rooms[sidx].rm,
+            inout players,
+            inout chunks,
+            inout items,
+            inout creatures,
+            inout next_cid,
+        )
+        w.rooms[sidx].players = move players
+        w.rooms[sidx].chunks = move chunks
+        w.rooms[sidx].items = move items
+        w.rooms[sidx].creatures = move creatures
+        w.meta.next_creature_id = next_cid
+        w.meta.intro_script = intro
+        w.meta.intro_camera_idx = intro.intro_camera_idx
+    }
+
+    fn finish_active_intro(inout self: Self) {
+        if self.meta.intro_script.active {
+            match Self.room_slot(in self, self.meta.intro_script.room_idx) {
+                .Some(sidx) => {
+                    let players = core.replace(inout self.rooms[sidx].players, player_mod.PlayerStore.new())
+                    var chunks = core.replace(inout self.rooms[sidx].chunks, pchunks.BodyChunkTable.new())
+                    intros_mod.restore_intro_player_collision_layers(in players, inout chunks)
+                    self.rooms[sidx].players = move players
+                    self.rooms[sidx].chunks = move chunks
+                }
+                .None => {},
+            }
+            intros_mod.CampaignIntroState.finish(inout self.meta.intro_script)
+        }
+        self.meta.intro_camera_idx = intros_mod.INTRO_CAMERA_NONE
+    }
+
+    fn pre_step_intro_inputs(inout self: Self, in inputs: [player_mod.PlayerInput; 4]) -> [player_mod.PlayerInput; 4] {
+        if !self.meta.intro_script.active {
+            if self.meta.intro_camera_idx != intros_mod.INTRO_CAMERA_NONE {
+                self.meta.intro_camera_idx = intros_mod.INTRO_CAMERA_NONE
+            }
+            return inputs
+        }
+        let sidx = match Self.room_slot(in self, self.meta.intro_script.room_idx) {
+            .Some(s) => s,
+            .None => {
+                Self.finish_active_intro(inout self)
+                return inputs
+            }
+        }
+        var intro = self.meta.intro_script
+        let eff_out = intros_mod.pre_step_inputs_multi(
+            inout intro,
+            self.meta.session_mode,
+            self.meta.player_room_idx,
+            in self.rooms[sidx].players,
+            in self.rooms[sidx].chunks,
+            in inputs,
+        )
+        let ended_now = !intro.active
+        self.meta.intro_script = intro
+        self.meta.intro_camera_idx = intro.intro_camera_idx
+        if ended_now {
+            let players = core.replace(inout self.rooms[sidx].players, player_mod.PlayerStore.new())
+            var chunks = core.replace(inout self.rooms[sidx].chunks, pchunks.BodyChunkTable.new())
+            intros_mod.restore_intro_player_collision_layers(in players, inout chunks)
+            self.rooms[sidx].players = move players
+            self.rooms[sidx].chunks = move chunks
+        }
+        eff_out
+    }
+
+    fn post_step_intro(inout self: Self, in scenario: scen.Scenario) needs Alloc {
+        if !self.meta.intro_script.active {
+            if self.meta.intro_camera_idx != intros_mod.INTRO_CAMERA_NONE {
+                self.meta.intro_camera_idx = intros_mod.INTRO_CAMERA_NONE
+            }
+            return
+        }
+        let sidx = match Self.room_slot(in self, self.meta.intro_script.room_idx) {
+            .Some(s) => s,
+            .None => {
+                intros_mod.CampaignIntroState.finish(inout self.meta.intro_script)
+                self.meta.intro_camera_idx = intros_mod.INTRO_CAMERA_NONE
+                return
+            }
+        }
+        var intro = self.meta.intro_script
+        var next_cid = self.meta.next_creature_id
+        var hint_cnt = self.meta.sound_hint_count
+        let s_mode = self.meta.session_mode
+        let p_ridx = self.meta.player_room_idx
+        let rm_intro = self.rooms[sidx].rm
+        var players = core.replace(inout self.rooms[sidx].players, player_mod.PlayerStore.new())
+        var chunks = core.replace(inout self.rooms[sidx].chunks, pchunks.BodyChunkTable.new())
+        var items = core.replace(inout self.rooms[sidx].items, items_mod.ItemStore.new())
+        var creatures = core.replace(inout self.rooms[sidx].creatures, creatures_mod.CreatureStore.new())
+        var smoke = self.rooms[sidx].smoke
+        intros_mod.post_step_intro(
+            inout intro,
+            s_mode,
+            p_ridx,
+            in scenario,
+            in rm_intro,
+            inout players,
+            inout chunks,
+            inout items,
+            inout creatures,
+            inout smoke,
+            inout next_cid,
+            inout self.sound_hints,
+            inout hint_cnt,
+        )
+        self.rooms[sidx].players = move players
+        self.rooms[sidx].chunks = move chunks
+        self.rooms[sidx].items = move items
+        self.rooms[sidx].creatures = move creatures
+        self.rooms[sidx].smoke = smoke
+        self.meta.next_creature_id = next_cid
+        self.meta.sound_hint_count = hint_cnt
+        self.meta.intro_script = intro
+        self.meta.intro_camera_idx = intro.intro_camera_idx
+    }
+
     pub fn begin_tick_multi(inout self: Self, in inputs: [player_mod.PlayerInput; 4]) -> TickContext {
         Vec.clear(inout self.sound_hints)
         let tick = self.meta.tick
         env_mod.GlobalRain.step(inout self.meta.global_rain, tick)
         env_mod.BrokenAntiGravity.step(inout self.meta.broken_anti_grav, tick)
-        Self.build_tick_context_multi(in self, tick, in inputs)
+        let eff_inputs = Self.pre_step_intro_inputs(inout self, in inputs)
+        Self.build_tick_context_multi(in self, tick, in eff_inputs)
     }
 
     pub fn step_room_slot(inout self: Self, slot: usize, in scenario: scen.Scenario, in ctx: TickContext) needs Alloc {
@@ -7869,6 +8071,7 @@ impl SimWorld {
 
     pub fn end_tick_multi(inout self: Self, in scenario: scen.Scenario, in inputs: [player_mod.PlayerInput; 4]) needs Alloc {
         Self.commit_all_room_cmds(inout self, in scenario)
+        Self.post_step_intro(inout self, in scenario)
         let m6c_active = (mods_mod.session_mode_to_u8(self.meta.session_mode) != 0u8) or
             self.meta.enabled_mods.jolly or
             self.meta.enabled_mods.expedition or
@@ -7906,7 +8109,8 @@ impl SimWorld {
         let tick = self.meta.tick
         env_mod.GlobalRain.step(inout self.meta.global_rain, tick)
         env_mod.BrokenAntiGravity.step(inout self.meta.broken_anti_grav, tick)
-        let ctx = Self.build_tick_context_multi(in self, tick, in inputs)
+        let eff_inputs = Self.pre_step_intro_inputs(inout self, in inputs)
+        let ctx = Self.build_tick_context_multi(in self, tick, in eff_inputs)
         let n = Vec.len(self.rooms)
         if Vec.len(self.room_has_cmds) != n {
             Vec.resize(inout self.room_has_cmds, n, 0u8)
@@ -7916,6 +8120,7 @@ impl SimWorld {
             self.room_has_cmds[i] = if (Vec.len(self.rooms[i].out_cmds) > 0usize) or (self.rooms[i].items.neurons_eaten_this_tick > 0u8) { 1u8 } else { 0u8 }
         }
         Self.commit_all_room_cmds_impl(inout self, in scenario, true)
+        Self.post_step_intro(inout self, in scenario)
         let m6c_active = (mods_mod.session_mode_to_u8(self.meta.session_mode) != 0u8) or
             self.meta.enabled_mods.jolly or
             self.meta.enabled_mods.expedition or
@@ -7954,7 +8159,8 @@ impl SimWorld {
         let tick = self.meta.tick
         env_mod.GlobalRain.step(inout self.meta.global_rain, tick)
         env_mod.BrokenAntiGravity.step(inout self.meta.broken_anti_grav, tick)
-        let ctx = Self.build_tick_context_multi(in self, tick, in inputs)
+        let eff_inputs = Self.pre_step_intro_inputs(inout self, in inputs)
+        let ctx = Self.build_tick_context_multi(in self, tick, in eff_inputs)
         let n = Vec.len(self.rooms)
         if Vec.len(self.room_has_cmds) != n {
             Vec.resize(inout self.room_has_cmds, n, 0u8)
@@ -7986,6 +8192,7 @@ impl SimWorld {
             self.room_has_cmds = move hc_buf
         }
         Self.commit_all_room_cmds_impl(inout self, in scenario, true)
+        Self.post_step_intro(inout self, in scenario)
         let m6c_active = (mods_mod.session_mode_to_u8(self.meta.session_mode) != 0u8) or
             self.meta.enabled_mods.jolly or
             self.meta.enabled_mods.expedition or
@@ -10111,4 +10318,286 @@ test "canonical story start room, dry ledge spawn, and gate door avoidance preve
     assert(!is_gate_door_column(gate_chamber_x(40i32, 20i32, true), 40i32, 20i32))
     assert(!is_gate_door_column(gate_chamber_x(24i32, 14i32, true), 24i32, 14i32))
     assert(!is_gate_door_column(gate_chamber_x(24i32, 14i32, false), 24i32, 14i32))
+}
+
+fn make_intro_integration_scenario(
+    reg_code: Str,
+    room0_name: Str,
+    w0: u32,
+    h0: u32,
+    floor0: i32,
+    water0: i32,
+    pipe0_y: i32,
+    pipe0_end: i32,
+    room1_name: Str,
+) -> Option[scen.Scenario] needs Alloc {
+    var wb = pworld.WorldPackBuilder.new()
+    let _ = pworld.WorldPackBuilder.add_region(inout wb, reg_code, pworld.RegionEntry.{
+        code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+        default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+        first_room: 0u32, room_count: 2u32, first_gate: 0u32, gate_count: 0u32,
+        first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+        first_template: 0u32, template_count: 0u32,
+    }) catch |_| 0u32
+    let off0 = u32.trunc(Vec.len(wb.tiles))
+    for x in 0u32..w0 {
+        for py in 0u32..h0 {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h0)
+            var c = pworld.TileCell.air()
+            let xi = i32.trunc(x)
+            if sy <= floor0 {
+                c.terrain = pworld.TERRAIN_SOLID
+            }
+            if (pipe0_y >= 0i32) and (xi <= pipe0_end) and ((sy == (pipe0_y - 1i32)) or (sy == (pipe0_y + 1i32))) {
+                c.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, c)
+            Vec.push(inout wb.terrain_prox, 0u8)
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let flags0 = if water0 >= 0i32 {
+        pworld.ROOM_FLAG_HAS_WATER | pworld.ROOM_FLAG_BORDER_SOLID
+    } else {
+        pworld.ROOM_FLAG_BORDER_SOLID
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, room0_name, pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w0, height: h0, water_level: water0, default_water: water0,
+        flags: flags0,
+        camera_first: 0u32, camera_count: 8u32, tile_offset: off0, tile_len: w0 * h0,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+
+    let off1 = u32.trunc(Vec.len(wb.tiles))
+    for x in 0u32..24u32 {
+        for py in 0u32..16u32 {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), 16u32)
+            var c = pworld.TileCell.air()
+            if (x == 0u32) or (x == 23u32) or (sy <= 2i32) {
+                c.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, c)
+            Vec.push(inout wb.terrain_prox, 0u8)
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, room1_name, pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: 24u32, height: 16u32, water_level: -1i32, default_water: -1i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 1u32, tile_offset: off1, tile_len: 24u32 * 16u32,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+
+    let raw_w = pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new()
+    let raw_at = pa_g.AtlasPackBuilder.build(in pa_g.AtlasPackBuilder.new()) catch |_| Vec.[u8].new()
+    let raw_au = pau_g.AudioPackBuilder.build(in pau_g.AudioPackBuilder.new()) catch |_| Vec.[u8].new()
+    let raw_im = pi_g.ImagePackBuilder.build(in pi_g.ImagePackBuilder.new()) catch |_| Vec.[u8].new()
+    let raw_sc = ps_g.ScreenPackBuilder.build(in ps_g.ScreenPackBuilder.new()) catch |_| Vec.[u8].new()
+    let sc = scen.Scenario.from_buffers(move raw_w, move raw_at, move raw_au, move raw_im, move raw_sc) catch |_| {
+        return Option.[scen.Scenario].None
+    }
+    Option.[scen.Scenario].Some(move sc)
+}
+
+test "campaign intro SimWorld sequential, parallel 4T, and begin/end tick hash parity plus death/exit/hibernation/transfer/expedition guards" {
+    var all_mods = mods_mod.EnabledMods.vanilla()
+    all_mods.msc = true
+    all_mods.watcher = true
+
+    // 1. Sequential vs Parallel (4T) vs begin_tick_multi/end_tick_multi hash parity on active Hunter LF_H01 intro!
+    var sc_lf = match make_intro_integration_scenario("LF", "LF_H01", 404u32, 30u32, 11i32, -1i32, -1i32, -1i32, "LF_A03") {
+        .Some(s) => move s,
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    defer scen.Scenario.close(inout sc_lf)
+    let van = mods_mod.EnabledMods.vanilla()
+    var w_seq = SimWorld.load_region_with_mods(in sc_lf, 0u32, player_mod.SlugcatClass.Hunter, 1200i32, in van)
+    var w_par = SimWorld.load_region_with_mods(in sc_lf, 0u32, player_mod.SlugcatClass.Hunter, 1200i32, in van)
+    var w_split = SimWorld.load_region_with_mods(in sc_lf, 0u32, player_mod.SlugcatClass.Hunter, 1200i32, in van)
+    assert(w_seq.meta.intro_script.active and (w_seq.meta.intro_camera_idx == 7i32))
+    let neutral = player_mod.PlayerInput.neutral()
+    let inps4: [player_mod.PlayerInput; 4] = [neutral, neutral, neutral, neutral]
+    for _ in 0u32..40u32 {
+        SimWorld.step_sequential(inout w_seq, in sc_lf, in neutral)
+        SimWorld.step_parallel(inout w_par, in sc_lf, in neutral, 4u32)
+        let ctx = SimWorld.begin_tick_multi(inout w_split, in inps4)
+        for sl in 0usize..Vec.len(w_split.rooms) {
+            SimWorld.step_room_slot(inout w_split, sl, in sc_lf, in ctx)
+        }
+        SimWorld.end_tick_multi(inout w_split, in sc_lf, in inps4)
+    }
+    let h_seq = SimWorld.state_hash(in w_seq)
+    assert(h_seq == SimWorld.state_hash(in w_par))
+    assert(h_seq == SimWorld.state_hash(in w_split))
+
+    // 2. Player death immediately ends active intro and clears intro_camera_idx to -1.
+    SimWorld.apply_player_death(inout w_seq, in sc_lf, 0u32, 0u32)
+    assert((!w_seq.meta.intro_script.active) and w_seq.meta.intro_script.completed and (!w_seq.meta.intro_script.override_input))
+    assert(w_seq.meta.intro_camera_idx == intros_mod.INTRO_CAMERA_NONE)
+
+    // 3. Room exit mid-intro releases override_input and clears intro_camera_idx to -1.
+    assert(w_par.meta.intro_script.active and (w_par.meta.intro_camera_idx == 7i32))
+    SimWorld.transfer_player_room(inout w_par, in sc_lf, 0u32, 0u32, 1u32, 10i32, 6i32)
+    let user_left = player_mod.PlayerInput.{ x: -1i8, y: 0i8, jmp: false, thrw: false, pckp: false, mp: false, spec: false, pad0: 0u8 }
+    SimWorld.step_sequential(inout w_par, in sc_lf, in user_left)
+    assert((!w_par.meta.intro_script.active) and (!w_par.meta.intro_script.override_input))
+    assert(w_par.meta.intro_camera_idx == intros_mod.INTRO_CAMERA_NONE)
+
+    // 4. complete_hibernation clears any active intro and resets intro_camera_idx to -1.
+    assert(w_split.meta.intro_script.active and (w_split.meta.intro_camera_idx == 7i32))
+    SimWorld.complete_hibernation(inout w_split)
+    assert((!w_split.meta.intro_script.active) and (w_split.meta.intro_camera_idx == intros_mod.INTRO_CAMERA_NONE))
+
+    // 5. apply_creature_transfer blocks Scavengers into DS_RIVSTART while active, then allows once completed!
+    var sc_ds = match make_intro_integration_scenario("DS", "DS_RIVSTART", 40u32, 56u32, 4i32, 27i32, -1i32, -1i32, "DS_GUTTER03") {
+        .Some(s) => move s,
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    defer scen.Scenario.close(inout sc_ds)
+    var w_riv = SimWorld.load_region_with_mods(in sc_ds, 0u32, player_mod.SlugcatClass.Rivulet, 1200i32, in all_mods)
+    assert(w_riv.meta.intro_script.active and w_riv.meta.intro_script.block_scav_entry)
+    let _ = SimWorld.spawn_creature_in_room(inout w_riv, 1u32, sw.CreatureKind.Scavenger, 160.0f32, 120.0f32, 0u32)
+    let scav_cid = w_riv.meta.next_creature_id - 1u32
+    SimWorld.apply_creature_transfer(inout w_riv, scav_cid, 1u32, 0u32, 20i32, 32i32)
+    // Blocked while intro is active: Scavenger stays in room 1!
+    assert(creatures_mod.CreatureStore.alive_count(in w_riv.rooms[0usize].creatures) == 0u32)
+    assert(creatures_mod.CreatureStore.alive_count(in w_riv.rooms[1usize].creatures) == 1u32)
+    intros_mod.CampaignIntroState.finish(inout w_riv.meta.intro_script)
+    SimWorld.apply_creature_transfer(inout w_riv, scav_cid, 1u32, 0u32, 20i32, 32i32)
+    // Allowed once intro completes: Scavenger moves into room 0!
+    assert(creatures_mod.CreatureStore.alive_count(in w_riv.rooms[0usize].creatures) == 1u32)
+    assert(creatures_mod.CreatureStore.alive_count(in w_riv.rooms[1usize].creatures) == 0u32)
+
+    // 6. reload_expedition_after_death on SH_GOR02 does NOT run Gourmand intro or spawn extra SlimeMolds!
+    var sc_gor = match make_intro_integration_scenario("SH", "SH_GOR02", 42u32, 24u32, 4i32, -1i32, -1i32, -1i32, "SH_S01") {
+        .Some(s) => move s,
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    defer scen.Scenario.close(inout sc_gor)
+    var w_exp_src = SimWorld.load_expedition(in sc_gor, 0u32, player_mod.SlugcatClass.Gourmand, 1200i32, in all_mods, 0u32, 0u8, 1.0f32, 77u32)
+    w_exp_src.meta.save.den_room_name = String.from_str("SH_GOR02")
+    w_exp_src.meta.save.cycle_number = 0u32
+    let j1 = jcoop.JollyOptions.default_with_players(1u8, player_mod.SlugcatClass.Gourmand)
+    let w_exp_rel = SimWorld.reload_expedition_after_death(inout w_exp_src, in sc_gor, 1200i32, in j1)
+    assert((!w_exp_rel.meta.intro_script.active) and (intros_mod.intro_kind_to_u8(w_exp_rel.meta.intro_script.kind) == 0u8))
+    // No extra SlimeMolds spawned in SH_GOR02 during Expedition reload!
+    var exp_molds: u32 = 0u32
+    for ii in 0usize..Vec.len(w_exp_rel.rooms[0usize].items.alive) {
+        if w_exp_rel.rooms[0usize].items.alive[ii] and (items_mod.item_kind_to_u8(w_exp_rel.rooms[0usize].items.kind[ii]) == items_mod.item_kind_to_u8(items_mod.ItemKind.SlimeMold)) {
+            exp_molds = exp_molds + 1u32
+        }
+    }
+    // At most 1 (if restore_player_items added starting grasp), never the 2 extra SH_GOR02 intro SlimeMolds!
+    assert(exp_molds <= 1u32)
+}
+
+test "4P JollyCoop SU_C04StartUp avoids solid overlaps and exits cleanly" {
+    var all_mods = mods_mod.EnabledMods.vanilla()
+    all_mods.msc = true
+    all_mods.jolly = true
+
+    // 4P JollyCoop on SU_C04: zero player chunks overlap solid pipe ceiling (7, 29) and all 4 players drop cleanly!
+    var sc_su = match make_intro_integration_scenario("SU", "SU_C04", 48u32, 36u32, 5i32, -1i32, 28i32, 16i32, "SU_A01") {
+        .Some(s) => move s,
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    defer scen.Scenario.close(inout sc_su)
+    let j4_su = jcoop.JollyOptions.default_with_players(4u8, player_mod.SlugcatClass.Survivor)
+    var w_su = SimWorld.load_region_jolly(in sc_su, 0u32, player_mod.SlugcatClass.Survivor, 1200i32, in all_mods, in j4_su)
+    assert(w_su.meta.intro_script.active and (Vec.len(w_su.rooms[0usize].players.players) == 4usize))
+    let rm_su = w_su.rooms[0usize].rm
+    for pi in 0usize..4usize {
+        let hi = usize.from(w_su.rooms[0usize].players.players[pi].head_chunk)
+        let bi = usize.from(w_su.rooms[0usize].players.players[pi].body_chunk)
+        let ht = rwc.pos_to_tile(rwc.Vec2.new(w_su.rooms[0usize].chunks.pos_x[hi], w_su.rooms[0usize].chunks.pos_y[hi]))
+        let bt = rwc.pos_to_tile(rwc.Vec2.new(w_su.rooms[0usize].chunks.pos_x[bi], w_su.rooms[0usize].chunks.pos_y[bi]))
+        assert(rwc.query_room_tile(in sc_su, in rm_su, ht.x, ht.y).terrain == pworld.TERRAIN_AIR)
+        assert(rwc.query_room_tile(in sc_su, in rm_su, bt.x, bt.y).terrain == pworld.TERRAIN_AIR)
+    }
+    let neutral = player_mod.PlayerInput.neutral()
+    let inps4: [player_mod.PlayerInput; 4] = [neutral, neutral, neutral, neutral]
+    for _ in 0u32..160u32 {
+        SimWorld.step_sequential_multi(inout w_su, in sc_su, in inps4)
+        if w_su.meta.intro_script.completed {
+            break
+        }
+    }
+    assert((!w_su.meta.intro_script.active) and w_su.meta.intro_script.completed)
+    for pi in 0usize..4usize {
+        let hi = usize.from(w_su.rooms[0usize].players.players[pi].head_chunk)
+        let bi = usize.from(w_su.rooms[0usize].players.players[pi].body_chunk)
+        assert(w_su.rooms[0usize].players.players[pi].alive and (!w_su.rooms[0usize].players.players[pi].dead))
+        assert(w_su.rooms[0usize].chunks.pos_x[hi] >= 350.0f32)
+        assert(w_su.rooms[0usize].chunks.pos_y[hi] < 350.0f32)
+        assert((w_su.rooms[0usize].chunks.collision_layer[hi] == 1u8) and (w_su.rooms[0usize].chunks.collision_layer[bi] == 1u8))
+    }
+}
+
+test "4P JollyCoop DS_RIVSTARTcutscene holds all 4 players in air and drops cleanly" {
+    var all_mods = mods_mod.EnabledMods.vanilla()
+    all_mods.msc = true
+    all_mods.jolly = true
+    let neutral = player_mod.PlayerInput.neutral()
+    let inps4: [player_mod.PlayerInput; 4] = [neutral, neutral, neutral, neutral]
+
+    // 4P JollyCoop on DS_RIVSTART: all 4 players stay suspended in air together until tick 140, then plunge together!
+    var sc_ds = match make_intro_integration_scenario("DS", "DS_RIVSTART", 40u32, 56u32, 4i32, 27i32, -1i32, -1i32, "DS_GUTTER03") {
+        .Some(s) => move s,
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    defer scen.Scenario.close(inout sc_ds)
+    let j4_riv = jcoop.JollyOptions.default_with_players(4u8, player_mod.SlugcatClass.Rivulet)
+    var w_riv = SimWorld.load_region_jolly(in sc_ds, 0u32, player_mod.SlugcatClass.Rivulet, 1200i32, in all_mods, in j4_riv)
+    assert(w_riv.meta.intro_script.active and (Vec.len(w_riv.rooms[0usize].players.players) == 4usize))
+    let rm_ds = w_riv.rooms[0usize].rm
+    for pi in 0usize..4usize {
+        let hi = usize.from(w_riv.rooms[0usize].players.players[pi].head_chunk)
+        let bi = usize.from(w_riv.rooms[0usize].players.players[pi].body_chunk)
+        let ht = rwc.pos_to_tile(rwc.Vec2.new(w_riv.rooms[0usize].chunks.pos_x[hi], w_riv.rooms[0usize].chunks.pos_y[hi]))
+        let bt = rwc.pos_to_tile(rwc.Vec2.new(w_riv.rooms[0usize].chunks.pos_x[bi], w_riv.rooms[0usize].chunks.pos_y[bi]))
+        assert(rwc.query_room_tile(in sc_ds, in rm_ds, ht.x, ht.y).terrain == pworld.TERRAIN_AIR)
+        assert(rwc.query_room_tile(in sc_ds, in rm_ds, bt.x, bt.y).terrain == pworld.TERRAIN_AIR)
+    }
+    for t in 0u32..155u32 {
+        SimWorld.step_sequential_multi(inout w_riv, in sc_ds, in inps4)
+        if t == 100u32 {
+            for pi in 0usize..4usize {
+                let bi = usize.from(w_riv.rooms[0usize].players.players[pi].body_chunk)
+                assert(w_riv.rooms[0usize].chunks.pos_y[bi] >= 999.0f32)
+            }
+        }
+    }
+    assert((!w_riv.meta.intro_script.active) and w_riv.meta.intro_script.completed)
+    for pi in 0usize..4usize {
+        let hi = usize.from(w_riv.rooms[0usize].players.players[pi].head_chunk)
+        let bi = usize.from(w_riv.rooms[0usize].players.players[pi].body_chunk)
+        assert(w_riv.rooms[0usize].players.players[pi].alive and (!w_riv.rooms[0usize].players.players[pi].dead))
+        assert(w_riv.rooms[0usize].chunks.pos_y[bi] < 980.0f32)
+        assert((w_riv.rooms[0usize].chunks.collision_layer[hi] == 1u8) and (w_riv.rooms[0usize].chunks.collision_layer[bi] == 1u8))
+    }
 }
