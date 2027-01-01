@@ -1435,6 +1435,64 @@ pub fn step_weapons_and_blasts(
     inout watcher: watcher_cr.WatcherPools,
     inout out_cmds: Vec[rcmd.RoomCmd],
 ) needs Alloc {
+    step_weapons_and_blasts_coop(
+        inout store,
+        room_idx,
+        tick,
+        in mods,
+        exp_explosion_immunity,
+        false,
+        in shortcuts,
+        in overrides,
+        inout chunks,
+        inout items,
+        inout players,
+        in grid,
+        in scenario,
+        in rm,
+        inout lizards,
+        inout centipedes,
+        inout cicadas,
+        inout flies,
+        inout leeches,
+        inout dropwigs,
+        inout rot_pool,
+        inout tier2,
+        inout tier3,
+        inout msc,
+        inout watcher,
+        inout out_cmds,
+    )
+}
+
+pub fn step_weapons_and_blasts_coop(
+    inout store: cstore.CreatureStore,
+    room_idx: u32,
+    tick: u32,
+    in mods: mods_mod.EnabledMods,
+    exp_explosion_immunity: bool,
+    jolly_friendly_lizards: bool,
+    in shortcuts: env_mod.ShortcutHandler,
+    in overrides: rwc.TileSolidOverrides,
+    inout chunks: pchunks.BodyChunkTable,
+    inout items: items_mod.ItemStore,
+    inout players: player_mod.PlayerStore,
+    in grid: rwc.RoomTileGrid,
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    inout lizards: lizard_mod.LizardPool,
+    inout centipedes: centi_mod.CentipedePool,
+    inout cicadas: cicada_mod.CicadaPool,
+    inout flies: fly_mod.FlyPool,
+    inout leeches: leech_mod.LeechPool,
+    inout dropwigs: dropwig_mod.DropwigPool,
+    inout rot_pool: rot_mod.RotTentaclePool,
+    inout tier2: cpools.Tier2Pools,
+    inout tier3: cpools.Tier3Pools,
+    inout msc: msc_cr.MscPools,
+    inout watcher: watcher_cr.WatcherPools,
+    inout out_cmds: Vec[rcmd.RoomCmd],
+) needs Alloc {
     let n = Vec.len(store.alive)
     // 2. Process weapon/projectile hits (Spears, ExplosiveSpears, ScavengerBombs & Rocks from ItemStore) with Tier 1/2/3 rules!
     let hit_n = items_mod.ItemStore.chunk_hit_count(in items)
@@ -1649,6 +1707,22 @@ pub fn step_weapons_and_blasts(
 
         let killed = cslot.HealthState.apply_hit(inout store.slots[si].health_state, in tpl, raw_dmg, raw_stun, hit.thrower_id)
         store.slots[si].health_state.last_attacker_is_player = !hit.thrower_is_creature
+        // Emit RecordSpearHit for Arena spear_hit_score tracking whenever a player-thrown spear strikes a creature.
+        if (!hit.thrower_is_creature) and (!deflected) {
+            let is_spear_hit_ev = match hit.item_kind {
+                .Spear | .ExplosiveSpear | .ElectricSpear => true,
+                _ => false,
+            }
+            if is_spear_hit_ev {
+                Vec.push(inout out_cmds, rcmd.RoomCmd.RecordSpearHit(rcmd.RecordSpearHitCmd.{
+                    room_idx: room_idx,
+                    thrower_id: hit.thrower_id,
+                    victim_kind: kid_s,
+                    pad0: 0u8,
+                    pad1: 0u16,
+                }))
+            }
+        }
         // Lodge thrown spear in creature and pin against solid background or wall tile (Spear.cs:HitSomething).
         let is_spear_lodgeable = match hit.item_kind {
             .Spear | .ElectricSpear | .LillyPuck => true,
@@ -1874,10 +1948,11 @@ pub fn step_weapons_and_blasts(
             } else {
                 rwc.Vec2.zero()
             }
-            // Artificer concussion blast stuns nearby creatures & knocks them outward!
+            // Artificer concussion blast stuns nearby creatures, deflects incoming creature weapons, and emits RecordParry!
             if players.players[pi_m].msc.blast_triggered {
                 let bpos = rwc.Vec2.new(players.players[pi_m].msc.blast_x, players.players[pi_m].msc.blast_y)
                 if math.is_finite_f32(bpos.x) and math.is_finite_f32(bpos.y) {
+                    var parried_any = false
                     for ci_m in 0usize..n {
                         if (!store.alive[ci_m]) or store.slots[ci_m].health_state.dead or store.slots[ci_m].in_den or store.slots[ci_m].pending_transfer or (store.slots[ci_m].held_by_player_id != cslot.INVALID_CREATURE) or env_mod.ShortcutHandler.is_in_vessel(in shortcuts, env_mod.VESSEL_ENTITY_CREATURE, store.slots[ci_m].creature_id) {
                             continue
@@ -1891,7 +1966,27 @@ pub fn step_weapons_and_blasts(
                             chunks.vel_x[hc_m] = chunks.vel_x[hc_m] + (push_d.x * 11.0f32)
                             chunks.vel_y[hc_m] = chunks.vel_y[hc_m] + (push_d.y * 9.0f32) + 4.0f32
                             cstore.finalize_creature_victim_harm(ci_m, k_m, true, true, pid_m, room_idx, inout store, in shortcuts, inout chunks, inout items, inout players, inout lizards, inout centipedes, inout cicadas, inout leeches, inout rot_pool, inout tier2, inout tier3, inout msc, inout watcher, inout out_cmds)
+                            parried_any = true
                         }
+                    }
+                    for ii_par in 0usize..Vec.len(items.alive) {
+                        if (!items.alive[ii_par]) or (!items.thrower_is_creature[ii_par]) {
+                            continue
+                        }
+                        let is_thrown_p = match items.mode[ii_par] { .Thrown => true, _ => false }
+                        if !is_thrown_p { continue }
+                        let ici_p = usize.from(items.chunk_idx[ii_par])
+                        if (ici_p < Vec.len(chunks.alive)) and chunks.alive[ici_p] and rwc.dist_less(bpos, rwc.Vec2.new(chunks.pos_x[ici_p], chunks.pos_y[ici_p]), msc_slug.ARTIFICER_BLAST_RADIUS) {
+                            let push_p = rwc.Vec2.normalized(rwc.Vec2.sub(rwc.Vec2.new(chunks.pos_x[ici_p], chunks.pos_y[ici_p]), bpos))
+                            items_mod.ItemStore.set_free(inout items, inout chunks, u32.trunc(ii_par), push_p.x * 12.0f32, (push_p.y * 8.0f32) + 4.0f32)
+                            parried_any = true
+                        }
+                    }
+                    if parried_any {
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.RecordParry(rcmd.RecordParryCmd.{
+                            room_idx: room_idx,
+                            player_id: pid_m,
+                        }))
                     }
                 }
             }
@@ -2006,7 +2101,19 @@ pub fn step_weapons_and_blasts(
                     lizards.states[lti].pack_leader_id = leader_id
                     lizards.states[lti].is_pack_leader = store.creature_id[yi] == leader_id
                     if shared_valid and (pack_count > 1u32) {
-                        let friend_protected = shared_is_player and (sw.SocialMemory.like_of(in store.slots[yi].social_memory, shared_id) >= 0.5f32)
+                        var pack_eff_like = if shared_is_player { sw.SocialMemory.like_of(in store.slots[yi].social_memory, shared_id) } else { 0.0f32 }
+                        if shared_is_player and jolly_friendly_lizards {
+                            for pj_y in 0usize..Vec.len(players.players) {
+                                if players.players[pj_y].alive and (!players.players[pj_y].jolly.perma_dead) {
+                                    pack_eff_like = math.max_f32(pack_eff_like, sw.SocialMemory.like_of(in store.slots[yi].social_memory, players.players[pj_y].player_id))
+                                }
+                            }
+                            let fid_y = lizards.states[lti].friend_player_id
+                            if fid_y != lizard_mod.INVALID_ENTITY_ID {
+                                pack_eff_like = math.max_f32(pack_eff_like, sw.SocialMemory.like_of(in store.slots[yi].social_memory, fid_y))
+                            }
+                        }
+                        let friend_protected = shared_is_player and (pack_eff_like >= 0.5f32)
                         var already_fresh = false
                         for ei in 0usize..trackers_mod.MAX_TRACKED {
                             let te = store.slots[yi].ai_tracker.entries[ei]
