@@ -21,6 +21,7 @@ import creatures/watcher as cr_watcher
 import font/atlas/glyph as fgatlas
 import font/core/error as ferr
 import gpu/renderer as gpu_mod
+import gpu/watercompute as water_gpu_mod
 import hud/hud as hud_mod
 import menu/menus as menu_mod
 import menu/scene as scene_mod
@@ -109,6 +110,7 @@ pub type Mat3x2 = m2.Mat3x2
 
 // GPU renderer re-exports.
 pub type VulkanStageRenderer = gpu_mod.VulkanStageRenderer
+pub type WaterComputePipeline = water_gpu_mod.WaterComputePipeline
 
 // Camera & Creature graphics re-exports.
 pub type RoomCamera = cam_mod.RoomCamera
@@ -2224,4 +2226,237 @@ test "watcher render all 13 creatures camo alpha ripple space items warp spinnin
     // Fell back to SleepWhite's 5-layer stack with sleep - 2 - white uploaded (not empty SleepWatcher shelter!).
     assert(scene_mod.MenuScene.layer_count(in ms_fb) == 5usize)
     assert(ms_fb.layers[3usize].texture_id >= TEX_DYNAMIC_BASE)
+}
+
+fn make_water_test_room(width: u32) -> pworld.RoomEntry {
+    pworld.RoomEntry.{
+        name_off: 0u32,
+        name_len: 0u32,
+        region_idx: 0u32,
+        subregion_idx: 0xFFFF_FFFFu32,
+        width: width,
+        height: 24u32,
+        water_level: 6i32,
+        default_water: 6i32,
+        flags: pworld.ROOM_FLAG_HAS_WATER,
+        camera_first: 0u32,
+        camera_count: 0u32,
+        tile_offset: 0u32,
+        tile_len: 0u32,
+        exit_first: 0u32,
+        exit_count: 0u32,
+        shortcut_first: 0u32,
+        shortcut_count: 0u32,
+        node_first: 0u32,
+        node_count: 0u32,
+        placed_obj_first: 0u32,
+        placed_obj_count: 0u32,
+        effect_first: 0u32,
+        effect_count: 0u32,
+        ambient_sound_first: 0u32,
+        ambient_sound_count: 0u32,
+        spawn_first: 0u32,
+        spawn_count: 0u32,
+        settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32,
+        terrain_prox_offset: 0u32,
+        aimap_offset: 0u32,
+        reserved: 0u32,
+    }
+}
+
+fn assert_water_bit_exact(in a: rw_env.Water, in b: rw_env.Water) {
+    assert(a.enabled == b.enabled)
+    let n = Vec.len(a.heights)
+    assert(n == Vec.len(b.heights))
+    assert(Vec.len(a.vels) == Vec.len(b.vels))
+    assert(Vec.len(a.vels) == n)
+    for i in 0usize..n {
+        assert(bitcast.[u32](a.heights[i]) == bitcast.[u32](b.heights[i]))
+        assert(bitcast.[u32](a.vels[i]) == bitcast.[u32](b.vels[i]))
+    }
+}
+
+test "vulkan water compute 3-way bit-exact parity edge widths calm early-out and dynamic growth" {
+    let cfg = papp.PlatformConfig.headless("rw_water_compute_gpu_test", 320, 180)
+    var plat = papp.Platform.create_headless(in cfg) catch |e| {
+        if RenderError.is_gpu_unavailable(RenderError.from_platform(move e)) {
+            io.println("SKIP: Vulkan GPU unavailable on host")
+            return
+        }
+        assert(false)
+        return
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var renderer = VulkanStageRenderer.create(in plat.gpu, 320u32, 180u32, papp.Platform.swapchain_format(in plat)) catch |e| {
+        if RenderError.is_gpu_unavailable(move e) {
+            io.println("SKIP: Vulkan GPU unavailable on host")
+            return
+        }
+        assert(false)
+        return
+    }
+    defer VulkanStageRenderer.destroy(inout renderer, in plat.gpu)
+    assert(VulkanStageRenderer.water_compute_capacity(in renderer) == water_gpu_mod.INITIAL_WATER_CAP)
+
+    // 1. 3-way bit-exact parity across 60 ticks at width = 131 (non-multiple-of-4) with two splashes!
+    let rm131 = make_water_test_room(131u32)
+    var w_simd = rw_env.Water.new_for_room(in rm131, 0.88f32)
+    var w_cpu = rw_env.Water.new_for_room(in rm131, 0.88f32)
+    var w_gpu = rw_env.Water.new_for_room(in rm131, 0.88f32)
+    rw_env.Water.splash(inout w_simd, 240.0f32, -19.5f32)
+    rw_env.Water.splash(inout w_cpu, 240.0f32, -19.5f32)
+    rw_env.Water.splash(inout w_gpu, 240.0f32, -19.5f32)
+    rw_env.Water.splash(inout w_simd, 2100.0f32, 23.25f32)
+    rw_env.Water.splash(inout w_cpu, 2100.0f32, 23.25f32)
+    rw_env.Water.splash(inout w_gpu, 2100.0f32, 23.25f32)
+
+    for _ in 0u32..60u32 {
+        rw_env.Water.step(inout w_simd)
+        rw_env.Water.step_compute_cpu(inout w_cpu)
+        VulkanStageRenderer.step_water_gpu(inout renderer, in plat.gpu, inout w_gpu) catch |_| {
+            assert(false)
+            return
+        }
+    }
+    assert_water_bit_exact(in w_simd, in w_cpu)
+    assert_water_bit_exact(in w_simd, in w_gpu)
+    assert(w_simd.calm == w_gpu.calm)
+    assert(!w_gpu.calm)
+
+    // Verify zero steady-state Stria heap allocations when stepping active water within pre-allocated capacity!
+    var ta_short = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    with Alloc = ta_short {
+        var wp_s = WaterComputePipeline.create(in plat.gpu) catch |_| {
+            assert(false)
+            return
+        }
+        defer WaterComputePipeline.destroy(inout wp_s, in plat.gpu)
+        var ws_a = rw_env.Water.new_for_room(in rm131, 0.88f32)
+        rw_env.Water.splash(inout ws_a, 240.0f32, -19.5f32)
+        for _ in 0u32..2u32 {
+            WaterComputePipeline.step_water(inout wp_s, in plat.gpu, inout ws_a) catch |_| {
+                assert(false)
+                return
+            }
+        }
+    }
+    let st_short = mem.TestingAllocator.stats(in ta_short)
+    let _ = (mem.TestingAllocator.check_leaks(in ta_short) catch |_| assert(false))
+
+    var ta_long = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    with Alloc = ta_long {
+        var wp_l = WaterComputePipeline.create(in plat.gpu) catch |_| {
+            assert(false)
+            return
+        }
+        defer WaterComputePipeline.destroy(inout wp_l, in plat.gpu)
+        var wl_a = rw_env.Water.new_for_room(in rm131, 0.88f32)
+        rw_env.Water.splash(inout wl_a, 240.0f32, -19.5f32)
+        for _ in 0u32..10u32 {
+            WaterComputePipeline.step_water(inout wp_l, in plat.gpu, inout wl_a) catch |_| {
+                assert(false)
+                return
+            }
+        }
+    }
+    let st_long = mem.TestingAllocator.stats(in ta_long)
+    let _ = (mem.TestingAllocator.check_leaks(in ta_long) catch |_| assert(false))
+    assert(st_long.alloc_count == st_short.alloc_count)
+
+    // 2. Edge widths 1..5: 3-way bit-exact parity across 12 ticks!
+    for ew in 1u32..6u32 {
+        let rm_e = make_water_test_room(ew)
+        var e_simd = rw_env.Water.new_for_room(in rm_e, 0.88f32)
+        var e_cpu = rw_env.Water.new_for_room(in rm_e, 0.88f32)
+        var e_gpu = rw_env.Water.new_for_room(in rm_e, 0.88f32)
+        rw_env.Water.splash(inout e_simd, 0.0f32, -14.0f32)
+        rw_env.Water.splash(inout e_cpu, 0.0f32, -14.0f32)
+        rw_env.Water.splash(inout e_gpu, 0.0f32, -14.0f32)
+        if ew > 2u32 {
+            let sx = f32.from(ew - 1u32) * 20.0f32
+            rw_env.Water.splash(inout e_simd, sx, 11.5f32)
+            rw_env.Water.splash(inout e_cpu, sx, 11.5f32)
+            rw_env.Water.splash(inout e_gpu, sx, 11.5f32)
+        }
+        for _ in 0u32..12u32 {
+            rw_env.Water.step(inout e_simd)
+            rw_env.Water.step_compute_cpu(inout e_cpu)
+            VulkanStageRenderer.step_water_gpu(inout renderer, in plat.gpu, inout e_gpu) catch |_| {
+                assert(false)
+                return
+            }
+        }
+        assert_water_bit_exact(in e_simd, in e_cpu)
+        assert_water_bit_exact(in e_simd, in e_gpu)
+        assert(e_simd.calm == e_gpu.calm)
+    }
+
+    // 3. Dry & calm early-out, plus return-to-calm detection when every lane is exact 0.0f32!
+    var w_dry = rw_env.Water.none()
+    VulkanStageRenderer.step_water_gpu(inout renderer, in plat.gpu, inout w_dry) catch |_| {
+        assert(false)
+        return
+    }
+    assert((!w_dry.enabled) and w_dry.calm)
+
+    var w_calm = rw_env.Water.new_for_room(in rm131, 0.88f32)
+    assert(w_calm.calm)
+    // Sentinel value with calm=true proves early-out does not dispatch or overwrite buffers.
+    w_calm.heights[0usize] = 3.25f32
+    VulkanStageRenderer.step_water_gpu(inout renderer, in plat.gpu, inout w_calm) catch |_| {
+        assert(false)
+        return
+    }
+    assert(w_calm.calm and (bitcast.[u32](w_calm.heights[0usize]) == bitcast.[u32](3.25f32)))
+
+    // Active all-zero surface transitions calm back to true after a real GPU step.
+    var w_zero = rw_env.Water.new_for_room(in rm131, 0.88f32)
+    w_zero.calm = false
+    VulkanStageRenderer.step_water_gpu(inout renderer, in plat.gpu, inout w_zero) catch |_| {
+        assert(false)
+        return
+    }
+    assert(w_zero.calm)
+
+    // 4. Dynamic buffer growth beyond INITIAL_WATER_CAP (width = 1040 > 1024) + 3-way parity!
+    let rm_wide = make_water_test_room(1040u32)
+    var wide_simd = rw_env.Water.new_for_room(in rm_wide, 0.88f32)
+    var wide_cpu = rw_env.Water.new_for_room(in rm_wide, 0.88f32)
+    var wide_gpu = rw_env.Water.new_for_room(in rm_wide, 0.88f32)
+    rw_env.Water.splash(inout wide_simd, 200.0f32, -16.0f32)
+    rw_env.Water.splash(inout wide_cpu, 200.0f32, -16.0f32)
+    rw_env.Water.splash(inout wide_gpu, 200.0f32, -16.0f32)
+    rw_env.Water.splash(inout wide_simd, 20600.0f32, 21.0f32)
+    rw_env.Water.splash(inout wide_cpu, 20600.0f32, 21.0f32)
+    rw_env.Water.splash(inout wide_gpu, 20600.0f32, 21.0f32)
+
+    for _ in 0u32..25u32 {
+        rw_env.Water.step(inout wide_simd)
+        rw_env.Water.step_compute_cpu(inout wide_cpu)
+        VulkanStageRenderer.step_water_gpu(inout renderer, in plat.gpu, inout wide_gpu) catch |_| {
+            assert(false)
+            return
+        }
+    }
+    assert(VulkanStageRenderer.water_compute_capacity(in renderer) >= 1040usize)
+    assert_water_bit_exact(in wide_simd, in wide_cpu)
+    assert_water_bit_exact(in wide_simd, in wide_gpu)
+    assert(wide_simd.calm == wide_gpu.calm)
+
+    // 5. Post-destroy step_water returns InvalidState safely instead of allocating or dispatching on null handles.
+    var wp_dead = WaterComputePipeline.create(in plat.gpu) catch |_| {
+        assert(false)
+        return
+    }
+    WaterComputePipeline.destroy(inout wp_dead, in plat.gpu)
+    var w_after = rw_env.Water.new_for_room(in rm131, 0.88f32)
+    rw_env.Water.splash(inout w_after, 100.0f32, -8.0f32)
+    var post_destroy_rejected = false
+    WaterComputePipeline.step_water(inout wp_dead, in plat.gpu, inout w_after) catch |_| {
+        post_destroy_rejected = true
+    }
+    assert(post_destroy_rejected)
+    assert(WaterComputePipeline.capacity_floats(in wp_dead) == 0usize)
 }

@@ -129,6 +129,28 @@ impl PoleMimicState {
         if clamped_top < self.anchor_y { self.anchor_y } else { clamped_top }
     }
 
+    fn compute_max_stalk_top_grid(in self: Self, in grid: rwc.RoomTileGrid) -> f32 {
+        let base_tile = rwc.pos_to_tile(rwc.Vec2.new(self.anchor_x, self.anchor_y))
+        let max_tiles = f32.to_i32_sat(math.ceil_f32(self.stalk_height * rwc.INV_TILE_SIZE))
+        let rh = grid.height
+        var top_ty = base_tile.y
+        var dy: i32 = 1i32
+        loop {
+            if (dy > max_tiles) or ((base_tile.y + dy) >= (rh - 1i32)) {
+                break
+            }
+            if rwc.RoomTileGrid.terrain(in grid, base_tile.x, base_tile.y + dy) == pworld.TERRAIN_SOLID {
+                break
+            }
+            top_ty = base_tile.y + dy
+            dy = dy + 1i32
+        }
+        let ceiling_y = (f32.from(top_ty) * rwc.TILE_SIZE) + rwc.HALF_TILE
+        let desired = self.anchor_y + self.stalk_height
+        let clamped_top = if ceiling_y < desired { ceiling_y } else { desired }
+        if clamped_top < self.anchor_y { self.anchor_y } else { clamped_top }
+    }
+
     pub fn sync_chunks(in self: Self, chunk_indices: [u32; 8], chunk_count: u8, inout chunks: pchunks.BodyChunkTable) {
         let cur_top = self.anchor_y + ((self.stalk_top_y - self.anchor_y) * self.mimic_progress)
         let nc = if usize.from(chunk_count) > 8usize { 8usize } else { usize.from(chunk_count) }
@@ -167,6 +189,21 @@ impl PoleMimicState {
         }
         self.mimic_progress = math.max_f32(0.05f32, self.mimic_progress - 0.06f32)
         self.stalk_top_y = Self.compute_max_stalk_top(in self, in scenario, in rm)
+        Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+    }
+
+    pub fn step_stunned_grid(
+        inout self: Self,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        inout chunks: pchunks.BodyChunkTable,
+        in grid: rwc.RoomTileGrid,
+    ) {
+        if self.retract_timer > 0u16 {
+            self.retract_timer = self.retract_timer - 1u16
+        }
+        self.mimic_progress = math.max_f32(0.05f32, self.mimic_progress - 0.06f32)
+        self.stalk_top_y = Self.compute_max_stalk_top_grid(in self, in grid)
         Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
     }
 
@@ -264,6 +301,108 @@ impl PoleMimicState {
         }
 
         // 2. Idle disguised pole: grab any prey touching/climbing stalk!
+        if (self.retract_timer == 0u16) and (self.grab_cooldown == 0u16) and has_cand and (cand_chunk != pchunks.INVALID_CHUNK) {
+            let cu = usize.from(cand_chunk)
+            if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] and (!chunks.kinematic[cu]) {
+                let px = chunks.pos_x[cu]
+                let py = chunks.pos_y[cu]
+                if Self.touches_stalk(in self, px, py) {
+                    self.revealed = true
+                    self.reveal_timer = 180u16
+                    self.grab_target_type = cand_type
+                    self.grab_target_id = cand_id
+                    self.grab_chunk = cand_chunk
+                    self.reel_progress = 0.0f32
+                    self.consume_timer = 0u16
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_POLE_MIMIC,
+                        pad0: 0u16,
+                        pos_x: px,
+                        pos_y: py,
+                        volume: 0.9f32,
+                    }))
+                }
+            }
+        }
+        AmbushConsumeEvent.none()
+    }
+
+    // Fast path using pre-decoded RoomTileGrid (bit-exact with step).
+    pub fn step_grid(
+        inout self: Self,
+        room_idx: u32,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        has_cand: bool,
+        cand_type: u8,
+        cand_id: u32,
+        cand_chunk: u32,
+        inout chunks: pchunks.BodyChunkTable,
+        in grid: rwc.RoomTileGrid,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> AmbushConsumeEvent needs Alloc {
+        if self.grab_cooldown > 0u16 {
+            self.grab_cooldown = self.grab_cooldown - 1u16
+        }
+        if self.retract_timer > 0u16 {
+            self.retract_timer = self.retract_timer - 1u16
+            self.mimic_progress = math.max_f32(0.05f32, self.mimic_progress - 0.06f32)
+        } else if self.grab_target_type == AMBUSH_GRAB_NONE {
+            self.mimic_progress = math.min_f32(1.0f32, self.mimic_progress + 0.03f32)
+        }
+
+        if self.reveal_timer > 0u16 {
+            self.reveal_timer = self.reveal_timer - 1u16
+            if (self.reveal_timer == 0u16) and (self.grab_target_type == AMBUSH_GRAB_NONE) {
+                self.revealed = false
+            }
+        }
+
+        self.stalk_top_y = Self.compute_max_stalk_top_grid(in self, in grid)
+        Self.sync_chunks(in self, chunk_indices, chunk_count, inout chunks)
+
+        if self.grab_target_type != AMBUSH_GRAB_NONE {
+            let gu = usize.from(self.grab_chunk)
+            if (self.grab_chunk == pchunks.INVALID_CHUNK) or (gu >= Vec.len(chunks.alive)) or (!chunks.alive[gu]) or chunks.kinematic[gu] {
+                Self.release_grab(inout self)
+                return AmbushConsumeEvent.none()
+            }
+            self.revealed = true
+            self.reveal_timer = 140u16
+            self.reel_progress = math.min_f32(1.0f32, self.reel_progress + 0.035f32)
+            self.mimic_progress = math.max_f32(0.1f32, 1.0f32 - (self.reel_progress * 0.85f32))
+
+            let tx = chunks.pos_x[gu]
+            let ty = chunks.pos_y[gu]
+            if !math.is_finite_f32(tx) or !math.is_finite_f32(ty) {
+                Self.release_grab(inout self)
+                return AmbushConsumeEvent.none()
+            }
+            let dx = self.anchor_x - tx
+            let dy = self.anchor_y - ty
+            let d = math.sqrt_f32((dx * dx) + (dy * dy))
+            if math.is_finite_f32(d) and (d > 1.0e-4f32) {
+                let pull = 4.6f32
+                chunks.vel_x[gu] = rwc.lerp(chunks.vel_x[gu], (dx / d) * pull, 0.5f32)
+                chunks.vel_y[gu] = rwc.lerp(chunks.vel_y[gu], (dy / d) * pull, 0.5f32)
+            }
+
+            self.consume_timer = self.consume_timer + 1u16
+            if (self.consume_timer >= 12u16) and ((math.is_finite_f32(d) and (d <= 22.0f32)) or (self.consume_timer >= 48u16)) {
+                let ev = AmbushConsumeEvent.{
+                    consumed: true,
+                    target_type: self.grab_target_type,
+                    pad0: 0u16,
+                    target_id: self.grab_target_id,
+                }
+                Self.release_grab(inout self)
+                self.retract_timer = 45u16
+                return ev
+            }
+            return AmbushConsumeEvent.none()
+        }
+
         if (self.retract_timer == 0u16) and (self.grab_cooldown == 0u16) and has_cand and (cand_chunk != pchunks.INVALID_CHUNK) {
             let cu = usize.from(cand_chunk)
             if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] and (!chunks.kinematic[cu]) {

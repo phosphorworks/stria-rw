@@ -467,12 +467,210 @@ impl RoomAImap {
         }
         (true, edge_cost, step_kind)
     }
+
+    // Cached RoomTileGrid accessibility lookup (bit-exact with tile_accessibility).
+    @no_drop_alloc
+    pub fn tile_accessibility_grid(
+        in grid: rwc.RoomTileGrid,
+        water_y: f32,
+        tx: i32,
+        ty: i32,
+    ) -> TileAccessibility {
+        let rw = grid.width
+        let rh = grid.height
+        if (tx < 0i32) or (ty < 0i32) or (tx >= rw) or (ty >= rh) {
+            return TileAccessibility.{ flags: 0u16, terrain_prox: 0u8, pad0: 0u8 }
+        }
+        let idx = (usize.from(u32.trunc(ty)) * usize.from(u32.trunc(rw))) + usize.from(u32.trunc(tx))
+        let terr = u8.trunc(grid.cells[idx] & 0xFFu32)
+        if terr == pworld.TERRAIN_SOLID {
+            return TileAccessibility.{ flags: 0u16, terrain_prox: 0u8, pad0: 0u8 }
+        }
+        var flags = grid.acc[idx]
+        let cy = (f32.from(ty) * rwc.TILE_SIZE) + rwc.HALF_TILE
+        if cy < water_y {
+            flags = flags | ACC_WATER
+        }
+        TileAccessibility.{ flags: flags, terrain_prox: grid.prox[idx], pad0: 0u8 }
+    }
+
+    // Cached RoomTileGrid PathCost & preferred move_kind lookup (bit-exact with tile_cost_for_template).
+    @no_drop_alloc
+    pub fn tile_cost_for_template_grid(
+        in grid: rwc.RoomTileGrid,
+        water_y: f32,
+        in tpl: sw.CreatureTemplate,
+        tx: i32,
+        ty: i32,
+    ) -> (PathCost, u8) {
+        let rw = grid.width
+        let rh = grid.height
+        if (tx < 0i32) or (ty < 0i32) or (tx >= rw) or (ty >= rh) {
+            return (PathCost.illegal(), MOVE_KIND_NONE)
+        }
+        let idx = (usize.from(u32.trunc(ty)) * usize.from(u32.trunc(rw))) + usize.from(u32.trunc(tx))
+        let packed = grid.cells[idx]
+        let terr = u8.trunc(packed & 0xFFu32)
+        if terr == pworld.TERRAIN_SOLID {
+            return (PathCost.illegal(), MOVE_KIND_NONE)
+        }
+        let prox = grid.prox[idx]
+        let sc_type = u8.trunc((packed >> 16u32) & 0xFFu32)
+        var flags = grid.acc[idx]
+        let cy = (f32.from(ty) * rwc.TILE_SIZE) + rwc.HALF_TILE
+        let is_water = ((flags & ACC_WATER) != 0u16) or (cy < water_y)
+        if is_water {
+            flags = flags | ACC_WATER
+        }
+        let min_clearance: u8 = if tpl.body_chunk_radius >= 14.0f32 { 2u8 } else { 1u8 }
+        // O(1) open-air / open-water fast path when no poles, walls, floors, ceilings, or shortcuts exist on this tile.
+        if (flags == ACC_AIR) and (prox >= 2u8) {
+            if tpl.can_fly {
+                return (PathCost.allowed(tpl.tile_costs.air_cost), MOVE_KIND_FLY)
+            }
+            return (PathCost.illegal(), MOVE_KIND_NONE)
+        }
+
+        let acc = TileAccessibility.{ flags: flags, terrain_prox: prox, pad0: 0u8 }
+        var best = PathCost.illegal()
+        var best_kind = MOVE_KIND_NONE
+
+        let tight_pen: f32 = if (min_clearance >= 2u8) and (prox < min_clearance) and !TileAccessibility.has(acc, ACC_SHORTCUT) {
+            4.0f32
+        } else {
+            0.0f32
+        }
+
+        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        if TileAccessibility.has(acc, ACC_SHORTCUT) and tpl.can_use_shortcuts and ((!is_rot) or (sc_type != pworld.SHORTCUT_NORMAL)) {
+            let c = PathCost.allowed(tpl.tile_costs.shortcut_cost)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_SHORTCUT
+            }
+        }
+        if TileAccessibility.has(acc, ACC_WATER) {
+            let c = if tpl.can_swim {
+                PathCost.allowed(tpl.tile_costs.water_cost + tight_pen)
+            } else {
+                PathCost.unwanted((tpl.tile_costs.water_cost * 2.5f32) + tight_pen)
+            }
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_SWIM
+            }
+        }
+        if TileAccessibility.has(acc, ACC_FLOOR) and ((tpl.move_caps & sw.MOVE_WALK) != 0u32) {
+            let base = if TileAccessibility.has(acc, ACC_SLOPE) { tpl.tile_costs.slope_cost } else { tpl.tile_costs.floor_cost }
+            let c = PathCost.allowed(base + tight_pen)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_WALK
+            }
+        }
+        if TileAccessibility.has(acc, ACC_CORRIDOR) and ((tpl.move_caps & sw.MOVE_CORRIDOR) != 0u32) {
+            let c = PathCost.allowed(tpl.tile_costs.corridor_cost)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_CLIMB
+            }
+        }
+        if (TileAccessibility.has(acc, ACC_VPOLE) or TileAccessibility.has(acc, ACC_HPOLE)) and tpl.can_climb_poles {
+            let c = PathCost.allowed(tpl.tile_costs.pole_cost + tight_pen)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_CLIMB
+            }
+        }
+        if TileAccessibility.has(acc, ACC_WALL) and tpl.can_climb_walls {
+            let c = PathCost.allowed(tpl.tile_costs.wall_cost + tight_pen)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_CLIMB
+            }
+        }
+        if TileAccessibility.has(acc, ACC_CEILING) and tpl.can_climb_ceilings {
+            let c = PathCost.allowed(tpl.tile_costs.ceiling_cost + tight_pen)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_CLIMB
+            }
+        }
+        if tpl.can_fly and !TileAccessibility.has(acc, ACC_WATER) {
+            let c = PathCost.allowed(tpl.tile_costs.air_cost + tight_pen)
+            if PathCost.is_better(c, best) {
+                best = c
+                best_kind = MOVE_KIND_FLY
+            }
+        }
+
+        (best, best_kind)
+    }
+
+    // Cached RoomTileGrid movement edge check (bit-exact with can_step_edge).
+    @no_drop_alloc
+    pub fn can_step_edge_grid(
+        in grid: rwc.RoomTileGrid,
+        water_y: f32,
+        in tpl: sw.CreatureTemplate,
+        fx: i32,
+        fy: i32,
+        tx: i32,
+        ty: i32,
+    ) -> (bool, PathCost, u8) {
+        let dx = tx - fx
+        let dy = ty - fy
+        let adx = if dx < 0i32 { -dx } else { dx }
+        let ady = if dy < 0i32 { -dy } else { dy }
+        if (adx == 0i32) and (ady == 0i32) {
+            return (false, PathCost.illegal(), MOVE_KIND_NONE)
+        }
+
+        if (adx == 1i32) and (ady == 1i32) {
+            let t1 = rwc.RoomTileGrid.terrain(in grid, fx + dx, fy)
+            let t2 = rwc.RoomTileGrid.terrain(in grid, fx, fy + dy)
+            if (t1 == pworld.TERRAIN_SOLID) and (t2 == pworld.TERRAIN_SOLID) {
+                return (false, PathCost.illegal(), MOVE_KIND_NONE)
+            }
+        }
+
+        let (dest_cost, dest_kind) = Self.tile_cost_for_template_grid(in grid, water_y, in tpl, tx, ty)
+        if !PathCost.is_traversable(dest_cost) {
+            if (dx == 0i32) and (dy == -1i32) and ((tpl.move_caps & sw.MOVE_WALK) != 0u32) {
+                if rwc.RoomTileGrid.terrain(in grid, tx, ty) != pworld.TERRAIN_SOLID {
+                    for drop_d in 1i32..4i32 {
+                        let (lc, _) = Self.tile_cost_for_template_grid(in grid, water_y, in tpl, tx, ty - drop_d)
+                        if PathCost.is_traversable(lc) {
+                            return (true, PathCost.allowed(tpl.tile_costs.drop_cost), MOVE_KIND_DROP)
+                        }
+                    }
+                }
+            }
+            return (false, PathCost.illegal(), MOVE_KIND_NONE)
+        }
+
+        let dist_mult: f32 = if (adx == 1i32) and (ady == 1i32) { 1.414f32 } else { 1.0f32 }
+        var step_kind = dest_kind
+        var extra: f32 = 0.0f32
+        if (dy > 0i32) and (dest_kind == MOVE_KIND_WALK) and (!tpl.can_fly) {
+            if tpl.tile_costs.max_jump_tiles == 0u8 {
+                return (false, PathCost.illegal(), MOVE_KIND_NONE)
+            }
+            step_kind = MOVE_KIND_JUMP
+            extra = tpl.tile_costs.jump_cost
+        }
+        let edge_cost = PathCost.{
+            resistance: (dest_cost.resistance * dist_mult) + extra,
+            legality: dest_cost.legality,
+        }
+        (true, edge_cost, step_kind)
+    }
 }
 
 // ---- Generation-stamped FlowFieldCache (zero steady-state heap allocations) ----
 
 pub const FLOW_CACHE_SLOTS: usize = 4usize
-pub const MAX_FLOW_CELLS: usize = 16384usize
+pub const MAX_FLOW_CELLS: usize = 40960usize
 
 @flat
 pub struct FlowStep {
@@ -1945,6 +2143,79 @@ impl FlowFieldCache {
         let gen = Self.run_reverse_search(inout self, water_y, in tpl, from_x, from_y, dest_x, dest_y, true, 256u32, 1.0f32)
         (self.seen_gen[f_idx] == gen) and (self.prev_dir[f_idx] != DIR_NONE)
     }
+
+    // Grid-backed fast single-creature path query: falls back to QuickConnectivity.search_grid on modded rooms > MAX_FLOW_CELLS.
+    pub fn query_path_fast_grid(
+        inout self: Self,
+        in grid: rwc.RoomTileGrid,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        water_y: f32,
+        in tpl: sw.CreatureTemplate,
+        from_x: i32,
+        from_y: i32,
+        dest_x: i32,
+        dest_y: i32,
+        tick: u32,
+        inout out_x: [i16; 16],
+        inout out_y: [i16; 16],
+        inout out_dir: [u8; 16],
+        inout out_kind: [u8; 16],
+    ) -> (FlowStep, u8) {
+        if (!Self.is_prewarmed(in self)) or (self.width != rm.width) or (self.height != rm.height) {
+            let qr = QuickConnectivity.search_grid(in grid, in scenario, in rm, water_y, in tpl, from_x, from_y, dest_x, dest_y)
+            if !qr.reachable {
+                return (FlowStep.none(), 0u8)
+            }
+            return (FlowStep.{
+                valid: true,
+                enter_shortcut: qr.enter_shortcut,
+                dx: qr.next_dx,
+                dy: qr.next_dy,
+                move_kind: qr.move_kind,
+                pad0: 0u8,
+                pad1: 0u16,
+                cost: qr.total_cost,
+                }, 0u8)
+        }
+        Self.ensure_grid_from_tile_grid(inout self, in grid, in scenario, in rm)
+        Self.query_path_fast(
+            inout self,
+            in scenario,
+            in rm,
+            water_y,
+            in tpl,
+            from_x,
+            from_y,
+            dest_x,
+            dest_y,
+            tick,
+            inout out_x,
+            inout out_y,
+            inout out_dir,
+            inout out_kind,
+        )
+    }
+
+    // Grid-backed fast reachability check: falls back to QuickConnectivity.search_grid on modded rooms > MAX_FLOW_CELLS.
+    pub fn quick_reachable_fast_grid(
+        inout self: Self,
+        in grid: rwc.RoomTileGrid,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        water_y: f32,
+        in tpl: sw.CreatureTemplate,
+        from_x: i32,
+        from_y: i32,
+        dest_x: i32,
+        dest_y: i32,
+    ) -> bool {
+        if (!Self.is_prewarmed(in self)) or (self.width != rm.width) or (self.height != rm.height) {
+            return QuickConnectivity.search_grid(in grid, in scenario, in rm, water_y, in tpl, from_x, from_y, dest_x, dest_y).reachable
+        }
+        Self.ensure_grid_from_tile_grid(inout self, in grid, in scenario, in rm)
+        Self.quick_reachable_fast(inout self, in scenario, in rm, water_y, in tpl, from_x, from_y, dest_x, dest_y)
+    }
 }
 
 // ---- QuickConnectivity (zero-alloc bounded A* reachability & next-step query) ----
@@ -2329,6 +2600,334 @@ impl QuickConnectivity {
         }
         let step_x = i32.from(nx_arr[cur]) - start_x
         let step_y = i32.from(ny_arr[cur]) - start_y
+        let ndx: i8 = if step_x > 0i32 { 1i8 } else if step_x < 0i32 { -1i8 } else { 0i8 }
+        let ndy: i8 = if step_y > 0i32 { 1i8 } else if step_y < 0i32 { -1i8 } else { 0i8 }
+        QuickPathResult.{
+            reachable: true,
+            enter_shortcut: used_shortcut[cur] != 0u8,
+            next_dx: ndx,
+            next_dy: ndy,
+            move_kind: mkind_arr[cur],
+            pad0: 0u8,
+            steps: steps + 1u16,
+            total_cost: PathCost.{
+                resistance: g_res[found_idx],
+                legality: path_legality_from_u8(g_leg[found_idx]),
+            },
+        }
+    }
+
+    // Cached RoomTileGrid bounded A* fallback for rooms exceeding MAX_FLOW_CELLS (bit-exact with search).
+    pub fn search_grid(
+        in grid: rwc.RoomTileGrid,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        water_y: f32,
+        in tpl: sw.CreatureTemplate,
+        from_x: i32,
+        from_y: i32,
+        dest_x: i32,
+        dest_y: i32,
+    ) -> QuickPathResult {
+        let rw = grid.width
+        let rh = grid.height
+        if (from_x < 0i32) or (from_y < 0i32) or (from_x >= rw) or (from_y >= rh) or (dest_x < 0i32) or (dest_y < 0i32) or (dest_x >= rw) or (dest_y >= rh) {
+            return QuickPathResult.unreachable()
+        }
+        if (from_x == dest_x) and (from_y == dest_y) {
+            return QuickPathResult.{
+                reachable: true,
+                enter_shortcut: false,
+                next_dx: 0i8,
+                next_dy: 0i8,
+                move_kind: MOVE_KIND_NONE,
+                pad0: 0u8,
+                steps: 0u16,
+                total_cost: PathCost.allowed(0.0f32),
+            }
+        }
+
+        var nx_arr = fill_i16_96(0i16)
+        var ny_arr = fill_i16_96(0i16)
+        var g_res = fill_f32_96(1.0e9f32)
+        var f_score = fill_f32_96(1.0e9f32)
+        var g_leg = fill_u8_96(3u8)
+        var parent = fill_u8_96(255u8)
+        var mkind_arr = fill_u8_96(MOVE_KIND_NONE)
+        var used_shortcut = fill_u8_96(0u8)
+        var closed = fill_u8_96(0u8)
+
+        let is_rot = sw.creature_kind_is_rot(tpl.kind)
+        let can_normal_shortcut = tpl.can_use_shortcuts and (!is_rot)
+        let use_dijkstra = can_normal_shortcut and (rm.shortcut_count > 0u32)
+
+        nx_arr[0usize] = i16.trunc(from_x)
+        ny_arr[0usize] = i16.trunc(from_y)
+        g_res[0usize] = 0.0f32
+        g_leg[0usize] = 0u8
+        let h0 = if use_dijkstra { 0.0f32 } else { math.abs_f32(f32.from(dest_x - from_x)) + math.abs_f32(f32.from(dest_y - from_y)) }
+        f_score[0usize] = h0
+        var count: usize = 1usize
+        var found_idx: usize = MAX_QUICK_NODES
+
+        let ddx: [i32; 8] = [1i32, -1i32, 0i32, 0i32, 1i32, -1i32, 1i32, -1i32]
+        let ddy: [i32; 8] = [0i32, 0i32, 1i32, -1i32, 1i32, 1i32, -1i32, -1i32]
+
+        for _ in 0usize..(MAX_QUICK_NODES * 2usize) {
+            var best_i: usize = MAX_QUICK_NODES
+            var best_f: f32 = 1.0e12f32
+            var best_l: u8 = 255u8
+            for i in 0usize..count {
+                if closed[i] != 0u8 {
+                    continue
+                }
+                if (g_leg[i] < best_l) or ((g_leg[i] == best_l) and (f_score[i] < best_f)) {
+                    best_l = g_leg[i]
+                    best_f = f_score[i]
+                    best_i = i
+                }
+            }
+            if best_i >= count {
+                break
+            }
+            closed[best_i] = 1u8
+            let cx = i32.from(nx_arr[best_i])
+            let cy = i32.from(ny_arr[best_i])
+            if (cx == dest_x) and (cy == dest_y) {
+                found_idx = best_i
+                break
+            }
+            let cur_cost = PathCost.{ resistance: g_res[best_i], legality: path_legality_from_u8(g_leg[best_i]) }
+
+            for ni in 0usize..8usize {
+                let tx = cx + ddx[ni]
+                let ty = cy + ddy[ni]
+                if (tx < 0i32) or (ty < 0i32) or (tx >= rw) or (ty >= rh) {
+                    continue
+                }
+                let (ok, ec, mk) = RoomAImap.can_step_edge_grid(in grid, water_y, in tpl, cx, cy, tx, ty)
+                if !ok {
+                    continue
+                }
+                let nc = PathCost.add(cur_cost, ec)
+                let nl = path_legality_rank(nc.legality)
+                let nh = if use_dijkstra { 0.0f32 } else { math.abs_f32(f32.from(dest_x - tx)) + math.abs_f32(f32.from(dest_y - ty)) }
+                var existing: usize = MAX_QUICK_NODES
+                for k in 0usize..count {
+                    if (i32.from(nx_arr[k]) == tx) and (i32.from(ny_arr[k]) == ty) {
+                        existing = k
+                        break
+                    }
+                }
+                if existing < count {
+                    if heap_entry_better(nc.resistance, nl, g_res[existing], g_leg[existing]) {
+                        g_res[existing] = nc.resistance
+                        g_leg[existing] = nl
+                        f_score[existing] = nc.resistance + nh
+                        parent[existing] = u8.trunc(best_i)
+                        mkind_arr[existing] = mk
+                        used_shortcut[existing] = 0u8
+                        closed[existing] = 0u8
+                    }
+                } else if count < MAX_QUICK_NODES {
+                    nx_arr[count] = i16.trunc(tx)
+                    ny_arr[count] = i16.trunc(ty)
+                    g_res[count] = nc.resistance
+                    g_leg[count] = nl
+                    f_score[count] = nc.resistance + nh
+                    parent[count] = u8.trunc(best_i)
+                    mkind_arr[count] = mk
+                    used_shortcut[count] = 0u8
+                    count = count + 1usize
+                }
+            }
+
+            if (tpl.tile_costs.max_jump_tiles >= 2u8) and (((tpl.move_caps & sw.MOVE_WALK) != 0u32) or tpl.can_climb_poles or tpl.can_climb_walls) {
+                let max_span: i32 = if tpl.tile_costs.max_jump_tiles > 4u8 { 4i32 } else { i32.from(tpl.tile_costs.max_jump_tiles) }
+                for sgn in 0i32..2i32 {
+                    let dir_x: i32 = if sgn == 0i32 { 1i32 } else { -1i32 }
+                    var jump_span: i32 = 2i32
+                    loop {
+                        if jump_span > max_span {
+                            break
+                        }
+                        let tx = cx + (dir_x * jump_span)
+                        let ty = cy
+                        if (tx < 0i32) or (tx >= rw) {
+                            break
+                        }
+                        let mid_t = rwc.RoomTileGrid.terrain(in grid, cx + (dir_x * (jump_span - 1i32)), cy)
+                        if (mid_t == pworld.TERRAIN_SOLID) or (mid_t == pworld.TERRAIN_SLOPE) {
+                            break
+                        }
+                        let (dest_c, _) = RoomAImap.tile_cost_for_template_grid(in grid, water_y, in tpl, tx, ty)
+                        if PathCost.is_traversable(dest_c) {
+                            let jump_edge = PathCost.{
+                                resistance: dest_c.resistance + tpl.tile_costs.jump_cost + (f32.from(jump_span - 1i32) * 0.5f32),
+                                legality: dest_c.legality,
+                            }
+                            let nc = PathCost.add(cur_cost, jump_edge)
+                            let nl = path_legality_rank(nc.legality)
+                            let nh = if use_dijkstra { 0.0f32 } else { math.abs_f32(f32.from(dest_x - tx)) + math.abs_f32(f32.from(dest_y - ty)) }
+                            var existing: usize = MAX_QUICK_NODES
+                            for k in 0usize..count {
+                                if (i32.from(nx_arr[k]) == tx) and (i32.from(ny_arr[k]) == ty) {
+                                    existing = k
+                                    break
+                                }
+                            }
+                            if existing < count {
+                                if heap_entry_better(nc.resistance, nl, g_res[existing], g_leg[existing]) {
+                                    g_res[existing] = nc.resistance
+                                    g_leg[existing] = nl
+                                    f_score[existing] = nc.resistance + nh
+                                    parent[existing] = u8.trunc(best_i)
+                                    mkind_arr[existing] = MOVE_KIND_JUMP
+                                    used_shortcut[existing] = 0u8
+                                    closed[existing] = 0u8
+                                }
+                            } else if count < MAX_QUICK_NODES {
+                                nx_arr[count] = i16.trunc(tx)
+                                ny_arr[count] = i16.trunc(ty)
+                                g_res[count] = nc.resistance
+                                g_leg[count] = nl
+                                f_score[count] = nc.resistance + nh
+                                parent[count] = u8.trunc(best_i)
+                                mkind_arr[count] = MOVE_KIND_JUMP
+                                used_shortcut[count] = 0u8
+                                count = count + 1usize
+                            }
+                        }
+                        jump_span = jump_span + 1i32
+                    }
+                }
+            }
+
+            if (!tpl.can_fly) and (((tpl.move_caps & sw.MOVE_WALK) != 0u32) or tpl.can_climb_poles or tpl.can_climb_walls) {
+                var drop_d: i32 = 2i32
+                loop {
+                    if drop_d > 6i32 {
+                        break
+                    }
+                    let ty = cy - drop_d
+                    if ty < 0i32 {
+                        break
+                    }
+                    let mid_t = rwc.RoomTileGrid.terrain(in grid, cx, ty + 1i32)
+                    if (mid_t == pworld.TERRAIN_SOLID) or (mid_t == pworld.TERRAIN_SLOPE) or (mid_t == pworld.TERRAIN_FLOOR) {
+                        break
+                    }
+                    let (dest_c, _) = RoomAImap.tile_cost_for_template_grid(in grid, water_y, in tpl, cx, ty)
+                    if PathCost.is_traversable(dest_c) {
+                        let drop_edge = PathCost.{
+                            resistance: dest_c.resistance + tpl.tile_costs.drop_cost + (f32.from(drop_d) * 0.15f32),
+                            legality: dest_c.legality,
+                        }
+                        let nc = PathCost.add(cur_cost, drop_edge)
+                        let nl = path_legality_rank(nc.legality)
+                        let nh = if use_dijkstra { 0.0f32 } else { math.abs_f32(f32.from(dest_x - cx)) + math.abs_f32(f32.from(dest_y - ty)) }
+                        var existing: usize = MAX_QUICK_NODES
+                        for k in 0usize..count {
+                            if (i32.from(nx_arr[k]) == cx) and (i32.from(ny_arr[k]) == ty) {
+                                existing = k
+                                break
+                            }
+                        }
+                        if existing < count {
+                            if heap_entry_better(nc.resistance, nl, g_res[existing], g_leg[existing]) {
+                                g_res[existing] = nc.resistance
+                                g_leg[existing] = nl
+                                f_score[existing] = nc.resistance + nh
+                                parent[existing] = u8.trunc(best_i)
+                                mkind_arr[existing] = MOVE_KIND_DROP
+                                used_shortcut[existing] = 0u8
+                                closed[existing] = 0u8
+                            }
+                        } else if count < MAX_QUICK_NODES {
+                            nx_arr[count] = i16.trunc(cx)
+                            ny_arr[count] = i16.trunc(ty)
+                            g_res[count] = nc.resistance
+                            g_leg[count] = nl
+                            f_score[count] = nc.resistance + nh
+                            parent[count] = u8.trunc(best_i)
+                            mkind_arr[count] = MOVE_KIND_DROP
+                            used_shortcut[count] = 0u8
+                            count = count + 1usize
+                        }
+                        break
+                    }
+                    drop_d = drop_d + 1i32
+                }
+            }
+
+            if can_normal_shortcut and (rm.shortcut_count > 0u32) {
+                let pack_cy = rwc.sim_ty_to_pack_y(cy, rm.height)
+                for si in 0u32..rm.shortcut_count {
+                    let sp = scen.Scenario.shortcut(in scenario, rm.shortcut_first + si) catch |_| {
+                        continue
+                    }
+                    if (sp.shortcut_type == pworld.SHORTCUT_NORMAL) and (sp.start_x == cx) and (sp.start_y == pack_cy) {
+                        let tx = sp.dest_x
+                        let ty = rwc.pack_y_to_sim_ty(sp.dest_y, rm.height)
+                        if (tx < 0i32) or (ty < 0i32) or (tx >= rw) or (ty >= rh) {
+                            continue
+                        }
+                        let sc_edge = PathCost.allowed(tpl.tile_costs.shortcut_cost + (f32.from(sp.path_len) * 0.25f32))
+                        let nc = PathCost.add(cur_cost, sc_edge)
+                        let nl = path_legality_rank(nc.legality)
+                        let nh = if use_dijkstra { 0.0f32 } else { math.abs_f32(f32.from(dest_x - tx)) + math.abs_f32(f32.from(dest_y - ty)) }
+                        var existing: usize = MAX_QUICK_NODES
+                        for k in 0usize..count {
+                            if (i32.from(nx_arr[k]) == tx) and (i32.from(ny_arr[k]) == ty) {
+                                existing = k
+                                break
+                            }
+                        }
+                        if existing < count {
+                            if heap_entry_better(nc.resistance, nl, g_res[existing], g_leg[existing]) {
+                                g_res[existing] = nc.resistance
+                                g_leg[existing] = nl
+                                f_score[existing] = nc.resistance + nh
+                                parent[existing] = u8.trunc(best_i)
+                                mkind_arr[existing] = MOVE_KIND_SHORTCUT
+                                used_shortcut[existing] = 1u8
+                                closed[existing] = 0u8
+                            }
+                        } else if count < MAX_QUICK_NODES {
+                            nx_arr[count] = i16.trunc(tx)
+                            ny_arr[count] = i16.trunc(ty)
+                            g_res[count] = nc.resistance
+                            g_leg[count] = nl
+                            f_score[count] = nc.resistance + nh
+                            parent[count] = u8.trunc(best_i)
+                            mkind_arr[count] = MOVE_KIND_SHORTCUT
+                            used_shortcut[count] = 1u8
+                            count = count + 1usize
+                        }
+                    }
+                }
+            }
+        }
+
+        if found_idx >= count {
+            return QuickPathResult.unreachable()
+        }
+
+        var cur = found_idx
+        var steps: u16 = 0u16
+        loop {
+            let p = usize.from(parent[cur])
+            if (p == 0usize) or (p >= count) {
+                break
+            }
+            cur = p
+            steps = steps + 1u16
+            if steps > 128u16 {
+                break
+            }
+        }
+        let step_x = i32.from(nx_arr[cur]) - from_x
+        let step_y = i32.from(ny_arr[cur]) - from_y
         let ndx: i8 = if step_x > 0i32 { 1i8 } else if step_x < 0i32 { -1i8 } else { 0i8 }
         let ndy: i8 = if step_y > 0i32 { 1i8 } else if step_y < 0i32 { -1i8 } else { 0i8 }
         QuickPathResult.{
@@ -2867,6 +3466,188 @@ impl StandardPather {
         var tmp_kind: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
         let (step, plen) = FlowFieldCache.query_path_fast(
             inout cache,
+            in scenario,
+            in rm,
+            water_y,
+            in tpl,
+            cur_x,
+            cur_y,
+            goal_x,
+            goal_y,
+            tick,
+            inout tmp_x,
+            inout tmp_y,
+            inout tmp_dir,
+            inout tmp_kind,
+        )
+        self.cached_room_offset = rm.tile_offset
+        self.cached_profile = profile
+        self.cached_water_tile = water_tile
+        self.cached_goal_x = goal_x
+        self.cached_goal_y = goal_y
+        self.cached_from_x = cur_x
+        self.cached_from_y = cur_y
+        if !step.valid {
+            self.cached_valid = false
+            self.cached_len = 0u8
+            self.cached_pos = 0u8
+            self.unreachable_ticks = 8u8
+            self.last_move_dx = 0i8
+            self.last_move_dy = 0i8
+            self.last_move_kind = MOVE_KIND_NONE
+            return PathStep.none()
+        }
+        self.unreachable_ticks = 0u8
+        if plen > 0u8 {
+            self.cached_valid = true
+            self.cached_len = plen
+            self.cached_pos = 0u8
+            self.cached_x = tmp_x
+            self.cached_y = tmp_y
+            self.cached_dir = tmp_dir
+            self.cached_kind = tmp_kind
+        } else {
+            self.cached_valid = false
+            self.cached_len = 0u8
+            self.cached_pos = 0u8
+        }
+        self.last_move_dx = step.dx
+        self.last_move_dy = step.dy
+        self.last_move_kind = step.move_kind
+        PathStep.{
+            valid: true,
+            dx: step.dx,
+            dy: step.dy,
+            move_kind: step.move_kind,
+            enter_shortcut: step.enter_shortcut,
+            pad0: 0u8,
+            pad1: 0u16,
+        }
+    }
+
+    // Grid-backed path lookup using RoomTileGrid for FlowFieldCache and QuickConnectivity.search_grid fallback.
+    pub fn follow_path_grid(
+        inout self: Self,
+        inout cache: FlowFieldCache,
+        in grid: rwc.RoomTileGrid,
+        in scenario: scen.Scenario,
+        in rm: pworld.RoomEntry,
+        room_idx: u32,
+        water_y: f32,
+        slugcat_mask: u64,
+        in tpl: sw.CreatureTemplate,
+        cur_x: i32,
+        cur_y: i32,
+        tick: u32,
+    ) -> PathStep {
+        if !self.has_dest {
+            self.last_move_dx = 0i8
+            self.last_move_dy = 0i8
+            self.last_move_kind = MOVE_KIND_NONE
+            return PathStep.none()
+        }
+
+        var goal_x = self.dest_x
+        var goal_y = self.dest_y
+        self.want_exit_room = false
+
+        if self.dest_room != room_idx {
+            if !tpl.can_use_shortcuts {
+                self.last_move_dx = 0i8
+                self.last_move_dy = 0i8
+                self.last_move_kind = MOVE_KIND_NONE
+                return PathStep.none()
+            }
+            match AbstractWorldNavigator.find_exit_toward_room(in scenario, room_idx, self.dest_room, slugcat_mask) {
+                .Some(route) => {
+                    self.want_exit_room = true
+                    self.target_exit_x = route.exit_tile_x
+                    self.target_exit_y = route.exit_tile_y
+                    self.target_next_room = route.next_room_idx
+                    goal_x = route.exit_tile_x
+                    goal_y = route.exit_tile_y
+                }
+                .None => {
+                    self.last_move_dx = 0i8
+                    self.last_move_dy = 0i8
+                    self.last_move_kind = MOVE_KIND_NONE
+                    return PathStep.none()
+                }
+            }
+        }
+
+        if (cur_x == goal_x) and (cur_y == goal_y) {
+            self.unreachable_ticks = 0u8
+            self.last_move_dx = 0i8
+            self.last_move_dy = 0i8
+            self.last_move_kind = MOVE_KIND_NONE
+            return PathStep.{
+                valid: true,
+                dx: 0i8,
+                dy: 0i8,
+                move_kind: if self.want_exit_room { MOVE_KIND_SHORTCUT } else { MOVE_KIND_NONE },
+                enter_shortcut: self.want_exit_room,
+                pad0: 0u8,
+                pad1: 0u16,
+            }
+        }
+
+        let profile = movement_profile_key(in tpl)
+        let water_tile = water_level_cache_key(water_y)
+
+        if self.cached_valid and
+            (self.cached_room_offset == rm.tile_offset) and
+            (self.cached_profile == profile) and
+            (self.cached_water_tile == water_tile) and
+            (self.cached_goal_x == goal_x) and
+            (self.cached_goal_y == goal_y) {
+            let clen = usize.from(self.cached_len)
+            let start_k = usize.from(self.cached_pos)
+            let end_k = if (start_k + 3usize) < clen { start_k + 3usize } else { clen }
+            for k in start_k..end_k {
+                if (i32.from(self.cached_x[k]) == cur_x) and (i32.from(self.cached_y[k]) == cur_y) {
+                    self.cached_pos = u8.trunc(k)
+                    let dir_k = self.cached_dir[k]
+                    let (ddx, ddy) = dir_to_delta(dir_k)
+                    let mk = self.cached_kind[k]
+                    self.last_move_dx = ddx
+                    self.last_move_dy = ddy
+                    self.last_move_kind = mk
+                    return PathStep.{
+                        valid: true,
+                        dx: ddx,
+                        dy: ddy,
+                        move_kind: mk,
+                        enter_shortcut: dir_k == DIR_SHORTCUT,
+                        pad0: 0u8,
+                        pad1: 0u16,
+                    }
+                }
+            }
+        }
+
+        if (self.unreachable_ticks > 0u8) and
+            (self.cached_room_offset == rm.tile_offset) and
+            (self.cached_profile == profile) and
+            (self.cached_water_tile == water_tile) and
+            (self.cached_goal_x == goal_x) and
+            (self.cached_goal_y == goal_y) and
+            (self.cached_from_x == cur_x) and
+            (self.cached_from_y == cur_y) {
+            self.unreachable_ticks = self.unreachable_ticks - 1u8
+            self.last_move_dx = 0i8
+            self.last_move_dy = 0i8
+            self.last_move_kind = MOVE_KIND_NONE
+            return PathStep.none()
+        }
+
+        var tmp_x: [i16; 16] = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+        var tmp_y: [i16; 16] = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+        var tmp_dir: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        var tmp_kind: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let (step, plen) = FlowFieldCache.query_path_fast_grid(
+            inout cache,
+            in grid,
             in scenario,
             in rm,
             water_y,
@@ -3783,4 +4564,162 @@ test "fidelity p4 r1 regressions aimap semi-diag slope floor drop enter_shortcut
     scen.Scenario.close(inout sc_big)
 
     scen.Scenario.close(inout sc)
+}
+
+test "giant room flow field cache and QuickConnectivity.search_grid parity and >40960 fallback" {
+    // 1. Giant room 220x150 = 33,000 cells (larger than SS_O02 32,436 and old 16,384 cap): prewarms cleanly and uses inline 16-step cache!
+    var wb_giant = pworld.WorldPackBuilder.new()
+    let gw: u32 = 220u32
+    let gh: u32 = 150u32
+    for x in 0u32..gw {
+        for py in 0u32..gh {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), gh)
+            var c = pworld.TileCell.air()
+            if (x == 0u32) or (x == (gw - 1u32)) or (sy == 0i32) or (py == 0u32) {
+                c.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb_giant.tiles, c)
+            Vec.push(inout wb_giant.terrain_prox, if c.terrain == pworld.TERRAIN_SOLID { 0u8 } else if sy == 1i32 { 1u8 } else { 3u8 })
+            Vec.push(inout wb_giant.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb_giant, "SS_O02_SYN", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: gw, height: gh, water_level: -1i32, default_water: -1i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: gw * gh,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    var sc_g = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb_giant) catch |_| Vec.[u8].new(),
+        empty_atlas_ai(), empty_audio_ai(), empty_images_ai(), empty_screens_ai(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let rm_g = scen.Scenario.room(in sc_g, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc_g)
+        return
+    }
+    let grid_g = rwc.RoomTileGrid.from_room(in sc_g, in rm_g)
+    var fc_g = FlowFieldCache.empty()
+    FlowFieldCache.prewarm(inout fc_g, gw, gh)
+    assert(FlowFieldCache.is_prewarmed(in fc_g))
+    assert(fc_g.cells == 33000usize)
+    let pink = sw.StaticWorld.template(sw.CreatureKind.PinkLizard)
+    var pg = StandardPather.new(0u32)
+    StandardPather.set_destination(inout pg, 0u32, 30i32, 1i32)
+    let s1 = StandardPather.follow_path_grid(inout pg, inout fc_g, in grid_g, in sc_g, in rm_g, 0u32, -1000.0f32, 1u64, in pink, 10i32, 1i32, 1u32)
+    assert(s1.valid and (s1.dx == 1i8) and pg.cached_valid and (pg.cached_len > 1u8))
+    let m_after_1 = fc_g.cache_misses
+    // Next tile hits inline 16-step cache with zero extra graph search!
+    let s2 = StandardPather.follow_path_grid(inout pg, inout fc_g, in grid_g, in sc_g, in rm_g, 0u32, -1000.0f32, 1u64, in pink, 11i32, 1i32, 2u32)
+    assert(s2.valid and (s2.dx == 1i8) and (fc_g.cache_misses == m_after_1))
+    scen.Scenario.close(inout sc_g)
+
+    // 2. QuickConnectivity.search_grid exact parity with QuickConnectivity.search across walk, jump, drop, climb, fly, and shortcuts!
+    var wb_p = pworld.WorldPackBuilder.new()
+    let pw: u32 = 22u32
+    let ph: u32 = 12u32
+    for x in 0u32..pw {
+        for py in 0u32..ph {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), ph)
+            var c = pworld.TileCell.air()
+            if (x == 0u32) or (x == (pw - 1u32)) or (py == 0u32) {
+                c.terrain = pworld.TERRAIN_SOLID
+            } else if (sy == 0i32) and (x != 6u32) and (x != 7u32) {
+                c.terrain = pworld.TERRAIN_SOLID
+            } else if (x == 12u32) and (sy >= 1i32) and (sy <= 4i32) {
+                c.terrain = pworld.TERRAIN_SOLID
+            } else if ((x == 11u32) or (x == 13u32)) and (sy >= 1i32) and (sy <= 5i32) {
+                c.flags = pworld.TILE_FLAG_VERTICAL_BEAM
+            } else if (sy == 5i32) and (x >= 14u32) and (x <= 17u32) {
+                c.terrain = pworld.TERRAIN_FLOOR
+            } else if ((x == 4u32) or (x == 19u32)) and (sy == 1i32) {
+                c.terrain = pworld.TERRAIN_SHORTCUT_ENTRANCE
+                c.shortcut_type = pworld.SHORTCUT_NORMAL
+            }
+            Vec.push(inout wb_p.tiles, c)
+            Vec.push(inout wb_p.terrain_prox, if c.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb_p.aimap, 0u8)
+        }
+    }
+    let py_sc = rwc.sim_ty_to_pack_y(1i32, ph)
+    Vec.push(inout wb_p.shortcut_coords, pworld.TileCoord.{ x: 4i16, y: i16.trunc(py_sc) })
+    Vec.push(inout wb_p.shortcut_coords, pworld.TileCoord.{ x: 10i16, y: i16.trunc(py_sc) })
+    Vec.push(inout wb_p.shortcut_coords, pworld.TileCoord.{ x: 15i16, y: i16.trunc(py_sc) })
+    Vec.push(inout wb_p.shortcut_coords, pworld.TileCoord.{ x: 19i16, y: i16.trunc(py_sc) })
+    Vec.push(inout wb_p.shortcuts, pworld.ShortcutPath.{
+        start_x: 4i32,
+        start_y: py_sc,
+        dest_x: 19i32,
+        dest_y: py_sc,
+        shortcut_type: pworld.SHORTCUT_NORMAL,
+        pad0: 0u8,
+        pad1: 0u16,
+        path_first: 0u32,
+        path_len: 4u32,
+        dest_node_idx: -1i32,
+    })
+    let _ = pworld.WorldPackBuilder.add_room(inout wb_p, "QC_GRID_PARITY", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: pw, height: ph, water_level: -1i32, default_water: -1i32,
+        flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: pw * ph,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 1u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    var sc_p = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb_p) catch |_| Vec.[u8].new(),
+        empty_atlas_ai(), empty_audio_ai(), empty_images_ai(), empty_screens_ai(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let rm_p = scen.Scenario.room(in sc_p, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc_p)
+        return
+    }
+    let grid_p = rwc.RoomTileGrid.from_room(in sc_p, in rm_p)
+    let cyan = sw.StaticWorld.template(sw.CreatureKind.CyanLizard)
+    let fly = sw.StaticWorld.template(sw.CreatureKind.Fly)
+    let green = sw.StaticWorld.template(sw.CreatureKind.GreenLizard)
+
+    // Gap leap + shortcut + climb + drop + fly parity checks:
+    let q_ref_1 = QuickConnectivity.search(in sc_p, in rm_p, -1000.0f32, in cyan, 5i32, 1i32, 9i32, 1i32)
+    let q_grd_1 = QuickConnectivity.search_grid(in grid_p, in sc_p, in rm_p, -1000.0f32, in cyan, 5i32, 1i32, 9i32, 1i32)
+    assert(q_ref_1.reachable and (q_ref_1.reachable == q_grd_1.reachable) and (q_ref_1.next_dx == q_grd_1.next_dx) and (q_ref_1.next_dy == q_grd_1.next_dy) and (q_ref_1.move_kind == q_grd_1.move_kind) and (q_ref_1.steps == q_grd_1.steps) and (q_ref_1.total_cost.resistance == q_grd_1.total_cost.resistance))
+
+    let q_ref_2 = QuickConnectivity.search(in sc_p, in rm_p, -1000.0f32, in pink, 4i32, 1i32, 19i32, 1i32)
+    let q_grd_2 = QuickConnectivity.search_grid(in grid_p, in sc_p, in rm_p, -1000.0f32, in pink, 4i32, 1i32, 19i32, 1i32)
+    assert(q_ref_2.reachable and q_ref_2.enter_shortcut and (q_ref_2.enter_shortcut == q_grd_2.enter_shortcut) and (q_ref_2.move_kind == q_grd_2.move_kind) and (q_ref_2.total_cost.resistance == q_grd_2.total_cost.resistance))
+
+    let q_ref_3 = QuickConnectivity.search(in sc_p, in rm_p, -1000.0f32, in green, 15i32, 6i32, 15i32, 1i32)
+    let q_grd_3 = QuickConnectivity.search_grid(in grid_p, in sc_p, in rm_p, -1000.0f32, in green, 15i32, 6i32, 15i32, 1i32)
+    assert((q_ref_3.reachable == q_grd_3.reachable) and (q_ref_3.next_dx == q_grd_3.next_dx) and (q_ref_3.next_dy == q_grd_3.next_dy) and (q_ref_3.move_kind == q_grd_3.move_kind) and (q_ref_3.total_cost.resistance == q_grd_3.total_cost.resistance))
+
+    let q_ref_4 = QuickConnectivity.search(in sc_p, in rm_p, -1000.0f32, in fly, 2i32, 8i32, 6i32, 8i32)
+    let q_grd_4 = QuickConnectivity.search_grid(in grid_p, in sc_p, in rm_p, -1000.0f32, in fly, 2i32, 8i32, 6i32, 8i32)
+    assert(q_ref_4.reachable and (q_ref_4.move_kind == MOVE_KIND_FLY) and (q_ref_4.move_kind == q_grd_4.move_kind) and (q_ref_4.total_cost.resistance == q_grd_4.total_cost.resistance))
+
+    // 3. Modded room > 40,960 cells: FlowFieldCache.prewarm refuses >40960 cleanly and query_path_fast_grid falls back to QuickConnectivity.search_grid!
+    var fc_over = FlowFieldCache.empty()
+    FlowFieldCache.prewarm(inout fc_over, 256u32, 161u32)
+    assert(!FlowFieldCache.is_prewarmed(in fc_over))
+    // Unprewarmed FlowFieldCache on rm_p routes through QuickConnectivity.search_grid seamlessly:
+    var p_over = StandardPather.new(0u32)
+    StandardPather.set_destination(inout p_over, 0u32, 9i32, 1i32)
+    let s_over = StandardPather.follow_path_grid(inout p_over, inout fc_over, in grid_p, in sc_p, in rm_p, 0u32, -1000.0f32, 1u64, in cyan, 5i32, 1i32, 10u32)
+    assert(s_over.valid and (s_over.dx == q_grd_1.next_dx) and (s_over.move_kind == q_grd_1.move_kind))
+    assert(FlowFieldCache.quick_reachable_fast_grid(inout fc_over, in grid_p, in sc_p, in rm_p, -1000.0f32, in fly, 2i32, 8i32, 6i32, 8i32))
+    scen.Scenario.close(inout sc_p)
 }

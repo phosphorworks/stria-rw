@@ -1210,6 +1210,8 @@ pub fn step_all_chunks_grid(
     integrate_chunks_simd(inout chunks, gravity, 0.999f32, water_friction)
 
     let n = Vec.len(chunks.alive)
+    var first_layer: u8 = 0u8
+    var single_layer = true
     for i in 0usize..n {
         if !chunks.alive[i] {
             continue
@@ -1218,13 +1220,21 @@ pub fn step_all_chunks_grid(
             if chunks.collide_with_terrain[i] {
                 resolve_chunk_terrain_grid(inout chunks, i, in grid, in overrides, 0.2f32, 0.7f32)
             }
-            if chunks.collide_with_objects[i] and (chunks.collision_layer[i] != 0u8) {
-                scratch.RoomScratch.push_active_chunk(inout sc, u32.trunc(i))
+            if chunks.collide_with_objects[i] {
+                let lay = chunks.collision_layer[i]
+                if lay != 0u8 {
+                    if first_layer == 0u8 {
+                        first_layer = lay
+                    } else if lay != first_layer {
+                        single_layer = false
+                    }
+                    scratch.RoomScratch.push_active_chunk(inout sc, u32.trunc(i))
+                }
             }
         }
     }
 
-    step_chunk_collisions(inout chunks, in sc)
+    step_chunk_collisions_fast(inout chunks, in sc, single_layer)
 }
 
 // Steps all alive chunks in a room, using RoomScratch to collect active indices with zero steady-state allocations.
@@ -1255,6 +1265,8 @@ pub fn step_all_chunks_with_overrides(
 
     // Stage 1: TerrainProximity early-out + terrain/slope resolution, while gathering collidable layer-1+ indices.
     let n = Vec.len(chunks.alive)
+    var first_layer: u8 = 0u8
+    var single_layer = true
     for i in 0usize..n {
         if !chunks.alive[i] {
             continue
@@ -1263,14 +1275,135 @@ pub fn step_all_chunks_with_overrides(
             if chunks.collide_with_terrain[i] {
                 resolve_chunk_terrain_with_overrides(inout chunks, i, in scenario, in rm, in overrides, 0.2f32, 0.7f32)
             }
-            if chunks.collide_with_objects[i] and (chunks.collision_layer[i] != 0u8) {
-                scratch.RoomScratch.push_active_chunk(inout sc, u32.trunc(i))
+            if chunks.collide_with_objects[i] {
+                let lay = chunks.collision_layer[i]
+                if lay != 0u8 {
+                    if first_layer == 0u8 {
+                        first_layer = lay
+                    } else if lay != first_layer {
+                        single_layer = false
+                    }
+                    scratch.RoomScratch.push_active_chunk(inout sc, u32.trunc(i))
+                }
             }
         }
     }
 
     // Stage 2: Pre-filtered layer-matched chunk-vs-chunk collisions.
-    step_chunk_collisions(inout chunks, in sc)
+    step_chunk_collisions_fast(inout chunks, in sc, single_layer)
+}
+
+fn resolve_chunk_overlap_unchecked(
+    inout chunks: BodyChunkTable,
+    ia: usize,
+    ib: usize,
+    dx: f32,
+    dy: f32,
+    min_d: f32,
+    d2: f32,
+    bounce: f32,
+) {
+    let d = math.sqrt_f32(d2)
+    let nx = if d > 1.0e-5f32 { dx / d } else { 1.0f32 }
+    let ny = if d > 1.0e-5f32 { dy / d } else { 0.0f32 }
+    let pen = min_d - d
+
+    let ma = math.max_f32(chunks.mass[ia], 0.01f32)
+    let mb = math.max_f32(chunks.mass[ib], 0.01f32)
+    let inv_sum = 1.0f32 / (ma + mb)
+    let wa = mb * inv_sum
+    let wb = ma * inv_sum
+
+    chunks.pos_x[ia] = chunks.pos_x[ia] - (nx * pen * wa)
+    chunks.pos_y[ia] = chunks.pos_y[ia] - (ny * pen * wa)
+    chunks.pos_x[ib] = chunks.pos_x[ib] + (nx * pen * wb)
+    chunks.pos_y[ib] = chunks.pos_y[ib] + (ny * pen * wb)
+
+    let rvx = chunks.vel_x[ib] - chunks.vel_x[ia]
+    let rvy = chunks.vel_y[ib] - chunks.vel_y[ia]
+    let vn = (rvx * nx) + (rvy * ny)
+    if vn < 0.0f32 {
+        let j = -(1.0f32 + bounce) * vn
+        chunks.vel_x[ia] = chunks.vel_x[ia] - (nx * j * wa)
+        chunks.vel_y[ia] = chunks.vel_y[ia] - (ny * j * wa)
+        chunks.vel_x[ib] = chunks.vel_x[ib] + (nx * j * wb)
+        chunks.vel_y[ib] = chunks.vel_y[ib] + (ny * j * wb)
+    }
+}
+
+// Fast pre-filtered chunk-vs-chunk collision pass (all active_chunks entries are alive, dynamic, collide_with_objects, layer != 0).
+fn step_chunk_collisions_fast(inout chunks: BodyChunkTable, in sc: scratch.RoomScratch, all_same_layer: bool) {
+    let active_n = scratch.RoomScratch.active_chunk_count(in sc)
+    if active_n < 2usize {
+        return
+    }
+    if all_same_layer {
+        for i in 0usize..active_n {
+            let ia = usize.from(scratch.RoomScratch.active_chunk_at(in sc, i))
+            let ok_a = chunks.owner_kind[ia]
+            let oi_a = chunks.owner_idx[ia]
+            let ar = chunks.rad[ia]
+            var px_a = chunks.pos_x[ia]
+            var py_a = chunks.pos_y[ia]
+            for j in (i + 1usize)..active_n {
+                let ib = usize.from(scratch.RoomScratch.active_chunk_at(in sc, j))
+                if (chunks.owner_kind[ib] == ok_a) and (chunks.owner_idx[ib] == oi_a) {
+                    continue
+                }
+                let min_d = ar + chunks.rad[ib]
+                let dx = chunks.pos_x[ib] - px_a
+                if (dx > min_d) or (dx < -min_d) {
+                    continue
+                }
+                let dy = chunks.pos_y[ib] - py_a
+                if (dy > min_d) or (dy < -min_d) {
+                    continue
+                }
+                let d2 = (dx * dx) + (dy * dy)
+                if d2 >= (min_d * min_d) {
+                    continue
+                }
+                resolve_chunk_overlap_unchecked(inout chunks, ia, ib, dx, dy, min_d, d2, 0.0f32)
+                px_a = chunks.pos_x[ia]
+                py_a = chunks.pos_y[ia]
+            }
+        }
+        return
+    }
+    for i in 0usize..active_n {
+        let ia = usize.from(scratch.RoomScratch.active_chunk_at(in sc, i))
+        let ok_a = chunks.owner_kind[ia]
+        let oi_a = chunks.owner_idx[ia]
+        let lay_a = chunks.collision_layer[ia]
+        let ar = chunks.rad[ia]
+        var px_a = chunks.pos_x[ia]
+        var py_a = chunks.pos_y[ia]
+        for j in (i + 1usize)..active_n {
+            let ib = usize.from(scratch.RoomScratch.active_chunk_at(in sc, j))
+            if chunks.collision_layer[ib] != lay_a {
+                continue
+            }
+            if (chunks.owner_kind[ib] == ok_a) and (chunks.owner_idx[ib] == oi_a) {
+                continue
+            }
+            let min_d = ar + chunks.rad[ib]
+            let dx = chunks.pos_x[ib] - px_a
+            if (dx > min_d) or (dx < -min_d) {
+                continue
+            }
+            let dy = chunks.pos_y[ib] - py_a
+            if (dy > min_d) or (dy < -min_d) {
+                continue
+            }
+            let d2 = (dx * dx) + (dy * dy)
+            if d2 >= (min_d * min_d) {
+                continue
+            }
+            resolve_chunk_overlap_unchecked(inout chunks, ia, ib, dx, dy, min_d, d2, 0.0f32)
+            px_a = chunks.pos_x[ia]
+            py_a = chunks.pos_y[ia]
+        }
+    }
 }
 
 // Deterministic chunk-vs-chunk collision pass matching PhysicalObject.cs CollisionLayer rules.
@@ -1316,13 +1449,13 @@ pub fn step_chunk_collisions(inout chunks: BodyChunkTable, in sc: scratch.RoomSc
             if (dy > min_d) or (dy < -min_d) {
                 continue
             }
-            if ((dx * dx) + (dy * dy)) >= (min_d * min_d) {
+            let d2 = (dx * dx) + (dy * dy)
+            if d2 >= (min_d * min_d) {
                 continue
             }
-            if collide_chunk_pair(inout chunks, a, b, 0.0f32, 0.5f32) {
-                px_a = chunks.pos_x[ia]
-                py_a = chunks.pos_y[ia]
-            }
+            resolve_chunk_overlap_unchecked(inout chunks, ia, ib, dx, dy, min_d, d2, 0.0f32)
+            px_a = chunks.pos_x[ia]
+            py_a = chunks.pos_y[ia]
         }
     }
 }

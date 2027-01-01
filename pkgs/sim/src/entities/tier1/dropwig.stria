@@ -148,6 +148,67 @@ impl DropwigState {
         (best_found, best_x, best_cy, best_fy)
     }
 
+    // Fast path using pre-decoded RoomTileGrid (bit-exact with find_ceiling_perch).
+    pub fn find_ceiling_perch_grid(
+        in grid: rwc.RoomTileGrid,
+        from_tx: i32,
+        from_ty: i32,
+    ) -> (bool, i32, i32, i32) {
+        let rw = grid.width
+        let rh = grid.height
+        var best_found = false
+        var best_dist: i32 = 1000000i32
+        var best_x: i32 = from_tx
+        var best_cy: i32 = from_ty
+        var best_fy: i32 = 1i32
+
+        let min_x = if (from_tx - 10i32) < 1i32 { 1i32 } else { from_tx - 10i32 }
+        let max_x = if (from_tx + 10i32) >= (rw - 1i32) { rw - 2i32 } else { from_tx + 10i32 }
+        var tx = min_x
+        loop {
+            if tx > max_x {
+                break
+            }
+            var cy = rh - 2i32
+            loop {
+                if cy < 3i32 {
+                    break
+                }
+                let t_cell = rwc.RoomTileGrid.terrain(in grid, tx, cy)
+                let t_above = rwc.RoomTileGrid.terrain(in grid, tx, cy + 1i32)
+                if (t_cell == pworld.TERRAIN_AIR) and (t_above == pworld.TERRAIN_SOLID) {
+                    var fy = -1i32
+                    for drop in 1i32..13i32 {
+                        let y_chk = cy - drop
+                        if y_chk < 0i32 { break }
+                        let t_below = rwc.RoomTileGrid.terrain(in grid, tx, y_chk)
+                        if (t_below == pworld.TERRAIN_SOLID) or (t_below == pworld.TERRAIN_FLOOR) {
+                            if drop >= 3i32 {
+                                fy = y_chk + 1i32
+                            }
+                            break
+                        }
+                    }
+                    if fy >= 1i32 {
+                        let dx = tx - from_tx
+                        let dy = cy - from_ty
+                        let d2 = (dx * dx) + (dy * dy)
+                        if d2 < best_dist {
+                            best_dist = d2
+                            best_x = tx
+                            best_cy = cy
+                            best_fy = fy
+                            best_found = true
+                        }
+                    }
+                }
+                cy = cy - 1i32
+            }
+            tx = tx + 1i32
+        }
+        (best_found, best_x, best_cy, best_fy)
+    }
+
     // Steps Dropwig ceiling ambush state machine: Searching -> PlacingBait -> Waiting -> Lunging -> Chasing!
     // Returns true when Dropwig is actively lunging into contact with prey_pos (caller executes ambush bite!).
     pub fn step_ambush(
@@ -260,6 +321,164 @@ impl DropwigState {
                     let floor_y = f32.from(self.floor_tile_y) * rwc.TILE_SIZE
                     let in_corridor_below = (dx <= 38.0f32) and (prey_pos.y < (perch_y - 14.0f32)) and (prey_pos.y >= (floor_y - 24.0f32))
                     if in_corridor_below and rwc.ray_trace_tiles_for_terrain(in scenario, in rm, rwc.Vec2.new(perch_x, perch_y), prey_pos) {
+                        self.ambush_state = DropwigAmbushState.Lunging
+                        self.lunge_timer = 26u16
+                        let aim = rwc.Vec2.normalized(rwc.Vec2.sub(prey_pos, rwc.Vec2.new(perch_x, perch_y)))
+                        for ci in 0usize..nc {
+                            let cu = usize.from(chunk_indices[ci])
+                            if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                                chunks.vel_x[cu] = aim.x * 16.0f32
+                                chunks.vel_y[cu] = math.min_f32(aim.y * 19.0f32, -14.0f32)
+                            }
+                        }
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                            room_idx: room_idx,
+                            sound_kind: rcmd.SOUND_HINT_DROPWIG_LUNGE,
+                            pad0: 0u16,
+                            pos_x: perch_x,
+                            pos_y: perch_y,
+                            volume: 0.95f32,
+                        }))
+                        return false
+                    }
+                }
+                false
+            }
+            .Lunging => {
+                if has_prey and rwc.dist_less(head, prey_pos, 26.0f32) {
+                    self.ambush_state = DropwigAmbushState.Chasing
+                    self.chase_timer = 80u16
+                    return true
+                }
+                if self.lunge_timer > 0u16 {
+                    self.lunge_timer = self.lunge_timer - 1u16
+                }
+                if (self.lunge_timer == 0u16) or (chunks.contact_y[hu] == -1i8) {
+                    self.ambush_state = DropwigAmbushState.Chasing
+                    self.chase_timer = 120u16
+                }
+                false
+            }
+            .Chasing => {
+                if self.chase_timer > 0u16 {
+                    self.chase_timer = self.chase_timer - 1u16
+                } else {
+                    self.ambush_state = DropwigAmbushState.Searching
+                    self.has_perch = false
+                    self.bait_placed = false
+                    self.bait_item = items_mod.ItemHandle.invalid()
+                }
+                false
+            }
+        }
+    }
+
+    // Fast path using pre-decoded RoomTileGrid (bit-exact with step_ambush).
+    pub fn step_ambush_grid(
+        inout self: Self,
+        room_idx: u32,
+        chunk_indices: [u32; 8],
+        chunk_count: u8,
+        has_prey: bool,
+        prey_pos: rwc.Vec2,
+        inout chunks: pchunks.BodyChunkTable,
+        inout items: items_mod.ItemStore,
+        in grid: rwc.RoomTileGrid,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if self.search_cooldown > 0u16 {
+            self.search_cooldown = self.search_cooldown - 1u16
+        }
+        let hu = usize.from(chunk_indices[0usize])
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return false
+        }
+        let head = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+        let htile = rwc.pos_to_tile(head)
+        let nc = usize.from(chunk_count)
+
+        match self.ambush_state {
+            .Searching => {
+                if !self.has_perch {
+                    if self.search_cooldown == 0u16 {
+                        let (found, px, cy, fy) = Self.find_ceiling_perch_grid(in grid, htile.x, htile.y)
+                        if found {
+                            self.has_perch = true
+                            self.perch_tile_x = px
+                            self.perch_tile_y = cy
+                            self.floor_tile_y = fy
+                            self.bait_placed = false
+                        } else {
+                            self.search_cooldown = 40u16
+                        }
+                    }
+                    return false
+                }
+
+                let perch_pt = rwc.Vec2.new(
+                    (f32.from(self.perch_tile_x) * rwc.TILE_SIZE) + rwc.HALF_TILE,
+                    (f32.from(self.perch_tile_y + 1i32) * rwc.TILE_SIZE) - 7.5f32,
+                )
+                let to_p = rwc.Vec2.sub(perch_pt, head)
+                let d = rwc.Vec2.len(to_p)
+                if d <= 18.0f32 {
+                    self.ambush_state = DropwigAmbushState.PlacingBait
+                    return false
+                }
+                let dir = rwc.Vec2.normalized(to_p)
+                for ci in 0usize..nc {
+                    let cu = usize.from(chunk_indices[ci])
+                    if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                        chunks.vel_y[cu] = chunks.vel_y[cu] + 0.9f32
+                    }
+                }
+                chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * 5.0f32, 0.3f32)
+                chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * 5.0f32) + 0.9f32, 0.3f32)
+                false
+            }
+            .PlacingBait => {
+                let bait_x = (f32.from(self.perch_tile_x) * rwc.TILE_SIZE) + rwc.HALF_TILE
+                let bait_y = (f32.from(self.floor_tile_y) * rwc.TILE_SIZE) + 8.0f32
+                if !self.bait_placed {
+                    let found = items_mod.ItemStore.find_nearest_free(in items, in chunks, bait_x, bait_y, 240.0f32, false)
+                    if items_mod.ItemHandle.is_valid(found) {
+                        let ii = usize.from(found.idx)
+                        let ic = items.chunk_idx[ii]
+                        let icu = usize.from(ic)
+                        if (icu < Vec.len(chunks.alive)) and chunks.alive[icu] {
+                            pchunks.BodyChunkTable.set_pos(inout chunks, ic, bait_x, bait_y)
+                            chunks.vel_x[icu] = 0.0f32
+                            chunks.vel_y[icu] = 0.0f32
+                            self.bait_item = found
+                            self.bait_placed = true
+                        }
+                    }
+                }
+                self.ambush_state = DropwigAmbushState.Waiting
+                false
+            }
+            .Waiting => {
+                let perch_x = (f32.from(self.perch_tile_x) * rwc.TILE_SIZE) + rwc.HALF_TILE
+                let perch_y = (f32.from(self.perch_tile_y + 1i32) * rwc.TILE_SIZE) - 7.5f32
+                if !rwc.dist_less(head, rwc.Vec2.new(perch_x, perch_y), 36.0f32) {
+                    Self.break_ambush_on_hit(inout self)
+                    return false
+                }
+                for ci in 0usize..nc {
+                    let cu = usize.from(chunk_indices[ci])
+                    if (cu < Vec.len(chunks.alive)) and chunks.alive[cu] {
+                        chunks.pos_x[cu] = rwc.lerp(chunks.pos_x[cu], perch_x, 0.45f32)
+                        chunks.pos_y[cu] = rwc.lerp(chunks.pos_y[cu], perch_y, 0.45f32)
+                        chunks.vel_x[cu] = 0.0f32
+                        chunks.vel_y[cu] = 0.9f32
+                    }
+                }
+
+                if has_prey {
+                    let dx = math.abs_f32(prey_pos.x - perch_x)
+                    let floor_y = f32.from(self.floor_tile_y) * rwc.TILE_SIZE
+                    let in_corridor_below = (dx <= 38.0f32) and (prey_pos.y < (perch_y - 14.0f32)) and (prey_pos.y >= (floor_y - 24.0f32))
+                    if in_corridor_below and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, rwc.Vec2.new(perch_x, perch_y), prey_pos) {
                         self.ambush_state = DropwigAmbushState.Lunging
                         self.lunge_timer = 26u16
                         let aim = rwc.Vec2.normalized(rwc.Vec2.sub(prey_pos, rwc.Vec2.new(perch_x, perch_y)))
