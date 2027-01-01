@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Persistent engine options (atomic XDG binary encoding) and OptionsMenu renderer.
+// Persistent engine options (atomic XDG binary encoding, v1/v2 backward compatible),
+// JollyCoop options persistence, and OptionsMenu renderer.
 
 module menu/options
 
@@ -12,6 +13,8 @@ import menu/types as mtypes
 import menu/widgets as mwidgets
 import platform/gpu/types as pgt
 import rwaudio/mic/modifiers as rw_mods
+import sim/dlc/jolly/coop as rw_jolly
+import sim/entities/player as rw_player
 import stage/stage as stg
 import std/encoding/bin as bin
 import std/env as env
@@ -20,27 +23,40 @@ import std/fs/path as fs_path
 import std/hash/crc32 as crc32
 
 pub const OPTIONS_MAGIC: u32 = 0x504F_5752u32 // "RWOP" LE
-pub const OPTIONS_VERSION: u32 = 1u32
+pub const OPTIONS_VERSION_V1: u32 = 1u32
+pub const OPTIONS_VERSION: u32 = 2u32
 pub const OPTIONS_FILE_BYTES: usize = 56usize
+
+pub const JOLLY_MAGIC: u32 = 0x4F4A_5752u32 // "RWJO" LE
+pub const JOLLY_VERSION: u32 = 1u32
+pub const JOLLY_FILE_BYTES: usize = 200usize
 
 // Persistent engine options stored atomically in $XDG_CONFIG_HOME/stria-rw/options.bin.
 @flat
 pub struct EngineOptions {
     volumes: rw_mods.BusVolumes,
+    arena_music: f32,
     fullscreen: bool,
+    vsync: bool,
     present_mode: u8,
     resolution_idx: u8,
-    pad0: u8,
+    quality: u8,
+    save_slot: u8,
+    pad0: u16,
 }
 
 impl EngineOptions {
     pub fn default_options() -> Self {
         Self.{
             volumes: rw_mods.BusVolumes.default(),
+            arena_music: 1.0f32,
             fullscreen: false,
+            vsync: true,
             present_mode: 0u8, // 0=Fifo, 1=Mailbox, 2=Immediate
             resolution_idx: 0u8, // 0=1366x768, 1=1920x1080, 2=1280x720
-            pad0: 0u8,
+            quality: 2u8, // 0=Low, 1=Medium, 2=High
+            save_slot: 0u8, // 0..2 -> Save Slots 1/2/3
+            pad0: 0u16,
         }
     }
 
@@ -63,8 +79,11 @@ impl EngineOptions {
         self.volumes.ambient = mtypes.clamp_unit(self.volumes.ambient, 1.0f32)
         self.volumes.ui = mtypes.clamp_unit(self.volumes.ui, 1.0f32)
         self.volumes.pause_damp = mtypes.clamp_unit(self.volumes.pause_damp, 0.25f32)
+        self.arena_music = mtypes.clamp_unit(self.arena_music, 1.0f32)
         if self.present_mode > 2u8 { self.present_mode = 0u8 }
         if self.resolution_idx > 2u8 { self.resolution_idx = 0u8 }
+        if self.quality > 2u8 { self.quality = 2u8 }
+        if self.save_slot > 2u8 { self.save_slot = 0u8 }
     }
 
     pub fn encode(in self: Self) -> Vec[u8] needs Alloc {
@@ -85,13 +104,19 @@ impl EngineOptions {
         m[40usize] = if opt.fullscreen { 1u8 } else { 0u8 }
         m[41usize] = opt.present_mode
         m[42usize] = opt.resolution_idx
-        m[43usize] = 0u8
+        m[43usize] = opt.save_slot
+        m[44usize] = if opt.vsync { 1u8 } else { 0u8 }
+        m[45usize] = opt.quality
+        m[46usize] = 0u8
+        m[47usize] = 0u8
+        bin.write_f32_le(inout m, 48usize, opt.arena_music)
         let crc = crc32.ieee(Slice.sub(Vec.as_slice(buf), 16usize, OPTIONS_FILE_BYTES))
         var m2 = Vec.as_mut_slice(inout buf)
         bin.write_u32_le(inout m2, 12usize, crc)
         move buf
     }
 
+    // Backward-compatible binary decoder supporting both v1 and v2 56-byte files.
     pub fn decode(data: view [u8]) -> Self fails rerr.RenderError {
         if Slice.len(data) != OPTIONS_FILE_BYTES {
             fail rerr.RenderError.IoError
@@ -100,7 +125,7 @@ impl EngineOptions {
         let ver = bin.read_u32_le(data, 4usize)
         let sz = bin.read_u32_le(data, 8usize)
         let expected_crc = bin.read_u32_le(data, 12usize)
-        if (magic != OPTIONS_MAGIC) or (ver != OPTIONS_VERSION) or (usize.from(sz) != OPTIONS_FILE_BYTES) {
+        if (magic != OPTIONS_MAGIC) or ((ver != OPTIONS_VERSION_V1) and (ver != OPTIONS_VERSION)) or (usize.from(sz) != OPTIONS_FILE_BYTES) {
             fail rerr.RenderError.IoError
         }
         let actual_crc = crc32.ieee(Slice.sub(data, 16usize, OPTIONS_FILE_BYTES))
@@ -124,6 +149,23 @@ impl EngineOptions {
         if (fs_byte > 1u8) or (pm_byte > 2u8) or (res_byte > 2u8) {
             fail rerr.RenderError.IoError
         }
+        var save_slot: u8 = 0u8
+        var vsync = pm_byte == 0u8
+        var quality: u8 = 2u8
+        var arena_music = 1.0f32
+        if ver == OPTIONS_VERSION {
+            let slot_b = data[43usize]
+            let vs_b = data[44usize]
+            let qual_b = data[45usize]
+            let am = bin.read_f32_le(data, 48usize)
+            if (slot_b > 2u8) or (vs_b > 1u8) or (qual_b > 2u8) or (!mtypes.is_unit_finite(am)) {
+                fail rerr.RenderError.IoError
+            }
+            save_slot = slot_b
+            vsync = vs_b != 0u8
+            quality = qual_b
+            arena_music = am
+        }
         Self.{
             volumes: rw_mods.BusVolumes.{
                 master: master,
@@ -133,10 +175,14 @@ impl EngineOptions {
                 ui: ui,
                 pause_damp: pause_damp,
             },
+            arena_music: arena_music,
             fullscreen: fs_byte != 0u8,
+            vsync: vsync,
             present_mode: pm_byte,
             resolution_idx: res_byte,
-            pad0: 0u8,
+            quality: quality,
+            save_slot: save_slot,
+            pad0: 0u16,
         }
     }
 
@@ -144,24 +190,7 @@ impl EngineOptions {
     pub fn save_to_file(in self: Self, path: Str) needs Alloc fails rerr.RenderError {
         validate_options_path(path)?
         let encoded = Self.encode(in self)
-        match fs_path.parent(path) {
-            .Some(parent) => {
-                if Slice.len(parent) > 0usize {
-                    fs_ops.mkdir_all(parent) catch |_| { fail rerr.RenderError.IoError }
-                }
-            }
-            .None => {},
-        }
-        var tmp_path = String.from_str(path)
-        String.push_str(inout tmp_path, ".tmp")
-        fs_ops.write_file(String.as_str(tmp_path), Vec.as_slice(encoded)) catch |_| {
-            let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
-            fail rerr.RenderError.IoError
-        }
-        fs_ops.rename(String.as_str(tmp_path), path) catch |_| {
-            let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
-            fail rerr.RenderError.IoError
-        }
+        write_bytes_atomic(path, Vec.as_slice(encoded))?
     }
 
     pub fn load_from_file(path: Str) -> Self needs Alloc fails rerr.RenderError {
@@ -170,6 +199,27 @@ impl EngineOptions {
             fail rerr.RenderError.IoError
         }
         Self.decode(Vec.as_slice(raw))?
+    }
+}
+
+fn write_bytes_atomic(path: Str, data: view [u8]) needs Alloc fails rerr.RenderError {
+    match fs_path.parent(path) {
+        .Some(parent) => {
+            if Slice.len(parent) > 0usize {
+                fs_ops.mkdir_all(parent) catch |_| { fail rerr.RenderError.IoError }
+            }
+        }
+        .None => {},
+    }
+    var tmp_path = String.from_str(path)
+    String.push_str(inout tmp_path, ".tmp")
+    fs_ops.write_file(String.as_str(tmp_path), data) catch |_| {
+        let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
+        fail rerr.RenderError.IoError
+    }
+    fs_ops.rename(String.as_str(tmp_path), path) catch |_| {
+        let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
+        fail rerr.RenderError.IoError
     }
 }
 
@@ -189,27 +239,35 @@ pub fn validate_options_path(path: Str) fails rerr.RenderError {
     }
 }
 
-pub fn resolve_options_path(xdg: Option[Str], home: Option[Str]) -> String needs Alloc {
+pub fn resolve_config_file_path(xdg: Option[Str], home: Option[Str], filename: Str) -> String needs Alloc {
+    var rel = String.from_str("stria-rw/")
+    String.push_str(inout rel, filename)
     match xdg {
         .Some(s) => {
             if (Slice.len(s) > 0usize) and fs_path.is_absolute(s) {
-                return fs_path.join(s, "stria-rw/options.bin")
+                return fs_path.join(s, String.as_str(rel))
             }
         }
         .None => {},
     }
+    var dot = String.from_str(".config/stria-rw/")
+    String.push_str(inout dot, filename)
     match home {
         .Some(h) => {
             if Slice.len(h) > 0usize {
-                return fs_path.join(h, ".config/stria-rw/options.bin")
+                return fs_path.join(h, String.as_str(dot))
             }
         }
         .None => {},
     }
-    String.from_str(".config/stria-rw/options.bin")
+    move dot
 }
 
-pub fn default_options_path() -> String needs Alloc {
+pub fn resolve_options_path(xdg: Option[Str], home: Option[Str]) -> String needs Alloc {
+    resolve_config_file_path(xdg, home, "options.bin")
+}
+
+fn default_config_path_for(filename: Str) -> String needs Alloc {
     var xdg_buf = String.new()
     var has_xdg = false
     match env.get("XDG_CONFIG_HOME") {
@@ -230,42 +288,177 @@ pub fn default_options_path() -> String needs Alloc {
     }
     let xdg_s = if has_xdg { Option.[Str].Some(String.as_str(xdg_buf)) } else { Option.[Str].None }
     let home_s = if has_home { Option.[Str].Some(String.as_str(home_buf)) } else { Option.[Str].None }
-    resolve_options_path(xdg_s, home_s)
+    resolve_config_file_path(xdg_s, home_s, filename)
 }
 
-pub fn draw_options_menu(in scene: mscene.MenuScene, in options: EngineOptions, focus_idx: usize, anim_time: f32, inout stage: stg.Stage) needs Alloc {
-    mwidgets.draw_scene_or_backdrop(in scene, inout stage)
-    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 62.0f32, 30.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.white(), "OPTIONS")
+pub fn default_options_path() -> String needs Alloc {
+    default_config_path_for("options.bin")
+}
 
+pub fn default_jolly_options_path() -> String needs Alloc {
+    default_config_path_for("jolly.bin")
+}
+
+// ---- Atomic JollyCoop Options Persistence ----
+
+pub fn encode_jolly_options(in jo: rw_jolly.JollyOptions) -> Vec[u8] needs Alloc {
+    var buf = Vec.[u8].new()
+    Vec.resize(inout buf, JOLLY_FILE_BYTES, 0u8)
+    var m = Vec.as_mut_slice(inout buf)
+    bin.write_u32_le(inout m, 0usize, JOLLY_MAGIC)
+    bin.write_u32_le(inout m, 4usize, JOLLY_VERSION)
+    bin.write_u32_le(inout m, 8usize, u32.trunc(JOLLY_FILE_BYTES))
+    m[16usize] = rw_jolly.jolly_difficulty_to_u8(jo.difficulty)
+    m[17usize] = rw_jolly.jolly_camera_speed_to_u8(jo.camera_input_speed)
+    m[18usize] = rw_jolly.jolly_color_mode_to_u8(jo.color_mode)
+    m[19usize] = if jo.friendly_fire { 1u8 } else { 0u8 }
+    m[20usize] = if jo.friendly_steal { 1u8 } else { 0u8 }
+    m[21usize] = if jo.camera_cycling { 1u8 } else { 0u8 }
+    m[22usize] = if jo.smart_shortcuts { 1u8 } else { 0u8 }
+    m[23usize] = if jo.friendly_lizards { 1u8 } else { 0u8 }
+    m[24usize] = if jo.jolly_hud { 1u8 } else { 0u8 }
+    for pi in 0usize..4usize {
+        let base = 32usize + (pi * 40usize)
+        m[base + 0usize] = if jo.players[pi].joined { 1u8 } else { 0u8 }
+        m[base + 1usize] = rw_player.slugcat_class_to_u8(jo.players[pi].player_class)
+        m[base + 2usize] = if jo.players[pi].is_pup { 1u8 } else { 0u8 }
+        m[base + 3usize] = if jo.players[pi].back_spear { 1u8 } else { 0u8 }
+        bin.write_f32_le(inout m, base + 4usize, jo.players[pi].body_rgb.r)
+        bin.write_f32_le(inout m, base + 8usize, jo.players[pi].body_rgb.g)
+        bin.write_f32_le(inout m, base + 12usize, jo.players[pi].body_rgb.b)
+        bin.write_f32_le(inout m, base + 16usize, jo.players[pi].face_rgb.r)
+        bin.write_f32_le(inout m, base + 20usize, jo.players[pi].face_rgb.g)
+        bin.write_f32_le(inout m, base + 24usize, jo.players[pi].face_rgb.b)
+        bin.write_f32_le(inout m, base + 28usize, jo.players[pi].unique_rgb.r)
+        bin.write_f32_le(inout m, base + 32usize, jo.players[pi].unique_rgb.g)
+        bin.write_f32_le(inout m, base + 36usize, jo.players[pi].unique_rgb.b)
+    }
+    let crc = crc32.ieee(Slice.sub(Vec.as_slice(buf), 16usize, JOLLY_FILE_BYTES))
+    var m2 = Vec.as_mut_slice(inout buf)
+    bin.write_u32_le(inout m2, 12usize, crc)
+    move buf
+}
+
+pub fn decode_jolly_options(data: view [u8]) -> rw_jolly.JollyOptions fails rerr.RenderError {
+    if Slice.len(data) != JOLLY_FILE_BYTES {
+        fail rerr.RenderError.IoError
+    }
+    let magic = bin.read_u32_le(data, 0usize)
+    let ver = bin.read_u32_le(data, 4usize)
+    let sz = bin.read_u32_le(data, 8usize)
+    let expected_crc = bin.read_u32_le(data, 12usize)
+    if (magic != JOLLY_MAGIC) or (ver != JOLLY_VERSION) or (usize.from(sz) != JOLLY_FILE_BYTES) {
+        fail rerr.RenderError.IoError
+    }
+    if crc32.ieee(Slice.sub(data, 16usize, JOLLY_FILE_BYTES)) != expected_crc {
+        fail rerr.RenderError.IoError
+    }
+    var out = rw_jolly.JollyOptions.default_with_players(1u8, rw_player.SlugcatClass.Survivor)
+    out.difficulty = rw_jolly.jolly_difficulty_from_u8(data[16usize])
+    let cs = data[17usize]
+    out.camera_input_speed = if cs == 0u8 { rw_jolly.JollyCameraInputSpeed.Fast } else if cs == 2u8 { rw_jolly.JollyCameraInputSpeed.Slow } else { rw_jolly.JollyCameraInputSpeed.Normal }
+    let cm = data[18usize]
+    out.color_mode = if cm == 0u8 { rw_jolly.JollyColorMode.Default } else if cm == 2u8 { rw_jolly.JollyColorMode.Custom } else { rw_jolly.JollyColorMode.Auto }
+    out.friendly_fire = data[19usize] != 0u8
+    out.friendly_steal = data[20usize] != 0u8
+    out.camera_cycling = data[21usize] != 0u8
+    out.smart_shortcuts = data[22usize] != 0u8
+    out.friendly_lizards = data[23usize] != 0u8
+    out.jolly_hud = data[24usize] != 0u8
+    for pi in 0usize..4usize {
+        let base = 32usize + (pi * 40usize)
+        out.players[pi].joined = data[base + 0usize] != 0u8
+        out.players[pi].player_class = rw_player.slugcat_class_from_u8(data[base + 1usize])
+        out.players[pi].is_pup = data[base + 2usize] != 0u8
+        out.players[pi].back_spear = data[base + 3usize] != 0u8
+        out.players[pi].body_rgb = rw_jolly.RgbColor.new(bin.read_f32_le(data, base + 4usize), bin.read_f32_le(data, base + 8usize), bin.read_f32_le(data, base + 12usize))
+        out.players[pi].face_rgb = rw_jolly.RgbColor.new(bin.read_f32_le(data, base + 16usize), bin.read_f32_le(data, base + 20usize), bin.read_f32_le(data, base + 24usize))
+        out.players[pi].unique_rgb = rw_jolly.RgbColor.new(bin.read_f32_le(data, base + 28usize), bin.read_f32_le(data, base + 32usize), bin.read_f32_le(data, base + 36usize))
+    }
+    out.players[0usize].joined = true
+    out
+}
+
+pub fn save_jolly_options_to_file(in jo: rw_jolly.JollyOptions, path: Str) needs Alloc fails rerr.RenderError {
+    validate_options_path(path)?
+    let enc = encode_jolly_options(in jo)
+    write_bytes_atomic(path, Vec.as_slice(enc))?
+}
+
+pub fn load_jolly_options_from_file(path: Str) -> rw_jolly.JollyOptions needs Alloc fails rerr.RenderError {
+    validate_options_path(path)?
+    let raw = fs_ops.read_file_bounded(path, 4096usize) catch |_| {
+        fail rerr.RenderError.IoError
+    }
+    decode_jolly_options(Vec.as_slice(raw))?
+}
+
+pub fn draw_options_menu(
+    in scene: mscene.MenuScene,
+    in options: EngineOptions,
+    reset_armed: bool,
+    focus_idx: usize,
+    anim_time: f32,
+    inout stage: stg.Stage,
+) needs Alloc {
+    mwidgets.draw_scene_or_backdrop(in scene, inout stage)
+    // Authentic Rain World OptionsMenu 85% dark scrim over Landscape_SU background.
+    mwidgets.draw_dark_scrim(inout stage, 0.85f32)
+
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ct.CANONICAL_WIDTH * 0.5f32, 46.0f32, 30.0f32, 0.0f32, stg.LabelAlign.Center, ct.Color4.white(), "OPTIONS")
+
+    // Left column: Audio & Video controls (0..10).
     mwidgets.draw_menu_slider(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 0usize), "MASTER VOLUME", options.volumes.master, focus_idx == 0usize)
     mwidgets.draw_menu_slider(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 1usize), "SFX VOLUME", options.volumes.sfx, focus_idx == 1usize)
     mwidgets.draw_menu_slider(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 2usize), "MUSIC VOLUME", options.volumes.music, focus_idx == 2usize)
     mwidgets.draw_menu_slider(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 3usize), "AMBIENT VOLUME", options.volumes.ambient, focus_idx == 3usize)
     mwidgets.draw_menu_slider(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 4usize), "UI VOLUME", options.volumes.ui, focus_idx == 4usize)
+    mwidgets.draw_menu_slider(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 5usize), "ARENA MUSIC", options.arena_music, focus_idx == 5usize)
 
     let fs_lbl = if options.fullscreen { "ON" } else { "OFF" }
-    let pm_lbl = if options.present_mode == 1u8 { "MAILBOX" } else if options.present_mode == 2u8 { "IMMEDIATE" } else { "FIFO VSYNC" }
+    let vs_lbl = if options.vsync { "ON" } else { "OFF" }
+    let pm_lbl = if options.present_mode == 1u8 { "MAILBOX" } else if options.present_mode == 2u8 { "IMMEDIATE" } else { "FIFO" }
     let res_lbl = if options.resolution_idx == 1u8 { "1920X1080" } else if options.resolution_idx == 2u8 { "1280X720" } else { "1366X768" }
-    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 5usize), "FULLSCREEN", fs_lbl, focus_idx == 5usize)
-    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 6usize), "PRESENT MODE", pm_lbl, focus_idx == 6usize)
-    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 7usize), "RESOLUTION", res_lbl, focus_idx == 7usize)
+    let q_lbl = if options.quality == 0u8 { "LOW" } else if options.quality == 1u8 { "MEDIUM" } else { "HIGH" }
 
-    // Controls bindings summary panel on the right.
-    let ctrl = ct.RectF.new(820.0f32, 148.0f32, 340.0f32, 406.0f32)
-    stg.Stage.add_rounded_box(inout stage, ct.ContainerLayer.Hud, ctrl, 1.5f32, ct.Color4.rgba(0.0f32, 0.0f32, 0.0f32, 0.84f32), ct.Color4.rgba(0.50f32, 0.54f32, 0.60f32, 0.78f32))
-    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ctrl.x + 20.0f32, ctrl.y + 20.0f32, 15.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.white(), "CONTROLS")
-    let lines: [Str; 7] = [
-        "ARROWS / WASD : MOVE",
-        "Z / SPACE     : JUMP",
-        "X / SHIFT     : PICKUP",
-        "C / CTRL      : THROW",
-        "M / TAB       : REGION MAP",
-        "ESC           : PAUSE",
-        "GAMEPAD       : SUPPORTED",
-    ]
-    for li in 0usize..7usize {
-        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, ctrl.x + 20.0f32, ctrl.y + 68.0f32 + (f32.from(li) * 42.0f32), 14.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.80f32, 0.85f32, 0.92f32, 0.92f32), lines[li])
+    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 6usize), "FULLSCREEN", fs_lbl, focus_idx == 6usize)
+    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 7usize), "VSYNC", vs_lbl, focus_idx == 7usize)
+    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 8usize), "PRESENT MODE", pm_lbl, focus_idx == 8usize)
+    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 9usize), "RESOLUTION", res_lbl, focus_idx == 9usize)
+    mwidgets.draw_menu_toggle(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 10usize), "QUALITY", q_lbl, focus_idx == 10usize)
+
+    // Right column: Save Slots 1-3, Reset Progress, Input Settings, Credits, Controls reference.
+    let rbox = ct.RectF.new(756.0f32, 112.0f32, 524.0f32, 514.0f32)
+    stg.Stage.add_rounded_box(inout stage, ct.ContainerLayer.Hud, rbox, 1.5f32, ct.Color4.rgba(0.02f32, 0.03f32, 0.05f32, 0.80f32), ct.Color4.rgba(0.50f32, 0.54f32, 0.60f32, 0.72f32))
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 776.0f32, 128.0f32, 15.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.white(), "SAVE SLOTS")
+
+    let slot_labels: [Str; 3] = ["SAVE SLOT 1", "SAVE SLOT 2", "SAVE SLOT 3"]
+    for si in 0usize..3usize {
+        let is_cur_slot = usize.from(options.save_slot) == si
+        let is_foc = focus_idx == (11usize + si)
+        mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 11usize + si), slot_labels[si], is_foc or is_cur_slot, anim_time * 4.0f32)
     }
 
-    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 8usize), "SAVE & BACK", focus_idx == 8usize, anim_time * 4.0f32)
+    let reset_lbl = if reset_armed { "CONFIRM RESET? PRESS AGAIN" } else { "RESET PROGRESS" }
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 14usize), reset_lbl, focus_idx == 14usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 15usize), "INPUT SETTINGS", focus_idx == 15usize, anim_time * 4.0f32)
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 16usize), "CREDITS", focus_idx == 16usize, anim_time * 4.0f32)
+
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 776.0f32, 422.0f32, 14.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.84f32, 0.88f32, 0.94f32, 0.94f32), "DEFAULT CONTROLS")
+    let lines: [Str; 5] = [
+        "ARROWS / WASD : MOVE",
+        "Z / SPACE     : JUMP",
+        "X / SHIFT     : PICKUP / EAT",
+        "C / CTRL      : THROW",
+        "M / TAB / ESC : MAP / PAUSE",
+    ]
+    for li in 0usize..5usize {
+        stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 776.0f32, 456.0f32 + (f32.from(li) * 30.0f32), 13.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.76f32, 0.82f32, 0.88f32, 0.90f32), lines[li])
+    }
+
+    mwidgets.draw_menu_button(inout stage, mtypes.button_rect(mtypes.MenuScreen.OptionsMenu, 17usize), "SAVE & BACK", focus_idx == 17usize, anim_time * 4.0f32)
+
+    // Version footer.
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 54.0f32, 732.0f32, 12.0f32, 0.0f32, stg.LabelAlign.Left, ct.Color4.rgba(0.60f32, 0.64f32, 0.70f32, 0.85f32), "stria-rw v0.1.0   Rain World v1.11.8")
+    stg.Stage.add_label(inout stage, ct.ContainerLayer.Hud, ct.ShaderId.Basic, 1312.0f32, 732.0f32, 12.0f32, 0.0f32, stg.LabelAlign.Right, ct.Color4.rgba(0.66f32, 0.70f32, 0.78f32, 0.85f32), "LEFT/RIGHT: ADJUST   ENTER: SELECT   ESC: SAVE & BACK")
 }

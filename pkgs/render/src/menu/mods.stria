@@ -1,0 +1,807 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Data-driven Rain World mod discovery (modinfo.json), atomic enabledMods.txt persistence,
+// Scenario DLC detection, and EnabledMods derivation.
+
+module menu/mods
+
+import core/error as rerr
+import scenario as scen
+import sim/dlc/mods as rw_mods
+import std/env as env
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/text/str as str_mod
+
+pub const MAX_DISCOVERED_MODS: usize = 256usize
+pub const MAX_MODINFO_BYTES: usize = 65536usize
+pub const MAX_MOD_FIELD_BYTES: usize = 512usize
+
+pub struct ModManifest {
+    id: String,
+    name: String,
+    version: String,
+    authors: String,
+    description: String,
+    path: String,
+    enabled: bool,
+    is_official: bool,
+}
+
+impl ModManifest {
+    pub fn new(
+        id: Str,
+        name: Str,
+        version: Str,
+        authors: Str,
+        description: Str,
+        path: Str,
+        enabled: bool,
+        is_official: bool,
+    ) -> Self needs Alloc {
+        Self.{
+            id: String.from_str(id),
+            name: String.from_str(name),
+            version: String.from_str(version),
+            authors: String.from_str(authors),
+            description: String.from_str(description),
+            path: String.from_str(path),
+            enabled: enabled,
+            is_official: is_official,
+        }
+    }
+}
+
+pub fn is_official_mod_id(id: Str) -> bool {
+    str_mod.eq_ignore_ascii_case(id, "rwremix") or
+        str_mod.eq_ignore_ascii_case(id, "moreslugcats") or
+        str_mod.eq_ignore_ascii_case(id, "jollycoop") or
+        str_mod.eq_ignore_ascii_case(id, "expedition") or
+        str_mod.eq_ignore_ascii_case(id, "watcher")
+}
+
+// Flat SoA ModRegistry so enabled flags are mutated without indexing inout Vec[non-Copy].
+pub struct ModRegistry {
+    ids: Vec[String],
+    names: Vec[String],
+    versions: Vec[String],
+    authors: Vec[String],
+    descriptions: Vec[String],
+    paths: Vec[String],
+    enabled: Vec[bool],
+    is_official: Vec[bool],
+}
+
+impl ModRegistry {
+    pub fn new() -> Self {
+        Self.{
+            ids: Vec.[String].new(),
+            names: Vec.[String].new(),
+            versions: Vec.[String].new(),
+            authors: Vec.[String].new(),
+            descriptions: Vec.[String].new(),
+            paths: Vec.[String].new(),
+            enabled: Vec.[bool].new(),
+            is_official: Vec.[bool].new(),
+        }
+    }
+
+    pub fn len(in self: Self) -> usize {
+        Vec.len(self.ids)
+    }
+
+    pub fn is_empty(in self: Self) -> bool {
+        Vec.len(self.ids) == 0usize
+    }
+
+    pub fn clear(inout self: Self) {
+        Vec.clear(inout self.ids)
+        Vec.clear(inout self.names)
+        Vec.clear(inout self.versions)
+        Vec.clear(inout self.authors)
+        Vec.clear(inout self.descriptions)
+        Vec.clear(inout self.paths)
+        Vec.clear(inout self.enabled)
+        Vec.clear(inout self.is_official)
+    }
+
+    pub fn find_by_id(in self: Self, id: Str) -> Option[usize] {
+        for i in 0usize..Vec.len(self.ids) {
+            if str_mod.eq_ignore_ascii_case(String.as_str(self.ids[i]), id) {
+                return Option.[usize].Some(i)
+            }
+        }
+        Option.[usize].None
+    }
+
+    pub fn manifest_at(in self: Self, idx: usize) -> Option[ModManifest] needs Alloc {
+        if idx >= Vec.len(self.ids) {
+            return Option.[ModManifest].None
+        }
+        Option.[ModManifest].Some(ModManifest.{
+            id: String.from_str(String.as_str(self.ids[idx])),
+            name: String.from_str(String.as_str(self.names[idx])),
+            version: String.from_str(String.as_str(self.versions[idx])),
+            authors: String.from_str(String.as_str(self.authors[idx])),
+            description: String.from_str(String.as_str(self.descriptions[idx])),
+            path: String.from_str(String.as_str(self.paths[idx])),
+            enabled: self.enabled[idx],
+            is_official: self.is_official[idx],
+        })
+    }
+
+    pub fn add_manifest(inout self: Self, in m: ModManifest) -> bool needs Alloc {
+        if Vec.len(self.ids) >= MAX_DISCOVERED_MODS {
+            return false
+        }
+        let id_s = String.as_str(m.id)
+        if Slice.len(id_s) == 0usize {
+            return false
+        }
+        match Self.find_by_id(in self, id_s) {
+            .Some(idx) => {
+                self.enabled[idx] = m.enabled
+                return false
+            }
+            .None => {},
+        }
+        Vec.push(inout self.ids, String.from_str(String.as_str(m.id)))
+        Vec.push(inout self.names, String.from_str(String.as_str(m.name)))
+        Vec.push(inout self.versions, String.from_str(String.as_str(m.version)))
+        Vec.push(inout self.authors, String.from_str(String.as_str(m.authors)))
+        Vec.push(inout self.descriptions, String.from_str(String.as_str(m.description)))
+        Vec.push(inout self.paths, String.from_str(String.as_str(m.path)))
+        Vec.push(inout self.enabled, m.enabled)
+        Vec.push(inout self.is_official, m.is_official)
+        true
+    }
+
+    pub fn toggle(inout self: Self, idx: usize) -> bool {
+        if idx >= Vec.len(self.enabled) {
+            return false
+        }
+        self.enabled[idx] = !self.enabled[idx]
+        self.enabled[idx]
+    }
+
+    pub fn set_enabled(inout self: Self, idx: usize, en: bool) {
+        if idx < Vec.len(self.enabled) {
+            self.enabled[idx] = en
+        }
+    }
+
+    pub fn set_enabled_by_id(inout self: Self, id: Str, en: bool) -> bool {
+        match Self.find_by_id(in self, id) {
+            .Some(idx) => {
+                self.enabled[idx] = en
+                true
+            }
+            .None => false,
+        }
+    }
+
+    pub fn is_enabled_by_id(in self: Self, id: Str) -> bool {
+        match Self.find_by_id(in self, id) {
+            .Some(idx) => self.enabled[idx],
+            .None => false,
+        }
+    }
+
+    pub fn to_enabled_mods(in self: Self) -> rw_mods.EnabledMods {
+        rw_mods.EnabledMods.{
+            msc: Self.is_enabled_by_id(in self, "moreslugcats"),
+            watcher: Self.is_enabled_by_id(in self, "watcher"),
+            jolly: Self.is_enabled_by_id(in self, "jollycoop"),
+            expedition: Self.is_enabled_by_id(in self, "expedition"),
+        }
+    }
+
+    pub fn is_remix_enabled(in self: Self) -> bool {
+        Self.is_enabled_by_id(in self, "rwremix")
+    }
+
+    pub fn ensure_official_mod(inout self: Self, id: Str, name: Str, description: Str, enabled: bool) needs Alloc {
+        match Self.find_by_id(in self, id) {
+            .Some(idx) => {
+                if enabled {
+                    self.enabled[idx] = true
+                }
+            }
+            .None => {
+                let m = ModManifest.new(id, name, "1.11.8", "Official", description, "", enabled, true)
+                let _ = Self.add_manifest(inout self, in m)
+            }
+        }
+    }
+
+    // Discovers mods under <root>/RainWorld_Data/StreamingAssets/mods, <root>/StreamingAssets/mods, or <root>/mods.
+    pub fn discover_from_dir(inout self: Self, root_dir: Str) -> usize needs Alloc {
+        if Slice.len(root_dir) == 0usize {
+            return 0usize
+        }
+        let c1 = fs_path.join(root_dir, "RainWorld_Data/StreamingAssets/mods")
+        let c2 = fs_path.join(root_dir, "StreamingAssets/mods")
+        let c3 = fs_path.join(root_dir, "mods")
+        var added: usize = 0usize
+        added = added + Self.scan_mods_folder(inout self, String.as_str(c1))
+        if added == 0usize {
+            added = added + Self.scan_mods_folder(inout self, String.as_str(c2))
+        }
+        if added == 0usize {
+            added = added + Self.scan_mods_folder(inout self, String.as_str(c3))
+        }
+        added
+    }
+
+    fn scan_mods_folder(inout self: Self, mods_dir: Str) -> usize needs Alloc {
+        let entries = fs_ops.read_dir(mods_dir) catch |_| {
+            return 0usize
+        }
+        let n = Vec.len(entries)
+        if n == 0usize {
+            return 0usize
+        }
+        // Sort entry indices lexicographically for deterministic ordering without mutating Vec[String].
+        let limit = if n > MAX_DISCOVERED_MODS { MAX_DISCOVERED_MODS } else { n }
+        var order = Vec.[usize].with_capacity(limit)
+        for i in 0usize..limit {
+            Vec.push(inout order, i)
+        }
+        for i in 1usize..limit {
+            let key_idx = order[i]
+            var j = i
+            loop {
+                if j == 0usize { break }
+                let prev_idx = order[j - 1usize]
+                if ascii_cmp(String.as_str(entries[prev_idx]), String.as_str(entries[key_idx])) <= 0i32 {
+                    break
+                }
+                order[j] = prev_idx
+                j = j - 1usize
+            }
+            order[j] = key_idx
+        }
+
+        var added: usize = 0usize
+        for oi in 0usize..limit {
+            let eidx = order[oi]
+            let sub_name = String.as_str(entries[eidx])
+            if (Slice.len(sub_name) == 0usize) or (sub_name[0usize] == 46u8) {
+                continue
+            }
+            let mod_folder = fs_path.join(mods_dir, sub_name)
+            let info_path = fs_path.join(String.as_str(mod_folder), "modinfo.json")
+            let raw = fs_ops.read_file_bounded(String.as_str(info_path), MAX_MODINFO_BYTES) catch |_| {
+                continue
+            }
+            match parse_modinfo_json(Vec.as_slice(raw), String.as_str(mod_folder)) {
+                .Some(manifest) => {
+                    if Self.add_manifest(inout self, in manifest) {
+                        added = added + 1usize
+                    }
+                }
+                .None => {},
+            }
+        }
+        added
+    }
+
+    // Inspects Scenario regions so compiled All-DLC packs expose their official DLC mods cleanly when no mods dir is on disk.
+    pub fn discover_from_scenario(inout self: Self, in sc: scen.Scenario) needs Alloc {
+        let mut_empty = Self.is_empty(in self)
+        var has_msc = false
+        var has_watcher = false
+        let rcnt = scen.Scenario.region_count(in sc)
+        for ri in 0u32..rcnt {
+            let rcode = scen.Scenario.region_code(in sc, ri) catch |_| { continue }
+            let rc = String.as_str(rcode)
+            if is_msc_region_code(rc) {
+                has_msc = true
+            }
+            if is_watcher_region_code(rc) {
+                has_watcher = true
+            }
+        }
+        if mut_empty or has_msc or has_watcher {
+            Self.ensure_official_mod(inout self, "rwremix", "Rain World Remix", "Mod configuration and quality-of-life options.", true)
+        }
+        if has_msc {
+            Self.ensure_official_mod(inout self, "moreslugcats", "More Slugcats Expansion", "Adds Downpour slugcat campaigns and regions.", true)
+            Self.ensure_official_mod(inout self, "jollycoop", "Jolly Co-Op", "Local 1 to 4 player co-op mode.", true)
+            Self.ensure_official_mod(inout self, "expedition", "Expedition", "Challenge-driven expedition game mode.", true)
+        }
+        if has_watcher {
+            Self.ensure_official_mod(inout self, "watcher", "The Watcher", "Adds Watcher campaign and regions.", true)
+        }
+    }
+
+    // Applies explicit CLI --dlc overrides on top of discovered mod state, updating ALL official DLC flags.
+    pub fn apply_cli_overrides(inout self: Self, in cli_mods: rw_mods.EnabledMods) needs Alloc {
+        Self.ensure_official_mod(inout self, "rwremix", "Rain World Remix", "Mod configuration and quality-of-life options.", true)
+        if cli_mods.msc {
+            Self.ensure_official_mod(inout self, "moreslugcats", "More Slugcats Expansion", "Adds Downpour slugcat campaigns and regions.", true)
+        } else {
+            let _ = Self.set_enabled_by_id(inout self, "moreslugcats", false)
+        }
+        if cli_mods.jolly {
+            Self.ensure_official_mod(inout self, "jollycoop", "Jolly Co-Op", "Local 1 to 4 player co-op mode.", true)
+        } else {
+            let _ = Self.set_enabled_by_id(inout self, "jollycoop", false)
+        }
+        if cli_mods.expedition {
+            Self.ensure_official_mod(inout self, "expedition", "Expedition", "Challenge-driven expedition game mode.", true)
+        } else {
+            let _ = Self.set_enabled_by_id(inout self, "expedition", false)
+        }
+        if cli_mods.watcher {
+            Self.ensure_official_mod(inout self, "watcher", "The Watcher", "Adds Watcher campaign and regions.", true)
+        } else {
+            let _ = Self.set_enabled_by_id(inout self, "watcher", false)
+        }
+    }
+
+    // Synchronizes official mod enabled flags directly from an EnabledMods struct.
+    pub fn sync_from_enabled_mods(inout self: Self, in mods: rw_mods.EnabledMods) needs Alloc {
+        if Self.is_empty(in self) {
+            Self.ensure_official_mod(inout self, "rwremix", "Rain World Remix", "Mod configuration and quality-of-life options.", true)
+            Self.ensure_official_mod(inout self, "moreslugcats", "More Slugcats Expansion", "Adds Downpour slugcat campaigns and regions.", mods.msc)
+            Self.ensure_official_mod(inout self, "jollycoop", "Jolly Co-Op", "Local 1 to 4 player co-op mode.", mods.jolly)
+            Self.ensure_official_mod(inout self, "expedition", "Expedition", "Challenge-driven expedition game mode.", mods.expedition)
+            Self.ensure_official_mod(inout self, "watcher", "The Watcher", "Adds Watcher campaign and regions.", mods.watcher)
+            return
+        }
+        let _ = Self.set_enabled_by_id(inout self, "moreslugcats", mods.msc)
+        let _ = Self.set_enabled_by_id(inout self, "jollycoop", mods.jolly)
+        let _ = Self.set_enabled_by_id(inout self, "expedition", mods.expedition)
+        let _ = Self.set_enabled_by_id(inout self, "watcher", mods.watcher)
+    }
+
+    // Loads enabledMods.txt (one mod ID per line). Returns true if the file existed and was parsed.
+    pub fn load_enabled_mods_file(inout self: Self, path: Str) -> bool needs Alloc {
+        if !is_valid_mod_file_path(path) {
+            return false
+        }
+        let raw = fs_ops.read_file_bounded(path, MAX_MODINFO_BYTES) catch |_| {
+            return false
+        }
+        Self.apply_enabled_mods_text(inout self, Vec.as_slice(raw))
+        true
+    }
+
+    pub fn apply_enabled_mods_text(inout self: Self, text: Str) needs Alloc {
+        for i in 0usize..Vec.len(self.enabled) {
+            self.enabled[i] = false
+        }
+        var clean = text
+        let n = Slice.len(clean)
+        if (n >= 3usize) and (clean[0usize] == 0xEFu8) and (clean[1usize] == 0xBBu8) and (clean[2usize] == 0xBFu8) {
+            clean = Slice.sub(clean, 3usize, n)
+        }
+        let lines = str_mod.split_lines(clean)
+        for li in 0usize..Vec.len(lines) {
+            var line = str_mod.span_slice(clean, lines[li])
+            if (Slice.len(line) > 0usize) and (line[Slice.len(line) - 1usize] == 13u8) {
+                line = Slice.sub(line, 0usize, Slice.len(line) - 1usize)
+            }
+            let t = str_mod.trim(line)
+            if (Slice.len(t) == 0usize) or (t[0usize] == 35u8) {
+                continue
+            }
+            let _ = Self.set_enabled_by_id(inout self, t, true)
+        }
+    }
+
+    pub fn format_enabled_mods_text(in self: Self) -> String needs Alloc {
+        var out = String.new()
+        for i in 0usize..Vec.len(self.ids) {
+            if self.enabled[i] {
+                String.push_str(inout out, String.as_str(self.ids[i]))
+                String.push_str(inout out, "\n")
+            }
+        }
+        move out
+    }
+
+    // Atomic temp-file write + rename for enabledMods.txt.
+    pub fn save_enabled_mods_file(in self: Self, path: Str) needs Alloc fails rerr.RenderError {
+        if !is_valid_mod_file_path(path) {
+            fail rerr.RenderError.IoError
+        }
+        let content = Self.format_enabled_mods_text(in self)
+        match fs_path.parent(path) {
+            .Some(parent) => {
+                if Slice.len(parent) > 0usize {
+                    fs_ops.mkdir_all(parent) catch |_| { fail rerr.RenderError.IoError }
+                }
+            }
+            .None => {},
+        }
+        var tmp_path = String.from_str(path)
+        String.push_str(inout tmp_path, ".tmp")
+        fs_ops.write_file(String.as_str(tmp_path), String.as_str(content)) catch |_| {
+            let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
+            fail rerr.RenderError.IoError
+        }
+        fs_ops.rename(String.as_str(tmp_path), path) catch |_| {
+            let _ = fs_ops.remove_file(String.as_str(tmp_path)) catch |_| {}
+            fail rerr.RenderError.IoError
+        }
+    }
+}
+
+fn ascii_cmp(a: Str, b: Str) -> i32 {
+    let la = Slice.len(a)
+    let lb = Slice.len(b)
+    let m = if la < lb { la } else { lb }
+    for i in 0usize..m {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if la < lb { return -1i32 }
+    if la > lb { return 1i32 }
+    0i32
+}
+
+fn is_msc_region_code(rc: Str) -> bool {
+    str_mod.eq_ignore_ascii_case(rc, "OE") or
+        str_mod.eq_ignore_ascii_case(rc, "LC") or
+        str_mod.eq_ignore_ascii_case(rc, "LM") or
+        str_mod.eq_ignore_ascii_case(rc, "RM") or
+        str_mod.eq_ignore_ascii_case(rc, "CL") or
+        str_mod.eq_ignore_ascii_case(rc, "UG") or
+        str_mod.eq_ignore_ascii_case(rc, "VS") or
+        str_mod.eq_ignore_ascii_case(rc, "DM") or
+        str_mod.eq_ignore_ascii_case(rc, "MS") or
+        str_mod.eq_ignore_ascii_case(rc, "HR")
+}
+
+fn is_watcher_region_code(rc: Str) -> bool {
+    if Slice.len(rc) == 4usize {
+        let c0 = rc[0usize]
+        if (c0 == 87u8) or (c0 == 119u8) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_valid_mod_file_path(path: Str) -> bool {
+    let n = Slice.len(path)
+    if n == 0usize { return false }
+    let last = path[n - 1usize]
+    if (last == 47u8) or (last == 92u8) { return false }
+    for i in 0usize..n {
+        if path[i] == 0u8 { return false }
+    }
+    true
+}
+
+pub fn resolve_enabled_mods_path(xdg: Option[Str], home: Option[Str]) -> String needs Alloc {
+    match xdg {
+        .Some(s) => {
+            if (Slice.len(s) > 0usize) and fs_path.is_absolute(s) {
+                return fs_path.join(s, "stria-rw/enabledMods.txt")
+            }
+        }
+        .None => {},
+    }
+    match home {
+        .Some(h) => {
+            if Slice.len(h) > 0usize {
+                return fs_path.join(h, ".config/stria-rw/enabledMods.txt")
+            }
+        }
+        .None => {},
+    }
+    String.from_str(".config/stria-rw/enabledMods.txt")
+}
+
+pub fn default_enabled_mods_path() -> String needs Alloc {
+    var xdg_buf = String.new()
+    var has_xdg = false
+    match env.get("XDG_CONFIG_HOME") {
+        .Some(s) => {
+            xdg_buf = move s
+            has_xdg = true
+        }
+        .None => {},
+    }
+    var home_buf = String.new()
+    var has_home = false
+    match env.home_dir() {
+        .Some(s) => {
+            home_buf = move s
+            has_home = true
+        }
+        .None => {},
+    }
+    let xdg_s = if has_xdg { Option.[Str].Some(String.as_str(xdg_buf)) } else { Option.[Str].None }
+    let home_s = if has_home { Option.[Str].Some(String.as_str(home_buf)) } else { Option.[Str].None }
+    resolve_enabled_mods_path(xdg_s, home_s)
+}
+
+// ---- Bounded Top-Level JSON String Field Extractor for modinfo.json ----
+
+fn is_json_ws(b: u8) -> bool {
+    (b == 32u8) or (b == 9u8) or (b == 10u8) or (b == 13u8)
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    ((b >= 48u8) and (b <= 57u8)) or ((b >= 65u8) and (b <= 70u8)) or ((b >= 97u8) and (b <= 102u8))
+}
+
+fn utf8_char_len(lead: u8) -> usize {
+    if (lead & 0x80u8) == 0u8 { return 1usize }
+    if (lead & 0xE0u8) == 0xC0u8 { return 2usize }
+    if (lead & 0xF0u8) == 0xE0u8 { return 3usize }
+    if (lead & 0xF8u8) == 0xF0u8 { return 4usize }
+    1usize
+}
+
+// Reads a JSON string starting at opening quote `pos` into `out`, returning next_pos or None on malformed input.
+fn parse_json_string_into(src: Str, pos: usize, inout out: String) -> Option[usize] needs Alloc {
+    String.clear(inout out)
+    let n = Slice.len(src)
+    if (pos >= n) or (src[pos] != 34u8) {
+        return Option.[usize].None
+    }
+    var i = pos + 1usize
+    loop {
+        if i >= n {
+            return Option.[usize].None
+        }
+        let b = src[i]
+        if b == 34u8 {
+            return Option.[usize].Some(i + 1usize)
+        }
+        if b == 92u8 {
+            i = i + 1usize
+            if i >= n {
+                return Option.[usize].None
+            }
+            let esc = src[i]
+            if esc == 117u8 {
+                // Validate all 4 hex digits on \uXXXX even when output is already at MAX_MOD_FIELD_BYTES.
+                if (i + 4usize) >= n {
+                    return Option.[usize].None
+                }
+                if (!is_hex_digit(src[i + 1usize])) or (!is_hex_digit(src[i + 2usize])) or
+                    (!is_hex_digit(src[i + 3usize])) or (!is_hex_digit(src[i + 4usize]))
+                {
+                    return Option.[usize].None
+                }
+                i = i + 5usize
+                continue
+            }
+            if String.len(out) < MAX_MOD_FIELD_BYTES {
+                if esc == 110u8 { String.push_str(inout out, " ") }
+                else if esc == 114u8 { }
+                else if esc == 116u8 { String.push_str(inout out, " ") }
+                else if esc == 34u8 { String.push_str(inout out, "\"") }
+                else if esc == 92u8 { String.push_str(inout out, "\\") }
+                else if esc == 47u8 { String.push_str(inout out, "/") }
+                else if (esc == 98u8) or (esc == 102u8) { }
+                else {
+                    return Option.[usize].None
+                }
+            } else if (esc != 110u8) and (esc != 114u8) and (esc != 116u8) and (esc != 34u8) and (esc != 92u8) and (esc != 47u8) and (esc != 98u8) and (esc != 102u8) {
+                return Option.[usize].None
+            }
+            i = i + 1usize
+        } else {
+            let clen = utf8_char_len(b)
+            let end_c = if (i + clen) <= n { i + clen } else { n }
+            if (b == 10u8) or (b == 13u8) {
+                if String.len(out) < MAX_MOD_FIELD_BYTES {
+                    String.push_str(inout out, " ")
+                }
+            } else if (String.len(out) + (end_c - i)) <= MAX_MOD_FIELD_BYTES {
+                String.push_str(inout out, Slice.sub(src, i, end_c))
+            }
+            i = end_c
+        }
+    }
+}
+
+fn skip_json_value(src: Str, start: usize) -> Option[usize] {
+    let n = Slice.len(src)
+    var i = start
+    loop {
+        if (i >= n) or (!is_json_ws(src[i])) { break }
+        i = i + 1usize
+    }
+    if i >= n { return Option.[usize].None }
+    let first = src[i]
+    if first == 34u8 {
+        i = i + 1usize
+        loop {
+            if i >= n { return Option.[usize].None }
+            if src[i] == 92u8 {
+                if (i + 1usize) >= n { return Option.[usize].None }
+                i = i + 2usize
+                continue
+            }
+            if src[i] == 34u8 { return Option.[usize].Some(i + 1usize) }
+            i = i + 1usize
+        }
+    }
+    if (first == 123u8) or (first == 91u8) {
+        var depth: i32 = 0i32
+        var in_str = false
+        loop {
+            if i >= n { return Option.[usize].None }
+            let b = src[i]
+            if in_str {
+                if b == 92u8 {
+                    if (i + 1usize) >= n { return Option.[usize].None }
+                    i = i + 2usize
+                    continue
+                }
+                if b == 34u8 { in_str = false }
+            } else {
+                if b == 34u8 { in_str = true }
+                else if (b == 123u8) or (b == 91u8) { depth = depth + 1i32 }
+                else if (b == 125u8) or (b == 93u8) {
+                    depth = depth - 1i32
+                    if depth <= 0i32 { return Option.[usize].Some(i + 1usize) }
+                }
+            }
+            i = i + 1usize
+        }
+    }
+    let val_start = i
+    loop {
+        if i >= n { break }
+        let b = src[i]
+        if (b == 44u8) or (b == 125u8) or (b == 93u8) or is_json_ws(b) {
+            break
+        }
+        i = i + 1usize
+    }
+    if i == val_start {
+        return Option.[usize].None
+    }
+    Option.[usize].Some(i)
+}
+
+// Parses a Rain World modinfo.json payload into a ModManifest (bounded, strict syntax validation).
+pub fn parse_modinfo_json(json: Str, mod_path: Str) -> Option[ModManifest] needs Alloc {
+    var src = json
+    let raw_n = Slice.len(src)
+    if (raw_n == 0usize) or (raw_n > MAX_MODINFO_BYTES) {
+        return Option.[ModManifest].None
+    }
+    if (raw_n >= 3usize) and (src[0usize] == 0xEFu8) and (src[1usize] == 0xBBu8) and (src[2usize] == 0xBFu8) {
+        src = Slice.sub(src, 3usize, raw_n)
+    }
+    let n = Slice.len(src)
+    var i: usize = 0usize
+    loop {
+        if (i >= n) or (!is_json_ws(src[i])) { break }
+        i = i + 1usize
+    }
+    if (i >= n) or (src[i] != 123u8) {
+        return Option.[ModManifest].None
+    }
+    i = i + 1usize
+
+    var id = String.new()
+    var name = String.new()
+    var version = String.new()
+    var authors = String.new()
+    var description = String.new()
+    var key_buf = String.new()
+    var val_buf = String.new()
+
+    var fields_seen: usize = 0usize
+    var closed_ok = false
+    loop {
+        if fields_seen >= 64usize {
+            return Option.[ModManifest].None
+        }
+        loop {
+            if (i >= n) or (!is_json_ws(src[i])) { break }
+            i = i + 1usize
+        }
+        if i >= n {
+            return Option.[ModManifest].None
+        }
+        if src[i] == 125u8 {
+            closed_ok = true
+            i = i + 1usize
+            break
+        }
+        if fields_seen > 0usize {
+            if src[i] != 44u8 {
+                return Option.[ModManifest].None
+            }
+            i = i + 1usize
+            loop {
+                if (i >= n) or (!is_json_ws(src[i])) { break }
+                i = i + 1usize
+            }
+            if i >= n {
+                return Option.[ModManifest].None
+            }
+            if src[i] == 125u8 {
+                // Allow trailing comma cleanly only if closing brace follows immediately.
+                closed_ok = true
+                i = i + 1usize
+                break
+            }
+        }
+        if src[i] != 34u8 {
+            return Option.[ModManifest].None
+        }
+        let next_k = match parse_json_string_into(src, i, inout key_buf) {
+            .Some(nk) => nk,
+            .None => { return Option.[ModManifest].None }
+        }
+        i = next_k
+        loop {
+            if (i >= n) or (!is_json_ws(src[i])) { break }
+            i = i + 1usize
+        }
+        if (i >= n) or (src[i] != 58u8) {
+            return Option.[ModManifest].None
+        }
+        i = i + 1usize
+        loop {
+            if (i >= n) or (!is_json_ws(src[i])) { break }
+            i = i + 1usize
+        }
+        if i >= n {
+            return Option.[ModManifest].None
+        }
+        fields_seen = fields_seen + 1usize
+        let ks = String.as_str(key_buf)
+        if src[i] == 34u8 {
+            match parse_json_string_into(src, i, inout val_buf) {
+                .Some(next_v) => {
+                    i = next_v
+                    let vs = String.as_str(val_buf)
+                    if str_mod.eq_ignore_ascii_case(ks, "id") { id = String.from_str(vs) }
+                    else if str_mod.eq_ignore_ascii_case(ks, "name") { name = String.from_str(vs) }
+                    else if str_mod.eq_ignore_ascii_case(ks, "version") { version = String.from_str(vs) }
+                    else if str_mod.eq_ignore_ascii_case(ks, "authors") { authors = String.from_str(vs) }
+                    else if str_mod.eq_ignore_ascii_case(ks, "description") { description = String.from_str(vs) }
+                }
+                .None => { return Option.[ModManifest].None }
+            }
+        } else {
+            match skip_json_value(src, i) {
+                .Some(next_v) => { i = next_v }
+                .None => { return Option.[ModManifest].None }
+            }
+        }
+    }
+
+    if !closed_ok {
+        return Option.[ModManifest].None
+    }
+    loop {
+        if (i >= n) or (!is_json_ws(src[i])) { break }
+        i = i + 1usize
+    }
+    if i < n {
+        return Option.[ModManifest].None
+    }
+
+    let id_trim = str_mod.trim(String.as_str(id))
+    if Slice.len(id_trim) == 0usize {
+        return Option.[ModManifest].None
+    }
+    let eff_name = String.from_str(if String.len(name) > 0usize { String.as_str(name) } else { id_trim })
+    let official = is_official_mod_id(id_trim)
+    Option.[ModManifest].Some(ModManifest.{
+        id: String.from_str(id_trim),
+        name: move eff_name,
+        version: move version,
+        authors: move authors,
+        description: move description,
+        path: String.from_str(mod_path),
+        enabled: false,
+        is_official: official,
+    })
+}
