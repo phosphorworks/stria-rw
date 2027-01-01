@@ -6,6 +6,7 @@
 module cli/assets/media
 
 import codecs as codecs
+import codecs/mp3/frame as mp3_frame
 import cli/assets/error as cerr
 import pack/atlases as patlas
 import pack/audio as paudio
@@ -772,6 +773,29 @@ pub fn compile_atlases(in vfs: vfs_mod.LayeredVfs, inout ab: patlas.AtlasPackBui
     compile_atlases_par(in vfs, in res_ctx, 1u32, inout ab)?
 }
 
+fn is_raw_mp3_stream(payload: view [u8], require_two_frames: bool) -> bool {
+    let n = Slice.len(payload)
+    if n < 4usize {
+        return false
+    }
+    let hdr = mp3_frame.parse_header(payload, 0usize) catch |_| {
+        return false
+    }
+    if (hdr.frame_size == 0usize) or (hdr.frame_size > n) {
+        return false
+    }
+    if hdr.frame_size == n {
+        return !require_two_frames
+    }
+    if (n - hdr.frame_size) < 4usize {
+        return false
+    }
+    let hdr2 = mp3_frame.parse_header(payload, hdr.frame_size) catch |_| {
+        return false
+    }
+    mp3_frame.headers_compatible(in hdr, in hdr2) and ((hdr.frame_size + hdr2.frame_size) <= n)
+}
+
 fn detect_audio_format(payload: view [u8], unity_fmt: i32) -> u8 {
     let n = Slice.len(payload)
     if (n >= 4usize) and (payload[0usize] == 70u8) and (payload[1usize] == 83u8) and (payload[2usize] == 66u8) and (payload[3usize] == 53u8) {
@@ -784,6 +808,10 @@ fn detect_audio_format(payload: view [u8], unity_fmt: i32) -> u8 {
         return paudio.AUDIO_FMT_OGG_VORBIS
     }
     if (n >= 3usize) and (payload[0usize] == 73u8) and (payload[1usize] == 68u8) and (payload[2usize] == 51u8) {
+        return paudio.AUDIO_FMT_MP3
+    }
+    let is_raw_pcm_or_adpcm = (unity_fmt == uaudio.AUDIO_FMT_PCM) or (unity_fmt == uaudio.AUDIO_FMT_ADPCM)
+    if is_raw_mp3_stream(payload, is_raw_pcm_or_adpcm) {
         return paudio.AUDIO_FMT_MP3
     }
     if unity_fmt == uaudio.AUDIO_FMT_PCM { return paudio.AUDIO_FMT_PCM16 }
@@ -3228,4 +3256,54 @@ test "shared ResourcesContext parallel unity texture atlases images and screens 
     assert(mem.eq_bytes(Vec.as_slice(ib1_bytes), Vec.as_slice(ib4_bytes)))
 
     let _ = fs_ops.remove_dir_all(root) catch |_| {}
+}
+
+test "detect_audio_format recognizes ID3v2 and validated raw MPEG Layer III frames without PCM false positives" {
+    let id3_hdr: [u8; 4] = [73u8, 68u8, 51u8, 4u8]
+    assert(detect_audio_format(Slice.as_view(id3_hdr), -1i32) == paudio.AUDIO_FMT_MP3)
+
+    // Short slices (< 4 bytes) never panic or misclassify.
+    let short2: [u8; 2] = [0xFFu8, 0xFBu8]
+    assert(detect_audio_format(Slice.as_view(short2), -1i32) == paudio.AUDIO_FMT_UNKNOWN)
+
+    // Truncated 4-byte sync header (claims 417-byte frame) is rejected.
+    let trunc_m1: [u8; 4] = [0xFFu8, 0xFBu8, 0x90u8, 0x00u8]
+    assert(detect_audio_format(Slice.as_view(trunc_m1), -1i32) == paudio.AUDIO_FMT_UNKNOWN)
+
+    // PCM16 starting with 0xFF 0xFB 0x00 0x00 (free-format br_idx=0) stays PCM16, not MP3!
+    let pcm_fp: [u8; 4] = [0xFFu8, 0xFBu8, 0x00u8, 0x00u8]
+    assert(detect_audio_format(Slice.as_view(pcm_fp), uaudio.AUDIO_FMT_PCM) == paudio.AUDIO_FMT_PCM16)
+    assert(detect_audio_format(Slice.as_view(pcm_fp), -1i32) == paudio.AUDIO_FMT_UNKNOWN)
+
+    // Complete 1-frame MPEG-2 Layer III (64 kbps, 22.05 kHz -> 208 bytes): accepted for unknown fmt, rejected for PCM16.
+    var one_frame = Vec.[u8].new()
+    Vec.resize(inout one_frame, 208usize, 0u8)
+    one_frame[0usize] = 0xFFu8
+    one_frame[1usize] = 0xF3u8
+    one_frame[2usize] = 0x80u8
+    one_frame[3usize] = 0x00u8
+    assert(detect_audio_format(Vec.as_slice(one_frame), -1i32) == paudio.AUDIO_FMT_MP3)
+    assert(detect_audio_format(Vec.as_slice(one_frame), uaudio.AUDIO_FMT_PCM) == paudio.AUDIO_FMT_PCM16)
+
+    // Reserved emphasis == 2 is rejected even with complete frame length.
+    one_frame[3usize] = 0x02u8
+    assert(detect_audio_format(Vec.as_slice(one_frame), -1i32) == paudio.AUDIO_FMT_UNKNOWN)
+
+    // Two consecutive compatible 208-byte MPEG-2 Layer III frames -> accepted cleanly.
+    var two_frames = Vec.[u8].new()
+    Vec.resize(inout two_frames, 416usize, 0u8)
+    two_frames[0usize] = 0xFFu8
+    two_frames[1usize] = 0xF3u8
+    two_frames[2usize] = 0x80u8
+    two_frames[208usize] = 0xFFu8
+    two_frames[209usize] = 0xF3u8
+    two_frames[210usize] = 0x80u8
+    assert(detect_audio_format(Vec.as_slice(two_frames), -1i32) == paudio.AUDIO_FMT_MP3)
+    assert(detect_audio_format(Vec.as_slice(two_frames), uaudio.AUDIO_FMT_PCM) == paudio.AUDIO_FMT_MP3)
+
+    // Layer II and reserved bitrate 0xF0 return AUDIO_FMT_UNKNOWN when unity_fmt is unknown.
+    let m1_l2: [u8; 4] = [0xFFu8, 0xFDu8, 0x90u8, 0x00u8]
+    assert(detect_audio_format(Slice.as_view(m1_l2), -1i32) == paudio.AUDIO_FMT_UNKNOWN)
+    let bad_br: [u8; 4] = [0xFFu8, 0xFBu8, 0xF0u8, 0x00u8]
+    assert(detect_audio_format(Slice.as_view(bad_br), -1i32) == paudio.AUDIO_FMT_UNKNOWN)
 }
