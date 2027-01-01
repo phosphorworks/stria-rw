@@ -7,6 +7,10 @@ module cli/play
 
 import audio as saudio
 import codecs as codecs
+import pack/atlases as patlas
+import pack/audio as paudio
+import pack/images as pimg
+import pack/screens as pscr
 import pack/world as pworld
 import platform/app/platform as papp
 import platform/core/error as perr
@@ -23,6 +27,11 @@ import sim/dlc/arena/behaviors as rw_abeh
 import sim/dlc/arena/sandbox as rw_asand
 import sim/dlc/expedition/expedition as rw_eexp
 import sim/dlc/jolly/coop as rw_jolly
+import sim/entities/items as rw_items
+import sim/entities/player as rw_player
+import sim/physics/chunks as rw_chunks
+import sim/session/save as rw_save
+import std/core as core
 import std/env/vars as env_vars
 import std/fs/ops as fs_ops
 import std/fs/path as fs_path
@@ -740,11 +749,542 @@ fn load_arena_from_menu_cfg(
     move w
 }
 
+const LIVE_SIM_STEP_HZ: f64 = 40.0
+
+struct RelocatedItemSnap {
+    valid: bool,
+    kind: u8,
+    bites: u8,
+    charges: u8,
+    pearl_id: u16,
+    organic_spear: bool,
+    subkind: u8,
+    food_points: i32,
+}
+
+impl RelocatedItemSnap {
+    fn none() -> Self {
+        Self.{
+            valid: false,
+            kind: 0u8,
+            bites: 0u8,
+            charges: 0u8,
+            pearl_id: 0u16,
+            organic_spear: false,
+            subkind: 0u8,
+            food_points: 0i32,
+        }
+    }
+}
+
+struct RelocatedPlayerSnap {
+    player_id: u32,
+    slugcat_class: rwsim.SlugcatClass,
+    food_in_stomach: i32,
+    food_quarters: u8,
+    malnourished: bool,
+    sedation: f32,
+    stomach_item_valid: bool,
+    stomach_item_kind: u8,
+    stomach_item_bites: u8,
+    stomach_item_subkind: u8,
+    stomach_item_pearl_id: u16,
+    msc: rwsim.MscPlayerState,
+    watcher: rwsim.WatcherPlayerState,
+    jolly: rwsim.JollyPlayerState,
+    mushroom_counter: u16,
+    g0: RelocatedItemSnap,
+    g1: RelocatedItemSnap,
+    back: RelocatedItemSnap,
+}
+
+fn capture_relocated_player_items(
+    inout rsim: rwsim.RoomSim,
+    player_id: u32,
+) -> (RelocatedItemSnap, RelocatedItemSnap, RelocatedItemSnap) {
+    var g0 = RelocatedItemSnap.none()
+    var g1 = RelocatedItemSnap.none()
+    var back = RelocatedItemSnap.none()
+    var chunks = core.replace(inout rsim.chunks, rw_chunks.BodyChunkTable.new())
+    var items = core.replace(inout rsim.items, rw_items.ItemStore.new())
+    var players = core.replace(inout rsim.players, rw_player.PlayerStore.new())
+    for pi in 0usize..Vec.len(players.players) {
+        if players.players[pi].alive and (players.players[pi].player_id == player_id) {
+            let h0 = players.players[pi].grasps[0usize]
+            if rw_items.ItemStore.is_handle_valid(in items, h0) {
+                let i0 = usize.from(h0.idx)
+                g0 = RelocatedItemSnap.{
+                    valid: true,
+                    kind: rw_items.item_kind_to_u8(items.kind[i0]),
+                    bites: items.bites[i0],
+                    charges: items.charges[i0],
+                    pearl_id: items.pearl_id[i0],
+                    organic_spear: items.organic_spear[i0],
+                    subkind: items.subkind[i0],
+                    food_points: items.food_points[i0],
+                }
+                rw_items.ItemStore.despawn(inout items, inout chunks, h0.idx)
+                players.players[pi].grasps[0usize] = rw_items.ItemHandle.invalid()
+            }
+            let h1 = players.players[pi].grasps[1usize]
+            if rw_items.ItemStore.is_handle_valid(in items, h1) {
+                let i1 = usize.from(h1.idx)
+                g1 = RelocatedItemSnap.{
+                    valid: true,
+                    kind: rw_items.item_kind_to_u8(items.kind[i1]),
+                    bites: items.bites[i1],
+                    charges: items.charges[i1],
+                    pearl_id: items.pearl_id[i1],
+                    organic_spear: items.organic_spear[i1],
+                    subkind: items.subkind[i1],
+                    food_points: items.food_points[i1],
+                }
+                rw_items.ItemStore.despawn(inout items, inout chunks, h1.idx)
+                players.players[pi].grasps[1usize] = rw_items.ItemHandle.invalid()
+            }
+            let hb = players.players[pi].spear_on_back
+            if rw_items.ItemStore.is_handle_valid(in items, hb) {
+                let ib = usize.from(hb.idx)
+                back = RelocatedItemSnap.{
+                    valid: true,
+                    kind: rw_items.item_kind_to_u8(items.kind[ib]),
+                    bites: items.bites[ib],
+                    charges: items.charges[ib],
+                    pearl_id: items.pearl_id[ib],
+                    organic_spear: items.organic_spear[ib],
+                    subkind: items.subkind[ib],
+                    food_points: items.food_points[ib],
+                }
+                rw_items.ItemStore.despawn(inout items, inout chunks, hb.idx)
+                players.players[pi].spear_on_back = rw_items.ItemHandle.invalid()
+            }
+            break
+        }
+    }
+    rsim.chunks = move chunks
+    rsim.items = move items
+    rsim.players = move players
+    (g0, g1, back)
+}
+
+fn restore_relocated_player_items(
+    inout rsim: rwsim.RoomSim,
+    player_slot: usize,
+    x: f32,
+    y: f32,
+    g0: RelocatedItemSnap,
+    g1: RelocatedItemSnap,
+    back: RelocatedItemSnap,
+) needs Alloc {
+    var chunks = core.replace(inout rsim.chunks, rw_chunks.BodyChunkTable.new())
+    var items = core.replace(inout rsim.items, rw_items.ItemStore.new())
+    var players = core.replace(inout rsim.players, rw_player.PlayerStore.new())
+    if player_slot < Vec.len(players.players) {
+        if g0.valid {
+            let id = rw_items.ItemStore.spawn_with_bites(inout items, inout chunks, rw_items.item_kind_from_u8(g0.kind), x, y, g0.bites)
+            let iu = usize.from(id)
+            items.pearl_id[iu] = g0.pearl_id
+            items.charges[iu] = g0.charges
+            items.organic_spear[iu] = g0.organic_spear
+            items.subkind[iu] = g0.subkind
+            items.food_points[iu] = g0.food_points
+            rw_items.ItemStore.set_carried(inout items, inout chunks, id)
+            players.players[player_slot].grasps[0usize] = rw_items.ItemStore.handle_of(in items, id)
+        }
+        if g1.valid {
+            let id = rw_items.ItemStore.spawn_with_bites(inout items, inout chunks, rw_items.item_kind_from_u8(g1.kind), x, y, g1.bites)
+            let iu = usize.from(id)
+            items.pearl_id[iu] = g1.pearl_id
+            items.charges[iu] = g1.charges
+            items.organic_spear[iu] = g1.organic_spear
+            items.subkind[iu] = g1.subkind
+            items.food_points[iu] = g1.food_points
+            rw_items.ItemStore.set_carried(inout items, inout chunks, id)
+            players.players[player_slot].grasps[1usize] = rw_items.ItemStore.handle_of(in items, id)
+        }
+        if back.valid {
+            let id = rw_items.ItemStore.spawn_with_bites(inout items, inout chunks, rw_items.item_kind_from_u8(back.kind), x, y, back.bites)
+            let iu = usize.from(id)
+            items.pearl_id[iu] = back.pearl_id
+            items.charges[iu] = back.charges
+            items.organic_spear[iu] = back.organic_spear
+            items.subkind[iu] = back.subkind
+            items.food_points[iu] = back.food_points
+            rw_items.ItemStore.set_on_back(inout items, inout chunks, id)
+            players.players[player_slot].spear_on_back = rw_items.ItemStore.handle_of(in items, id)
+        }
+    }
+    rsim.chunks = move chunks
+    rsim.items = move items
+    rsim.players = move players
+}
+
+fn capture_expedition_perk_items(
+    inout rsim: rwsim.RoomSim,
+    in exp_st: rw_eexp.ExpeditionSessionState,
+    msc_enabled: bool,
+) -> Vec[RelocatedItemSnap] needs Alloc {
+    var moved = Vec.[RelocatedItemSnap].new()
+    if !exp_st.starting_items_spawned {
+        return move moved
+    }
+    var want_lantern = rw_eexp.ExpeditionSessionState.has_perk(in exp_st, rw_eexp.PERK_LANTERN)
+    var want_vulture = rw_eexp.ExpeditionSessionState.has_perk(in exp_st, rw_eexp.PERK_VULTURE)
+    var want_bomb = rw_eexp.ExpeditionSessionState.has_perk(in exp_st, rw_eexp.PERK_BOMB)
+    var want_elec = msc_enabled and rw_eexp.ExpeditionSessionState.has_perk(in exp_st, rw_eexp.PERK_ELECTRIC)
+    var want_sing = msc_enabled and rw_eexp.ExpeditionSessionState.has_perk(in exp_st, rw_eexp.PERK_SING)
+    var want_gun = msc_enabled and rw_eexp.ExpeditionSessionState.has_perk(in exp_st, rw_eexp.PERK_GUN)
+    var chunks = core.replace(inout rsim.chunks, rw_chunks.BodyChunkTable.new())
+    var items = core.replace(inout rsim.items, rw_items.ItemStore.new())
+    let n = Vec.len(items.alive)
+    for idx in 0usize..n {
+        let is_free = match items.mode[idx] {
+            .Free => true,
+            _ => false,
+        }
+        if (!items.alive[idx]) or (!is_free) {
+            continue
+        }
+        let k = items.kind[idx]
+        let sk = items.subkind[idx]
+        var take = false
+        match k {
+            .Lantern => {
+                if want_lantern {
+                    want_lantern = false
+                    take = true
+                }
+            }
+            .VultureMask => {
+                if want_vulture {
+                    want_vulture = false
+                    take = true
+                }
+            }
+            .ScavengerBomb => {
+                if want_bomb {
+                    want_bomb = false
+                    take = true
+                }
+            }
+            .ElectricSpear => {
+                if want_elec {
+                    want_elec = false
+                    take = true
+                }
+            }
+            .SingularityBomb => {
+                if want_sing {
+                    want_sing = false
+                    take = true
+                }
+            }
+            .Rock => {
+                if want_gun and (sk == rw_items.SUBKIND_JOKE_RIFLE) {
+                    want_gun = false
+                    take = true
+                }
+            }
+            _ => {},
+        }
+        if take {
+            Vec.push(
+                inout moved,
+                RelocatedItemSnap.{
+                    valid: true,
+                    kind: rw_items.item_kind_to_u8(k),
+                    bites: items.bites[idx],
+                    charges: items.charges[idx],
+                    pearl_id: items.pearl_id[idx],
+                    organic_spear: items.organic_spear[idx],
+                    subkind: sk,
+                    food_points: items.food_points[idx],
+                },
+            )
+            rw_items.ItemStore.despawn(inout items, inout chunks, u32.trunc(idx))
+        }
+    }
+    rsim.chunks = move chunks
+    rsim.items = move items
+    move moved
+}
+
+fn room_has_compiled_screen(in sc: scen.Scenario, ridx: u32) -> bool needs Alloc {
+    let rname = scen.Scenario.room_name(in sc, ridx) catch |_| { return false }
+    match scen.Scenario.find_screen(in sc, String.as_str(rname), 0u32) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn resolve_start_room_for_world(
+    in world: rwsim.SimWorld,
+    in sc: scen.Scenario,
+    in opts: ViewCliOptions,
+    is_real_pack: bool,
+) -> u32 needs Alloc {
+    var target_room = world.meta.player_room_idx
+    if String.len(opts.room) > 0usize {
+        match scen.Scenario.find_room(in sc, String.as_str(opts.room)) {
+            .Some(ridx) => {
+                match rwsim.SimWorld.room_slot(in world, ridx) {
+                    .Some(_) => { return ridx }
+                    .None => {},
+                }
+            }
+            .None => {},
+        }
+    }
+    if is_real_pack {
+        // Keep the current room when it is loaded and already has a compiled M77 screen (such as an Expedition shelter).
+        match rwsim.SimWorld.room_slot(in world, target_room) {
+            .Some(_) => {
+                if room_has_compiled_screen(in sc, target_room) {
+                    return target_room
+                }
+            }
+            .None => {},
+        }
+        // Otherwise prefer SU_C04 if loaded in this region, else the first loaded room with a compiled M77 screen.
+        match scen.Scenario.find_room(in sc, "SU_C04") {
+            .Some(c04) => {
+                match rwsim.SimWorld.room_slot(in world, c04) {
+                    .Some(_) => { return c04 }
+                    .None => {},
+                }
+            }
+            .None => {},
+        }
+        for si in 0usize..Vec.len(world.rooms) {
+            let ridx = world.rooms[si].room_idx
+            if room_has_compiled_screen(in sc, ridx) {
+                target_room = ridx
+                break
+            }
+        }
+    }
+    target_room
+}
+
+fn relocate_players_to_start_room(
+    inout world: rwsim.SimWorld,
+    in sc: scen.Scenario,
+    in opts: ViewCliOptions,
+    cls: rwsim.SlugcatClass,
+    is_real_pack: bool,
+) -> u32 needs Alloc {
+    let target_room = resolve_start_room_for_world(in world, in sc, in opts, is_real_pack)
+    let target_name = scen.Scenario.room_name(in sc, target_room) catch |_| String.new()
+    let tname = String.as_str(target_name)
+    let is_sl_ai = str_mod.eq_ignore_ascii_case(tname, "SL_AI")
+    let is_ss_ai = str_mod.eq_ignore_ascii_case(tname, "SS_AI")
+    let is_su_c04 = str_mod.eq_ignore_ascii_case(tname, "SU_C04")
+
+    if target_room != world.meta.player_room_idx {
+        match rwsim.SimWorld.room_slot(in world, target_room) {
+            .Some(nslot) => {
+                var moved = Vec.[RelocatedPlayerSnap].new()
+                var exp_items = Vec.[RelocatedItemSnap].new()
+                match rwsim.SimWorld.room_slot(in world, world.meta.player_room_idx) {
+                    .Some(oslot) => {
+                        let pcnt = Vec.len(world.rooms[oslot].players.players)
+                        for pi in 0usize..pcnt {
+                            if world.rooms[oslot].players.players[pi].alive {
+                                let pid = world.rooms[oslot].players.players[pi].player_id
+                                let p_cls = world.rooms[oslot].players.players[pi].slugcat_class
+                                let p_food = world.rooms[oslot].players.players[pi].food_in_stomach
+                                let p_fq = world.rooms[oslot].players.players[pi].food_quarters
+                                let p_maln = world.rooms[oslot].players.players[pi].malnourished
+                                let p_sed = world.rooms[oslot].players.players[pi].sedation
+                                let p_stv = world.rooms[oslot].players.players[pi].stomach_item_valid
+                                let p_stk = world.rooms[oslot].players.players[pi].stomach_item_kind
+                                let p_stb = world.rooms[oslot].players.players[pi].stomach_item_bites
+                                let p_sts = world.rooms[oslot].players.players[pi].stomach_item_subkind
+                                let p_stp = world.rooms[oslot].players.players[pi].stomach_item_pearl_id
+                                let p_msc = world.rooms[oslot].players.players[pi].msc
+                                let p_wat = world.rooms[oslot].players.players[pi].watcher
+                                let p_jol = world.rooms[oslot].players.players[pi].jolly
+                                let p_mush = world.rooms[oslot].players.players[pi].mushroom_counter
+                                let (g0, g1, back) = capture_relocated_player_items(inout world.rooms[oslot], pid)
+                                Vec.push(
+                                    inout moved,
+                                    RelocatedPlayerSnap.{
+                                        player_id: pid,
+                                        slugcat_class: p_cls,
+                                        food_in_stomach: p_food,
+                                        food_quarters: p_fq,
+                                        malnourished: p_maln,
+                                        sedation: p_sed,
+                                        stomach_item_valid: p_stv,
+                                        stomach_item_kind: p_stk,
+                                        stomach_item_bites: p_stb,
+                                        stomach_item_subkind: p_sts,
+                                        stomach_item_pearl_id: p_stp,
+                                        msc: p_msc,
+                                        watcher: p_wat,
+                                        jolly: p_jol,
+                                        mushroom_counter: p_mush,
+                                        g0: g0,
+                                        g1: g1,
+                                        back: back,
+                                    },
+                                )
+                            }
+                        }
+                        for mi in 0usize..Vec.len(moved) {
+                            rwsim.RoomSim.remove_player(inout world.rooms[oslot], moved[mi].player_id)
+                        }
+                        let msc_enabled = world.meta.enabled_mods.msc
+                        match world.meta.expedition_state {
+                            .Some(exp_st) => {
+                                exp_items = capture_expedition_perk_items(inout world.rooms[oslot], in exp_st, msc_enabled)
+                            }
+                            .None => {},
+                        }
+                    }
+                    .None => {},
+                }
+                if Vec.len(moved) == 0usize {
+                    Vec.push(
+                        inout moved,
+                        RelocatedPlayerSnap.{
+                            player_id: world.meta.player_id,
+                            slugcat_class: cls,
+                            food_in_stomach: 0i32,
+                            food_quarters: 0u8,
+                            malnourished: false,
+                            sedation: 0.0f32,
+                            stomach_item_valid: false,
+                            stomach_item_kind: 0u8,
+                            stomach_item_bites: 0u8,
+                            stomach_item_subkind: 0u8,
+                            stomach_item_pearl_id: 0u16,
+                            msc: rwsim.MscPlayerState.new(cls, 0.0f32, 0.0f32),
+                            watcher: rwsim.WatcherPlayerState.new(),
+                            jolly: rwsim.JollyPlayerState.new(),
+                            mushroom_counter: 0u16,
+                            g0: RelocatedItemSnap.none(),
+                            g1: RelocatedItemSnap.none(),
+                            back: RelocatedItemSnap.none(),
+                        },
+                    )
+                }
+                rwsim.RoomSim.prewarm_buffers(inout world.rooms[nslot])
+                let rm = world.rooms[nslot].rm
+                let is_shelter = pworld.RoomEntry.is_shelter(in rm)
+                let (sx, sy) = if opts.showcase and is_sl_ai {
+                    (1525.0f32, 185.0f32)
+                } else if opts.showcase and is_ss_ai {
+                    (375.0f32, 345.0f32)
+                } else if opts.showcase and is_su_c04 {
+                    (1480.0f32, 125.0f32)
+                } else {
+                    find_safe_floor_spawn(in sc, in rm, f32.from(rm.width) * 10.0f32, f32.from(rm.height) * 10.0f32)
+                }
+                for mi in 0usize..Vec.len(moved) {
+                    let snap = moved[mi]
+                    let off_x = f32.from(u32.trunc(mi)) * 18.0f32
+                    let (px, py) = if (mi == 0usize) or opts.showcase {
+                        (sx + off_x, sy)
+                    } else {
+                        let (cand_x, cand_y) = find_safe_floor_spawn(in sc, in rm, sx + off_x, sy)
+                        if cand_x > 0.0f32 { (cand_x, cand_y) } else { (sx, sy) }
+                    }
+                    let start_food = if opts.showcase { 3i32 } else { snap.food_in_stomach }
+                    let pslot = rwsim.RoomSim.spawn_player(inout world.rooms[nslot], snap.player_id, snap.slugcat_class, px, py, start_food)
+                    if pslot < Vec.len(world.rooms[nslot].players.players) {
+                        world.rooms[nslot].players.players[pslot].food_quarters = snap.food_quarters
+                        world.rooms[nslot].players.players[pslot].malnourished = snap.malnourished
+                        world.rooms[nslot].players.players[pslot].still_in_start_shelter = is_shelter
+                        world.rooms[nslot].players.players[pslot].sedation = snap.sedation
+                        world.rooms[nslot].players.players[pslot].stomach_item_valid = snap.stomach_item_valid
+                        world.rooms[nslot].players.players[pslot].stomach_item_kind = snap.stomach_item_kind
+                        world.rooms[nslot].players.players[pslot].stomach_item_bites = snap.stomach_item_bites
+                        world.rooms[nslot].players.players[pslot].stomach_item_subkind = snap.stomach_item_subkind
+                        world.rooms[nslot].players.players[pslot].stomach_item_pearl_id = snap.stomach_item_pearl_id
+                        world.rooms[nslot].players.players[pslot].msc = snap.msc
+                        world.rooms[nslot].players.players[pslot].watcher = snap.watcher
+                        world.rooms[nslot].players.players[pslot].jolly = snap.jolly
+                        world.rooms[nslot].players.players[pslot].mushroom_counter = snap.mushroom_counter
+                        if world.meta.enabled_mods.jolly {
+                            let camp_bw = if snap.jolly.override_campaign_stats {
+                                snap.jolly.campaign_body_weight_fac
+                            } else {
+                                rw_player.SlugcatStats.for_class(world.meta.slugcat_class, snap.malnourished).body_weight_fac
+                            }
+                            let mass = rw_jolly.jolly_chunk_mass(camp_bw, snap.jolly.is_pup)
+                            let hc = usize.from(world.rooms[nslot].players.players[pslot].head_chunk)
+                            let bc = usize.from(world.rooms[nslot].players.players[pslot].body_chunk)
+                            if hc < Vec.len(world.rooms[nslot].chunks.mass) {
+                                world.rooms[nslot].chunks.mass[hc] = mass
+                            }
+                            if bc < Vec.len(world.rooms[nslot].chunks.mass) {
+                                world.rooms[nslot].chunks.mass[bc] = mass
+                            }
+                        }
+                        restore_relocated_player_items(inout world.rooms[nslot], pslot, px, py, snap.g0, snap.g1, snap.back)
+                    }
+                }
+                for ei in 0usize..Vec.len(exp_items) {
+                    let it = exp_items[ei]
+                    let ox = sx + ((f32.from(ei % 5usize) - 2.0f32) * 8.0f32)
+                    let sp_id = rwsim.RoomSim.spawn_item_with_bites(
+                        inout world.rooms[nslot],
+                        rw_items.item_kind_from_u8(it.kind),
+                        ox,
+                        sy + 4.0f32,
+                        it.bites,
+                    )
+                    let su = usize.from(sp_id)
+                    if su < Vec.len(world.rooms[nslot].items.subkind) {
+                        world.rooms[nslot].items.pearl_id[su] = it.pearl_id
+                        world.rooms[nslot].items.charges[su] = it.charges
+                        world.rooms[nslot].items.organic_spear[su] = it.organic_spear
+                        world.rooms[nslot].items.subkind[su] = it.subkind
+                        world.rooms[nslot].items.food_points[su] = it.food_points
+                    }
+                }
+                world.meta.player_room_idx = target_room
+                let rcode = scen.Scenario.region_code(in sc, rm.region_idx) catch |_| String.from_str("SU")
+                let ri = rw_save.SaveState.find_or_add_region(inout world.meta.save, String.as_str(rcode))
+                rw_save.RegionState.mark_room_visited(inout world.meta.save.regions[ri], target_room)
+            }
+            .None => {},
+        }
+    }
+    target_room
+}
+
+fn load_story_from_menu_cfg(
+    in sc: scen.Scenario,
+    in opts: ViewCliOptions,
+    cls: rwsim.SlugcatClass,
+    in jopts: rw_jolly.JollyOptions,
+    is_real_pack: bool,
+) -> rwsim.SimWorld needs Alloc {
+    var reg_idx: u32 = 0u32
+    if String.len(opts.region) > 0usize {
+        match scen.Scenario.find_region(in sc, String.as_str(opts.region)) {
+            .Some(r) => { reg_idx = r }
+            .None => {},
+        }
+    }
+    var w = if opts.enabled_mods.jolly {
+        rwsim.SimWorld.load_region_jolly(in sc, reg_idx, cls, 1200i32, in opts.enabled_mods, in jopts)
+    } else {
+        rwsim.SimWorld.load_region_with_mods(in sc, reg_idx, cls, 1200i32, in opts.enabled_mods)
+    }
+    let _ = relocate_players_to_start_room(inout w, in sc, in opts, cls, is_real_pack)
+    sync_active_rooms(inout w, in sc, true)
+    move w
+}
+
 fn load_expedition_from_menu_cfg(
     in sc: scen.Scenario,
     in opts: ViewCliOptions,
     in ecfg: rwren.ExpeditionMenuConfig,
     in jopts: rw_jolly.JollyOptions,
+    is_real_pack: bool,
 ) -> rwsim.SimWorld needs Alloc {
     var reg_idx: u32 = 0u32
     if String.len(opts.region) > 0usize {
@@ -758,6 +1298,7 @@ fn load_expedition_from_menu_cfg(
     } else {
         rwsim.SimWorld.load_expedition(in sc, reg_idx, ecfg.slugcat_class, 1200i32, in opts.enabled_mods, ecfg.perks_mask, ecfg.burdens_mask, ecfg.difficulty, 42u32)
     }
+    let _ = relocate_players_to_start_room(inout w, in sc, in opts, ecfg.slugcat_class, is_real_pack)
     sync_active_rooms(inout w, in sc, opts.live)
     move w
 }
@@ -803,66 +1344,13 @@ fn setup_world_for_opts(in sc: scen.Scenario, in opts: ViewCliOptions, is_real_p
         }
     }
 
-    // Move player into requested room (or a room with a compiled M77 screen in real packs!).
-    var target_room = world.meta.player_room_idx
-    if String.len(opts.room) > 0usize {
-        match scen.Scenario.find_room(in sc, String.as_str(opts.room)) {
-            .Some(ridx) => { target_room = ridx }
-            .None => {},
-        }
-    } else if is_real_pack {
-        // Prefer SU_C04 if present, else first room in region with an M77 screen.
-        match scen.Scenario.find_room(in sc, "SU_C04") {
-            .Some(c04) => { target_room = c04 }
-            .None => {
-                for si in 0usize..Vec.len(world.rooms) {
-                    let ridx = world.rooms[si].room_idx
-                    let rname = scen.Scenario.room_name(in sc, ridx) catch |_| { continue }
-                    match scen.Scenario.find_screen(in sc, String.as_str(rname), 0u32) {
-                        .Some(_) => {
-                            target_room = ridx
-                            break
-                        }
-                        .None => {},
-                    }
-                }
-            }
-        }
-    }
-
+    // Move player(s) into requested room (or a room with a compiled M77 screen in real packs!).
+    let target_room = relocate_players_to_start_room(inout world, in sc, in opts, opts.slugcat_class, is_real_pack)
     let target_name = scen.Scenario.room_name(in sc, target_room) catch |_| String.new()
     let tname = String.as_str(target_name)
     let is_sl_ai = str_mod.eq_ignore_ascii_case(tname, "SL_AI")
     let is_ss_ai = str_mod.eq_ignore_ascii_case(tname, "SS_AI")
     let is_su_c04 = str_mod.eq_ignore_ascii_case(tname, "SU_C04")
-
-    if target_room != world.meta.player_room_idx {
-        let pid = world.meta.player_id
-        match rwsim.SimWorld.room_slot(in world, target_room) {
-            .Some(nslot) => {
-                match rwsim.SimWorld.room_slot(in world, world.meta.player_room_idx) {
-                    .Some(oslot) => {
-                        rwsim.RoomSim.remove_player(inout world.rooms[oslot], pid)
-                    }
-                    .None => {},
-                }
-                rwsim.RoomSim.prewarm_buffers(inout world.rooms[nslot])
-                let rm = world.rooms[nslot].rm
-                let (sx, sy) = if opts.showcase and is_sl_ai {
-                    (1525.0f32, 185.0f32)
-                } else if opts.showcase and is_ss_ai {
-                    (375.0f32, 345.0f32)
-                } else if opts.showcase and is_su_c04 {
-                    (1480.0f32, 125.0f32)
-                } else {
-                    find_safe_floor_spawn(in sc, in rm, f32.from(rm.width) * 10.0f32, f32.from(rm.height) * 10.0f32)
-                }
-                let _ = rwsim.RoomSim.spawn_player(inout world.rooms[nslot], pid, opts.slugcat_class, sx, sy, 3i32)
-                world.meta.player_room_idx = target_room
-            }
-            .None => {},
-        }
-    }
 
     // Configure showcase framing & actors ONLY when explicit --showcase is requested.
     if opts.showcase {
@@ -1353,8 +1841,10 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
     var pm = rwsim.ProcessManager.new()
     rwsim.ProcessManager.start_game_with_mods(inout pm, in sc, 0u32, opts.slugcat_class, 1200i32, in opts.enabled_mods)
     var cam = rwren.RoomCamera.new()
+    rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
     var hud = rwren.HudState.new(opts.slugcat_class)
     rwren.HudState.set_force_visible(inout hud, opts.showcase)
+    rwren.HudState.sync_scenario(inout hud, in world, in sc)
     var menus = rwren.MenuManager.new(screen_mode_to_menu(opts.screen))
     rwren.MenuManager.set_enabled_mods(inout menus, in opts.enabled_mods)
     rwren.MenuManager.set_selected_slugcat(inout menus, opts.slugcat_class)
@@ -1370,7 +1860,7 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
     }
 
     var stage = rwren.Stage.new()
-    var fixed = ptime.FixedStep.new(0.025, 4u32) // 40 Hz Rain World fixed timestep!
+    var fixed = ptime.FixedStep.new(LIVE_SIM_STEP_HZ, 4u32) // 40 Hz Rain World fixed timestep (0.025 s/tick)!
     let live_audio_cfg = if is_real {
         rwa.RwAudioConfig.default()
     } else {
@@ -1394,7 +1884,10 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
         if (max_f > 0u32) and (rendered >= max_f) {
             break
         }
-        papp.Platform.poll_events(inout plat) catch |_| { break }
+        papp.Platform.poll_events(inout plat) catch |e| {
+            io.eprintln(String.as_str(String.fmt("stria-rw play: poll_events failed: {}", perr.PlatformError.message(in e))))
+            return 1
+        }
         loop {
             match papp.Platform.next_event(inout plat) {
                 .None => { break }
@@ -1420,15 +1913,12 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
         let act = step_live_menu_input(inout menus, inout pm, in m_inp, esc_pressed, f32.trunc(safe_dt))
         match act {
             .StartStory(cls, _) => {
-                world = if opts.enabled_mods.jolly {
-                    rwsim.SimWorld.load_region_jolly(in sc, 0u32, cls, 1200i32, in opts.enabled_mods, in menus.jolly_options)
-                } else {
-                    rwsim.SimWorld.load_region_with_mods(in sc, 0u32, cls, 1200i32, in opts.enabled_mods)
-                }
-                sync_active_rooms(inout world, in sc, true)
+                world = load_story_from_menu_cfg(in sc, in opts, cls, in menus.jolly_options, is_real)
                 rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
                 hud = rwren.HudState.new(cls)
                 rwren.HudState.set_force_visible(inout hud, opts.showcase)
+                rwren.HudState.sync_scenario(inout hud, in world, in sc)
+                rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
                 rwsim.ProcessManager.start_game_with_mods(inout pm, in sc, 0u32, cls, 1200i32, in opts.enabled_mods)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
@@ -1436,32 +1926,44 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                 world = load_arena_from_menu_cfg(in sc, in opts, in acfg)
                 rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
                 hud = rwren.HudState.new(opts.slugcat_class)
+                rwren.HudState.sync_scenario(inout hud, in world, in sc)
+                rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
             .StartExpedition(ecfg) => {
-                world = load_expedition_from_menu_cfg(in sc, in opts, in ecfg, in menus.jolly_options)
+                world = load_expedition_from_menu_cfg(in sc, in opts, in ecfg, in menus.jolly_options, is_real)
                 rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
                 hud = rwren.HudState.new(ecfg.slugcat_class)
+                rwren.HudState.sync_scenario(inout hud, in world, in sc)
+                rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
             .ContinueAfterArena => {
                 world = load_arena_from_menu_cfg(in sc, in opts, in menus.arena_cfg)
                 rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
+                rwren.HudState.sync_scenario(inout hud, in world, in sc)
+                rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
             .ContinueAfterExpedition => {
-                world = load_expedition_from_menu_cfg(in sc, in opts, in menus.expedition_cfg, in menus.jolly_options)
+                world = load_expedition_from_menu_cfg(in sc, in opts, in menus.expedition_cfg, in menus.jolly_options, is_real)
                 rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
+                rwren.HudState.sync_scenario(inout hud, in world, in sc)
+                rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
             .ContinueAfterSleep => {
                 rwsim.SimWorld.complete_hibernation(inout world)
                 rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
+                rwren.HudState.sync_scenario(inout hud, in world, in sc)
+                rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
             .ContinueAfterDeath => {
                 world = setup_world_for_opts(in sc, in opts, is_real)
                 rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
+                rwren.HudState.sync_scenario(inout hud, in world, in sc)
+                rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
             .ResumeGame => {
@@ -2114,4 +2616,229 @@ test "rwview sync_active_rooms and dry-preferred find_safe_floor_spawn" {
     flooded_rm.water_level = i32.trunc(rm0.height)
     let (wet_x, wet_y) = find_safe_floor_spawn(in sc, in flooded_rm, 50.0f32 * 20.0f32, 4.0f32 * 20.0f32)
     assert((wet_x > 0.0f32) and (wet_y > 0.0f32))
+
+    // 7. load_story_from_menu_cfg honors --room, snaps RoomCamera to the relocated room, and preserves starting food.
+    var menu_opts = ViewCliOptions.default_opts()
+    let r1_name = scen.Scenario.room_name(in sc, 1u32) catch |_| String.new()
+    menu_opts.room = move r1_name
+    let jopts = rw_jolly.JollyOptions.default_with_players(1u8, rwsim.SlugcatClass.Monk)
+    let w_story = load_story_from_menu_cfg(in sc, in menu_opts, rwsim.SlugcatClass.Monk, in jopts, false)
+    assert(w_story.meta.player_room_idx == 1u32)
+    assert(w_story.rooms[1usize].active and (Vec.len(w_story.rooms[1usize].players.players) == 1usize))
+    assert(w_story.rooms[1usize].players.players[0usize].alive)
+    assert(w_story.rooms[1usize].players.players[0usize].food_in_stomach == 0i32)
+    assert((Vec.len(w_story.rooms[0usize].players.players) == 0usize) or (!w_story.rooms[0usize].players.players[0usize].alive))
+    var cam = rwren.RoomCamera.new()
+    rwren.RoomCamera.update_from_sim(inout cam, in w_story, in sc, 0.0f32)
+    assert(rwren.RoomCamera.active_room_idx(in cam) == 1u32)
+
+    // 8. Live 40 Hz FixedStep uses LIVE_SIM_STEP_HZ (0.025 s/tick, not 0.025 Hz = 40 s/tick!).
+    var fs40 = ptime.FixedStep.new(LIVE_SIM_STEP_HZ, 4u32)
+    assert(ptime.FixedStep.step_hz(in fs40) == 40.0)
+    assert((ptime.FixedStep.step_sec(in fs40) > 0.0249) and (ptime.FixedStep.step_sec(in fs40) < 0.0251))
+    ptime.FixedStep.accumulate(inout fs40, 0.05)
+    assert(ptime.FixedStep.consume_step(inout fs40))
+    assert(ptime.FixedStep.consume_step(inout fs40))
+    assert(!ptime.FixedStep.consume_step(inout fs40))
+
+    // 9. Multi-player JollyCoop + Inv relocation preserves jolly pup mass, Inv SingularityBomb, shelter flag, and visited room.
+    var jc_opts = ViewCliOptions.default_opts()
+    jc_opts.enabled_mods.msc = true
+    jc_opts.enabled_mods.jolly = true
+    jc_opts.players = 2u8
+    let r1_name_jc = scen.Scenario.room_name(in sc, 1u32) catch |_| String.new()
+    jc_opts.room = move r1_name_jc
+    var jopts2 = rw_jolly.JollyOptions.default_with_players(2u8, rwsim.SlugcatClass.Inv)
+    jopts2.players[1usize].is_pup = true
+    let w_jc = load_story_from_menu_cfg(in sc, in jc_opts, rwsim.SlugcatClass.Inv, in jopts2, false)
+    assert(w_jc.meta.player_room_idx == 1u32)
+    assert(Vec.len(w_jc.rooms[1usize].players.players) == 2usize)
+    let p0_jc = w_jc.rooms[1usize].players.players[0usize]
+    let p1_jc = w_jc.rooms[1usize].players.players[1usize]
+    assert(p0_jc.alive and p1_jc.alive and p1_jc.jolly.is_pup)
+    assert(rw_items.ItemStore.is_handle_valid(in w_jc.rooms[1usize].items, p0_jc.grasps[0usize]))
+    let p1_hc = usize.from(p1_jc.head_chunk)
+    let p0_hc = usize.from(p0_jc.head_chunk)
+    assert(w_jc.rooms[1usize].chunks.mass[p1_hc] < w_jc.rooms[1usize].chunks.mass[p0_hc])
+    assert(w_jc.rooms[1usize].players.players[0usize].still_in_start_shelter == pworld.RoomEntry.is_shelter(in w_jc.rooms[1usize].rm))
+    assert(Vec.len(w_jc.meta.save.regions) > 0usize)
+    var found_r1_visited = false
+    for vi in 0usize..Vec.len(w_jc.meta.save.regions[0usize].visited_rooms) {
+        if w_jc.meta.save.regions[0usize].visited_rooms[vi] == 1u32 {
+            found_r1_visited = true
+        }
+    }
+    assert(found_r1_visited)
+
+    // 10. Expedition keeps its starting shelter (room 1 SU_S01) when --room is empty, and relocates perk items when --room is explicit.
+    var exp_opts = ViewCliOptions.default_opts()
+    var ecfg = rwren.ExpeditionMenuConfig.default_config()
+    ecfg.slugcat_class = rwsim.SlugcatClass.Survivor
+    ecfg.perks_mask = rw_eexp.PERK_LANTERN | rw_eexp.PERK_BOMB
+    let w_exp_keep = load_expedition_from_menu_cfg(in sc, in exp_opts, in ecfg, in jopts, true)
+    assert(w_exp_keep.meta.player_room_idx == 1u32)
+    var exp_opts_move = ViewCliOptions.default_opts()
+    let r0_name_exp = scen.Scenario.room_name(in sc, 0u32) catch |_| String.new()
+    exp_opts_move.room = move r0_name_exp
+    let w_exp_move = load_expedition_from_menu_cfg(in sc, in exp_opts_move, in ecfg, in jopts, true)
+    assert(w_exp_move.meta.player_room_idx == 0u32)
+    var moved_lantern = false
+    var moved_bomb = false
+    for ii in 0usize..Vec.len(w_exp_move.rooms[0usize].items.alive) {
+        if w_exp_move.rooms[0usize].items.alive[ii] {
+            match w_exp_move.rooms[0usize].items.kind[ii] {
+                .Lantern => { moved_lantern = true }
+                .ScavengerBomb => { moved_bomb = true }
+                _ => {},
+            }
+        }
+    }
+    assert(moved_lantern and moved_bomb)
+
+    // 11. Real-pack start-room resolution: Story relocates out of screenless OFFSCREEN_0_SU into SU_C04,
+    // while Expedition keeps its already-screened SU_S01 shelter even though SU_C04 exists.
+    var wb3 = pworld.WorldPackBuilder.new()
+    let _ = pworld.WorldPackBuilder.add_region(inout wb3, "SU", pworld.RegionEntry.{
+        code_off: 0u32,
+        code_len: 0u32,
+        display_name_off: 0u32,
+        display_name_len: 0u32,
+        default_palette: 0i32,
+        water_palette: 0i32,
+        first_prop: 0u32,
+        prop_count: 0u32,
+        first_room: 0u32,
+        room_count: 3u32,
+        first_gate: 0u32,
+        gate_count: 0u32,
+        first_shelter: 0u32,
+        shelter_count: 1u32,
+        first_subregion: 0u32,
+        subregion_count: 0u32,
+        first_template: 0u32,
+        template_count: 0u32,
+    }) catch |_| {
+        assert(false)
+        return
+    }
+    let rw3: u32 = 10u32
+    let rh3: u32 = 8u32
+    for r3 in 0u32..3u32 {
+        let toff3 = u32.trunc(Vec.len(wb3.tiles))
+        for tx3 in 0u32..rw3 {
+            for py3 in 0u32..rh3 {
+                var cell3 = pworld.TileCell.air()
+                if (tx3 == 0u32) or (tx3 == (rw3 - 1u32)) or (py3 == 0u32) or (py3 >= (rh3 - 2u32)) {
+                    cell3.terrain = pworld.TERRAIN_SOLID
+                }
+                Vec.push(inout wb3.tiles, cell3)
+                Vec.push(inout wb3.terrain_prox, if cell3.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 2u8 })
+                Vec.push(inout wb3.aimap, if cell3.terrain == pworld.TERRAIN_SOLID { 0u8 } else { pworld.AIMAP_AIR_OPEN })
+            }
+        }
+        if r3 == 2u32 {
+            Vec.push(inout wb3.shelters, 2u32)
+        }
+        let rname3 = if r3 == 0u32 {
+            "OFFSCREEN_0_SU"
+        } else if r3 == 1u32 {
+            "SU_C04"
+        } else {
+            "SU_S01"
+        }
+        let rflags3 = if r3 == 2u32 {
+            pworld.ROOM_FLAG_IS_SHELTER | pworld.ROOM_FLAG_BORDER_SOLID
+        } else {
+            pworld.ROOM_FLAG_BORDER_SOLID
+        }
+        let _ = pworld.WorldPackBuilder.add_room(inout wb3, rname3, pworld.RoomEntry.{
+            name_off: 0u32,
+            name_len: 0u32,
+            region_idx: 0u32,
+            subregion_idx: 0xFFFF_FFFFu32,
+            width: rw3,
+            height: rh3,
+            water_level: -1i32,
+            default_water: -1i32,
+            flags: rflags3,
+            camera_first: 0u32,
+            camera_count: 0u32,
+            tile_offset: toff3,
+            tile_len: rw3 * rh3,
+            exit_first: 0u32,
+            exit_count: 0u32,
+            shortcut_first: 0u32,
+            shortcut_count: 0u32,
+            node_first: 0u32,
+            node_count: 0u32,
+            placed_obj_first: 0u32,
+            placed_obj_count: 0u32,
+            effect_first: 0u32,
+            effect_count: 0u32,
+            ambient_sound_first: 0u32,
+            ambient_sound_count: 0u32,
+            spawn_first: 0u32,
+            spawn_count: 0u32,
+            settings_template_idx: 0xFFFF_FFFFu32,
+            settings_idx: 0xFFFF_FFFFu32,
+            terrain_prox_offset: toff3,
+            aimap_offset: toff3,
+            reserved: 0u32,
+        }) catch |_| {
+            assert(false)
+            return
+        }
+    }
+    var sb3 = pscr.ScreenPackBuilder.new()
+    var dummy_rgba = Vec.[u8].with_capacity(64usize)
+    for _ in 0usize..64usize {
+        Vec.push(inout dummy_rgba, 128u8)
+    }
+    pscr.ScreenPackBuilder.add_rgba8_screen(inout sb3, "SU_C04", 0u32, 0u32, 4u32, 4u32, Vec.as_slice(dummy_rgba), codecs.M77Compression.Raw) catch |_| {
+        assert(false)
+        return
+    }
+    pscr.ScreenPackBuilder.add_rgba8_screen(inout sb3, "SU_S01", 0u32, 1u32, 4u32, 4u32, Vec.as_slice(dummy_rgba), codecs.M77Compression.Raw) catch |_| {
+        assert(false)
+        return
+    }
+    let ab3 = patlas.AtlasPackBuilder.new()
+    let aub3 = paudio.AudioPackBuilder.new()
+    let ib3 = pimg.ImagePackBuilder.new()
+    let wb3_buf = pworld.WorldPackBuilder.build(in wb3) catch |_| {
+        assert(false)
+        return
+    }
+    let ab3_buf = patlas.AtlasPackBuilder.build(in ab3) catch |_| {
+        assert(false)
+        return
+    }
+    let aub3_buf = paudio.AudioPackBuilder.build(in aub3) catch |_| {
+        assert(false)
+        return
+    }
+    let ib3_buf = pimg.ImagePackBuilder.build(in ib3) catch |_| {
+        assert(false)
+        return
+    }
+    let sb3_buf = pscr.ScreenPackBuilder.build(in sb3) catch |_| {
+        assert(false)
+        return
+    }
+    var sc3 = scen.Scenario.from_buffers(
+        move wb3_buf,
+        move ab3_buf,
+        move aub3_buf,
+        move ib3_buf,
+        move sb3_buf,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc3)
+    let empty_opts3 = ViewCliOptions.default_opts()
+    let w_story_real = load_story_from_menu_cfg(in sc3, in empty_opts3, rwsim.SlugcatClass.Survivor, in jopts, true)
+    assert(w_story_real.meta.player_room_idx == 1u32)
+    let w_exp_real = load_expedition_from_menu_cfg(in sc3, in empty_opts3, in ecfg, in jopts, true)
+    assert(w_exp_real.meta.player_room_idx == 2u32)
 }
