@@ -206,6 +206,45 @@ pub struct CachedGpuTexture {
 }
 
 const MAX_SCENE_IMAGE_SLOTS: usize = 48usize
+const STACK_LOWER_CAP: usize = 256usize
+const MAX_ATLAS_BATCH_STAGING_BYTES: u64 = 67108864u64 // 64 MiB per batched staging submit
+
+@flat
+struct StackLowerBuf {
+    bytes: [u8; 256],
+}
+
+fn has_ascii_upper(s: Str) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let b = s[i]
+        if (b >= 65u8) and (b <= 90u8) {
+            return true
+        }
+    }
+    false
+}
+
+fn lookup_cached_tex_noalloc(
+    in map: strmap.StrMap[CachedGpuTexture],
+    key: Str,
+) -> Option[CachedGpuTexture] needs Alloc {
+    if !has_ascii_upper(key) {
+        return strmap.StrMap.with_ref(in map, key, |in v| v)
+    }
+    let n = Slice.len(key)
+    if n <= STACK_LOWER_CAP {
+        var buf = StackLowerBuf.{ ..zeroed }
+        for i in 0usize..n {
+            let b = key[i]
+            buf.bytes[i] = if (b >= 65u8) and (b <= 90u8) { b + 32u8 } else { b }
+        }
+        let low_slice = Slice.sub(Slice.as_view(buf.bytes), 0usize, n)
+        return strmap.StrMap.with_ref(in map, low_slice, |in v| v)
+    }
+    let low = str_mod.to_ascii_lower(key)
+    strmap.StrMap.with_ref(in map, String.as_str(low), |in v| v)
+}
 
 struct SceneLruSlot {
     key: String,
@@ -244,14 +283,16 @@ impl SceneTextureCache {
         (self.title_tex.texture_id >= ct.TEX_DYNAMIC_BASE) and (self.title_tex.width > 0u32)
     }
 
-    fn touch_lru(inout self: Self, low_key: Str) {
-        self.lru_clock = self.lru_clock + 1u64
+    // Zero-allocation ASCII case-insensitive cache hit lookup against active LRU slots.
+    fn find_and_touch_lru_icase(inout self: Self, key: Str) -> Option[CachedGpuTexture] {
         for i in 0usize..Vec.len(self.lru_slots) {
-            if Str.eq(String.as_str(self.lru_slots[i].key), low_key) {
+            if str_mod.eq_ignore_ascii_case(String.as_str(self.lru_slots[i].key), key) {
+                self.lru_clock = self.lru_clock + 1u64
                 self.lru_slots[i].last_used = self.lru_clock
-                return
+                return .Some(self.lru_slots[i].tex)
             }
         }
+        .None
     }
 
     pub fn get_or_upload_image_ex(
@@ -262,18 +303,24 @@ impl SceneTextureCache {
         inout renderer: gpu_ren.VulkanStageRenderer,
         in dev: pgpu.GpuDevice,
     ) -> Option[CachedGpuTexture] needs Alloc {
-        let low = str_mod.to_ascii_lower(key)
-        let low_s = String.as_str(low)
-        match strmap.StrMap.with_ref(in self.images, low_s, |in v| v) {
+        // Fast path 1: zero-allocation ASCII case-insensitive hit in active LRU slots.
+        match Self.find_and_touch_lru_icase(inout self, key) {
+            .Some(hit) => { return .Some(hit) }
+            .None => {},
+        }
+        // Fast path 2: zero-allocation lookup for negative-cached or map-only entries.
+        match lookup_cached_tex_noalloc(in self.images, key) {
             .Some(hit) => {
                 if hit.texture_id >= ct.TEX_DYNAMIC_BASE {
-                    Self.touch_lru(inout self, low_s)
                     return .Some(hit)
                 }
                 return .None
             }
             .None => {},
         }
+        // Cache miss: allocate normalized lowercase key only on upload or negative-cache insert.
+        let low = str_mod.to_ascii_lower(key)
+        let low_s = String.as_str(low)
         let img = scen.Scenario.decode_image_rgba8(in scenario, key) catch |_| {
             let _ = strmap.StrMap.insert(inout self.images, low_s, CachedGpuTexture.{ texture_id: 0u32, width: 0u32, height: 0u32 })
             return .None
@@ -369,9 +416,7 @@ impl SceneTextureCache {
             .Some(i) => i,
             .None => { return .None }
         }
-        let low = str_mod.to_ascii_lower(page_name)
-        let low_s = String.as_str(low)
-        match strmap.StrMap.with_ref(in self.atlas_pages, low_s, |in v| v) {
+        match lookup_cached_tex_noalloc(in self.atlas_pages, page_name) {
             .Some(hit) => {
                 if hit.texture_id >= ct.TEX_DYNAMIC_BASE {
                     return .Some((page_idx, hit))
@@ -383,6 +428,8 @@ impl SceneTextureCache {
         if self.pool_full {
             return .None
         }
+        let low = str_mod.to_ascii_lower(page_name)
+        let low_s = String.as_str(low)
         let img = scen.Scenario.decode_atlas_page_rgba8(in scenario, page_idx) catch |_| {
             let _ = strmap.StrMap.insert(inout self.atlas_pages, low_s, CachedGpuTexture.{ texture_id: 0u32, width: 0u32, height: 0u32 })
             return .None
@@ -544,6 +591,105 @@ fn load_bmfont_for_key(
     }
 }
 
+fn flush_atlas_upload_chunk(
+    in batch: gpu_ren.AtlasUploadBatch,
+    in batch_pidxs: Vec[u32],
+    in scenario: scen.Scenario,
+    inout renderer: gpu_ren.VulkanStageRenderer,
+    in dev: pgpu.GpuDevice,
+    inout cache: SceneTextureCache,
+    inout aidx: stg.AtlasIndex,
+    inout font_atlas_tex: CachedGpuTexture,
+    inout font_atlas_page_idx: Option[u32],
+) needs Alloc {
+    let n = gpu_ren.AtlasUploadBatch.len(in batch)
+    if n == 0usize {
+        return
+    }
+    var batch_ok = true
+    var limit_hit = false
+    let uploaded_ids = gpu_ren.VulkanStageRenderer.upload_atlas_pages_batch(inout renderer, in dev, in batch) catch |e| {
+        batch_ok = false
+        match e {
+            .LimitExceeded => {
+                cache.pool_full = true
+                limit_hit = true
+            }
+            _ => {}
+        }
+        Vec.[u32].new()
+    }
+    if batch_ok {
+        let uploaded_n = Vec.len(uploaded_ids)
+        for bi in 0usize..uploaded_n {
+            let tid = uploaded_ids[bi]
+            let found_idx = batch_pidxs[bi]
+            let pname = patlas.AtlasPack.page_name(in scenario.atlases, found_idx) catch |_| { continue }
+            let ps = String.as_str(pname)
+            let low_nm = str_mod.to_ascii_lower(ps)
+            let tex = CachedGpuTexture.{
+                texture_id: tid,
+                width: batch.widths[bi],
+                height: batch.heights[bi],
+            }
+            let _ = strmap.StrMap.insert(inout cache.atlas_pages, String.as_str(low_nm), tex)
+            stg.AtlasIndex.add_atlas_page_elements(inout aidx, in scenario.atlases, found_idx, tid)
+            if str_mod.eq_ignore_ascii_case(ps, "fontAtlas") {
+                font_atlas_tex = tex
+                font_atlas_page_idx = Option.[u32].Some(found_idx)
+            }
+        }
+    } else if !limit_hit {
+        // Non-LimitExceeded batch error: fall back cleanly to per-page uploads so one malformed page never drops valid atlases/BMFonts.
+        let all_px = Vec.as_slice(batch.pixels)
+        for bi in 0usize..n {
+            let found_idx = batch_pidxs[bi]
+            let pname = patlas.AtlasPack.page_name(in scenario.atlases, found_idx) catch |_| { continue }
+            let ps = String.as_str(pname)
+            let low_nm = str_mod.to_ascii_lower(ps)
+            let src_off = batch.offsets[bi]
+            let src_len = batch.byte_lens[bi]
+            var page_ok = true
+            var page_limit = false
+            let tid = gpu_ren.VulkanStageRenderer.upload_atlas_page(
+                inout renderer,
+                in dev,
+                batch.widths[bi],
+                batch.heights[bi],
+                Slice.sub(all_px, src_off, src_off + src_len),
+            ) catch |e| {
+                page_ok = false
+                match e {
+                    .LimitExceeded => {
+                        cache.pool_full = true
+                        page_limit = true
+                    }
+                    _ => {}
+                }
+                0u32
+            }
+            if page_limit {
+                break
+            }
+            if page_ok and (tid >= ct.TEX_DYNAMIC_BASE) {
+                let tex = CachedGpuTexture.{
+                    texture_id: tid,
+                    width: batch.widths[bi],
+                    height: batch.heights[bi],
+                }
+                let _ = strmap.StrMap.insert(inout cache.atlas_pages, String.as_str(low_nm), tex)
+                stg.AtlasIndex.add_atlas_page_elements(inout aidx, in scenario.atlases, found_idx, tid)
+                if str_mod.eq_ignore_ascii_case(ps, "fontAtlas") {
+                    font_atlas_tex = tex
+                    font_atlas_page_idx = Option.[u32].Some(found_idx)
+                }
+            } else {
+                let _ = strmap.StrMap.insert(inout cache.atlas_pages, String.as_str(low_nm), CachedGpuTexture.{ texture_id: 0u32, width: 0u32, height: 0u32 })
+            }
+        }
+    }
+}
+
 // Uploads ALL Rain World Futile atlas pages (UI + creature/item/shortcut/MSC atlases), BMFonts (font, DisplayFont),
 // and MainMenu title illustrations once into VulkanStageRenderer and binds them onto Stage.
 pub fn sync_scenario_ui_assets(
@@ -564,19 +710,80 @@ pub fn sync_scenario_ui_assets(
 
     let total_pages = patlas.AtlasPack.page_count(in scenario.atlases)
     let page_limit = if total_pages > 32u32 { 32u32 } else { total_pages }
+    var remaining_slots = gpu_ren.VulkanStageRenderer.remaining_atlas_slots(in renderer)
+    var batch = gpu_ren.AtlasUploadBatch.with_capacity(usize.from(page_limit))
+    var batch_pidxs = Vec.[u32].with_capacity(usize.from(page_limit))
+    var chunk_bytes: u64 = 0u64
+
     for pidx in 0u32..page_limit {
         let pname = patlas.AtlasPack.page_name(in scenario.atlases, pidx) catch |_| { continue }
         let ps = String.as_str(pname)
-        match SceneTextureCache.get_or_upload_atlas_page(inout cache, in scenario, ps, inout renderer, in dev) {
-            .Some((found_idx, tex)) => {
-                stg.AtlasIndex.add_atlas_page_elements(inout aidx, in scenario.atlases, found_idx, tex.texture_id)
-                if str_mod.eq_ignore_ascii_case(ps, "fontAtlas") {
-                    font_atlas_tex = tex
-                    font_atlas_page_idx = Option.[u32].Some(found_idx)
+        match lookup_cached_tex_noalloc(in cache.atlas_pages, ps) {
+            .Some(hit) => {
+                if hit.texture_id >= ct.TEX_DYNAMIC_BASE {
+                    stg.AtlasIndex.add_atlas_page_elements(inout aidx, in scenario.atlases, pidx, hit.texture_id)
+                    if str_mod.eq_ignore_ascii_case(ps, "fontAtlas") {
+                        font_atlas_tex = hit
+                        font_atlas_page_idx = Option.[u32].Some(pidx)
+                    }
                 }
+                continue
             }
             .None => {},
         }
+        if cache.pool_full or (gpu_ren.AtlasUploadBatch.len(in batch) >= remaining_slots) {
+            cache.pool_full = true
+            continue
+        }
+        let img = scen.Scenario.decode_atlas_page_rgba8(in scenario, pidx) catch |_| {
+            let low_err = str_mod.to_ascii_lower(ps)
+            let _ = strmap.StrMap.insert(inout cache.atlas_pages, String.as_str(low_err), CachedGpuTexture.{ texture_id: 0u32, width: 0u32, height: 0u32 })
+            continue
+        }
+        if (img.width == 0u32) or (img.height == 0u32) {
+            continue
+        }
+        let page_bytes = u64.from(Vec.len(img.pixels))
+        if (!gpu_ren.AtlasUploadBatch.is_empty(in batch)) and ((chunk_bytes + page_bytes) > MAX_ATLAS_BATCH_STAGING_BYTES) {
+            flush_atlas_upload_chunk(
+                in batch,
+                in batch_pidxs,
+                in scenario,
+                inout renderer,
+                in dev,
+                inout cache,
+                inout aidx,
+                inout font_atlas_tex,
+                inout font_atlas_page_idx,
+            )
+            gpu_ren.AtlasUploadBatch.clear(inout batch)
+            Vec.clear(inout batch_pidxs)
+            chunk_bytes = 0u64
+            remaining_slots = gpu_ren.VulkanStageRenderer.remaining_atlas_slots(in renderer)
+            if cache.pool_full or (remaining_slots == 0usize) {
+                cache.pool_full = true
+                continue
+            }
+        }
+        gpu_ren.AtlasUploadBatch.push(inout batch, img.width, img.height, Vec.as_slice(img.pixels), false)
+        Vec.push(inout batch_pidxs, pidx)
+        chunk_bytes = chunk_bytes + page_bytes
+    }
+
+    if !gpu_ren.AtlasUploadBatch.is_empty(in batch) {
+        flush_atlas_upload_chunk(
+            in batch,
+            in batch_pidxs,
+            in scenario,
+            inout renderer,
+            in dev,
+            inout cache,
+            inout aidx,
+            inout font_atlas_tex,
+            inout font_atlas_page_idx,
+        )
+        gpu_ren.AtlasUploadBatch.clear(inout batch)
+        Vec.clear(inout batch_pidxs)
     }
     if stg.AtlasIndex.count(in aidx) > 0usize {
         stg.Stage.set_atlas(inout stage, move aidx)

@@ -14,10 +14,12 @@ import pack/images as pimg
 import pack/mmap/blob as mblob
 import pack/screens as pscr
 import std/collections/str_map as strmap
+import std/core as std_core
 import std/fs/ops as fs_ops
 import std/fs/path as fs_path
 import std/json as json
 import std/json/doc as jdoc
+import std/mem as mem
 import std/strconv as strconv
 import std/text/parse as tparse
 import std/text/str as str_mod
@@ -206,188 +208,497 @@ pub fn parse_futile_atlas_json(
     added
 }
 
-// Extracts Futile atlases from RainWorld_Data/resources.assets (+ .resS) AND loose StreamingAssets/mod atlases/.
-pub fn compile_atlases(in vfs: vfs_mod.LayeredVfs, inout ab: patlas.AtlasPackBuilder) needs Alloc fails cerr.CompilerError {
+struct LoadedResources {
+    res_bytes: Vec[u8],
+    ress_bytes: Vec[u8],
+    sf: usf.SerializedFile,
+    uver: ubtypes.UnityVersion,
+    ulim: uerr.UnityLimits,
+    tex_by_name: strmap.StrMap[usize],
+    futile_pages: strmap.StrMap[bool],
+    futile_packed: strmap.StrMap[bool],
+}
+
+// Immutable pre-loaded Unity resources.assets + resources.assets.resS shared across atlases and images.
+pub struct ResourcesContext {
+    // 0 or 1 element so callers can share an immutable `in` borrow across parallel tasks without moving.
+    loaded: Vec[LoadedResources],
+}
+
+impl ResourcesContext {
+    pub fn load(in vfs: vfs_mod.LayeredVfs) -> Self needs Alloc fails cerr.CompilerError {
+        var loaded = Vec.[LoadedResources].new()
+        let res_path = match vfs_mod.resolve_case_insensitive(vfs_mod.LayeredVfs.data_dir(in vfs), "resources.assets") {
+            .Some(p) => move p,
+            .None => { return Self.{ loaded: move loaded } }
+        }
+        let res_bytes = fs_ops.read_file(String.as_str(res_path)) catch |_| { fail cerr.CompilerError.IoError }
+        let ulim = make_large_unity_limits()
+        let sf = unity.parse_serialized_file_with_limits(Vec.as_slice(res_bytes), in ulim) catch |_| {
+            fail cerr.CompilerError.UnityError
+        }
+        let uver = ubtypes.UnityVersion.parse(String.as_str(sf.unity_version))
+        let ress_bytes = match vfs_mod.resolve_case_insensitive(
+            vfs_mod.LayeredVfs.data_dir(in vfs),
+            "resources.assets.resS",
+        ) {
+            .Some(rp) => fs_ops.read_file(String.as_str(rp)) catch |_| Vec.[u8].new(),
+            .None => Vec.[u8].new(),
+        }
+
+        var tex_by_name = strmap.StrMap.[usize].new()
+        var futile_pages = strmap.StrMap.[bool].new()
+        var futile_packed = strmap.StrMap.[bool].new()
+        let obj_count = usf.SerializedFile.object_count(in sf)
+        for i in 0usize..obj_count {
+            let cid = sf.objects[i].class_id
+            if cid == ucids.CLASS_TEXTURE2D {
+                let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
+                let tex = utex.Texture2DAsset.parse(ob, sf.big_endian, in uver, in ulim) catch |_| { continue }
+                let low = str_mod.to_ascii_lower(String.as_str(tex.name))
+                if (String.len(low) > 0usize) and (!strmap.StrMap.contains(in tex_by_name, String.as_str(low))) {
+                    let _ = strmap.StrMap.insert(inout tex_by_name, String.as_str(low), i)
+                }
+            } else if cid == ucids.CLASS_TEXT_ASSET {
+                let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
+                let ta = uts.TextAsset.parse(ob, sf.big_endian, in ulim) catch |_| { continue }
+                let script = Vec.as_slice(ta.script)
+                if str_mod.contains(script, "\"frames\"") {
+                    let low_page = str_mod.to_ascii_lower(String.as_str(ta.name))
+                    if String.len(low_page) > 0usize {
+                        let _ = strmap.StrMap.insert(inout futile_pages, String.as_str(low_page), true)
+                        let _ = strmap.StrMap.insert(inout futile_packed, String.as_str(low_page), true)
+                    }
+                    collect_futile_frame_stems(script, inout futile_packed)
+                }
+            }
+        }
+
+        Vec.push(inout loaded, LoadedResources.{
+            res_bytes: move res_bytes,
+            ress_bytes: move ress_bytes,
+            sf: move sf,
+            uver: uver,
+            ulim: ulim,
+            tex_by_name: move tex_by_name,
+            futile_pages: move futile_pages,
+            futile_packed: move futile_packed,
+        })
+        Self.{ loaded: move loaded }
+    }
+}
+
+struct LooseAtlasJob {
+    stem: String,
+    low_stem: String,
+    txt_abs: String,
+    png_abs: String,
+}
+
+struct AtlasPageEncoded {
+    name: String,
+    low_name: String,
+    width: u32,
+    height: u32,
+    png_bytes: Vec[u8],
+    atlas_json: String,
+}
+
+struct UnityAtlasJob {
+    name: String,
+    low_name: String,
+    ta_obj_idx: usize,
+    tex_obj_idx: usize,
+    ov_txt_abs: String,
+    ov_png_abs: String,
+}
+
+struct SinglePngAtlasJob {
+    stem: String,
+    low_stem: String,
+    png_abs: String,
+}
+
+struct SinglePngAtlasOut {
+    stem: String,
+    low_stem: String,
+    width: u32,
+    height: u32,
+    png_bytes: Vec[u8],
+}
+
+fn decode_unity_tex_to_png(in lr: LoadedResources, tex_idx: usize) -> Option[(u32, u32, Vec[u8])] needs Alloc {
+    let tob = usf.SerializedFile.object_bytes(in lr.sf, Vec.as_slice(lr.res_bytes), tex_idx) catch |_| {
+        return Option.[(u32, u32, Vec[u8])].None
+    }
+    let tex = utex.Texture2DAsset.parse(tob, lr.sf.big_endian, in lr.uver, in lr.ulim) catch |_| {
+        return Option.[(u32, u32, Vec[u8])].None
+    }
+    if (tex.width == 0u32) or
+        (tex.height == 0u32) or
+        (tex.width > lr.ulim.max_texture_dim) or
+        (tex.height > lr.ulim.max_texture_dim)
+    {
+        return Option.[(u32, u32, Vec[u8])].None
+    }
+    let rgba = if Vec.len(tex.image_data) > 0usize {
+        utex.Texture2DAsset.decode_rgba8(in tex, true, in lr.ulim) catch |_| {
+            return Option.[(u32, u32, Vec[u8])].None
+        }
+    } else {
+        utex.Texture2DAsset.decode_rgba8_from_external(in tex, Vec.as_slice(lr.ress_bytes), true, in lr.ulim) catch |_| {
+            return Option.[(u32, u32, Vec[u8])].None
+        }
+    }
+    let png = codecs.encode_png_rgba8(tex.width, tex.height, Vec.as_slice(rgba)) catch |_| {
+        return Option.[(u32, u32, Vec[u8])].None
+    }
+    Option.[(u32, u32, Vec[u8])].Some((tex.width, tex.height, move png))
+}
+
+fn run_loose_atlas_job(in job: LooseAtlasJob) -> Option[AtlasPageEncoded] needs Alloc {
+    let txt_content = fs_ops.read_to_string(String.as_str(job.txt_abs)) catch |_| {
+        return Option.[AtlasPageEncoded].None
+    }
+    if !str_mod.contains(String.as_str(txt_content), "\"frames\"") {
+        return Option.[AtlasPageEncoded].None
+    }
+    let png_bytes = fs_ops.read_file(String.as_str(job.png_abs)) catch |_| {
+        return Option.[AtlasPageEncoded].None
+    }
+    let info = pimg.probe_png_header(Vec.as_slice(png_bytes)) catch |_| {
+        return Option.[AtlasPageEncoded].None
+    }
+    Option.[AtlasPageEncoded].Some(AtlasPageEncoded.{
+        name: String.from_str(String.as_str(job.stem)),
+        low_name: String.from_str(String.as_str(job.low_stem)),
+        width: info.width,
+        height: info.height,
+        png_bytes: move png_bytes,
+        atlas_json: move txt_content,
+    })
+}
+
+fn run_loose_atlas_jobs_par(
+    jobs: view [LooseAtlasJob],
+    move out: view mut [Option[AtlasPageEncoded]],
+    task_budget: u32,
+) needs Alloc, Tasks {
+    var o = move out
+    let n = Slice.len(jobs)
+    if (n == 0usize) or (task_budget <= 1u32) or (n <= 1usize) {
+        for i in 0usize..n {
+            o[i] = run_loose_atlas_job(in jobs[i])
+        }
+        return
+    }
+    let mid = n / 2usize
+    let left_budget = task_budget / 2u32
+    let right_budget = task_budget - left_budget
+    let left_jobs = Slice.sub(jobs, 0usize, mid)
+    let right_jobs = Slice.sub(jobs, mid, n)
+    let (left_out, right_out) = Slice.split_at_mut(inout o, mid)
+    scope |s| {
+        let t_right = Scope.spawn(inout s, par || needs Alloc, Tasks {
+            run_loose_atlas_jobs_par(right_jobs, move right_out, right_budget)
+        })
+        run_loose_atlas_jobs_par(left_jobs, move left_out, left_budget)
+        Task.join(move t_right)
+    }
+}
+
+fn run_unity_atlas_job(in job: UnityAtlasJob, in lr: LoadedResources) -> Option[AtlasPageEncoded] needs Alloc {
+    var atlas_json = String.new()
+    if String.len(job.ov_txt_abs) > 0usize {
+        let txt_s = fs_ops.read_to_string(String.as_str(job.ov_txt_abs)) catch |_| String.new()
+        if str_mod.contains(String.as_str(txt_s), "\"frames\"") {
+            atlas_json = move txt_s
+        }
+    }
+    if String.len(atlas_json) == 0usize {
+        let ob = usf.SerializedFile.object_bytes(in lr.sf, Vec.as_slice(lr.res_bytes), job.ta_obj_idx) catch |_| {
+            return Option.[AtlasPageEncoded].None
+        }
+        let ta = uts.TextAsset.parse(ob, lr.sf.big_endian, in lr.ulim) catch |_| {
+            return Option.[AtlasPageEncoded].None
+        }
+        atlas_json = String.from_str(Vec.as_slice(ta.script))
+    }
+
+    if String.len(job.ov_png_abs) > 0usize {
+        let png_bytes = fs_ops.read_file(String.as_str(job.ov_png_abs)) catch |_| Vec.[u8].new()
+        if Vec.len(png_bytes) > 0usize {
+            let info = pimg.probe_png_header(Vec.as_slice(png_bytes)) catch |_| pimg.PngQuickInfo.{
+                width: 0u32,
+                height: 0u32,
+                bit_depth: 0u8,
+                color_type: 0u8,
+            }
+            if (info.width > 0u32) and (info.height > 0u32) {
+                return Option.[AtlasPageEncoded].Some(AtlasPageEncoded.{
+                    name: String.from_str(String.as_str(job.name)),
+                    low_name: String.from_str(String.as_str(job.low_name)),
+                    width: info.width,
+                    height: info.height,
+                    png_bytes: move png_bytes,
+                    atlas_json: move atlas_json,
+                })
+            }
+        }
+    }
+
+    if job.tex_obj_idx == usize.MAX {
+        return Option.[AtlasPageEncoded].None
+    }
+    match decode_unity_tex_to_png(in lr, job.tex_obj_idx) {
+        .Some((w, h, png)) => Option.[AtlasPageEncoded].Some(AtlasPageEncoded.{
+            name: String.from_str(String.as_str(job.name)),
+            low_name: String.from_str(String.as_str(job.low_name)),
+            width: w,
+            height: h,
+            png_bytes: move png,
+            atlas_json: move atlas_json,
+        }),
+        .None => Option.[AtlasPageEncoded].None,
+    }
+}
+
+fn run_unity_atlas_jobs_par(
+    jobs: view [UnityAtlasJob],
+    move out: view mut [Option[AtlasPageEncoded]],
+    in lr: LoadedResources,
+    task_budget: u32,
+) needs Alloc, Tasks {
+    var o = move out
+    let n = Slice.len(jobs)
+    if (n == 0usize) or (task_budget <= 1u32) or (n <= 1usize) {
+        for i in 0usize..n {
+            o[i] = run_unity_atlas_job(in jobs[i], in lr)
+        }
+        return
+    }
+    let mid = n / 2usize
+    let left_budget = task_budget / 2u32
+    let right_budget = task_budget - left_budget
+    let left_jobs = Slice.sub(jobs, 0usize, mid)
+    let right_jobs = Slice.sub(jobs, mid, n)
+    let (left_out, right_out) = Slice.split_at_mut(inout o, mid)
+    scope |s| {
+        let t_right = Scope.spawn(inout s, par || needs Alloc, Tasks {
+            run_unity_atlas_jobs_par(right_jobs, move right_out, in lr, right_budget)
+        })
+        run_unity_atlas_jobs_par(left_jobs, move left_out, in lr, left_budget)
+        Task.join(move t_right)
+    }
+}
+
+fn run_single_png_atlas_jobs_par(
+    jobs: view [SinglePngAtlasJob],
+    move out: view mut [Option[SinglePngAtlasOut]],
+    task_budget: u32,
+) needs Alloc, Tasks {
+    var o = move out
+    let n = Slice.len(jobs)
+    if (n == 0usize) or (task_budget <= 1u32) or (n <= 1usize) {
+        for i in 0usize..n {
+            let png_bytes = fs_ops.read_file(String.as_str(jobs[i].png_abs)) catch |_| { continue }
+            let info = pimg.probe_png_header(Vec.as_slice(png_bytes)) catch |_| { continue }
+            o[i] = Option.[SinglePngAtlasOut].Some(SinglePngAtlasOut.{
+                stem: String.from_str(String.as_str(jobs[i].stem)),
+                low_stem: String.from_str(String.as_str(jobs[i].low_stem)),
+                width: info.width,
+                height: info.height,
+                png_bytes: move png_bytes,
+            })
+        }
+        return
+    }
+    let mid = n / 2usize
+    let left_budget = task_budget / 2u32
+    let right_budget = task_budget - left_budget
+    let left_jobs = Slice.sub(jobs, 0usize, mid)
+    let right_jobs = Slice.sub(jobs, mid, n)
+    let (left_out, right_out) = Slice.split_at_mut(inout o, mid)
+    scope |s| {
+        let t_right = Scope.spawn(inout s, par || needs Alloc, Tasks {
+            run_single_png_atlas_jobs_par(right_jobs, move right_out, right_budget)
+        })
+        run_single_png_atlas_jobs_par(left_jobs, move left_out, left_budget)
+        Task.join(move t_right)
+    }
+}
+
+// Extracts Futile atlases from a pre-loaded ResourcesContext AND loose StreamingAssets/mod atlases/.
+pub fn compile_atlases_par(
+    in vfs: vfs_mod.LayeredVfs,
+    in res_ctx: ResourcesContext,
+    threads: u32,
+    inout ab: patlas.AtlasPackBuilder,
+) needs Alloc, Tasks fails cerr.CompilerError {
     var seen_pages = strmap.StrMap.[bool].new()
 
     // 1. Loose atlases/ across base + enabled mods (higher priority overrides).
-    let loose_txts = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, "atlases", ".txt")
+    let loose_txts = vfs_mod.LayeredVfs.collect_resolved_files(in vfs, "atlases", ".txt")
+    var loose_jobs = Vec.[LooseAtlasJob].new()
     for i in 0usize..Vec.len(loose_txts) {
-        let rel_txt = String.as_str(loose_txts[i])
+        let rel_txt = String.as_str(loose_txts[i].rel_path)
         let stem = match fs_path.file_stem(rel_txt) {
             .Some(s) => s,
             .None => { continue }
         }
         let low_stem = str_mod.to_ascii_lower(stem)
-        if strmap.StrMap.contains(in seen_pages, String.as_str(low_stem)) {
-            continue
-        }
         let rel_png = fs_path.with_extension(rel_txt, "png")
-        let txt_abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, rel_txt) {
-            .Some(p) => move p,
-            .None => { continue }
-        }
         let png_abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel_png)) {
             .Some(p) => move p,
             .None => { continue }
         }
-        let txt_content = fs_ops.read_to_string(String.as_str(txt_abs)) catch |_| { continue }
-        if !str_mod.contains(String.as_str(txt_content), "\"frames\"") {
+        Vec.push(inout loose_jobs, LooseAtlasJob.{
+            stem: String.from_str(stem),
+            low_stem: move low_stem,
+            txt_abs: String.from_str(String.as_str(loose_txts[i].abs_path)),
+            png_abs: move png_abs,
+        })
+    }
+    let n_loose = Vec.len(loose_jobs)
+    var loose_outs = Vec.[Option[AtlasPageEncoded]].with_capacity(n_loose)
+    for _ in 0usize..n_loose {
+        Vec.push(inout loose_outs, Option.[AtlasPageEncoded].None)
+    }
+    run_loose_atlas_jobs_par(Vec.as_slice(loose_jobs), Vec.as_mut_slice(inout loose_outs), threads)
+    for i in 0usize..n_loose {
+        var omut = Vec.as_mut_slice(inout loose_outs)
+        let page = match std_core.take_option(inout omut[i]) {
+            .Some(p) => move p,
+            .None => { continue }
+        }
+        let AtlasPageEncoded {
+            name: pname,
+            low_name: plow,
+            width: pw,
+            height: ph,
+            png_bytes: pbytes,
+            atlas_json: pjson,
+        } = move page
+        if strmap.StrMap.contains(in seen_pages, String.as_str(plow)) {
             continue
         }
-        let png_bytes = fs_ops.read_file(String.as_str(png_abs)) catch |_| { continue }
-        let info = pimg.probe_png_header(Vec.as_slice(png_bytes)) catch |_| { continue }
         let page_idx = patlas.AtlasPackBuilder.add_page(
             inout ab,
-            stem,
-            info.width,
-            info.height,
+            String.as_str(pname),
+            pw,
+            ph,
             patlas.ATLAS_FMT_PNG,
-            move png_bytes,
+            move pbytes,
         ) catch |_| { fail cerr.CompilerError.PackError }
-        let _ = parse_futile_atlas_json(String.as_str(txt_content), page_idx, inout ab) catch |_| 0u32
-        let _ = strmap.StrMap.insert(inout seen_pages, String.as_str(low_stem), true)
+        let _ = parse_futile_atlas_json(String.as_str(pjson), page_idx, inout ab) catch |_| 0u32
+        let _ = strmap.StrMap.insert(inout seen_pages, String.as_str(plow), true)
     }
 
     // 2. Unity resources.assets + resources.assets.resS (vanilla Futile atlases),
-    // honoring texture-only loose mod overrides in atlases/<name>.png (FAtlas.cs:111-160).
-    match vfs_mod.resolve_case_insensitive(vfs_mod.LayeredVfs.data_dir(in vfs), "resources.assets") {
-        .Some(res_path) => {
-            let res_bytes = fs_ops.read_file(String.as_str(res_path)) catch |_| { fail cerr.CompilerError.IoError }
-            let ulim = make_large_unity_limits()
-            let sf = unity.parse_serialized_file_with_limits(Vec.as_slice(res_bytes), in ulim) catch |_| {
-                fail cerr.CompilerError.UnityError
+    // honoring texture-only and metadata-only loose mod overrides in atlases/<name>.{png,txt}.
+    if Vec.len(res_ctx.loaded) > 0usize {
+        let obj_count = usf.SerializedFile.object_count(in res_ctx.loaded[0usize].sf)
+        var unity_jobs = Vec.[UnityAtlasJob].new()
+        for i in 0usize..obj_count {
+            if res_ctx.loaded[0usize].sf.objects[i].class_id != ucids.CLASS_TEXT_ASSET {
+                continue
             }
-            let uver = ubtypes.UnityVersion.parse(String.as_str(sf.unity_version))
-
-            let ress_bytes = match vfs_mod.resolve_case_insensitive(
-                vfs_mod.LayeredVfs.data_dir(in vfs),
-                "resources.assets.resS",
-            ) {
-                .Some(rp) => fs_ops.read_file(String.as_str(rp)) catch |_| Vec.[u8].new(),
-                .None => Vec.[u8].new(),
+            let ob = usf.SerializedFile.object_bytes(
+                in res_ctx.loaded[0usize].sf,
+                Vec.as_slice(res_ctx.loaded[0usize].res_bytes),
+                i,
+            ) catch |_| { continue }
+            let ta = uts.TextAsset.parse(ob, res_ctx.loaded[0usize].sf.big_endian, in res_ctx.loaded[0usize].ulim) catch |_| {
+                continue
             }
-
-            // Index all Texture2D objects by lowercased name.
-            var tex_by_name = strmap.StrMap.[usize].new()
-            let obj_count = usf.SerializedFile.object_count(in sf)
-            for i in 0usize..obj_count {
-                if sf.objects[i].class_id != ucids.CLASS_TEXTURE2D {
-                    continue
-                }
-                let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
-                let tex = utex.Texture2DAsset.parse(ob, sf.big_endian, in uver, in ulim) catch |_| { continue }
-                let low = str_mod.to_ascii_lower(String.as_str(tex.name))
-                if !strmap.StrMap.contains(in tex_by_name, String.as_str(low)) {
-                    let _ = strmap.StrMap.insert(inout tex_by_name, String.as_str(low), i)
-                }
+            let script = Vec.as_slice(ta.script)
+            if !str_mod.contains(script, "\"frames\"") {
+                continue
+            }
+            let low = str_mod.to_ascii_lower(String.as_str(ta.name))
+            if strmap.StrMap.contains(in seen_pages, String.as_str(low)) {
+                continue
             }
 
-            // Match every Futile JSON TextAsset with loose texture override or its Texture2D page.
-            for i in 0usize..obj_count {
-                if sf.objects[i].class_id != ucids.CLASS_TEXT_ASSET {
-                    continue
-                }
-                let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
-                let ta = uts.TextAsset.parse(ob, sf.big_endian, in ulim) catch |_| { continue }
-                let script = Vec.as_slice(ta.script)
-                if !str_mod.contains(script, "\"frames\"") {
-                    continue
-                }
-                let low = str_mod.to_ascii_lower(String.as_str(ta.name))
-                if strmap.StrMap.contains(in seen_pages, String.as_str(low)) {
-                    continue
-                }
-
-                // Check for metadata-only loose mod override at atlases/<name>.txt first (FAtlas.cs:111-160).
-                var ov_txt_rel = String.from_str("atlases/")
-                String.push_str(inout ov_txt_rel, String.as_str(ta.name))
-                String.push_str(inout ov_txt_rel, ".txt")
-                var ov_txt_owned = String.new()
-                match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(ov_txt_rel)) {
-                    .Some(ov_txt_abs) => {
-                        let txt_s = fs_ops.read_to_string(String.as_str(ov_txt_abs)) catch |_| String.new()
-                        if str_mod.contains(String.as_str(txt_s), "\"frames\"") {
-                            ov_txt_owned = move txt_s
-                        }
-                    }
-                    .None => {},
-                }
-                let atlas_script = if String.len(ov_txt_owned) > 0usize {
-                    String.as_str(ov_txt_owned)
-                } else {
-                    script
-                }
-
-                // Check for texture-only loose mod override at atlases/<name>.png first.
-                var ov_rel = String.from_str("atlases/")
-                String.push_str(inout ov_rel, String.as_str(ta.name))
-                String.push_str(inout ov_rel, ".png")
-                var used_override = false
-                match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(ov_rel)) {
-                    .Some(ov_abs) => {
-                        let png_bytes = fs_ops.read_file(String.as_str(ov_abs)) catch |_| Vec.[u8].new()
-                        if Vec.len(png_bytes) > 0usize {
-                            let info = pimg.probe_png_header(Vec.as_slice(png_bytes)) catch |_| pimg.PngQuickInfo.{
-                                width: 0u32,
-                                height: 0u32,
-                                bit_depth: 0u8,
-                                color_type: 0u8,
-                            }
-                            if (info.width > 0u32) and (info.height > 0u32) {
-                                let page_idx = patlas.AtlasPackBuilder.add_page(
-                                    inout ab,
-                                    String.as_str(ta.name),
-                                    info.width,
-                                    info.height,
-                                    patlas.ATLAS_FMT_PNG,
-                                    move png_bytes,
-                                ) catch |_| { fail cerr.CompilerError.PackError }
-                                let _ = parse_futile_atlas_json(atlas_script, page_idx, inout ab) catch |_| 0u32
-                                let _ = strmap.StrMap.insert(inout seen_pages, String.as_str(low), true)
-                                used_override = true
-                            }
-                        }
-                    }
-                    .None => {},
-                }
-                if used_override {
-                    continue
-                }
-
-                let tex_idx = match strmap.StrMap.get(in tex_by_name, String.as_str(low)) {
-                    .Some(v) => v,
-                    .None => { continue }
-                }
-                let tob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), tex_idx) catch |_| { continue }
-                let tex = utex.Texture2DAsset.parse(tob, sf.big_endian, in uver, in ulim) catch |_| { continue }
-                let rgba = if Vec.len(tex.image_data) > 0usize {
-                    utex.Texture2DAsset.decode_rgba8(in tex, true, in ulim) catch |_| { continue }
-                } else {
-                    utex.Texture2DAsset.decode_rgba8_from_external(in tex, Vec.as_slice(ress_bytes), true, in ulim) catch |_| {
-                        continue
-                    }
-                }
-                let png = codecs.encode_png_rgba8(tex.width, tex.height, Vec.as_slice(rgba)) catch |_| { continue }
-                let page_idx = patlas.AtlasPackBuilder.add_page(
-                    inout ab,
-                    String.as_str(ta.name),
-                    tex.width,
-                    tex.height,
-                    patlas.ATLAS_FMT_PNG,
-                    move png,
-                ) catch |_| { fail cerr.CompilerError.PackError }
-                let _ = parse_futile_atlas_json(atlas_script, page_idx, inout ab) catch |_| 0u32
-                let _ = strmap.StrMap.insert(inout seen_pages, String.as_str(low), true)
+            var ov_txt_rel = String.from_str("atlases/")
+            String.push_str(inout ov_txt_rel, String.as_str(ta.name))
+            String.push_str(inout ov_txt_rel, ".txt")
+            let ov_txt_abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(ov_txt_rel)) {
+                .Some(p) => move p,
+                .None => String.new(),
             }
+
+            var ov_rel = String.from_str("atlases/")
+            String.push_str(inout ov_rel, String.as_str(ta.name))
+            String.push_str(inout ov_rel, ".png")
+            let ov_png_abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(ov_rel)) {
+                .Some(p) => move p,
+                .None => String.new(),
+            }
+
+            let tex_idx = match strmap.StrMap.get(in res_ctx.loaded[0usize].tex_by_name, String.as_str(low)) {
+                .Some(v) => v,
+                .None => usize.MAX,
+            }
+            if (String.len(ov_png_abs) == 0usize) and (tex_idx == usize.MAX) {
+                continue
+            }
+            Vec.push(inout unity_jobs, UnityAtlasJob.{
+                name: String.from_str(String.as_str(ta.name)),
+                low_name: move low,
+                ta_obj_idx: i,
+                tex_obj_idx: tex_idx,
+                ov_txt_abs: move ov_txt_abs,
+                ov_png_abs: move ov_png_abs,
+            })
         }
-        .None => {},
+
+        let n_unity = Vec.len(unity_jobs)
+        var unity_outs = Vec.[Option[AtlasPageEncoded]].with_capacity(n_unity)
+        for _ in 0usize..n_unity {
+            Vec.push(inout unity_outs, Option.[AtlasPageEncoded].None)
+        }
+        run_unity_atlas_jobs_par(
+            Vec.as_slice(unity_jobs),
+            Vec.as_mut_slice(inout unity_outs),
+            in res_ctx.loaded[0usize],
+            threads,
+        )
+        for i in 0usize..n_unity {
+            var omut = Vec.as_mut_slice(inout unity_outs)
+            let page = match std_core.take_option(inout omut[i]) {
+                .Some(p) => move p,
+                .None => { continue }
+            }
+            let AtlasPageEncoded {
+                name: pname,
+                low_name: plow,
+                width: pw,
+                height: ph,
+                png_bytes: pbytes,
+                atlas_json: pjson,
+            } = move page
+            if strmap.StrMap.contains(in seen_pages, String.as_str(plow)) {
+                continue
+            }
+            let page_idx = patlas.AtlasPackBuilder.add_page(
+                inout ab,
+                String.as_str(pname),
+                pw,
+                ph,
+                patlas.ATLAS_FMT_PNG,
+                move pbytes,
+            ) catch |_| { fail cerr.CompilerError.PackError }
+            let _ = parse_futile_atlas_json(String.as_str(pjson), page_idx, inout ab) catch |_| 0u32
+            let _ = strmap.StrMap.insert(inout seen_pages, String.as_str(plow), true)
+        }
     }
 
     // 3. Remaining loose single-image PNGs in atlases/ without a companion .txt (FAtlas.CreateAtlasFromSingleImage).
-    let loose_pngs = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, "atlases", ".png")
+    let loose_pngs = vfs_mod.LayeredVfs.collect_resolved_files(in vfs, "atlases", ".png")
+    var single_jobs = Vec.[SinglePngAtlasJob].new()
     for i in 0usize..Vec.len(loose_pngs) {
-        let rel_png = String.as_str(loose_pngs[i])
+        let rel_png = String.as_str(loose_pngs[i].rel_path)
         let stem = match fs_path.file_stem(rel_png) {
             .Some(s) => s,
             .None => { continue }
@@ -396,41 +707,69 @@ pub fn compile_atlases(in vfs: vfs_mod.LayeredVfs, inout ab: patlas.AtlasPackBui
         if strmap.StrMap.contains(in seen_pages, String.as_str(low_stem)) {
             continue
         }
-        let png_abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, rel_png) {
-            .Some(p) => move p,
+        Vec.push(inout single_jobs, SinglePngAtlasJob.{
+            stem: String.from_str(stem),
+            low_stem: move low_stem,
+            png_abs: String.from_str(String.as_str(loose_pngs[i].abs_path)),
+        })
+    }
+    let n_single = Vec.len(single_jobs)
+    var single_outs = Vec.[Option[SinglePngAtlasOut]].with_capacity(n_single)
+    for _ in 0usize..n_single {
+        Vec.push(inout single_outs, Option.[SinglePngAtlasOut].None)
+    }
+    run_single_png_atlas_jobs_par(Vec.as_slice(single_jobs), Vec.as_mut_slice(inout single_outs), threads)
+    for i in 0usize..n_single {
+        var omut = Vec.as_mut_slice(inout single_outs)
+        let item = match std_core.take_option(inout omut[i]) {
+            .Some(v) => move v,
             .None => { continue }
         }
-        let png_bytes = fs_ops.read_file(String.as_str(png_abs)) catch |_| { continue }
-        let info = pimg.probe_png_header(Vec.as_slice(png_bytes)) catch |_| { continue }
+        let SinglePngAtlasOut {
+            stem: istem,
+            low_stem: ilow,
+            width: iw,
+            height: ih,
+            png_bytes: ibytes,
+        } = move item
+        if strmap.StrMap.contains(in seen_pages, String.as_str(ilow)) {
+            continue
+        }
         let page_idx = patlas.AtlasPackBuilder.add_page(
             inout ab,
-            stem,
-            info.width,
-            info.height,
+            String.as_str(istem),
+            iw,
+            ih,
             patlas.ATLAS_FMT_PNG,
-            move png_bytes,
+            move ibytes,
         ) catch |_| { fail cerr.CompilerError.PackError }
         patlas.AtlasPackBuilder.add_element(
             inout ab,
-            stem,
+            String.as_str(istem),
             page_idx,
             0u32,
             0u32,
-            info.width,
-            info.height,
+            iw,
+            ih,
             0u32,
             0u32,
-            info.width,
-            info.height,
-            info.width,
-            info.height,
+            iw,
+            ih,
+            iw,
+            ih,
             0.5f32,
             0.5f32,
             false,
             false,
         ) catch |_| { fail cerr.CompilerError.PackError }
-        let _ = strmap.StrMap.insert(inout seen_pages, String.as_str(low_stem), true)
+        let _ = strmap.StrMap.insert(inout seen_pages, String.as_str(ilow), true)
     }
+}
+
+// Extracts Futile atlases from RainWorld_Data/resources.assets (+ .resS) AND loose StreamingAssets/mod atlases/.
+pub fn compile_atlases(in vfs: vfs_mod.LayeredVfs, inout ab: patlas.AtlasPackBuilder) needs Alloc, Tasks fails cerr.CompilerError {
+    let res_ctx = ResourcesContext.load(in vfs)?
+    compile_atlases_par(in vfs, in res_ctx, 1u32, inout ab)?
 }
 
 fn detect_audio_format(payload: view [u8], unity_fmt: i32) -> u8 {
@@ -454,20 +793,38 @@ fn detect_audio_format(payload: view [u8], unity_fmt: i32) -> u8 {
     paudio.AUDIO_FMT_UNKNOWN
 }
 
-fn extract_audio_bundle(
-    in vfs: vfs_mod.LayeredVfs,
-    bundle_rel: Str,
+struct ExtractedAudioClip {
+    name: String,
+    fmt: u8,
     category: u8,
-    inout aub: paudio.AudioPackBuilder,
-) needs Alloc fails cerr.CompilerError {
-    let bpath = match vfs_mod.LayeredVfs.resolve_file(in vfs, bundle_rel) {
-        .Some(p) => move p,
-        .None => { return }
+    channels: u8,
+    bits_per_sample: u8,
+    sample_rate: u32,
+    duration_ms: u32,
+    payload: Vec[u8],
+}
+
+struct AudioBundleJob {
+    bundle_abs: String,
+    category: u8,
+}
+
+struct AudioBundleOut {
+    failure: Option[cerr.CompilerError],
+    clips: Vec[ExtractedAudioClip],
+}
+
+fn extract_audio_bundle_to_vec(bundle_abs: Str, category: u8) -> AudioBundleOut needs Alloc {
+    var clips = Vec.[ExtractedAudioClip].new()
+    if Slice.len(bundle_abs) == 0usize {
+        return AudioBundleOut.{ failure: Option.[cerr.CompilerError].None, clips: move clips }
     }
-    let raw = fs_ops.read_file(String.as_str(bpath)) catch |_| { fail cerr.CompilerError.IoError }
+    let raw = fs_ops.read_file(bundle_abs) catch |_| {
+        return AudioBundleOut.{ failure: Option.[cerr.CompilerError].Some(cerr.CompilerError.IoError), clips: move clips }
+    }
     let ulim = make_large_unity_limits()
     let bundle = unity.parse_bundle_with_limits(Vec.as_slice(raw), in ulim) catch |_| {
-        fail cerr.CompilerError.UnityError
+        return AudioBundleOut.{ failure: Option.[cerr.CompilerError].Some(cerr.CompilerError.UnityError), clips: move clips }
     }
 
     let ncount = ufs.UnityBundle.node_count(in bundle)
@@ -509,18 +866,48 @@ fn extract_audio_bundle(
             } else {
                 0u32
             }
-            let _ = paudio.AudioPackBuilder.add_clip(
-                inout aub,
-                String.as_str(clip.name),
-                fmt,
-                category,
-                ch,
-                bps,
-                sr,
-                ms,
-                move payload,
-            ) catch |_| { fail cerr.CompilerError.PackError }
+            Vec.push(inout clips, ExtractedAudioClip.{
+                name: String.from_str(String.as_str(clip.name)),
+                fmt: fmt,
+                category: category,
+                channels: ch,
+                bits_per_sample: bps,
+                sample_rate: sr,
+                duration_ms: ms,
+                payload: move payload,
+            })
         }
+    }
+    AudioBundleOut.{ failure: Option.[cerr.CompilerError].None, clips: move clips }
+}
+
+fn extract_audio_bundles_par(
+    jobs: view [AudioBundleJob],
+    move out: view mut [Option[AudioBundleOut]],
+    task_budget: u32,
+) needs Alloc, Tasks {
+    var o = move out
+    let n = Slice.len(jobs)
+    if (n == 0usize) or (task_budget <= 1u32) or (n <= 1usize) {
+        for i in 0usize..n {
+            o[i] = Option.[AudioBundleOut].Some(
+                extract_audio_bundle_to_vec(String.as_str(jobs[i].bundle_abs), jobs[i].category),
+            )
+        }
+        return
+    }
+    let mid = n / 2usize
+    let left_budget = task_budget / 2u32
+    let right_budget = task_budget - left_budget
+    let left_jobs = Slice.sub(jobs, 0usize, mid)
+    let right_jobs = Slice.sub(jobs, mid, n)
+    let (left_out, right_out) = Slice.split_at_mut(inout o, mid)
+    scope |s| {
+        let t_right = Scope.spawn(inout s, par || needs Alloc, Tasks {
+            extract_audio_bundles_par(right_jobs, move right_out, right_budget)
+        })
+        extract_audio_bundles_par(left_jobs, move left_out, left_budget)
+        Task.join(move t_right)
     }
 }
 
@@ -1077,19 +1464,16 @@ fn scan_loose_audio_dir(
     cat: u8,
     inout aub: paudio.AudioPackBuilder,
 ) needs Alloc fails cerr.CompilerError {
-    let files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, rel_dir, ext)
+    let files = vfs_mod.LayeredVfs.collect_resolved_files(in vfs, rel_dir, ext)
     for i in 0usize..Vec.len(files) {
-        let rel = String.as_str(files[i])
-        let abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, rel) {
-            .Some(p) => move p,
-            .None => { continue }
-        }
-        let meta = fs_ops.stat(String.as_str(abs)) catch |_| { continue }
+        let rel = String.as_str(files[i].rel_path)
+        let abs = String.as_str(files[i].abs_path)
+        let meta = fs_ops.stat(abs) catch |_| { continue }
         // Skip 0-byte stubs whose actual audio lives inside AssetBundles.
         if meta.size == 0u64 {
             continue
         }
-        let bytes = fs_ops.read_file(String.as_str(abs)) catch |_| { continue }
+        let bytes = fs_ops.read_file(abs) catch |_| { continue }
         let stem = match fs_path.file_stem(rel) {
             .Some(s) => s,
             .None => { continue }
@@ -1108,11 +1492,12 @@ fn scan_loose_audio_dir(
     }
 }
 
-pub fn compile_audio(
+pub fn compile_audio_par(
     in vfs: vfs_mod.LayeredVfs,
     skip_audio_payloads: bool,
+    threads: u32,
     inout aub: paudio.AudioPackBuilder,
-) needs Alloc fails cerr.CompilerError {
+) needs Alloc, Tasks fails cerr.CompilerError {
     if !skip_audio_payloads {
         // 1. Scan non-zero loose mod/override audio files first so mod overrides win over AssetBundles.
         // Scan loadedsoundeffects/ambient before loadedsoundeffects so ambient clips keep AUDIO_CAT_AMBIENT.
@@ -1124,11 +1509,92 @@ pub fn compile_audio(
         scan_loose_audio_dir(in vfs, "music/songs", ".mp3", paudio.AUDIO_FMT_MP3, paudio.AUDIO_CAT_MUSIC_SONG, inout aub)?
         scan_loose_audio_dir(in vfs, "music/songs", ".ogg", paudio.AUDIO_FMT_OGG_VORBIS, paudio.AUDIO_CAT_MUSIC_SONG, inout aub)?
 
-        // 2. Extract AssetBundle AudioClips (loadedsoundeffects, ambient, procedural music, songs).
-        extract_audio_bundle(in vfs, "AssetBundles/loadedsoundeffects", paudio.AUDIO_CAT_SFX, inout aub)?
-        extract_audio_bundle(in vfs, "AssetBundles/loadedsoundeffects_ambient", paudio.AUDIO_CAT_AMBIENT, inout aub)?
-        extract_audio_bundle(in vfs, "AssetBundles/music_procedural", paudio.AUDIO_CAT_MUSIC_PROC, inout aub)?
-        extract_audio_bundle(in vfs, "AssetBundles/music_songs", paudio.AUDIO_CAT_MUSIC_SONG, inout aub)?
+        // 2. Extract AssetBundle AudioClips in parallel, committing sequentially in deterministic bundle order.
+        let bundle_rels: [Str; 4] = [
+            "AssetBundles/loadedsoundeffects",
+            "AssetBundles/loadedsoundeffects_ambient",
+            "AssetBundles/music_procedural",
+            "AssetBundles/music_songs",
+        ]
+        let bundle_cats: [u8; 4] = [
+            paudio.AUDIO_CAT_SFX,
+            paudio.AUDIO_CAT_AMBIENT,
+            paudio.AUDIO_CAT_MUSIC_PROC,
+            paudio.AUDIO_CAT_MUSIC_SONG,
+        ]
+        var bjobs = Vec.[AudioBundleJob].with_capacity(4usize)
+        for bi in 0usize..4usize {
+            let babs = match vfs_mod.LayeredVfs.resolve_file(in vfs, bundle_rels[bi]) {
+                .Some(p) => move p,
+                .None => String.new(),
+            }
+            Vec.push(inout bjobs, AudioBundleJob.{
+                bundle_abs: move babs,
+                category: bundle_cats[bi],
+            })
+        }
+        var bouts = Vec.[Option[AudioBundleOut]].with_capacity(4usize)
+        for _ in 0usize..4usize {
+            Vec.push(inout bouts, Option.[AudioBundleOut].None)
+        }
+        extract_audio_bundles_par(Vec.as_slice(bjobs), Vec.as_mut_slice(inout bouts), threads)
+        for bi in 0usize..4usize {
+            var bmut = Vec.as_mut_slice(inout bouts)
+            let bout = match std_core.take_option(inout bmut[bi]) {
+                .Some(v) => move v,
+                .None => { continue }
+            }
+            let AudioBundleOut { failure: berr, clips: mut_clips } = move bout
+            match berr {
+                .Some(e) => { fail e }
+                .None => {},
+            }
+            var clips = move mut_clips
+            let clen = Vec.len(clips)
+            var c_opts = Vec.[Option[ExtractedAudioClip]].with_capacity(clen)
+            var ci = clen
+            loop {
+                if ci == 0usize {
+                    break
+                }
+                ci = ci - 1usize
+                Vec.push(inout c_opts, Vec.pop(inout clips))
+            }
+            var ri = clen
+            loop {
+                if ri == 0usize {
+                    break
+                }
+                ri = ri - 1usize
+                var cmut = Vec.as_mut_slice(inout c_opts)
+                match std_core.take_option(inout cmut[ri]) {
+                    .Some(c) => {
+                        let ExtractedAudioClip {
+                            name: cname,
+                            fmt: cfmt,
+                            category: ccat,
+                            channels: cch,
+                            bits_per_sample: cbps,
+                            sample_rate: csr,
+                            duration_ms: cms,
+                            payload: cpay,
+                        } = move c
+                        let _ = paudio.AudioPackBuilder.add_clip(
+                            inout aub,
+                            String.as_str(cname),
+                            cfmt,
+                            ccat,
+                            cch,
+                            cbps,
+                            csr,
+                            cms,
+                            move cpay,
+                        ) catch |_| { fail cerr.CompilerError.PackError }
+                    }
+                    .None => {},
+                }
+            }
+        }
 
         // 3. Fallback to loose external soundeffects/ after AssetBundles (SoundLoader.cs:732-756, 1060-1120).
         scan_loose_audio_dir(in vfs, "soundeffects/ambient", ".ogg", paudio.AUDIO_FMT_OGG_VORBIS, paudio.AUDIO_CAT_AMBIENT, inout aub)?
@@ -1137,16 +1603,16 @@ pub fn compile_audio(
         scan_loose_audio_dir(in vfs, "soundeffects", ".ogg", paudio.AUDIO_FMT_OGG_VORBIS, paudio.AUDIO_CAT_SFX, inout aub)?
     }
 
-    // 3. Parse soundeffects/sounds.txt (always parsed, even when --skip-audio skips raw audio payloads).
+    // 4. Parse soundeffects/sounds.txt (always parsed, even when --skip-audio skips raw audio payloads).
     match vfs_mod.LayeredVfs.read_merged_text(in vfs, "soundeffects/sounds.txt") {
         .Some(stxt) => parse_sounds_txt(String.as_str(stxt), inout aub)?,
         .None => {},
     }
 
-    // 4. Parse music/procedural/*.txt.
-    let pm_files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, "music/procedural", ".txt")
+    // 5. Parse music/procedural/*.txt.
+    let pm_files = vfs_mod.LayeredVfs.collect_resolved_files(in vfs, "music/procedural", ".txt")
     for i in 0usize..Vec.len(pm_files) {
-        let rel = String.as_str(pm_files[i])
+        let rel = String.as_str(pm_files[i].rel_path)
         let reg = match fs_path.file_stem(rel) {
             .Some(s) => s,
             .None => { continue }
@@ -1158,27 +1624,79 @@ pub fn compile_audio(
     }
 }
 
-fn pack_image_category(
+pub fn compile_audio(
+    in vfs: vfs_mod.LayeredVfs,
+    skip_audio_payloads: bool,
+    inout aub: paudio.AudioPackBuilder,
+) needs Alloc, Tasks fails cerr.CompilerError {
+    compile_audio_par(in vfs, skip_audio_payloads, 1u32, inout aub)?
+}
+
+struct LoosePngJob {
+    key: String,
+    abs_path: String,
+    category: u8,
+}
+
+struct LoosePngOut {
+    png_bytes: Vec[u8],
+}
+
+fn collect_image_category_jobs(
     in vfs: vfs_mod.LayeredVfs,
     rel_dir: Str,
+    name_prefix_lower: Str,
     category: u8,
-    inout ib: pimg.ImagePackBuilder,
-) needs Alloc fails cerr.CompilerError {
-    let files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, rel_dir, ".png")
+    inout jobs: Vec[LoosePngJob],
+) needs Alloc {
+    let files = vfs_mod.LayeredVfs.collect_resolved_files_with_name_prefix(
+        in vfs,
+        rel_dir,
+        name_prefix_lower,
+        ".png",
+    )
     for i in 0usize..Vec.len(files) {
-        let rel = String.as_str(files[i])
-        let abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, rel) {
-            .Some(p) => move p,
-            .None => { continue }
-        }
-        let png_bytes = fs_ops.read_file(String.as_str(abs)) catch |_| { continue }
-        // Normalize key by removing trailing .png.
-        let key = if (Slice.len(rel) > 4usize) and (str_mod.ends_with(rel, ".png") or str_mod.ends_with(rel, ".PNG")) {
+        let rel = String.as_str(files[i].rel_path)
+        let key = if (Slice.len(rel) > 4usize) and str_mod.eq_ignore_ascii_case(Slice.sub(rel, Slice.len(rel) - 4usize, Slice.len(rel)), ".png") {
             Slice.sub(rel, 0usize, Slice.len(rel) - 4usize)
         } else {
             rel
         }
-        pimg.ImagePackBuilder.add_png(inout ib, key, category, move png_bytes) catch |_| { continue }
+        Vec.push(inout jobs, LoosePngJob.{
+            key: String.from_str(key),
+            abs_path: String.from_str(String.as_str(files[i].abs_path)),
+            category: category,
+        })
+    }
+}
+
+fn read_validate_loose_pngs_par(
+    jobs: view [LoosePngJob],
+    move out: view mut [Option[LoosePngOut]],
+    task_budget: u32,
+) needs Alloc, Tasks {
+    var o = move out
+    let n = Slice.len(jobs)
+    if (n == 0usize) or (task_budget <= 1u32) or (n <= 1usize) {
+        for i in 0usize..n {
+            let png_bytes = fs_ops.read_file(String.as_str(jobs[i].abs_path)) catch |_| { continue }
+            let _ = pimg.probe_png_header(Vec.as_slice(png_bytes)) catch |_| { continue }
+            o[i] = Option.[LoosePngOut].Some(LoosePngOut.{ png_bytes: move png_bytes })
+        }
+        return
+    }
+    let mid = n / 2usize
+    let left_budget = task_budget / 2u32
+    let right_budget = task_budget - left_budget
+    let left_jobs = Slice.sub(jobs, 0usize, mid)
+    let right_jobs = Slice.sub(jobs, mid, n)
+    let (left_out, right_out) = Slice.split_at_mut(inout o, mid)
+    scope |s| {
+        let t_right = Scope.spawn(inout s, par || needs Alloc, Tasks {
+            read_validate_loose_pngs_par(right_jobs, move right_out, right_budget)
+        })
+        read_validate_loose_pngs_par(left_jobs, move left_out, left_budget)
+        Task.join(move t_right)
     }
 }
 
@@ -1186,9 +1704,14 @@ fn pack_scene_metadata(
     in vfs: vfs_mod.LayeredVfs,
     inout ib: pimg.ImagePackBuilder,
 ) needs Alloc fails cerr.CompilerError {
-    let files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, "scenes", ".txt")
+    let files = vfs_mod.LayeredVfs.collect_resolved_files_with_name_prefix(
+        in vfs,
+        "scenes",
+        "positions.txt",
+        ".txt",
+    )
     for i in 0usize..Vec.len(files) {
-        let rel = String.as_str(files[i])
+        let rel = String.as_str(files[i].rel_path)
         let fname = match fs_path.file_name(rel) {
             .Some(f) => f,
             .None => { continue }
@@ -1279,64 +1802,84 @@ fn collect_futile_frame_stems(json_text: Str, inout out: strmap.StrMap[bool]) ne
     }
 }
 
-fn compile_bmfonts_from_resources(
-    in vfs: vfs_mod.LayeredVfs,
-    inout ib: pimg.ImagePackBuilder,
-) needs Alloc fails cerr.CompilerError {
-    let res_path = match vfs_mod.resolve_case_insensitive(vfs_mod.LayeredVfs.data_dir(in vfs), "resources.assets") {
-        .Some(p) => move p,
-        .None => { return }
-    }
-    let res_bytes = fs_ops.read_file(String.as_str(res_path)) catch |_| { fail cerr.CompilerError.IoError }
-    let ulim = make_large_unity_limits()
-    let sf = unity.parse_serialized_file_with_limits(Vec.as_slice(res_bytes), in ulim) catch |_| {
-        fail cerr.CompilerError.UnityError
-    }
-    let uver = ubtypes.UnityVersion.parse(String.as_str(sf.unity_version))
-    let ress_bytes = match vfs_mod.resolve_case_insensitive(
-        vfs_mod.LayeredVfs.data_dir(in vfs),
-        "resources.assets.resS",
-    ) {
-        .Some(rp) => fs_ops.read_file(String.as_str(rp)) catch |_| Vec.[u8].new(),
-        .None => Vec.[u8].new(),
-    }
+struct ResTexEncodeJob {
+    tex_obj_idx: usize,
+    key: String,
+    category: u8,
+}
 
-    var tex_by_name = strmap.StrMap.[usize].new()
-    var futile_pages = strmap.StrMap.[bool].new()
-    var futile_packed = strmap.StrMap.[bool].new()
-    let obj_count = usf.SerializedFile.object_count(in sf)
-    for i in 0usize..obj_count {
-        if sf.objects[i].class_id == ucids.CLASS_TEXTURE2D {
-            let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
-            let tex = utex.Texture2DAsset.parse(ob, sf.big_endian, in uver, in ulim) catch |_| { continue }
-            let low = str_mod.to_ascii_lower(String.as_str(tex.name))
-            if (String.len(low) > 0usize) and (!strmap.StrMap.contains(in tex_by_name, String.as_str(low))) {
-                let _ = strmap.StrMap.insert(inout tex_by_name, String.as_str(low), i)
-            }
-        } else if sf.objects[i].class_id == ucids.CLASS_TEXT_ASSET {
-            let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
-            let ta = uts.TextAsset.parse(ob, sf.big_endian, in ulim) catch |_| { continue }
-            let script = Vec.as_slice(ta.script)
-            if str_mod.contains(script, "\"frames\"") {
-                let low_page = str_mod.to_ascii_lower(String.as_str(ta.name))
-                if String.len(low_page) > 0usize {
-                    let _ = strmap.StrMap.insert(inout futile_pages, String.as_str(low_page), true)
-                    let _ = strmap.StrMap.insert(inout futile_packed, String.as_str(low_page), true)
+struct ResTexEncodedOut {
+    png_bytes: Vec[u8],
+}
+
+struct BmFontRecord {
+    fkey: String,
+    script: Vec[u8],
+    // Index into ResTexEncodeJob list for standalone font page, or usize.MAX if none.
+    page_job_idx: usize,
+}
+
+fn encode_res_textures_par(
+    jobs: view [ResTexEncodeJob],
+    move out: view mut [Option[ResTexEncodedOut]],
+    in lr: LoadedResources,
+    task_budget: u32,
+) needs Alloc, Tasks {
+    var o = move out
+    let n = Slice.len(jobs)
+    if (n == 0usize) or (task_budget <= 1u32) or (n <= 1usize) {
+        for i in 0usize..n {
+            match decode_unity_tex_to_png(in lr, jobs[i].tex_obj_idx) {
+                .Some((_, _, png)) => {
+                    o[i] = Option.[ResTexEncodedOut].Some(ResTexEncodedOut.{ png_bytes: move png })
                 }
-                collect_futile_frame_stems(script, inout futile_packed)
+                .None => {},
             }
         }
+        return
     }
+    let mid = n / 2usize
+    let left_budget = task_budget / 2u32
+    let right_budget = task_budget - left_budget
+    let left_jobs = Slice.sub(jobs, 0usize, mid)
+    let right_jobs = Slice.sub(jobs, mid, n)
+    let (left_out, right_out) = Slice.split_at_mut(inout o, mid)
+    scope |s| {
+        let t_right = Scope.spawn(inout s, par || needs Alloc, Tasks {
+            encode_res_textures_par(right_jobs, move right_out, in lr, right_budget)
+        })
+        encode_res_textures_par(left_jobs, move left_out, in lr, left_budget)
+        Task.join(move t_right)
+    }
+}
 
+fn compile_bmfonts_from_resources_par(
+    in res_ctx: ResourcesContext,
+    threads: u32,
+    inout ib: pimg.ImagePackBuilder,
+) needs Alloc, Tasks fails cerr.CompilerError {
+    if Vec.len(res_ctx.loaded) == 0usize {
+        return
+    }
+    let obj_count = usf.SerializedFile.object_count(in res_ctx.loaded[0usize].sf)
     var seen_fonts = strmap.StrMap.[bool].new()
     var seen_pages = strmap.StrMap.[bool].new()
     var bmfont_page_stems = strmap.StrMap.[bool].new()
+    var bmfonts = Vec.[BmFontRecord].new()
+    var tex_jobs = Vec.[ResTexEncodeJob].new()
+
     for i in 0usize..obj_count {
-        if sf.objects[i].class_id != ucids.CLASS_TEXT_ASSET {
+        if res_ctx.loaded[0usize].sf.objects[i].class_id != ucids.CLASS_TEXT_ASSET {
             continue
         }
-        let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
-        let ta = uts.TextAsset.parse(ob, sf.big_endian, in ulim) catch |_| { continue }
+        let ob = usf.SerializedFile.object_bytes(
+            in res_ctx.loaded[0usize].sf,
+            Vec.as_slice(res_ctx.loaded[0usize].res_bytes),
+            i,
+        ) catch |_| { continue }
+        let ta = uts.TextAsset.parse(ob, res_ctx.loaded[0usize].sf.big_endian, in res_ctx.loaded[0usize].ulim) catch |_| {
+            continue
+        }
         let uts.TextAsset { name: ta_name, script: ta_script } = move ta
         if !is_bmfont_text(Vec.as_slice(ta_script)) {
             continue
@@ -1348,15 +1891,13 @@ fn compile_bmfonts_from_resources(
         if strmap.StrMap.contains(in seen_fonts, String.as_str(low_name)) {
             continue
         }
+        let _ = strmap.StrMap.insert(inout seen_fonts, String.as_str(low_name), true)
+
         let page_stem_opt = extract_bmfont_page_stem(Vec.as_slice(ta_script))
         var fkey = String.from_str("fonts/")
         String.push_str(inout fkey, String.as_str(low_name))
-        pimg.ImagePackBuilder.add_raw_blob(inout ib, String.as_str(fkey), pimg.IMG_CAT_FONT_META, move ta_script) catch |_| {
-            fail cerr.CompilerError.PackError
-        }
-        let _ = strmap.StrMap.insert(inout seen_fonts, String.as_str(low_name), true)
 
-        // If a standalone font page Texture2D exists (and is not already packed in a Futile atlas), pack it too.
+        var page_job_idx = usize.MAX
         match move page_stem_opt {
             .Some(pstem) => {
                 let low_page = str_mod.to_ascii_lower(String.as_str(pstem))
@@ -1364,26 +1905,49 @@ fn compile_bmfonts_from_resources(
                     let _ = strmap.StrMap.insert(inout bmfont_page_stems, String.as_str(low_page), true)
                 }
                 if (String.len(low_page) > 0usize) and
-                    (!strmap.StrMap.contains(in futile_packed, String.as_str(low_page))) and
-                    (!strmap.StrMap.contains(in seen_pages, String.as_str(low_page))) {
-                    match strmap.StrMap.get(in tex_by_name, String.as_str(low_page)) {
+                    (!strmap.StrMap.contains(in res_ctx.loaded[0usize].futile_packed, String.as_str(low_page))) and
+                    (!strmap.StrMap.contains(in seen_pages, String.as_str(low_page)))
+                {
+                    match strmap.StrMap.get(in res_ctx.loaded[0usize].tex_by_name, String.as_str(low_page)) {
                         .Some(tex_idx) => {
-                            let tob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), tex_idx) catch |_| { continue }
-                            let tex = utex.Texture2DAsset.parse(tob, sf.big_endian, in uver, in ulim) catch |_| { continue }
-                            if (tex.width > 0u32) and (tex.height > 0u32) and (tex.width <= ulim.max_texture_dim) and (tex.height <= ulim.max_texture_dim) {
-                                let rgba = if Vec.len(tex.image_data) > 0usize {
-                                    utex.Texture2DAsset.decode_rgba8(in tex, true, in ulim) catch |_| { continue }
-                                } else {
-                                    utex.Texture2DAsset.decode_rgba8_from_external(in tex, Vec.as_slice(ress_bytes), true, in ulim) catch |_| {
-                                        continue
-                                    }
-                                }
-                                let png = codecs.encode_png_rgba8(tex.width, tex.height, Vec.as_slice(rgba)) catch |_| { continue }
+                            let tob = usf.SerializedFile.object_bytes(
+                                in res_ctx.loaded[0usize].sf,
+                                Vec.as_slice(res_ctx.loaded[0usize].res_bytes),
+                                tex_idx,
+                            ) catch |_| {
+                                Vec.push(inout bmfonts, BmFontRecord.{
+                                    fkey: move fkey,
+                                    script: move ta_script,
+                                    page_job_idx: usize.MAX,
+                                })
+                                continue
+                            }
+                            let tex = utex.Texture2DAsset.parse(
+                                tob,
+                                res_ctx.loaded[0usize].sf.big_endian,
+                                in res_ctx.loaded[0usize].uver,
+                                in res_ctx.loaded[0usize].ulim,
+                            ) catch |_| {
+                                Vec.push(inout bmfonts, BmFontRecord.{
+                                    fkey: move fkey,
+                                    script: move ta_script,
+                                    page_job_idx: usize.MAX,
+                                })
+                                continue
+                            }
+                            if (tex.width > 0u32) and
+                                (tex.height > 0u32) and
+                                (tex.width <= res_ctx.loaded[0usize].ulim.max_texture_dim) and
+                                (tex.height <= res_ctx.loaded[0usize].ulim.max_texture_dim)
+                            {
                                 var pkey = String.from_str("fonts/page/")
                                 String.push_str(inout pkey, String.as_str(low_page))
-                                pimg.ImagePackBuilder.add_png(inout ib, String.as_str(pkey), pimg.IMG_CAT_FONT_PAGE, move png) catch |_| {
-                                    fail cerr.CompilerError.PackError
-                                }
+                                page_job_idx = Vec.len(tex_jobs)
+                                Vec.push(inout tex_jobs, ResTexEncodeJob.{
+                                    tex_obj_idx: tex_idx,
+                                    key: move pkey,
+                                    category: pimg.IMG_CAT_FONT_PAGE,
+                                })
                                 let _ = strmap.StrMap.insert(inout seen_pages, String.as_str(low_page), true)
                             }
                         }
@@ -1393,25 +1957,41 @@ fn compile_bmfonts_from_resources(
             }
             .None => {},
         }
+
+        Vec.push(inout bmfonts, BmFontRecord.{
+            fkey: move fkey,
+            script: move ta_script,
+            page_job_idx: page_job_idx,
+        })
     }
 
+    let standalone_start = Vec.len(tex_jobs)
     // Extract standalone Texture2D assets from resources.assets (noise, noise2, cloudsTexture,
     // LightMask0, glyphs, rainbow, corruption, sootmark, sootmark2, textGradient, RainWorld.cs:860-879).
     // Skip Futile atlas pages, already-packed BMFont pages, and Unity internal textures.
     var seen_res_tex = strmap.StrMap.[bool].new()
     for i in 0usize..obj_count {
-        if sf.objects[i].class_id != ucids.CLASS_TEXTURE2D {
+        if res_ctx.loaded[0usize].sf.objects[i].class_id != ucids.CLASS_TEXTURE2D {
             continue
         }
-        let ob = usf.SerializedFile.object_bytes(in sf, Vec.as_slice(res_bytes), i) catch |_| { continue }
-        let tex = utex.Texture2DAsset.parse(ob, sf.big_endian, in uver, in ulim) catch |_| { continue }
+        let ob = usf.SerializedFile.object_bytes(
+            in res_ctx.loaded[0usize].sf,
+            Vec.as_slice(res_ctx.loaded[0usize].res_bytes),
+            i,
+        ) catch |_| { continue }
+        let tex = utex.Texture2DAsset.parse(
+            ob,
+            res_ctx.loaded[0usize].sf.big_endian,
+            in res_ctx.loaded[0usize].uver,
+            in res_ctx.loaded[0usize].ulim,
+        ) catch |_| { continue }
         let tname = String.as_str(tex.name)
         if Slice.len(tname) == 0usize {
             continue
         }
         let low = str_mod.to_ascii_lower(tname)
         let ls = String.as_str(low)
-        if strmap.StrMap.contains(in futile_pages, ls) or
+        if strmap.StrMap.contains(in res_ctx.loaded[0usize].futile_pages, ls) or
             strmap.StrMap.contains(in bmfont_page_stems, ls) or
             strmap.StrMap.contains(in seen_pages, ls) or
             strmap.StrMap.contains(in seen_res_tex, ls)
@@ -1425,65 +2005,146 @@ fn compile_bmfonts_from_resources(
         {
             continue
         }
-        if (tex.width == 0u32) or (tex.height == 0u32) or (tex.width > ulim.max_texture_dim) or (tex.height > ulim.max_texture_dim) {
+        if (tex.width == 0u32) or
+            (tex.height == 0u32) or
+            (tex.width > res_ctx.loaded[0usize].ulim.max_texture_dim) or
+            (tex.height > res_ctx.loaded[0usize].ulim.max_texture_dim)
+        {
             continue
         }
-        let rgba = if Vec.len(tex.image_data) > 0usize {
-            utex.Texture2DAsset.decode_rgba8(in tex, true, in ulim) catch |_| { continue }
-        } else {
-            utex.Texture2DAsset.decode_rgba8_from_external(in tex, Vec.as_slice(ress_bytes), true, in ulim) catch |_| {
-                continue
-            }
-        }
-        let png = codecs.encode_png_rgba8(tex.width, tex.height, Vec.as_slice(rgba)) catch |_| { continue }
         var rkey = String.from_str("resources/")
         String.push_str(inout rkey, ls)
-        pimg.ImagePackBuilder.add_png(inout ib, String.as_str(rkey), pimg.IMG_CAT_RESOURCE_TEX, move png) catch |_| {
-            fail cerr.CompilerError.PackError
-        }
+        Vec.push(inout tex_jobs, ResTexEncodeJob.{
+            tex_obj_idx: i,
+            key: move rkey,
+            category: pimg.IMG_CAT_RESOURCE_TEX,
+        })
         let _ = strmap.StrMap.insert(inout seen_res_tex, ls, true)
     }
-}
 
-fn pack_world_map_pngs(
-    in vfs: vfs_mod.LayeredVfs,
-    inout ib: pimg.ImagePackBuilder,
-) needs Alloc fails cerr.CompilerError {
-    let files = vfs_mod.LayeredVfs.collect_files_recursive(in vfs, "world", ".png")
-    for i in 0usize..Vec.len(files) {
-        let rel = String.as_str(files[i])
-        let fname = match fs_path.file_name(rel) {
-            .Some(f) => f,
-            .None => { continue }
+    // Encode all Unity Texture2Ds -> PNG in parallel.
+    let n_tex = Vec.len(tex_jobs)
+    var tex_outs = Vec.[Option[ResTexEncodedOut]].with_capacity(n_tex)
+    for _ in 0usize..n_tex {
+        Vec.push(inout tex_outs, Option.[ResTexEncodedOut].None)
+    }
+    encode_res_textures_par(
+        Vec.as_slice(tex_jobs),
+        Vec.as_mut_slice(inout tex_outs),
+        in res_ctx.loaded[0usize],
+        threads,
+    )
+
+    // Commit BMFont metadata + pages in exact original order.
+    let n_bmf = Vec.len(bmfonts)
+    var bmf_rev = Vec.[Option[BmFontRecord]].with_capacity(n_bmf)
+    var bi = n_bmf
+    loop {
+        if bi == 0usize {
+            break
         }
-        let flow = str_mod.to_ascii_lower(fname)
-        if !str_mod.starts_with(String.as_str(flow), "map_") {
-            continue
+        bi = bi - 1usize
+        Vec.push(inout bmf_rev, Vec.pop(inout bmfonts))
+    }
+    var ri = n_bmf
+    loop {
+        if ri == 0usize {
+            break
         }
-        let abs = match vfs_mod.LayeredVfs.resolve_file(in vfs, rel) {
-            .Some(p) => move p,
-            .None => { continue }
+        ri = ri - 1usize
+        var bmut = Vec.as_mut_slice(inout bmf_rev)
+        match std_core.take_option(inout bmut[ri]) {
+            .Some(rec) => {
+                let BmFontRecord { fkey: fk, script: sc, page_job_idx: pji } = move rec
+                pimg.ImagePackBuilder.add_raw_blob(inout ib, String.as_str(fk), pimg.IMG_CAT_FONT_META, move sc) catch |_| {
+                    fail cerr.CompilerError.PackError
+                }
+                if pji < n_tex {
+                    var tmut = Vec.as_mut_slice(inout tex_outs)
+                    match std_core.take_option(inout tmut[pji]) {
+                        .Some(enc) => {
+                            let ResTexEncodedOut { png_bytes: pb } = move enc
+                            pimg.ImagePackBuilder.add_png(
+                                inout ib,
+                                String.as_str(tex_jobs[pji].key),
+                                tex_jobs[pji].category,
+                                move pb,
+                            ) catch |_| {
+                                fail cerr.CompilerError.PackError
+                            }
+                        }
+                        .None => {},
+                    }
+                }
+            }
+            .None => {},
         }
-        let png_bytes = fs_ops.read_file(String.as_str(abs)) catch |_| { continue }
-        let key = if Slice.len(rel) > 4usize {
-            Slice.sub(rel, 0usize, Slice.len(rel) - 4usize)
-        } else {
-            rel
+    }
+
+    // Commit standalone resource textures in exact original order.
+    for j in standalone_start..n_tex {
+        var tmut = Vec.as_mut_slice(inout tex_outs)
+        match std_core.take_option(inout tmut[j]) {
+            .Some(enc) => {
+                let ResTexEncodedOut { png_bytes: pb } = move enc
+                pimg.ImagePackBuilder.add_png(
+                    inout ib,
+                    String.as_str(tex_jobs[j].key),
+                    tex_jobs[j].category,
+                    move pb,
+                ) catch |_| {
+                    fail cerr.CompilerError.PackError
+                }
+            }
+            .None => {},
         }
-        pimg.ImagePackBuilder.add_png(inout ib, key, pimg.IMG_CAT_MAP, move png_bytes) catch |_| { continue }
     }
 }
 
-pub fn compile_images(in vfs: vfs_mod.LayeredVfs, inout ib: pimg.ImagePackBuilder) needs Alloc fails cerr.CompilerError {
-    pack_image_category(in vfs, "palettes", pimg.IMG_CAT_PALETTE, inout ib)?
-    pack_image_category(in vfs, "decals", pimg.IMG_CAT_DECAL, inout ib)?
-    pack_image_category(in vfs, "illustrations", pimg.IMG_CAT_ILLUSTRATION, inout ib)?
-    pack_image_category(in vfs, "scenes", pimg.IMG_CAT_SCENE, inout ib)?
-    pack_image_category(in vfs, "projections", pimg.IMG_CAT_PROJECTION, inout ib)?
-    pack_image_category(in vfs, "terrainpalettes", pimg.IMG_CAT_TERRAIN_PALETTE, inout ib)?
-    pack_world_map_pngs(in vfs, inout ib)?
+pub fn compile_images_par(
+    in vfs: vfs_mod.LayeredVfs,
+    in res_ctx: ResourcesContext,
+    threads: u32,
+    inout ib: pimg.ImagePackBuilder,
+) needs Alloc, Tasks fails cerr.CompilerError {
+    var png_jobs = Vec.[LoosePngJob].new()
+    collect_image_category_jobs(in vfs, "palettes", "", pimg.IMG_CAT_PALETTE, inout png_jobs)
+    collect_image_category_jobs(in vfs, "decals", "", pimg.IMG_CAT_DECAL, inout png_jobs)
+    collect_image_category_jobs(in vfs, "illustrations", "", pimg.IMG_CAT_ILLUSTRATION, inout png_jobs)
+    collect_image_category_jobs(in vfs, "scenes", "", pimg.IMG_CAT_SCENE, inout png_jobs)
+    collect_image_category_jobs(in vfs, "projections", "", pimg.IMG_CAT_PROJECTION, inout png_jobs)
+    collect_image_category_jobs(in vfs, "terrainpalettes", "", pimg.IMG_CAT_TERRAIN_PALETTE, inout png_jobs)
+    collect_image_category_jobs(in vfs, "world", "map_", pimg.IMG_CAT_MAP, inout png_jobs)
+
+    let n_pngs = Vec.len(png_jobs)
+    var png_outs = Vec.[Option[LoosePngOut]].with_capacity(n_pngs)
+    for _ in 0usize..n_pngs {
+        Vec.push(inout png_outs, Option.[LoosePngOut].None)
+    }
+    read_validate_loose_pngs_par(Vec.as_slice(png_jobs), Vec.as_mut_slice(inout png_outs), threads)
+    for i in 0usize..n_pngs {
+        var omut = Vec.as_mut_slice(inout png_outs)
+        match std_core.take_option(inout omut[i]) {
+            .Some(item) => {
+                let LoosePngOut { png_bytes: pb } = move item
+                pimg.ImagePackBuilder.add_png(
+                    inout ib,
+                    String.as_str(png_jobs[i].key),
+                    png_jobs[i].category,
+                    move pb,
+                ) catch |_| { continue }
+            }
+            .None => {},
+        }
+    }
+
     pack_scene_metadata(in vfs, inout ib)?
-    compile_bmfonts_from_resources(in vfs, inout ib)?
+    compile_bmfonts_from_resources_par(in res_ctx, threads, inout ib)?
+}
+
+pub fn compile_images(in vfs: vfs_mod.LayeredVfs, inout ib: pimg.ImagePackBuilder) needs Alloc, Tasks fails cerr.CompilerError {
+    let res_ctx = ResourcesContext.load(in vfs)?
+    compile_images_par(in vfs, in res_ctx, 1u32, inout ib)?
 }
 
 fn find_room_screen_png(
@@ -1523,39 +2184,128 @@ fn find_room_screen_png(
     vfs_mod.LayeredVfs.resolve_file(in vfs, String.as_str(rel4))
 }
 
+struct ScreenJob {
+    room_name: String,
+    cam_idx: u32,
+    png_abs: String,
+}
+
+fn decode_screens_batch_par(
+    jobs: view [ScreenJob],
+    move out: view mut [Option[codecs.M77Screen]],
+    task_budget: u32,
+) needs Alloc, Tasks {
+    var o = move out
+    let n = Slice.len(jobs)
+    if (n == 0usize) or (task_budget <= 1u32) or (n <= 1usize) {
+        for i in 0usize..n {
+            let png_bytes = fs_ops.read_file(String.as_str(jobs[i].png_abs)) catch |_| { continue }
+            let img = codecs.decode_png_rgba8(Vec.as_slice(png_bytes)) catch |_| { continue }
+            let scr = pscr.rgba8_to_m77_rgb(img.width, img.height, Vec.as_slice(img.pixels)) catch |_| { continue }
+            o[i] = Option.[codecs.M77Screen].Some(move scr)
+        }
+        return
+    }
+    let mid = n / 2usize
+    let left_budget = task_budget / 2u32
+    let right_budget = task_budget - left_budget
+    let left_jobs = Slice.sub(jobs, 0usize, mid)
+    let right_jobs = Slice.sub(jobs, mid, n)
+    let (left_out, right_out) = Slice.split_at_mut(inout o, mid)
+    scope |s| {
+        let t_right = Scope.spawn(inout s, par || needs Alloc, Tasks {
+            decode_screens_batch_par(right_jobs, move right_out, right_budget)
+        })
+        decode_screens_batch_par(left_jobs, move left_out, left_budget)
+        Task.join(move t_right)
+    }
+}
+
+pub fn compile_screens_par(
+    in vfs: vfs_mod.LayeredVfs,
+    in rooms: Vec[wparse.CompiledRoomRef],
+    skip_screens: bool,
+    threads: u32,
+    inout sb: pscr.ScreenPackBuilder,
+) needs Alloc, Tasks fails cerr.CompilerError {
+    if skip_screens {
+        return
+    }
+    var jobs = Vec.[ScreenJob].new()
+    for i in 0usize..Vec.len(rooms) {
+        let rname = String.as_str(rooms[i].name)
+        let reg = String.as_str(rooms[i].region_code)
+        for cam in 0u32..rooms[i].camera_count {
+            match find_room_screen_png(in vfs, reg, rname, cam + 1u32) {
+                .Some(p) => {
+                    Vec.push(inout jobs, ScreenJob.{
+                        room_name: String.from_str(rname),
+                        cam_idx: cam,
+                        png_abs: move p,
+                    })
+                }
+                .None => {},
+            }
+        }
+    }
+
+    let total = Vec.len(jobs)
+    if total == 0usize {
+        return
+    }
+    // Bounded batches cap peak decoded M77Screen memory while keeping workers saturated.
+    let batch_size: usize = if threads <= 1u32 {
+        1usize
+    } else {
+        let b = usize.from(threads) * 4usize
+        if b < 16usize { 16usize } else if b > 64usize { 64usize } else { b }
+    }
+    var next_screen_id: u32 = 1u32
+    var pos: usize = 0usize
+    loop {
+        if pos >= total {
+            break
+        }
+        let end = if (pos + batch_size) < total { pos + batch_size } else { total }
+        let blen = end - pos
+        var batch_outs = Vec.[Option[codecs.M77Screen]].with_capacity(blen)
+        for _ in 0usize..blen {
+            Vec.push(inout batch_outs, Option.[codecs.M77Screen].None)
+        }
+        decode_screens_batch_par(
+            Slice.sub(Vec.as_slice(jobs), pos, end),
+            Vec.as_mut_slice(inout batch_outs),
+            threads,
+        )
+        for bi in 0usize..blen {
+            var omut = Vec.as_mut_slice(inout batch_outs)
+            match std_core.take_option(inout omut[bi]) {
+                .Some(scr) => {
+                    let ji = pos + bi
+                    pscr.ScreenPackBuilder.add_screen(
+                        inout sb,
+                        String.as_str(jobs[ji].room_name),
+                        jobs[ji].cam_idx,
+                        next_screen_id,
+                        in scr,
+                        codecs.M77Compression.DeltaRle,
+                    ) catch |_| { fail cerr.CompilerError.PackError }
+                    next_screen_id = next_screen_id + 1u32
+                }
+                .None => {},
+            }
+        }
+        pos = end
+    }
+}
+
 pub fn compile_screens(
     in vfs: vfs_mod.LayeredVfs,
     in rooms: Vec[wparse.CompiledRoomRef],
     skip_screens: bool,
     inout sb: pscr.ScreenPackBuilder,
-) needs Alloc fails cerr.CompilerError {
-    if skip_screens {
-        return
-    }
-    var next_screen_id: u32 = 1u32
-    for i in 0usize..Vec.len(rooms) {
-        let rname = String.as_str(rooms[i].name)
-        let reg = String.as_str(rooms[i].region_code)
-        for cam in 0u32..rooms[i].camera_count {
-            let png_path = match find_room_screen_png(in vfs, reg, rname, cam + 1u32) {
-                .Some(p) => move p,
-                .None => { continue }
-            }
-            let png_bytes = fs_ops.read_file(String.as_str(png_path)) catch |_| { continue }
-            let img = codecs.decode_png_rgba8(Vec.as_slice(png_bytes)) catch |_| { continue }
-            pscr.ScreenPackBuilder.add_rgba8_screen(
-                inout sb,
-                rname,
-                cam,
-                next_screen_id,
-                img.width,
-                img.height,
-                Vec.as_slice(img.pixels),
-                codecs.M77Compression.DeltaRle,
-            ) catch |_| { fail cerr.CompilerError.PackError }
-            next_screen_id = next_screen_id + 1u32
-        }
-    }
+) needs Alloc, Tasks fails cerr.CompilerError {
+    compile_screens_par(in vfs, in rooms, skip_screens, 1u32, inout sb)?
 }
 
 test "futile atlas json sounds txt and procedural music parsers" {
@@ -1614,8 +2364,12 @@ test "media compiler corrupt unity errors and loose mod audio override precedenc
     // Loose mod .wav overrides same clip name before AssetBundle extraction.
     let wav_path = fs_path.join(String.as_str(sfx_dir), "walk3A.wav")
     let _ = fs_ops.write_file(String.as_str(wav_path), "RIFFoverride") catch |_| assert(false)
+    let vfs_wav = vfs_mod.LayeredVfs.open(base, in empty_mods) catch |_| {
+        assert(false)
+        return
+    }
     var aub_ok = paudio.AudioPackBuilder.new()
-    let _ = compile_audio(in vfs, false, inout aub_ok) catch |_| assert(false)
+    let _ = compile_audio(in vfs_wav, false, inout aub_ok) catch |_| assert(false)
     assert(paudio.AudioPackBuilder.clip_count(in aub_ok) == 1u32)
     var bundle_clip = Vec.[u8].new()
     Vec.extend_from_slice(inout bundle_clip, "FSB5vanilla")
@@ -1638,9 +2392,13 @@ test "media compiler corrupt unity errors and loose mod audio override precedenc
     // Corrupt AssetBundles/loadedsoundeffects -> compile_audio returns CompilerError.UnityError.
     let bad_ab = fs_path.join(String.as_str(ab_dir), "loadedsoundeffects")
     let _ = fs_ops.write_file(String.as_str(bad_ab), "NOT_A_UNITY_BUNDLE") catch |_| assert(false)
+    let vfs_ab = vfs_mod.LayeredVfs.open(base, in empty_mods) catch |_| {
+        assert(false)
+        return
+    }
     var aub_bad = paudio.AudioPackBuilder.new()
     var ab_err = false
-    let _ = compile_audio(in vfs, false, inout aub_bad) catch |e| {
+    let _ = compile_audio(in vfs_ab, false, inout aub_bad) catch |e| {
         ab_err = cerr.CompilerError.eq(in e, in cerr.CompilerError.UnityError)
     }
     assert(ab_err)
@@ -2355,5 +3113,86 @@ test "media review regressions grouping ignoreEffects inverted ranges metadata o
     }
     assert(amb_clip.category == paudio.AUDIO_CAT_AMBIENT)
     paudio.AudioPack.close(inout ap2)
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
+}
+
+test "shared ResourcesContext parallel unity texture atlases images and screens determinism threads=1 vs threads=4" {
+    let root = "/tmp/stria_rw_media_par_res_det"
+    let _ = fs_ops.remove_dir_all(root) catch |_| {}
+    let sa = fs_path.join(root, "StreamingAssets")
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "palettes"))) catch |_| assert(false)
+    let _ = fs_ops.mkdir_all(String.as_str(fs_path.join(String.as_str(sa), "world/su-rooms"))) catch |_| assert(false)
+
+    // Synthetic resources.assets with 4 Futile atlases, 2 BMFonts + standalone pages, and 4 standalone Texture2Ds.
+    var t_idx = Vec.[u32].new()
+    var objs = Vec.[Vec[u8]].new()
+    let atlas_names: [Str; 4] = ["atlasA", "atlasB", "atlasC", "atlasD"]
+    for i in 0usize..4usize {
+        var jtxt = String.from_str("{\"frames\":{\"sp_")
+        String.push_str(inout jtxt, atlas_names[i])
+        String.push_str(inout jtxt, ".png\":{\"frame\":{\"x\":0,\"y\":0,\"w\":4,\"h\":4}}}}")
+        Vec.push(inout t_idx, 0u32)
+        Vec.push(inout objs, build_text_asset_le_test(atlas_names[i], String.as_str(jtxt)))
+        Vec.push(inout t_idx, 1u32)
+        Vec.push(inout objs, build_texture2d_rgba32_le_test(atlas_names[i], 8u32, 8u32))
+    }
+    Vec.push(inout t_idx, 1u32)
+    Vec.push(inout objs, build_texture2d_rgba32_le_test("FontPageA", 16u32, 8u32))
+    Vec.push(inout t_idx, 0u32)
+    Vec.push(inout objs, build_text_asset_le_test("FontA", "info face=\"FA\" size=16\npage id=0 file=\"FontPageA.png\"\nchars count=1\n"))
+    Vec.push(inout t_idx, 1u32)
+    Vec.push(inout objs, build_texture2d_rgba32_le_test("FontPageB", 16u32, 8u32))
+    Vec.push(inout t_idx, 0u32)
+    Vec.push(inout objs, build_text_asset_le_test("FontB", "info face=\"FB\" size=16\npage id=0 file=\"FontPageB.png\"\nchars count=1\n"))
+
+    let res_names: [Str; 4] = ["noise", "noise2", "cloudsTexture", "rainbow"]
+    for i in 0usize..4usize {
+        Vec.push(inout t_idx, 1u32)
+        Vec.push(inout objs, build_texture2d_rgba32_le_test(res_names[i], 8u32, 8u32))
+    }
+    let sf_bytes = build_synthetic_resources_sf_test(in t_idx, in objs)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(root, "resources.assets")), Vec.as_slice(sf_bytes)) catch |_| assert(false)
+
+    var px = Vec.[u8].new()
+    Vec.resize(inout px, 8usize * 8usize * 4usize, 140u8)
+    let png = codecs.encode_png_rgba8(8u32, 8u32, Vec.as_slice(px)) catch |_| Vec.[u8].new()
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "palettes/pal0.png")), Vec.as_slice(png)) catch |_| assert(false)
+    let _ = fs_ops.write_file(String.as_str(fs_path.join(String.as_str(sa), "palettes/pal1.png")), Vec.as_slice(png)) catch |_| assert(false)
+
+    let empty_mods = Vec.[String].new()
+    let vfs = vfs_mod.LayeredVfs.open(root, in empty_mods) catch |_| {
+        assert(false)
+        return
+    }
+    // Load ResourcesContext once and reuse across both atlases and images with threads=1 and threads=4.
+    let res_ctx = ResourcesContext.load(in vfs) catch |_| {
+        assert(false)
+        return
+    }
+
+    var ab1 = patlas.AtlasPackBuilder.new()
+    let _ = compile_atlases_par(in vfs, in res_ctx, 1u32, inout ab1) catch |_| assert(false)
+    let ab1_bytes = patlas.AtlasPackBuilder.build(in ab1) catch |_| Vec.[u8].new()
+
+    var ab4 = patlas.AtlasPackBuilder.new()
+    let _ = compile_atlases_par(in vfs, in res_ctx, 4u32, inout ab4) catch |_| assert(false)
+    let ab4_bytes = patlas.AtlasPackBuilder.build(in ab4) catch |_| Vec.[u8].new()
+
+    assert(patlas.AtlasPackBuilder.page_count(in ab1) == 4u32)
+    assert(Vec.len(ab1_bytes) == Vec.len(ab4_bytes))
+    assert(mem.eq_bytes(Vec.as_slice(ab1_bytes), Vec.as_slice(ab4_bytes)))
+
+    var ib1 = pimg.ImagePackBuilder.new()
+    let _ = compile_images_par(in vfs, in res_ctx, 1u32, inout ib1) catch |_| assert(false)
+    let ib1_bytes = pimg.ImagePackBuilder.build(in ib1) catch |_| Vec.[u8].new()
+
+    var ib4 = pimg.ImagePackBuilder.new()
+    let _ = compile_images_par(in vfs, in res_ctx, 4u32, inout ib4) catch |_| assert(false)
+    let ib4_bytes = pimg.ImagePackBuilder.build(in ib4) catch |_| Vec.[u8].new()
+
+    assert(pimg.ImagePackBuilder.count(in ib1) == 10u32)
+    assert(Vec.len(ib1_bytes) == Vec.len(ib4_bytes))
+    assert(mem.eq_bytes(Vec.as_slice(ib1_bytes), Vec.as_slice(ib4_bytes)))
+
     let _ = fs_ops.remove_dir_all(root) catch |_| {}
 }

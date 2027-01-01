@@ -1234,7 +1234,7 @@ pub fn step_all_chunks_grid(
         }
     }
 
-    step_chunk_collisions_fast(inout chunks, in sc, single_layer)
+    step_chunk_collisions_fast(inout chunks, inout sc, single_layer)
 }
 
 // Steps all alive chunks in a room, using RoomScratch to collect active indices with zero steady-state allocations.
@@ -1290,7 +1290,7 @@ pub fn step_all_chunks_with_overrides(
     }
 
     // Stage 2: Pre-filtered layer-matched chunk-vs-chunk collisions.
-    step_chunk_collisions_fast(inout chunks, in sc, single_layer)
+    step_chunk_collisions_fast(inout chunks, inout sc, single_layer)
 }
 
 fn resolve_chunk_overlap_unchecked(
@@ -1332,9 +1332,160 @@ fn resolve_chunk_overlap_unchecked(
 }
 
 // Fast pre-filtered chunk-vs-chunk collision pass (all active_chunks entries are alive, dynamic, collide_with_objects, layer != 0).
-fn step_chunk_collisions_fast(inout chunks: BodyChunkTable, in sc: scratch.RoomScratch, all_same_layer: bool) {
+// Uses zero-alloc X-axis insertion-sort + sweep-and-prune when active_n > 16 to avoid O(N^2) work in crowded rooms.
+fn step_chunk_collisions_fast(inout chunks: BodyChunkTable, inout sc: scratch.RoomScratch, all_same_layer: bool) {
     let active_n = scratch.RoomScratch.active_chunk_count(in sc)
     if active_n < 2usize {
+        return
+    }
+    if (active_n > 16usize) and (Vec.len(sc.sweep_min_x) >= active_n) and (Vec.len(sc.sweep_max_x) >= active_n) {
+        // Populate X-intervals into RoomScratch (non-finite entries sink to the tail safely).
+        for k in 0usize..active_n {
+            let idx = usize.from(sc.active_chunks[k])
+            let px = chunks.pos_x[idx]
+            let r = chunks.rad[idx]
+            let mn = px - r
+            let mx = px + r
+            if math.is_finite_f32(mn) and math.is_finite_f32(mx) {
+                sc.sweep_min_x[k] = mn
+                sc.sweep_max_x[k] = mx
+            } else {
+                sc.sweep_min_x[k] = 1.0e30f32
+                sc.sweep_max_x[k] = -1.0e30f32
+            }
+        }
+        // Deterministic insertion sort by (sweep_min_x, chunk_idx) ascending.
+        for i in 1usize..active_n {
+            let key_c = sc.active_chunks[i]
+            let key_min = sc.sweep_min_x[i]
+            let key_max = sc.sweep_max_x[i]
+            var j = i
+            loop {
+                if j == 0usize {
+                    break
+                }
+                let prev_min = sc.sweep_min_x[j - 1usize]
+                let prev_c = sc.active_chunks[j - 1usize]
+                if (prev_min < key_min) or ((prev_min == key_min) and (prev_c <= key_c)) {
+                    break
+                }
+                sc.active_chunks[j] = prev_c
+                sc.sweep_min_x[j] = prev_min
+                sc.sweep_max_x[j] = sc.sweep_max_x[j - 1usize]
+                j = j - 1usize
+            }
+            sc.active_chunks[j] = key_c
+            sc.sweep_min_x[j] = key_min
+            sc.sweep_max_x[j] = key_max
+        }
+        // Sweep X-overlapping pairs only, tracking rightward & leftward post-resolution shifts so no secondary overlap is skipped.
+        if all_same_layer {
+            var max_left_shift: f32 = 0.0f32
+            for i in 0usize..active_n {
+                if sc.sweep_max_x[i] < sc.sweep_min_x[i] {
+                    continue
+                }
+                let ia = usize.from(sc.active_chunks[i])
+                let ok_a = chunks.owner_kind[ia]
+                let oi_a = chunks.owner_idx[ia]
+                let ar = chunks.rad[ia]
+                var px_a = chunks.pos_x[ia]
+                var py_a = chunks.pos_y[ia]
+                let init_max = px_a + ar
+                var max_x_a = if math.is_finite_f32(init_max) and (init_max > sc.sweep_max_x[i]) { init_max } else { sc.sweep_max_x[i] }
+                for j in (i + 1usize)..active_n {
+                    if sc.sweep_min_x[j] > (max_x_a + max_left_shift) {
+                        break
+                    }
+                    let ib = usize.from(sc.active_chunks[j])
+                    if (chunks.owner_kind[ib] == ok_a) and (chunks.owner_idx[ib] == oi_a) {
+                        continue
+                    }
+                    let min_d = ar + chunks.rad[ib]
+                    let dx = chunks.pos_x[ib] - px_a
+                    if (dx > min_d) or (dx < -min_d) {
+                        continue
+                    }
+                    let dy = chunks.pos_y[ib] - py_a
+                    if (dy > min_d) or (dy < -min_d) {
+                        continue
+                    }
+                    let d2 = (dx * dx) + (dy * dy)
+                    if d2 >= (min_d * min_d) {
+                        continue
+                    }
+                    resolve_chunk_overlap_unchecked(inout chunks, ia, ib, dx, dy, min_d, d2, 0.0f32)
+                    px_a = chunks.pos_x[ia]
+                    py_a = chunks.pos_y[ia]
+                    let cur_max = px_a + ar
+                    if math.is_finite_f32(cur_max) and (cur_max > max_x_a) {
+                        max_x_a = cur_max
+                    }
+                    let cur_min_b = chunks.pos_x[ib] - chunks.rad[ib]
+                    if math.is_finite_f32(cur_min_b) and (cur_min_b < sc.sweep_min_x[j]) {
+                        let shift = sc.sweep_min_x[j] - cur_min_b
+                        if shift > max_left_shift {
+                            max_left_shift = shift
+                        }
+                    }
+                }
+            }
+            return
+        }
+        var max_left_shift: f32 = 0.0f32
+        for i in 0usize..active_n {
+            if sc.sweep_max_x[i] < sc.sweep_min_x[i] {
+                continue
+            }
+            let ia = usize.from(sc.active_chunks[i])
+            let ok_a = chunks.owner_kind[ia]
+            let oi_a = chunks.owner_idx[ia]
+            let lay_a = chunks.collision_layer[ia]
+            let ar = chunks.rad[ia]
+            var px_a = chunks.pos_x[ia]
+            var py_a = chunks.pos_y[ia]
+            let init_max = px_a + ar
+            var max_x_a = if math.is_finite_f32(init_max) and (init_max > sc.sweep_max_x[i]) { init_max } else { sc.sweep_max_x[i] }
+            for j in (i + 1usize)..active_n {
+                if sc.sweep_min_x[j] > (max_x_a + max_left_shift) {
+                    break
+                }
+                let ib = usize.from(sc.active_chunks[j])
+                if chunks.collision_layer[ib] != lay_a {
+                    continue
+                }
+                if (chunks.owner_kind[ib] == ok_a) and (chunks.owner_idx[ib] == oi_a) {
+                    continue
+                }
+                let min_d = ar + chunks.rad[ib]
+                let dx = chunks.pos_x[ib] - px_a
+                if (dx > min_d) or (dx < -min_d) {
+                    continue
+                }
+                let dy = chunks.pos_y[ib] - py_a
+                if (dy > min_d) or (dy < -min_d) {
+                    continue
+                }
+                let d2 = (dx * dx) + (dy * dy)
+                if d2 >= (min_d * min_d) {
+                    continue
+                }
+                resolve_chunk_overlap_unchecked(inout chunks, ia, ib, dx, dy, min_d, d2, 0.0f32)
+                px_a = chunks.pos_x[ia]
+                py_a = chunks.pos_y[ia]
+                let cur_max = px_a + ar
+                if math.is_finite_f32(cur_max) and (cur_max > max_x_a) {
+                    max_x_a = cur_max
+                }
+                let cur_min_b = chunks.pos_x[ib] - chunks.rad[ib]
+                if math.is_finite_f32(cur_min_b) and (cur_min_b < sc.sweep_min_x[j]) {
+                    let shift = sc.sweep_min_x[j] - cur_min_b
+                    if shift > max_left_shift {
+                        max_left_shift = shift
+                    }
+                }
+            }
+        }
         return
     }
     if all_same_layer {
@@ -2231,4 +2382,133 @@ test "m7 simd body chunk integration bit-exact parity with scalar" {
     assert(rwc.StateHasher.finish(in he_ref) == rwc.StateHasher.finish(in he_grid))
 
     scen.Scenario.close(inout sc)
+}
+
+test "pass 4 sweep and prune chunk collisions parity determinism and NaN safety for >16 chunks" {
+    // 32 chunks placed across X with several disjoint overlapping pairs, mixed layers, same-owner pairs,
+    // and one NaN-coordinate chunk at the end to verify sweep-and-prune determinism and exact overlap parity.
+    var c_sweep_a = BodyChunkTable.new()
+    var c_sweep_b = BodyChunkTable.new()
+    var c_brute = BodyChunkTable.new()
+
+    // Disjoint overlapping pairs at x=100, 300, 500, 700 + well-separated background chunks so active_n == 30 (> 16).
+    for k in 0u32..30u32 {
+        let base_x: f32 = if k < 8u32 {
+            100.0f32 + (f32.from(k / 2u32) * 200.0f32) + (if (k % 2u32) == 0u32 { 0.0f32 } else { 10.0f32 })
+        } else {
+            1000.0f32 + (f32.from(k - 8u32) * 45.0f32)
+        }
+        let base_y: f32 = 120.0f32
+        let owner_idx = if k == 29u32 { 28u32 } else { k } // k=28,29 share owner (must not collide)
+        let i_a = BodyChunkTable.add_chunk(inout c_sweep_a, base_x, base_y, 8.0f32, 0.8f32, OWNER_CREATURE, owner_idx, 0u8)
+        let i_b = BodyChunkTable.add_chunk(inout c_sweep_b, base_x, base_y, 8.0f32, 0.8f32, OWNER_CREATURE, owner_idx, 0u8)
+        let i_r = BodyChunkTable.add_chunk(inout c_brute, base_x, base_y, 8.0f32, 0.8f32, OWNER_CREATURE, owner_idx, 0u8)
+        if k == 27u32 {
+            // Different collision layer on one chunk tests mixed-layer sweep path.
+            c_sweep_a.collision_layer[usize.from(i_a)] = 2u8
+            c_sweep_b.collision_layer[usize.from(i_b)] = 2u8
+            c_brute.collision_layer[usize.from(i_r)] = 2u8
+        }
+    }
+
+    var sc_a = scratch.RoomScratch.with_capacity(32usize, 32usize, 256usize)
+    var sc_b = scratch.RoomScratch.with_capacity(32usize, 32usize, 256usize)
+    var sc_r = scratch.RoomScratch.with_capacity(32usize, 32usize, 256usize)
+    for k in 0u32..30u32 {
+        scratch.RoomScratch.push_active_chunk(inout sc_a, k)
+        scratch.RoomScratch.push_active_chunk(inout sc_b, k)
+        scratch.RoomScratch.push_active_chunk(inout sc_r, k)
+    }
+
+    step_chunk_collisions_fast(inout c_sweep_a, inout sc_a, false)
+    step_chunk_collisions_fast(inout c_sweep_b, inout sc_b, false)
+    step_chunk_collisions(inout c_brute, in sc_r)
+
+    var ha = rwc.StateHasher.new()
+    var hb = rwc.StateHasher.new()
+    var hr = rwc.StateHasher.new()
+    BodyChunkTable.hash_into(in c_sweep_a, inout ha)
+    BodyChunkTable.hash_into(in c_sweep_b, inout hb)
+    BodyChunkTable.hash_into(in c_brute, inout hr)
+    let fa = rwc.StateHasher.finish(in ha)
+    let fb = rwc.StateHasher.finish(in hb)
+    let fr = rwc.StateHasher.finish(in hr)
+    assert(fa == fb)
+    assert(fa == fr)
+
+    // Verify all 4 overlapping pairs actually separated cleanly!
+    for p in 0usize..4usize {
+        let ia = p * 2usize
+        let ib = ia + 1usize
+        assert((c_sweep_a.pos_x[ib] - c_sweep_a.pos_x[ia]) >= 15.9f32)
+    }
+
+    // Same-layer sweep path with a non-finite chunk must not crash or corrupt finite overlaps.
+    let nan_idx = BodyChunkTable.add_chunk(inout c_sweep_a, math.nan_f32(), 120.0f32, 8.0f32, 0.8f32, OWNER_CREATURE, 99u32, 0u8)
+    c_sweep_a.collision_layer[27usize] = 1u8
+    c_sweep_a.pos_x[0usize] = 100.0f32
+    c_sweep_a.pos_x[1usize] = 106.0f32
+    scratch.RoomScratch.reset(inout sc_a)
+    for k in 0u32..(nan_idx + 1u32) {
+        scratch.RoomScratch.push_active_chunk(inout sc_a, k)
+    }
+    step_chunk_collisions_fast(inout c_sweep_a, inout sc_a, true)
+    assert((c_sweep_a.pos_x[1usize] - c_sweep_a.pos_x[0usize]) >= 15.9f32)
+
+    // Regression 1: chained rightward push (A -> B -> D) with active_n > 16.
+    // B (max_x=113) initially does not overlap D (min_x=115), until heavy A pushes B right into D!
+    var c_chain = BodyChunkTable.new()
+    var c_chain_ref = BodyChunkTable.new()
+    let ca = BodyChunkTable.add_chunk(inout c_chain, 100.0f32, 100.0f32, 8.0f32, 100.0f32, OWNER_CREATURE, 0u32, 0u8)
+    let cb = BodyChunkTable.add_chunk(inout c_chain, 105.0f32, 100.0f32, 8.0f32, 1.0f32, OWNER_CREATURE, 1u32, 0u8)
+    let cd = BodyChunkTable.add_chunk(inout c_chain, 123.0f32, 100.0f32, 8.0f32, 1.0f32, OWNER_CREATURE, 2u32, 0u8)
+    let _ = BodyChunkTable.add_chunk(inout c_chain_ref, 100.0f32, 100.0f32, 8.0f32, 100.0f32, OWNER_CREATURE, 0u32, 0u8)
+    let _ = BodyChunkTable.add_chunk(inout c_chain_ref, 105.0f32, 100.0f32, 8.0f32, 1.0f32, OWNER_CREATURE, 1u32, 0u8)
+    let _ = BodyChunkTable.add_chunk(inout c_chain_ref, 123.0f32, 100.0f32, 8.0f32, 1.0f32, OWNER_CREATURE, 2u32, 0u8)
+    for k in 3u32..20u32 {
+        let fx = 500.0f32 + (f32.from(k) * 50.0f32)
+        let _ = BodyChunkTable.add_chunk(inout c_chain, fx, 100.0f32, 8.0f32, 1.0f32, OWNER_CREATURE, k, 0u8)
+        let _ = BodyChunkTable.add_chunk(inout c_chain_ref, fx, 100.0f32, 8.0f32, 1.0f32, OWNER_CREATURE, k, 0u8)
+    }
+    var sc_ch = scratch.RoomScratch.with_capacity(24usize, 24usize, 256usize)
+    var sc_chr = scratch.RoomScratch.with_capacity(24usize, 24usize, 256usize)
+    for k in 0u32..20u32 {
+        scratch.RoomScratch.push_active_chunk(inout sc_ch, k)
+        scratch.RoomScratch.push_active_chunk(inout sc_chr, k)
+    }
+    step_chunk_collisions_fast(inout c_chain, inout sc_ch, true)
+    step_chunk_collisions(inout c_chain_ref, in sc_chr)
+    // D must have been pushed right by B, matching brute-force!
+    assert((c_chain.pos_x[usize.from(cd)] > 123.5f32) and (c_chain.pos_x[usize.from(cd)] == c_chain_ref.pos_x[usize.from(cd)]))
+    assert((c_chain.pos_x[usize.from(ca)] == c_chain_ref.pos_x[usize.from(ca)]) and (c_chain.pos_x[usize.from(cb)] == c_chain_ref.pos_x[usize.from(cb)]))
+
+    // Regression 2: unequal-radius leftward push (large A pushing small B left into X) with active_n > 16.
+    // Sorted min_x order: A(100) < X(119) < B(128). A does not hit X, but pushes B left so B overlaps X!
+    var c_left = BodyChunkTable.new()
+    var c_left_ref = BodyChunkTable.new()
+    let la = BodyChunkTable.add_chunk(inout c_left, 140.0f32, 100.0f32, 40.0f32, 100.0f32, OWNER_CREATURE, 0u32, 0u8)
+    let lx = BodyChunkTable.add_chunk(inout c_left, 123.0f32, 142.0f32, 4.0f32, 1.0f32, OWNER_CREATURE, 1u32, 0u8)
+    let lb = BodyChunkTable.add_chunk(inout c_left, 132.0f32, 128.0f32, 4.0f32, 1.0f32, OWNER_CREATURE, 2u32, 0u8)
+    let _ = BodyChunkTable.add_chunk(inout c_left_ref, 140.0f32, 100.0f32, 40.0f32, 100.0f32, OWNER_CREATURE, 0u32, 0u8)
+    let _ = BodyChunkTable.add_chunk(inout c_left_ref, 123.0f32, 142.0f32, 4.0f32, 1.0f32, OWNER_CREATURE, 1u32, 0u8)
+    let _ = BodyChunkTable.add_chunk(inout c_left_ref, 132.0f32, 128.0f32, 4.0f32, 1.0f32, OWNER_CREATURE, 2u32, 0u8)
+    for k in 3u32..20u32 {
+        let fx = 600.0f32 + (f32.from(k) * 50.0f32)
+        let _ = BodyChunkTable.add_chunk(inout c_left, fx, 100.0f32, 8.0f32, 1.0f32, OWNER_CREATURE, k, 0u8)
+        let _ = BodyChunkTable.add_chunk(inout c_left_ref, fx, 100.0f32, 8.0f32, 1.0f32, OWNER_CREATURE, k, 0u8)
+    }
+    // Also test mixed-layer branch by placing one distant background chunk on layer 2.
+    c_left.collision_layer[19usize] = 2u8
+    c_left_ref.collision_layer[19usize] = 2u8
+    var sc_l = scratch.RoomScratch.with_capacity(24usize, 24usize, 256usize)
+    var sc_lr = scratch.RoomScratch.with_capacity(24usize, 24usize, 256usize)
+    for k in 0u32..20u32 {
+        scratch.RoomScratch.push_active_chunk(inout sc_l, k)
+        scratch.RoomScratch.push_active_chunk(inout sc_lr, k)
+    }
+    step_chunk_collisions_fast(inout c_left, inout sc_l, false)
+    step_chunk_collisions(inout c_left_ref, in sc_lr)
+    // X must have been pushed left by B after A pushed B leftward, matching brute-force bit-for-bit!
+    assert((c_left.pos_x[usize.from(lx)] < 122.0f32) and (c_left.pos_x[usize.from(lx)] == c_left_ref.pos_x[usize.from(lx)]))
+    assert((c_left.pos_x[usize.from(lb)] == c_left_ref.pos_x[usize.from(lb)]) and (c_left.pos_x[usize.from(la)] == c_left_ref.pos_x[usize.from(la)]))
 }

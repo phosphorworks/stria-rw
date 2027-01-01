@@ -59,6 +59,7 @@ import sim/story/void/sea as rw_void
 import sim/world/environment as rw_env
 import sim/world/cmd as rw_rcmd
 import stage/stage as stg_mod
+import std/math as math
 import std/mem as mem
 import stria2d/atlas/types as s2atl
 import stria2d/core/math as m2
@@ -109,6 +110,7 @@ pub type Transform2D = m2.Transform2D
 pub type Mat3x2 = m2.Mat3x2
 
 // GPU renderer re-exports.
+pub type AtlasUploadBatch = gpu_mod.AtlasUploadBatch
 pub type VulkanStageRenderer = gpu_mod.VulkanStageRenderer
 pub type WaterComputePipeline = water_gpu_mod.WaterComputePipeline
 
@@ -2459,4 +2461,352 @@ test "vulkan water compute 3-way bit-exact parity edge widths calm early-out and
     }
     assert(post_destroy_rejected)
     assert(WaterComputePipeline.capacity_floats(in wp_dead) == 0usize)
+}
+
+test "pass4 single-slot bind group update batched atlas upload double-buffered ring grab coalescing and zero-alloc scene cache" {
+    // 1. Verify Stage bit-exact unit-circle LUT parity for add_circle, add_ring, and add_ellipse!
+    var st = Stage.new()
+    Stage.begin_frame(inout st)
+    Stage.add_circle(inout st, ContainerLayer.Foreground, ShaderId.Basic, 100.0f32, 200.0f32, 25.0f32, 16u32, Color4.white())
+    Stage.compile_batches(inout st)
+    assert(Stage.vertex_count(in st) == 17usize)
+    let step16 = 6.283185307179586f32 / 16.0f32
+    for i in 0u32..16u32 {
+        let a = f32.from(i) * step16
+        let exp_x = 100.0f32 + (f32.trunc(math.cos(f64.from(a))) * 25.0f32)
+        let exp_y = 200.0f32 + (f32.trunc(math.sin(f64.from(a))) * 25.0f32)
+        let vi = usize.from(i) + 1usize
+        assert(bitcast.[u32](st.vertices[vi].pos_x) == bitcast.[u32](exp_x))
+        assert(bitcast.[u32](st.vertices[vi].pos_y) == bitcast.[u32](exp_y))
+    }
+
+    // 2. Vulkan GPU tests for Pass 4 targets (gracefully skip if Vulkan unavailable).
+    let cfg = papp.PlatformConfig.headless("rw_pass4_gpu_test", 160, 90)
+    var plat = papp.Platform.create_headless(in cfg) catch |e| {
+        if RenderError.is_gpu_unavailable(RenderError.from_platform(move e)) {
+            io.println("SKIP: Vulkan GPU unavailable on host")
+            return
+        }
+        assert(false)
+        return
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var renderer = VulkanStageRenderer.create(in plat.gpu, 160u32, 90u32, papp.Platform.swapchain_format(in plat)) catch |e| {
+        if RenderError.is_gpu_unavailable(move e) {
+            io.println("SKIP: Vulkan GPU unavailable on host")
+            return
+        }
+        assert(false)
+        return
+    }
+    defer VulkanStageRenderer.destroy(inout renderer, in plat.gpu)
+    let ring_len = VulkanStageRenderer.frame_ring_len(in renderer)
+    assert(ring_len >= 2usize)
+
+    // 2a. Batched atlas upload: upload 4 distinct solid-color pages in ONE GPU submit and verify readback of all 4!
+    let colors: [[u8; 4]; 4] = [
+        [240u8, 20u8, 20u8, 255u8],
+        [20u8, 240u8, 20u8, 255u8],
+        [20u8, 20u8, 240u8, 255u8],
+        [240u8, 240u8, 20u8, 255u8],
+    ]
+    var batch = AtlasUploadBatch.with_capacity(4usize)
+    for ci in 0usize..4usize {
+        var px = Vec.[u8].with_capacity(4usize * 4usize * 4usize)
+        for _ in 0usize..16usize {
+            Vec.push(inout px, colors[ci][0usize])
+            Vec.push(inout px, colors[ci][1usize])
+            Vec.push(inout px, colors[ci][2usize])
+            Vec.push(inout px, colors[ci][3usize])
+        }
+        AtlasUploadBatch.push(inout batch, 4u32, 4u32, Vec.as_slice(px), true)
+    }
+    let submits_before = VulkanStageRenderer.atlas_upload_submit_count(in renderer)
+    let tids = VulkanStageRenderer.upload_atlas_pages_batch(inout renderer, in plat.gpu, in batch) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(tids) == 4usize)
+    assert(VulkanStageRenderer.atlas_upload_submit_count(in renderer) == (submits_before + 1u64))
+
+    // Draw all 4 batched textures into 4 quadrants and verify readback pixels match!
+    let u = RoomUniformData.default_canonical()
+    Stage.begin_frame(inout st)
+    Stage.add_rect_params(inout st, ContainerLayer.Background, ShaderId.Basic, tids[0usize], 0.0f32, 0.0f32, CANONICAL_WIDTH * 0.5f32, CANONICAL_HEIGHT * 0.5f32, Color4.white(), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.add_rect_params(inout st, ContainerLayer.Background, ShaderId.Basic, tids[1usize], CANONICAL_WIDTH * 0.5f32, 0.0f32, CANONICAL_WIDTH * 0.5f32, CANONICAL_HEIGHT * 0.5f32, Color4.white(), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.add_rect_params(inout st, ContainerLayer.Background, ShaderId.Basic, tids[2usize], 0.0f32, CANONICAL_HEIGHT * 0.5f32, CANONICAL_WIDTH * 0.5f32, CANONICAL_HEIGHT * 0.5f32, Color4.white(), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.add_rect_params(inout st, ContainerLayer.Background, ShaderId.Basic, tids[3usize], CANONICAL_WIDTH * 0.5f32, CANONICAL_HEIGHT * 0.5f32, CANONICAL_WIDTH * 0.5f32, CANONICAL_HEIGHT * 0.5f32, Color4.white(), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.compile_batches(inout st)
+    VulkanStageRenderer.render_to_texture(inout renderer, in plat.gpu, in st, in u) catch |_| {
+        assert(false)
+        return
+    }
+    let qpx = VulkanStageRenderer.readback_rgba8(inout renderer, in plat.gpu) catch |_| Vec.[u8].new()
+    let q0 = ((20usize * 160usize) + 40usize) * 4usize
+    let q1 = ((20usize * 160usize) + 120usize) * 4usize
+    let q2 = ((70usize * 160usize) + 40usize) * 4usize
+    let q3 = ((70usize * 160usize) + 120usize) * 4usize
+    assert((qpx[q0] >= 230u8) and (qpx[q0 + 1usize] <= 30u8))
+    assert((qpx[q1 + 1usize] >= 230u8) and (qpx[q1] <= 30u8))
+    assert((qpx[q2 + 2usize] >= 230u8) and (qpx[q2] <= 30u8))
+    assert((qpx[q3] >= 230u8) and (qpx[q3 + 1usize] >= 230u8) and (qpx[q3 + 2usize] <= 30u8))
+
+    // Verify invalid/oversized batch items fail atomically with InvalidViewport/LimitExceeded without overflowing or consuming atlas slots!
+    let rem_before = VulkanStageRenderer.remaining_atlas_slots(in renderer)
+    let empty_px = Vec.[u8].new()
+    var bad_batch = AtlasUploadBatch.new()
+    AtlasUploadBatch.push(inout bad_batch, 4u32, 4u32, Vec.as_slice(empty_px), false)
+    var bad_batch_rej = false
+    let _ = VulkanStageRenderer.upload_atlas_pages_batch(inout renderer, in plat.gpu, in bad_batch) catch |_| {
+        bad_batch_rej = true
+        Vec.[u32].new()
+    }
+    assert(bad_batch_rej and (VulkanStageRenderer.remaining_atlas_slots(in renderer) == rem_before))
+
+    var ovf_batch = AtlasUploadBatch.new()
+    AtlasUploadBatch.push(inout ovf_batch, 0x8000_0000u32, 0x8000_0000u32, Vec.as_slice(empty_px), false)
+    var ovf_batch_rej = false
+    let _ = VulkanStageRenderer.upload_atlas_pages_batch(inout renderer, in plat.gpu, in ovf_batch) catch |e| {
+        match e {
+            .InvalidViewport | .LimitExceeded => { ovf_batch_rej = true }
+            _ => {}
+        }
+        Vec.[u32].new()
+    }
+    assert(ovf_batch_rej and (VulkanStageRenderer.remaining_atlas_slots(in renderer) == rem_before))
+
+    // Verify post-destroy render_to_texture (ring_len == 0) returns InvalidState cleanly instead of panicking!
+    var dead_ren = VulkanStageRenderer.create(in plat.gpu, 64u32, 64u32, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    VulkanStageRenderer.destroy(inout dead_ren, in plat.gpu)
+    assert(VulkanStageRenderer.frame_ring_len(in dead_ren) == 0usize)
+    var dead_ren_rej = false
+    VulkanStageRenderer.render_to_texture(inout dead_ren, in plat.gpu, in st, in u) catch |_| {
+        dead_ren_rej = true
+    }
+    assert(dead_ren_rej)
+
+    // Verify sync_scenario_ui_assets with pool_full still resolves already-cached pages (like fontAtlas) later in the pack!
+    var ab_pf = patlas.AtlasPackBuilder.new()
+    var pf_px0 = Vec.[u8].with_capacity(4usize * 4usize * 4usize)
+    var pf_px1 = Vec.[u8].with_capacity(4usize * 4usize * 4usize)
+    for _ in 0usize..16usize {
+        Vec.push(inout pf_px0, 200u8)
+        Vec.push(inout pf_px0, 200u8)
+        Vec.push(inout pf_px0, 200u8)
+        Vec.push(inout pf_px0, 255u8)
+        Vec.push(inout pf_px1, 255u8)
+        Vec.push(inout pf_px1, 255u8)
+        Vec.push(inout pf_px1, 255u8)
+        Vec.push(inout pf_px1, 255u8)
+    }
+    let pf_p0 = patlas.AtlasPackBuilder.add_page(inout ab_pf, "uncachedFirst", 4u32, 4u32, patlas.ATLAS_FMT_RGBA8, move pf_px0) catch |_| {
+        assert(false)
+        0u32
+    }
+    let _ = patlas.AtlasPackBuilder.add_element(inout ab_pf, "firstElem", pf_p0, 0u32, 0u32, 4u32, 4u32, 0u32, 0u32, 4u32, 4u32, 4u32, 4u32, 0.5f32, 0.5f32, false, false) catch |_| assert(false)
+    let pf_p1 = patlas.AtlasPackBuilder.add_page(inout ab_pf, "fontAtlas", 4u32, 4u32, patlas.ATLAS_FMT_RGBA8, move pf_px1) catch |_| {
+        assert(false)
+        1u32
+    }
+    let _ = patlas.AtlasPackBuilder.add_element(inout ab_pf, "fontElem", pf_p1, 0u32, 0u32, 4u32, 4u32, 0u32, 0u32, 4u32, 4u32, 4u32, 4u32, 0.5f32, 0.5f32, false, false) catch |_| assert(false)
+    let wb_pf = pworld.WorldPackBuilder.new()
+    let aub_pf = paudio.AudioPackBuilder.new()
+    let ib_pf = pimg.ImagePackBuilder.new()
+    let sb_pf = pscr.ScreenPackBuilder.new()
+    var sc_pf = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb_pf) catch |_| Vec.[u8].new(),
+        patlas.AtlasPackBuilder.build(in ab_pf) catch |_| Vec.[u8].new(),
+        paudio.AudioPackBuilder.build(in aub_pf) catch |_| Vec.[u8].new(),
+        pimg.ImagePackBuilder.build(in ib_pf) catch |_| Vec.[u8].new(),
+        pscr.ScreenPackBuilder.build(in sb_pf) catch |_| Vec.[u8].new(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc_pf)
+    var pf_cache = SceneTextureCache.new()
+    let pre_fa = SceneTextureCache.get_or_upload_atlas_page(inout pf_cache, in sc_pf, "fontAtlas", inout renderer, in plat.gpu)
+    assert(match pre_fa { .Some(_) => true, .None => false })
+    pf_cache.pool_full = true
+    var pf_stage = Stage.new()
+    sync_scenario_ui_assets(in sc_pf, inout renderer, in plat.gpu, inout pf_cache, inout pf_stage)
+    assert(Stage.has_atlas_sprite(in pf_stage, "fontElem"))
+    assert(!Stage.has_atlas_sprite(in pf_stage, "firstElem"))
+
+    // Verify full batched sync_scenario_ui_assets (flush_atlas_upload_chunk) uploads all pages cleanly without double-free!
+    var batch_cache = SceneTextureCache.new()
+    var batch_stage = Stage.new()
+    sync_scenario_ui_assets(in sc_pf, inout renderer, in plat.gpu, inout batch_cache, inout batch_stage)
+    assert(Stage.has_atlas_sprite(in batch_stage, "firstElem"))
+    assert(Stage.has_atlas_sprite(in batch_stage, "fontElem"))
+
+    // 2b. Single-slot bind group update: replacing an atlas page with new dims updates ONLY ring_len descriptors (1 per frame slot),
+    // and resizing FontAtlas updates ONLY ring_len descriptors (NOT all 7+ bind groups * 6 bindings)!
+    var magenta_px = Vec.[u8].with_capacity(8usize * 8usize * 4usize)
+    for _ in 0usize..64usize {
+        Vec.push(inout magenta_px, 235u8)
+        Vec.push(inout magenta_px, 25u8)
+        Vec.push(inout magenta_px, 235u8)
+        Vec.push(inout magenta_px, 255u8)
+    }
+    let dw_before_rep = VulkanStageRenderer.descriptor_write_count(in renderer)
+    VulkanStageRenderer.replace_atlas_page(inout renderer, in plat.gpu, tids[0usize], 8u32, 8u32, Vec.as_slice(magenta_px), false) catch |_| {
+        assert(false)
+        return
+    }
+    let dw_after_rep = VulkanStageRenderer.descriptor_write_count(in renderer)
+    assert((dw_after_rep - dw_before_rep) == u64.from(ring_len))
+
+    let flim = ferr.FontLimits.default_limits()
+    var fa = fgatlas.FontAtlas.new(32u32, 32u32, fgatlas.AtlasFormat.AnalyticR8, 1u32, in flim) catch |_| {
+        assert(false)
+        return
+    }
+    fgatlas.FontAtlas.grow(inout fa, 64u32, 64u32) catch |_| {
+        assert(false)
+        return
+    }
+    let dw_before_font = VulkanStageRenderer.descriptor_write_count(in renderer)
+    VulkanStageRenderer.sync_font_atlas(inout renderer, in plat.gpu, inout fa) catch |_| {
+        assert(false)
+        return
+    }
+    let dw_after_font = VulkanStageRenderer.descriptor_write_count(in renderer)
+    assert((dw_after_font - dw_before_font) == u64.from(ring_len))
+
+    // 2c. Consecutive GrabShaders grab batches coalesce to 1 vkCmdCopyImage!
+    var grab_ren = VulkanStageRenderer.create(in plat.gpu, 160u32, 90u32, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer VulkanStageRenderer.destroy(inout grab_ren, in plat.gpu)
+    Stage.begin_frame(inout st)
+    Stage.add_rect(inout st, ContainerLayer.Shadows, ShaderId.Basic, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, Color4.rgba(0.2f32, 0.3f32, 0.4f32, 1.0f32))
+    Stage.add_rect_params(inout st, ContainerLayer.GrabShaders, ShaderId.ShockWave, TEX_WHITE, 100.0f32, 100.0f32, 120.0f32, 120.0f32, Color4.white(), [0.4f32, 0.2f32, 0.0f32, 0.0f32])
+    Stage.add_rect_params(inout st, ContainerLayer.GrabShaders, ShaderId.WaterFall, TEX_WHITE, 260.0f32, 100.0f32, 120.0f32, 120.0f32, Color4.white(), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Stage.compile_batches(inout st)
+    VulkanStageRenderer.render_to_texture(inout grab_ren, in plat.gpu, in st, in u) catch |_| {
+        assert(false)
+        return
+    }
+    VulkanStageRenderer.finish_frame(inout grab_ren, in plat.gpu) catch |_| {
+        assert(false)
+        return
+    }
+    assert(VulkanStageRenderer.grab_copy_count(in grab_ren) == 1u64)
+
+    // 2d. Double-buffered swapchain ring: submit 6 back-to-back frames alternating distinct colors + clean destroy!
+    let swap_cols: [Color4; 2] = [
+        Color4.rgba(0.9f32, 0.1f32, 0.1f32, 1.0f32),
+        Color4.rgba(0.1f32, 0.85f32, 0.2f32, 1.0f32),
+    ]
+    for fi in 0usize..6usize {
+        Stage.begin_frame(inout st)
+        Stage.add_rect(inout st, ContainerLayer.Background, ShaderId.Basic, 0.0f32, 0.0f32, CANONICAL_WIDTH, CANONICAL_HEIGHT, swap_cols[fi % 2usize])
+        Stage.compile_batches(inout st)
+        let acq = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
+        match move acq {
+            .Skip => assert(false),
+            .Ready(frame) => {
+                let done_f = VulkanStageRenderer.render_to_swapchain(inout renderer, inout plat, move frame, in st, in u) catch |_| {
+                    assert(false)
+                    return
+                }
+                papp.Platform.submit_frame(inout plat, move done_f) catch |_| {
+                    assert(false)
+                }
+            }
+        }
+    }
+    // Last submitted frame (fi=5, odd -> green) must match green on swapchain readback!
+    let sw_px = papp.Platform.readback_rgba(inout plat) catch |_| Vec.[u8].new()
+    let sw_mid = ((45usize * 160usize) + 80usize) * 4usize
+    assert((sw_px[sw_mid] <= 40u8) and (sw_px[sw_mid + 1usize] >= 200u8))
+
+    // 2e. Zero-allocation SceneTextureCache cache hit (lowercase, mixed-case, and negative cache hit)!
+    var ib_c = pimg.ImagePackBuilder.new()
+    var tiny_px = Vec.[u8].with_capacity(4usize * 4usize * 4usize)
+    for _ in 0usize..16usize {
+        Vec.push(inout tiny_px, 120u8)
+        Vec.push(inout tiny_px, 180u8)
+        Vec.push(inout tiny_px, 240u8)
+        Vec.push(inout tiny_px, 255u8)
+    }
+    let c_png = codecs.encode_png_rgba8(4u32, 4u32, Vec.as_slice(tiny_px)) catch |_| Vec.[u8].new()
+    pimg.ImagePackBuilder.add_png(inout ib_c, "scenes/test/layer0", pimg.IMG_CAT_SCENE, move c_png) catch |_| assert(false)
+    let wb_c = pworld.WorldPackBuilder.new()
+    let ab_c = patlas.AtlasPackBuilder.new()
+    let aub_c = paudio.AudioPackBuilder.new()
+    let sb_c = pscr.ScreenPackBuilder.new()
+    var sc_c = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb_c) catch |_| Vec.[u8].new(),
+        patlas.AtlasPackBuilder.build(in ab_c) catch |_| Vec.[u8].new(),
+        paudio.AudioPackBuilder.build(in aub_c) catch |_| Vec.[u8].new(),
+        pimg.ImagePackBuilder.build(in ib_c) catch |_| Vec.[u8].new(),
+        pscr.ScreenPackBuilder.build(in sb_c) catch |_| Vec.[u8].new(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc_c)
+
+    // Verify 0 heap allocations on repeated positive (lowercase + mixed-case) and negative (lowercase + mixed-case) cache hits,
+    // AND zero leaks across VulkanStageRenderer double-buffered ring creation + destruction!
+    let sc_fmt = papp.Platform.swapchain_format(in plat)
+    var ta_short = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    with Alloc = ta_short {
+        var r_s = VulkanStageRenderer.create(in plat.gpu, 64u32, 64u32, sc_fmt) catch |_| {
+            assert(false)
+            return
+        }
+        defer VulkanStageRenderer.destroy(inout r_s, in plat.gpu)
+        var c_s = SceneTextureCache.new()
+        let wh = SceneTextureCache.get_or_upload_image_ex(inout c_s, in sc_c, "scenes/test/layer0", false, inout r_s, in plat.gpu)
+        assert(match wh { .Some(t) => t.texture_id >= TEX_DYNAMIC_BASE, .None => false })
+        let wm = SceneTextureCache.get_or_upload_image_ex(inout c_s, in sc_c, "scenes/test/missing", false, inout r_s, in plat.gpu)
+        assert(match wm { .None => true, _ => false })
+        for _ in 0u32..2u32 {
+            let h_low = SceneTextureCache.get_or_upload_image_ex(inout c_s, in sc_c, "scenes/test/layer0", false, inout r_s, in plat.gpu)
+            let h_mix = SceneTextureCache.get_or_upload_image_ex(inout c_s, in sc_c, "SCENES/Test/Layer0", false, inout r_s, in plat.gpu)
+            let m_low = SceneTextureCache.get_or_upload_image_ex(inout c_s, in sc_c, "scenes/test/missing", false, inout r_s, in plat.gpu)
+            let m_mix = SceneTextureCache.get_or_upload_image_ex(inout c_s, in sc_c, "SCENES/Test/MISSING", false, inout r_s, in plat.gpu)
+            assert(match h_low { .Some(_) => true, .None => false })
+            assert(match h_mix { .Some(_) => true, .None => false })
+            assert(match m_low { .None => true, _ => false })
+            assert(match m_mix { .None => true, _ => false })
+        }
+    }
+    let st_short = mem.TestingAllocator.stats(in ta_short)
+    let _ = (mem.TestingAllocator.check_leaks(in ta_short) catch |_| assert(false))
+
+    var ta_long = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    with Alloc = ta_long {
+        var r_l = VulkanStageRenderer.create(in plat.gpu, 64u32, 64u32, sc_fmt) catch |_| {
+            assert(false)
+            return
+        }
+        defer VulkanStageRenderer.destroy(inout r_l, in plat.gpu)
+        var c_l = SceneTextureCache.new()
+        let wh = SceneTextureCache.get_or_upload_image_ex(inout c_l, in sc_c, "scenes/test/layer0", false, inout r_l, in plat.gpu)
+        assert(match wh { .Some(t) => t.texture_id >= TEX_DYNAMIC_BASE, .None => false })
+        let wm = SceneTextureCache.get_or_upload_image_ex(inout c_l, in sc_c, "scenes/test/missing", false, inout r_l, in plat.gpu)
+        assert(match wm { .None => true, _ => false })
+        for _ in 0u32..10u32 {
+            let h_low = SceneTextureCache.get_or_upload_image_ex(inout c_l, in sc_c, "scenes/test/layer0", false, inout r_l, in plat.gpu)
+            let h_mix = SceneTextureCache.get_or_upload_image_ex(inout c_l, in sc_c, "SCENES/Test/Layer0", false, inout r_l, in plat.gpu)
+            let m_low = SceneTextureCache.get_or_upload_image_ex(inout c_l, in sc_c, "scenes/test/missing", false, inout r_l, in plat.gpu)
+            let m_mix = SceneTextureCache.get_or_upload_image_ex(inout c_l, in sc_c, "SCENES/Test/MISSING", false, inout r_l, in plat.gpu)
+            assert(match h_low { .Some(_) => true, .None => false })
+            assert(match h_mix { .Some(_) => true, .None => false })
+            assert(match m_low { .None => true, _ => false })
+            assert(match m_mix { .None => true, _ => false })
+        }
+    }
+    let st_long = mem.TestingAllocator.stats(in ta_long)
+    let _ = (mem.TestingAllocator.check_leaks(in ta_long) catch |_| assert(false))
+    assert(st_long.alloc_count == st_short.alloc_count)
 }

@@ -12,6 +12,10 @@ module dlc/msc/creatures
 import ai/world as sw
 import entities/items as items_mod
 import math/custom as rwc
+import pack/atlases as pa_msc
+import pack/audio as pau_msc
+import pack/images as pi_msc
+import pack/screens as ps_msc
 import pack/world as pworld
 import physics/chunks as pchunks
 import scenario as scen
@@ -187,6 +191,88 @@ impl MirosVultureState {
         }
     }
 
+    // Steps flight swooping, scissor-beak clacking, and explosive laser firing using cached RoomTileGrid.
+    pub fn step_grid(
+        inout self: Self,
+        room_idx: u32,
+        head_chunk: u32,
+        has_target: bool,
+        target_pos: rwc.Vec2,
+        inout chunks: pchunks.BodyChunkTable,
+        in grid: rwc.RoomTileGrid,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> (bool, bool) needs Alloc {
+        self.laser_fired = false
+        if self.laser_cooldown > 0u16 { self.laser_cooldown = self.laser_cooldown - 1u16 }
+        if self.beak_snap_timer > 0u16 { self.beak_snap_timer = self.beak_snap_timer - 1u16 }
+        self.wing_phase = self.wing_phase + 0.34f32
+        if self.wing_phase > 6.283185f32 { self.wing_phase = self.wing_phase - 6.283185f32 }
+
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return (false, false)
+        }
+        let hx = chunks.pos_x[hu]
+        let hy = chunks.pos_y[hu]
+        if !math.is_finite_f32(hx) or !math.is_finite_f32(hy) {
+            return (false, false)
+        }
+        let hpos = rwc.Vec2.new(hx, hy)
+        chunks.vel_y[hu] = chunks.vel_y[hu] + 0.92f32 + (math.sin_f32(self.wing_phase) * 0.25f32)
+
+        var beak_bite = false
+        var laser_hit = false
+        let safe_t = has_target and math.is_finite_f32(target_pos.x) and math.is_finite_f32(target_pos.y)
+        if safe_t {
+            let diff = rwc.Vec2.sub(target_pos, hpos)
+            let d = rwc.Vec2.len(diff)
+            if math.is_finite_f32(d) and (d > 2.0f32) {
+                let dir = rwc.Vec2.new(diff.x / d, diff.y / d)
+                chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * 6.8f32, 0.22f32)
+                chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * 6.2f32) + 0.92f32, 0.22f32)
+                if (d < 36.0f32) and (self.beak_snap_timer == 0u16) {
+                    self.beak_snap_timer = 24u16
+                    beak_bite = true
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_MIROS_CLACK,
+                        pad0: 0u16,
+                        pos_x: hx,
+                        pos_y: hy,
+                        volume: 0.95f32,
+                    }))
+                } else if (d >= 75.0f32) and (d <= 360.0f32) and (self.laser_cooldown == 0u16) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, hpos, target_pos) {
+                    self.laser_charging = true
+                    self.laser_target_x = target_pos.x
+                    self.laser_target_y = target_pos.y
+                    self.laser_charge = math.min_f32(1.0f32, self.laser_charge + 0.05f32)
+                    if self.laser_charge >= 1.0f32 {
+                        self.laser_charging = false
+                        self.laser_charge = 0.0f32
+                        self.laser_cooldown = 90u16
+                        self.laser_fired = true
+                        laser_hit = true
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                            room_idx: room_idx,
+                            sound_kind: rcmd.SOUND_HINT_MIROS_LASER,
+                            pad0: 0u16,
+                            pos_x: self.laser_target_x,
+                            pos_y: self.laser_target_y,
+                            volume: 1.0f32,
+                        }))
+                    }
+                } else {
+                    self.laser_charging = false
+                    self.laser_charge = math.max_f32(0.0f32, self.laser_charge - 0.04f32)
+                }
+            }
+        } else {
+            self.laser_charging = false
+            self.laser_charge = 0.0f32
+        }
+        (beak_bite, laser_hit)
+    }
+
     // Steps flight swooping, scissor-beak clacking, and explosive laser firing. Returns (beak_bite, laser_detonated).
     pub fn step(
         inout self: Self,
@@ -311,6 +397,62 @@ impl EliteScavState {
             throw_cooldown: 0u16,
             aim_x: 1.0f32,
             aim_y: 0.0f32,
+        }
+    }
+
+    pub fn step_combat_grid(
+        inout self: Self,
+        room_idx: u32,
+        creature_id: u32,
+        slot_idx: u32,
+        head_chunk: u32,
+        hostile: bool,
+        target_pos: rwc.Vec2,
+        inout chunks: pchunks.BodyChunkTable,
+        inout items: items_mod.ItemStore,
+        in grid: rwc.RoomTileGrid,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        if self.jump_cooldown > 0u16 { self.jump_cooldown = self.jump_cooldown - 1u16 }
+        if self.throw_cooldown > 0u16 { self.throw_cooldown = self.throw_cooldown - 1u16 }
+        if !hostile {
+            return
+        }
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return
+        }
+        let hx = chunks.pos_x[hu]
+        let hy = chunks.pos_y[hu]
+        if !math.is_finite_f32(hx) or !math.is_finite_f32(hy) or !math.is_finite_f32(target_pos.x) or !math.is_finite_f32(target_pos.y) {
+            return
+        }
+        let hpos = rwc.Vec2.new(hx, hy)
+        let d = rwc.dist(hpos, target_pos)
+        if !math.is_finite_f32(d) { return }
+        let dir = rwc.Vec2.normalized(rwc.Vec2.sub(target_pos, hpos))
+        self.aim_x = dir.x
+        self.aim_y = dir.y
+
+        if (d < 95.0f32) and (self.jump_cooldown == 0u16) and (chunks.contact_y[hu] == -1i8) {
+            chunks.vel_x[hu] = -dir.x * 8.5f32
+            chunks.vel_y[hu] = 9.5f32
+            self.jump_cooldown = 40u16
+        }
+
+        if (d >= 45.0f32) and (d <= 340.0f32) and (self.throw_cooldown == 0u16) and (self.quiver_spears > 0u8) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, hpos, target_pos) {
+            self.quiver_spears = self.quiver_spears - 1u8
+            self.throw_cooldown = 26u16
+            let sp = items_mod.ItemStore.spawn(inout items, inout chunks, items_mod.ItemKind.ExplosiveSpear, hx + (dir.x * 12.0f32), hy + (dir.y * 8.0f32))
+            items_mod.ItemStore.throw_item_by_creature(inout items, inout chunks, sp, creature_id, slot_idx, hx + (dir.x * 12.0f32), hy + (dir.y * 8.0f32), dir.x, dir.y, 1.25f32)
+            Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                room_idx: room_idx,
+                sound_kind: rcmd.SOUND_HINT_SCAV_SPEAR,
+                pad0: 0u16,
+                pos_x: hx,
+                pos_y: hy,
+                volume: 0.9f32,
+            }))
         }
     }
 
@@ -446,6 +588,65 @@ impl ScavKingState {
             return (dmg * 0.4f32, stun * 0.45f32)
         }
         (dmg, stun * 0.7f32)
+    }
+
+    pub fn step_boss_grid(
+        inout self: Self,
+        room_idx: u32,
+        creature_id: u32,
+        slot_idx: u32,
+        head_chunk: u32,
+        health_frac: f32,
+        has_target: bool,
+        target_pos: rwc.Vec2,
+        inout chunks: pchunks.BodyChunkTable,
+        inout items: items_mod.ItemStore,
+        in grid: rwc.RoomTileGrid,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) needs Alloc {
+        if self.jump_cooldown > 0u16 { self.jump_cooldown = self.jump_cooldown - 1u16 }
+        if self.throw_cooldown > 0u16 { self.throw_cooldown = self.throw_cooldown - 1u16 }
+        if math.is_finite_f32(health_frac) and (health_frac < 0.5f32) {
+            self.phase = 2u8
+        }
+        if !has_target {
+            return
+        }
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return
+        }
+        let hx = chunks.pos_x[hu]
+        let hy = chunks.pos_y[hu]
+        if !math.is_finite_f32(hx) or !math.is_finite_f32(hy) or !math.is_finite_f32(target_pos.x) or !math.is_finite_f32(target_pos.y) {
+            return
+        }
+        let hpos = rwc.Vec2.new(hx, hy)
+        let d = rwc.dist(hpos, target_pos)
+        if !math.is_finite_f32(d) { return }
+        let dir = rwc.Vec2.normalized(rwc.Vec2.sub(target_pos, hpos))
+        self.aim_x = dir.x
+        self.aim_y = dir.y
+
+        if (d < 120.0f32) and (self.jump_cooldown == 0u16) and (chunks.contact_y[hu] == -1i8) {
+            chunks.vel_x[hu] = -dir.x * 10.0f32
+            chunks.vel_y[hu] = 11.2f32
+            self.jump_cooldown = if self.phase >= 2u8 { 28u16 } else { 42u16 }
+        }
+        if (d >= 40.0f32) and (d <= 420.0f32) and (self.throw_cooldown == 0u16) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, hpos, target_pos) {
+            self.throw_cooldown = if self.phase >= 2u8 { 22u16 } else { 36u16 }
+            let wkind = if self.phase >= 2u8 { items_mod.ItemKind.ScavengerBomb } else { items_mod.ItemKind.ExplosiveSpear }
+            let sp = items_mod.ItemStore.spawn(inout items, inout chunks, wkind, hx + (dir.x * 14.0f32), hy + (dir.y * 8.0f32))
+            items_mod.ItemStore.throw_item_by_creature(inout items, inout chunks, sp, creature_id, slot_idx, hx + (dir.x * 14.0f32), hy + (dir.y * 8.0f32), dir.x, dir.y, 1.35f32)
+            Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                room_idx: room_idx,
+                sound_kind: rcmd.SOUND_HINT_SCAV_SPEAR,
+                pad0: 0u16,
+                pos_x: hx,
+                pos_y: hy,
+                volume: 1.0f32,
+            }))
+        }
     }
 
     pub fn step_boss(
@@ -1216,4 +1417,94 @@ test "msc creature pools inspector hostility firebug eggs stowaway ambush scav k
         SlugPupState.step(inout pools.slugpups[pup_idx], 0u32, pup_c, true, true, 0u32, rwc.Vec2.new(140.0f32, 40.0f32), inout chunks, inout items, inout cmds)
     }
     assert(pools.slugpups[pup_idx].in_shelter and (pools.slugpups[pup_idx].food_in_stomach >= 1i32))
+
+    // 6. Pass 4 RoomTileGrid parity for MirosVultureState.step_grid, EliteScavState.step_combat_grid, ScavKingState.step_boss_grid!
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 24u32
+    let h: u32 = 12u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var c = pworld.TileCell.air()
+            if (x == 0u32) or (x == (w - 1u32)) or (sy == 0i32) or (py == 0u32) {
+                c.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, c)
+            Vec.push(inout wb.terrain_prox, if c.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "MSC_GRID", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32, flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    let ab = pa_msc.AtlasPackBuilder.new()
+    let aub = pau_msc.AudioPackBuilder.new()
+    let ib = pi_msc.ImagePackBuilder.new()
+    let sb = ps_msc.ScreenPackBuilder.new()
+    var sc = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        pa_msc.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new(),
+        pau_msc.AudioPackBuilder.build(in aub) catch |_| Vec.[u8].new(),
+        pi_msc.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new(),
+        ps_msc.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    let grid = rwc.RoomTileGrid.from_room(in sc, in rm)
+
+    var ch_r = pchunks.BodyChunkTable.new()
+    var ch_g = pchunks.BodyChunkTable.new()
+    var it_r = items_mod.ItemStore.new()
+    var it_g = items_mod.ItemStore.new()
+    var cm_r = Vec.[rcmd.RoomCmd].new()
+    var cm_g = Vec.[rcmd.RoomCmd].new()
+
+    let mvc_r = pchunks.BodyChunkTable.add_chunk(inout ch_r, 80.0f32, 120.0f32, 14.0f32, 4.0f32, pchunks.OWNER_CREATURE, 10u32, 0u8)
+    let mvc_g = pchunks.BodyChunkTable.add_chunk(inout ch_g, 80.0f32, 120.0f32, 14.0f32, 4.0f32, pchunks.OWNER_CREATURE, 10u32, 0u8)
+    let esc_r = pchunks.BodyChunkTable.add_chunk(inout ch_r, 80.0f32, 40.0f32, 9.0f32, 1.0f32, pchunks.OWNER_CREATURE, 11u32, 0u8)
+    let esc_g = pchunks.BodyChunkTable.add_chunk(inout ch_g, 80.0f32, 40.0f32, 9.0f32, 1.0f32, pchunks.OWNER_CREATURE, 11u32, 0u8)
+    let skc_r = pchunks.BodyChunkTable.add_chunk(inout ch_r, 80.0f32, 40.0f32, 10.0f32, 1.4f32, pchunks.OWNER_CREATURE, 12u32, 0u8)
+    let skc_g = pchunks.BodyChunkTable.add_chunk(inout ch_g, 80.0f32, 40.0f32, 10.0f32, 1.4f32, pchunks.OWNER_CREATURE, 12u32, 0u8)
+
+    var mv_r = MirosVultureState.new(80.0f32, 120.0f32, 7u32)
+    var mv_g = MirosVultureState.new(80.0f32, 120.0f32, 7u32)
+    var es_r = EliteScavState.new()
+    var es_g = EliteScavState.new()
+    var sk_r = ScavKingState.new()
+    var sk_g = ScavKingState.new()
+    let aim = rwc.Vec2.new(260.0f32, 120.0f32)
+    let aim_gnd = rwc.Vec2.new(240.0f32, 40.0f32)
+    for _ in 0u32..25u32 {
+        let _ = MirosVultureState.step(inout mv_r, 0u32, mvc_r, true, aim, inout ch_r, in sc, in rm, inout cm_r)
+        let _ = MirosVultureState.step_grid(inout mv_g, 0u32, mvc_g, true, aim, inout ch_g, in grid, inout cm_g)
+        EliteScavState.step_combat(inout es_r, 0u32, 11u32, 0u32, esc_r, true, aim_gnd, inout ch_r, inout it_r, in sc, in rm, inout cm_r)
+        EliteScavState.step_combat_grid(inout es_g, 0u32, 11u32, 0u32, esc_g, true, aim_gnd, inout ch_g, inout it_g, in grid, inout cm_g)
+        ScavKingState.step_boss(inout sk_r, 0u32, 12u32, 1u32, skc_r, 0.4f32, true, aim_gnd, inout ch_r, inout it_r, in sc, in rm, inout cm_r)
+        ScavKingState.step_boss_grid(inout sk_g, 0u32, 12u32, 1u32, skc_g, 0.4f32, true, aim_gnd, inout ch_g, inout it_g, in grid, inout cm_g)
+    }
+    assert(es_g.quiver_spears < 4u8)
+    assert(sk_g.phase == 2u8)
+    var hr = rwc.StateHasher.new()
+    var hg = rwc.StateHasher.new()
+    MirosVultureState.hash_into(in mv_r, inout hr)
+    EliteScavState.hash_into(in es_r, inout hr)
+    ScavKingState.hash_into(in sk_r, inout hr)
+    MirosVultureState.hash_into(in mv_g, inout hg)
+    EliteScavState.hash_into(in es_g, inout hg)
+    ScavKingState.hash_into(in sk_g, inout hg)
+    assert(rwc.StateHasher.finish(in hr) == rwc.StateHasher.finish(in hg))
+    scen.Scenario.close(inout sc)
 }
