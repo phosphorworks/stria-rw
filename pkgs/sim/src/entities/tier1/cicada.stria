@@ -193,6 +193,133 @@ impl CicadaState {
         false
     }
 
+    // Fast path using pre-decoded RoomTileGrid (bit-exact with step).
+    pub fn step_grid(
+        inout self: Self,
+        room_idx: u32,
+        head_chunk: u32,
+        water_y: f32,
+        has_rival: bool,
+        rival_chunk: u32,
+        fleeing: bool,
+        inout chunks: pchunks.BodyChunkTable,
+        in grid: rwc.RoomTileGrid,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> bool needs Alloc {
+        if self.charge_cooldown > 0u16 {
+            self.charge_cooldown = self.charge_cooldown - 1u16
+        }
+        if self.carried_by_player {
+            self.wing_phase = self.wing_phase + 0.65f32
+            if self.wing_phase > 6.283185f32 {
+                self.wing_phase = self.wing_phase - 6.283185f32
+            }
+            self.stamina = math.min_f32(1.0f32, self.stamina + 0.004f32)
+            self.charge_counter = 0u16
+            return false
+        }
+
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return false
+        }
+        let pos = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+
+        if self.resting_on_perch {
+            self.stamina = math.min_f32(1.0f32, self.stamina + 0.016f32)
+            chunks.vel_x[hu] = chunks.vel_x[hu] * 0.75f32
+            if self.perch_timer > 0u16 {
+                self.perch_timer = self.perch_timer - 1u16
+            }
+            if (self.stamina >= 0.92f32) or (self.perch_timer == 0u16) or fleeing {
+                self.resting_on_perch = false
+                chunks.vel_y[hu] = 4.5f32
+            }
+            return false
+        }
+
+        let tile = rwc.pos_to_tile(pos)
+        var floor_y: f32 = water_y
+        for dy in 1i32..9i32 {
+            let cy = tile.y - dy
+            let terr = rwc.RoomTileGrid.terrain(in grid, tile.x, cy)
+            if (terr == pworld.TERRAIN_SOLID) or (terr == pworld.TERRAIN_FLOOR) {
+                let top_y = f32.from(cy + 1i32) * rwc.TILE_SIZE
+                if top_y > floor_y {
+                    floor_y = top_y
+                }
+                break
+            }
+        }
+        let desired_alt = if self.is_black { 86.0f32 } else { 72.0f32 }
+        self.hover_target_y = math.max_f32(floor_y + desired_alt, 45.0f32)
+
+        self.wing_phase = self.wing_phase + (if self.is_black { 0.52f32 } else { 0.58f32 })
+        if self.wing_phase > 6.283185f32 {
+            self.wing_phase = self.wing_phase - 6.283185f32
+        }
+        let alt_err = math.clamp_f32((self.hover_target_y - pos.y) * 0.03f32, -0.55f32, 0.85f32)
+        let flap_osc = math.sin_f32(self.wing_phase) * 0.28f32
+        chunks.vel_y[hu] = chunks.vel_y[hu] + 0.92f32 + alt_err + flap_osc
+
+        self.stamina = math.max_f32(0.0f32, self.stamina - 0.0018f32)
+        if (self.stamina < 0.14f32) and (!fleeing) and (self.charge_counter == 0u16) {
+            self.resting_on_perch = true
+            self.perch_timer = 70u16
+            return false
+        }
+
+        if has_rival and (!fleeing) and (rival_chunk != pchunks.INVALID_CHUNK) {
+            let ru = usize.from(rival_chunk)
+            if (ru < Vec.len(chunks.alive)) and chunks.alive[ru] and (!chunks.kinematic[ru]) {
+                let rpos = rwc.Vec2.new(chunks.pos_x[ru], chunks.pos_y[ru])
+                let d = rwc.dist(pos, rpos)
+                if (self.charge_counter == 0u16) and (self.charge_cooldown == 0u16) and (d <= 150.0f32) {
+                    let dir = rwc.Vec2.normalized(rwc.Vec2.sub(rpos, pos))
+                    self.charge_dir_x = if math.abs_f32(dir.x) < 0.25f32 { if dir.x >= 0.0f32 { 1.0f32 } else { -1.0f32 } } else { dir.x }
+                    self.charge_dir_y = math.clamp_f32(dir.y, -0.25f32, 0.25f32)
+                    self.charge_counter = 1u16
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_CICADA_BUZZ,
+                        pad0: 0u16,
+                        pos_x: pos.x,
+                        pos_y: pos.y,
+                        volume: 0.7f32,
+                    }))
+                } else if self.charge_counter > 0u16 {
+                    self.charge_counter = self.charge_counter + 1u16
+                    if self.charge_counter <= 10u16 {
+                        chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], -self.charge_dir_x * 2.5f32, 0.35f32)
+                    } else if self.charge_counter <= 26u16 {
+                        let ram_spd = if self.is_black { 14.0f32 } else { 12.2f32 }
+                        chunks.vel_x[hu] = self.charge_dir_x * ram_spd
+                        chunks.vel_y[hu] = self.charge_dir_y * 4.0f32 + 0.9f32
+                        if d <= (chunks.rad[hu] + chunks.rad[ru] + 10.0f32) {
+                            let knock = if self.is_black { 10.5f32 } else { 8.5f32 }
+                            chunks.vel_x[ru] = chunks.vel_x[ru] + (self.charge_dir_x * knock)
+                            chunks.vel_y[ru] = chunks.vel_y[ru] + 3.8f32
+                            chunks.vel_x[hu] = -self.charge_dir_x * 4.0f32
+                            self.charge_counter = 0u16
+                            self.charge_cooldown = 70u16
+                            self.stamina = math.max_f32(0.15f32, self.stamina - 0.18f32)
+                            return true
+                        }
+                    } else {
+                        self.charge_counter = 0u16
+                        self.charge_cooldown = 55u16
+                    }
+                }
+            } else {
+                self.charge_counter = 0u16
+            }
+        } else if self.charge_counter > 0u16 {
+            self.charge_counter = 0u16
+        }
+
+        false
+    }
+
     pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
         rwc.StateHasher.write_bool(inout h, self.alive)
         if !self.alive {

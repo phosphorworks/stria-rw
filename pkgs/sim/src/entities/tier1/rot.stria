@@ -354,6 +354,8 @@ impl RotBody {
         var best_score: f32 = 1.0e12f32
         var best_x: f32 = ideal_pt.x
         var best_y: f32 = ideal_pt.y
+        let min_core_d2: f32 = 28.0f32 * 28.0f32
+        let max_core_d2: f32 = reach * reach
 
         var dy = -4i32
         loop {
@@ -373,8 +375,8 @@ impl RotBody {
                             ((flags & (pworld.TILE_FLAG_VERTICAL_BEAM | pworld.TILE_FLAG_HORIZONTAL_BEAM | pworld.TILE_FLAG_WALL_BEHIND)) != 0u8)
                         if has_grip {
                             let tc = rwc.tile_center(tx, ty)
-                            let d_core = rwc.dist(core_pos, tc)
-                            if (d_core >= 28.0f32) and (d_core <= reach) {
+                            let d2_core = rwc.dist_sq(core_pos, tc)
+                            if (d2_core >= min_core_d2) and (d2_core <= max_core_d2) {
                                 let score = rwc.dist_sq(tc, ideal_pt)
                                 if score < best_score {
                                     best_score = score
@@ -468,13 +470,20 @@ impl RotBody {
         } else {
             goal_pos
         }
+        let prey_rad_touch = if prey_valid { chunks.rad[usize.from(prey_chunk)] } else { 8.0f32 }
+        let core_touch = prey_valid and
+            rwc.dist_less(core_pos, prey_pos, core_rad + prey_rad_touch + 16.0f32) and
+            rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, core_pos, prey_pos)
 
+        // Phase 1: role/anchor assignment and SIMD Verlet + grab-target pull for all tentacles.
+        var skip_phase3: [bool; 6] = [false, false, false, false, false, false]
         for ti in 0usize..nt {
             if rot_task_to_u8(self.tentacles[ti].task) == rot_task_to_u8(RotTentacleTask.Stunned) {
                 if self.tentacles[ti].stun_ticks > 0u16 {
                     self.tentacles[ti].stun_ticks = self.tentacles[ti].stun_ticks - 1u16
                     self.tentacles[ti].tentacle.limp = true
-                    bp.Tentacle.step_grid(inout self.tentacles[ti].tentacle, in grid, tick, core_pos.x, core_pos.y, 0.5f32)
+                    skip_phase3[ti] = true
+                    bp.Tentacle.step_verlet_and_pull(inout self.tentacles[ti].tentacle, core_pos.x, core_pos.y, 0.5f32)
                     continue
                 }
                 self.tentacles[ti].tentacle.limp = false
@@ -484,13 +493,15 @@ impl RotBody {
             let reach_slot = (ti & 1usize) == 1usize
             if rot_task_to_u8(self.tentacles[ti].task) != rot_task_to_u8(RotTentacleTask.ReelPrey) {
                 let reach_rad = self.tentacles[ti].tentacle.ideal_length * 1.1f32
-                let prey_rad_touch = if prey_valid { chunks.rad[usize.from(prey_chunk)] } else { 8.0f32 }
-                let cur_tip = rwc.Vec2.new(self.tentacles[ti].tentacle.tip_x, self.tentacles[ti].tentacle.tip_y)
-                let core_touch = rwc.dist_less(core_pos, prey_pos, core_rad + prey_rad_touch + 16.0f32) and
-                    rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, core_pos, prey_pos)
-                let tip_touch = rwc.dist_less(cur_tip, prey_pos, prey_rad_touch + 18.0f32) and
-                    rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, cur_tip, prey_pos)
-                let tactile_touch = prey_valid and (core_touch or tip_touch)
+                let tactile_touch = if core_touch {
+                    true
+                } else if prey_valid {
+                    let cur_tip = rwc.Vec2.new(self.tentacles[ti].tentacle.tip_x, self.tentacles[ti].tentacle.tip_y)
+                    rwc.dist_less(cur_tip, prey_pos, prey_rad_touch + 18.0f32) and
+                        rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, cur_tip, prey_pos)
+                } else {
+                    false
+                }
                 let sound_in_reach = safe_sound_goal and rwc.dist_less(core_pos, sound_pos, reach_rad)
                 let want_reach = (reach_slot and sound_in_reach) or tactile_touch
                 if want_reach {
@@ -530,7 +541,35 @@ impl RotBody {
                 }
             }
 
-            bp.Tentacle.step_grid(inout self.tentacles[ti].tentacle, in grid, tick, core_pos.x, core_pos.y, 0.25f32)
+            bp.Tentacle.step_verlet_and_pull(inout self.tentacles[ti].tentacle, core_pos.x, core_pos.y, 0.25f32)
+        }
+
+        // Phase 2a: 4-tentacle lockstep f32x4 constraint solver covering tentacles 0..3 (all 4 BLL + first 4 DLL/TLL), plus scalar tail 4..nt.
+        if nt >= 4usize {
+            var t0 = self.tentacles[0usize].tentacle
+            var t1 = self.tentacles[1usize].tentacle
+            var t2 = self.tentacles[2usize].tentacle
+            var t3 = self.tentacles[3usize].tentacle
+            bp.Tentacle.step_constraints_4_simd(inout t0, inout t1, inout t2, inout t3, core_pos.x, core_pos.y)
+            self.tentacles[0usize].tentacle = t0
+            self.tentacles[1usize].tentacle = t1
+            self.tentacles[2usize].tentacle = t2
+            self.tentacles[3usize].tentacle = t3
+            for ti in 4usize..nt {
+                bp.Tentacle.step_constraints(inout self.tentacles[ti].tentacle, core_pos.x, core_pos.y)
+            }
+        } else {
+            for ti in 0usize..nt {
+                bp.Tentacle.step_constraints(inout self.tentacles[ti].tentacle, core_pos.x, core_pos.y)
+            }
+        }
+
+        // Phase 2b & Phase 3: specialized terrain push-out, tip update, and exact ascending-order tentacle interactions.
+        for ti in 0usize..nt {
+            bp.Tentacle.step_terrain_grid(inout self.tentacles[ti].tentacle, in grid)
+            if skip_phase3[ti] {
+                continue
+            }
 
             let tip = rwc.Vec2.new(self.tentacles[ti].tentacle.tip_x, self.tentacles[ti].tentacle.tip_y)
 
@@ -1172,6 +1211,99 @@ test "rot regressions skip stunned tentacle retract_fac reset release_all_grabs 
     RotBody.release_all_grabs(inout dll)
     assert((dll.tentacles[2usize].grab_target_type == ROT_GRAB_NONE) and (dll.tentacles[2usize].grab_target_id == 0u32))
     assert((dll.tentacles[2usize].tentacle.retract_fac == 0.0f32) and (dll.consume_timer == 0u16))
+
+    scen.Scenario.close(inout sc)
+}
+
+test "rot step_tentacles_grid 4-wide SIMD matches step_tentacles bit-for-bit for BLL and DLL" {
+    var sc = make_rot_scenario()
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        scen.Scenario.close(inout sc)
+        return
+    }
+    let grid = rwc.RoomTileGrid.from_room(in sc, in rm)
+
+    // 1. DaddyLongLegs (6 tentacles: 4 SIMD + 2 scalar tail)
+    var chunks_a = pchunks.BodyChunkTable.new()
+    var chunks_b = pchunks.BodyChunkTable.new()
+    var cmds_a = Vec.[rcmd.RoomCmd].new()
+    var cmds_b = Vec.[rcmd.RoomCmd].new()
+    let core_a = pchunks.BodyChunkTable.add_chunk(inout chunks_a, 140.0f32, 120.0f32, 16.0f32, 4.0f32, pchunks.OWNER_CREATURE, 0u32, 0u8)
+    let prey_a = pchunks.BodyChunkTable.add_chunk(inout chunks_a, 210.0f32, 120.0f32, 8.0f32, 0.7f32, pchunks.OWNER_PLAYER, 0u32, 1u8)
+    let core_b = pchunks.BodyChunkTable.add_chunk(inout chunks_b, 140.0f32, 120.0f32, 16.0f32, 4.0f32, pchunks.OWNER_CREATURE, 0u32, 0u8)
+    let prey_b = pchunks.BodyChunkTable.add_chunk(inout chunks_b, 210.0f32, 120.0f32, 8.0f32, 0.7f32, pchunks.OWNER_PLAYER, 0u32, 1u8)
+    var dll_a = RotBody.new(sw.CreatureKind.DaddyLongLegs, 140.0f32, 120.0f32)
+    var dll_b = RotBody.new(sw.CreatureKind.DaddyLongLegs, 140.0f32, 120.0f32)
+
+    for t in 0u32..80u32 {
+        let ev_a = RotBody.step_tentacles(
+            inout dll_a, 0u32, t, 1u32, core_a,
+            true, rwc.Vec2.new(210.0f32, 120.0f32),
+            true, ROT_GRAB_PLAYER, 0u32, prey_a,
+            inout chunks_a, in sc, in rm, inout cmds_a,
+        )
+        let ev_b = RotBody.step_tentacles_grid(
+            inout dll_b, 0u32, t, 1u32, core_b,
+            true, rwc.Vec2.new(210.0f32, 120.0f32),
+            true, ROT_GRAB_PLAYER, 0u32, prey_b,
+            inout chunks_b, in grid, inout cmds_b,
+        )
+        assert((ev_a.consumed == ev_b.consumed) and (ev_a.target_type == ev_b.target_type) and (ev_a.target_id == ev_b.target_id))
+        pchunks.step_chunk_terrain(inout chunks_a, usize.from(core_a), in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        pchunks.step_chunk_terrain(inout chunks_a, usize.from(prey_a), in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        pchunks.step_chunk_terrain(inout chunks_b, usize.from(core_b), in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        pchunks.step_chunk_terrain(inout chunks_b, usize.from(prey_b), in sc, in rm, 0.9f32, 0.999f32, 0.86f32, 0.2f32, 0.7f32)
+        if ev_a.consumed {
+            break
+        }
+    }
+    var ha = rwc.StateHasher.new()
+    var hb = rwc.StateHasher.new()
+    RotBody.hash_into(in dll_a, inout ha)
+    pchunks.BodyChunkTable.hash_into(in chunks_a, inout ha)
+    RotBody.hash_into(in dll_b, inout hb)
+    pchunks.BodyChunkTable.hash_into(in chunks_b, inout hb)
+    assert(rwc.StateHasher.finish(in ha) == rwc.StateHasher.finish(in hb))
+    assert(Vec.len(cmds_a) == Vec.len(cmds_b))
+
+    // 2. BrotherLongLegs (4 tentacles: all 4 in 1 SIMD lockstep pass, zero tail)
+    var bchunks_a = pchunks.BodyChunkTable.new()
+    var bchunks_b = pchunks.BodyChunkTable.new()
+    var bcmds_a = Vec.[rcmd.RoomCmd].new()
+    var bcmds_b = Vec.[rcmd.RoomCmd].new()
+    let bcore_a = pchunks.BodyChunkTable.add_chunk(inout bchunks_a, 140.0f32, 120.0f32, 14.0f32, 3.0f32, pchunks.OWNER_CREATURE, 1u32, 0u8)
+    let bprey_a = pchunks.BodyChunkTable.add_chunk(inout bchunks_a, 200.0f32, 120.0f32, 8.0f32, 0.7f32, pchunks.OWNER_PLAYER, 0u32, 1u8)
+    let bcore_b = pchunks.BodyChunkTable.add_chunk(inout bchunks_b, 140.0f32, 120.0f32, 14.0f32, 3.0f32, pchunks.OWNER_CREATURE, 1u32, 0u8)
+    let bprey_b = pchunks.BodyChunkTable.add_chunk(inout bchunks_b, 200.0f32, 120.0f32, 8.0f32, 0.7f32, pchunks.OWNER_PLAYER, 0u32, 1u8)
+    var bll_a = RotBody.new(sw.CreatureKind.BrotherLongLegs, 140.0f32, 120.0f32)
+    var bll_b = RotBody.new(sw.CreatureKind.BrotherLongLegs, 140.0f32, 120.0f32)
+    for t in 0u32..60u32 {
+        let ev_a = RotBody.step_tentacles(
+            inout bll_a, 0u32, t, 2u32, bcore_a,
+            true, rwc.Vec2.new(200.0f32, 120.0f32),
+            true, ROT_GRAB_PLAYER, 0u32, bprey_a,
+            inout bchunks_a, in sc, in rm, inout bcmds_a,
+        )
+        let ev_b = RotBody.step_tentacles_grid(
+            inout bll_b, 0u32, t, 2u32, bcore_b,
+            true, rwc.Vec2.new(200.0f32, 120.0f32),
+            true, ROT_GRAB_PLAYER, 0u32, bprey_b,
+            inout bchunks_b, in grid, inout bcmds_b,
+        )
+        assert(ev_a.consumed == ev_b.consumed)
+        if ev_a.consumed {
+            break
+        }
+    }
+    var bha = rwc.StateHasher.new()
+    var bhb = rwc.StateHasher.new()
+    RotBody.hash_into(in bll_a, inout bha)
+    pchunks.BodyChunkTable.hash_into(in bchunks_a, inout bha)
+    RotBody.hash_into(in bll_b, inout bhb)
+    pchunks.BodyChunkTable.hash_into(in bchunks_b, inout bhb)
+    assert(rwc.StateHasher.finish(in bha) == rwc.StateHasher.finish(in bhb))
+    assert(Vec.len(bcmds_a) == Vec.len(bcmds_b))
 
     scen.Scenario.close(inout sc)
 }

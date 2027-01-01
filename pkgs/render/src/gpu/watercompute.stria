@@ -1,0 +1,476 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Zero-allocation Vulkan @compute pipeline for 1D spring-wave Water stepping.
+// Compiles sim/world/environment's @compute(wg = (4, 1, 1), fp = .exact) SPIR-V kernels once,
+// pre-allocates persistently mapped storage buffers and descriptor sets, and grows on demand.
+
+module gpu/watercompute
+
+import core/error as rerr
+import platform/core/error as perr
+import platform/gpu/device as pgpu
+import platform/gpu/types as pgt
+import sim/world/environment as env_mod
+import std/core as core
+import std/encoding/bin as bin
+import vulkan/commands/recorder as vk_rec
+import vulkan/device/device as vk_dev
+import vulkan/loader/dispatch as vk_disp
+import vulkan/raw/enums as raw_en
+
+pub const INITIAL_WATER_CAP: usize = 1024usize
+const WATER_PUSH_BYTES: u32 = 16u32
+const WATER_PUSH_BYTES_USIZE: usize = 16usize
+const WATER_K_SPRING: f32 = 0.06f32
+const MAX_WATER_FLOATS: usize = 1048576usize
+
+static_assert(size_of.[env_mod.WaterWavePush]() == WATER_PUSH_BYTES_USIZE)
+
+fn make_water_bindings() -> [pgpu.BindGroupBinding; 2] {
+    [
+        pgpu.BindGroupBinding.storage(0u32, pgt.STAGE_COMPUTE),
+        pgpu.BindGroupBinding.storage(1u32, pgt.STAGE_COMPUTE),
+    ]
+}
+
+fn create_mapped_storage_buffer(in dev: pgpu.GpuDevice, byte_size: u64) -> pgpu.GpuBuffer needs Alloc fails rerr.RenderError {
+    var buf = pgpu.GpuDevice.create_buffer(in dev, byte_size, pgt.BufferUsage.storage(), true) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    vk_dev.DeviceMemory.map(inout buf.inner.memory, in dev.vk_device) catch |e| {
+        pgpu.GpuBuffer.destroy(inout buf, in dev)
+        fail rerr.RenderError.from_vulkan(move e)
+    }
+    move buf
+}
+
+fn write_water_bind_groups(
+    in bg_vel: pgpu.GpuBindGroup,
+    in bg_height: pgpu.GpuBindGroup,
+    in dev: pgpu.GpuDevice,
+    in heights_buf: pgpu.GpuBuffer,
+    in vels_buf: pgpu.GpuBuffer,
+    range_bytes: u64,
+) fails rerr.RenderError {
+    pgpu.GpuBindGroup.write_storage_buffer(in bg_vel, in dev, 0u32, in heights_buf, 0u64, range_bytes) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    pgpu.GpuBindGroup.write_storage_buffer(in bg_vel, in dev, 1u32, in vels_buf, 0u64, range_bytes) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    pgpu.GpuBindGroup.write_storage_buffer(in bg_height, in dev, 0u32, in vels_buf, 0u64, range_bytes) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+    pgpu.GpuBindGroup.write_storage_buffer(in bg_height, in dev, 1u32, in heights_buf, 0u64, range_bytes) catch |e| {
+        fail rerr.RenderError.from_platform(move e)
+    }
+}
+
+fn pack_f32_slice(src: view [f32], inout dst: Vec[u8]) needs Alloc {
+    let n = Slice.len(src)
+    let need = n * 4usize
+    Vec.clear(inout dst)
+    Vec.resize(inout dst, need, 0u8)
+    var m = Vec.as_mut_slice(inout dst)
+    for i in 0usize..n {
+        bin.write_f32_le(inout m, i * 4usize, src[i])
+    }
+}
+
+fn abort_recording(move rec: vk_rec.RecordingCmd) {
+    let _ = vk_disp.DeviceDispatch.reset_command_buffer(in rec.dispatch, rec.cmd_handle, 0u32) catch |_| {}
+    vk_rec.discard_recording(move rec)
+}
+
+// Pre-allocated Vulkan compute pipeline for bit-exact 1D spring-wave water simulation.
+pub struct WaterComputePipeline {
+    bgl: pgpu.GpuBindGroupLayout,
+    pipeline_layout: pgpu.GpuPipelineLayout,
+    vel_pipeline: pgpu.GpuComputePipeline,
+    height_pipeline: pgpu.GpuComputePipeline,
+    heights_buf: pgpu.GpuBuffer,
+    vels_buf: pgpu.GpuBuffer,
+    bg_vel: pgpu.GpuBindGroup,
+    bg_height: pgpu.GpuBindGroup,
+    h_bytes: Vec[u8],
+    v_bytes: Vec[u8],
+    push_bytes: [u8; 16],
+    cap_floats: usize,
+}
+
+impl WaterComputePipeline {
+    pub fn create(in dev: pgpu.GpuDevice) -> Self needs Alloc fails rerr.RenderError {
+        let bindings = make_water_bindings()
+        var bgl = pgpu.GpuDevice.create_bind_group_layout(in dev, Slice.as_view(bindings)) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        let set_handles: [u64; 1] = [pgpu.GpuBindGroupLayout.raw_handle(in bgl)]
+        var pl = pgpu.GpuDevice.create_pipeline_layout(
+            in dev,
+            Slice.as_view(set_handles),
+            pgt.STAGE_COMPUTE,
+            WATER_PUSH_BYTES,
+        ) catch |e| {
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+
+        var vel_sh = pgpu.GpuDevice.create_shader(in dev, Shader.spirv(env_mod.water_wave_vel_kernel)) catch |e| {
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var vel_pipeline = pgpu.GpuDevice.create_compute_pipeline(in dev, in pl, in vel_sh, "main") catch |e| {
+            pgpu.GpuShader.destroy(inout vel_sh, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        pgpu.GpuShader.destroy(inout vel_sh, in dev)
+
+        var height_sh = pgpu.GpuDevice.create_shader(in dev, Shader.spirv(env_mod.water_wave_height_kernel)) catch |e| {
+            pgpu.GpuComputePipeline.destroy(inout vel_pipeline, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var height_pipeline = pgpu.GpuDevice.create_compute_pipeline(in dev, in pl, in height_sh, "main") catch |e| {
+            pgpu.GpuShader.destroy(inout height_sh, in dev)
+            pgpu.GpuComputePipeline.destroy(inout vel_pipeline, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        pgpu.GpuShader.destroy(inout height_sh, in dev)
+
+        let init_bytes = u64.from(INITIAL_WATER_CAP) * 4u64
+        var heights_buf = create_mapped_storage_buffer(in dev, init_bytes) catch |e| {
+            pgpu.GpuComputePipeline.destroy(inout height_pipeline, in dev)
+            pgpu.GpuComputePipeline.destroy(inout vel_pipeline, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail e
+        }
+        var vels_buf = create_mapped_storage_buffer(in dev, init_bytes) catch |e| {
+            pgpu.GpuBuffer.destroy(inout heights_buf, in dev)
+            pgpu.GpuComputePipeline.destroy(inout height_pipeline, in dev)
+            pgpu.GpuComputePipeline.destroy(inout vel_pipeline, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail e
+        }
+
+        var bg_vel = pgpu.GpuDevice.create_bind_group(in dev, in bgl, Slice.as_view(bindings)) catch |e| {
+            pgpu.GpuBuffer.destroy(inout vels_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout heights_buf, in dev)
+            pgpu.GpuComputePipeline.destroy(inout height_pipeline, in dev)
+            pgpu.GpuComputePipeline.destroy(inout vel_pipeline, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var bg_height = pgpu.GpuDevice.create_bind_group(in dev, in bgl, Slice.as_view(bindings)) catch |e| {
+            pgpu.GpuBindGroup.destroy(inout bg_vel, in dev)
+            pgpu.GpuBuffer.destroy(inout vels_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout heights_buf, in dev)
+            pgpu.GpuComputePipeline.destroy(inout height_pipeline, in dev)
+            pgpu.GpuComputePipeline.destroy(inout vel_pipeline, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail rerr.RenderError.from_platform(move e)
+        }
+
+        write_water_bind_groups(in bg_vel, in bg_height, in dev, in heights_buf, in vels_buf, init_bytes) catch |e| {
+            pgpu.GpuBindGroup.destroy(inout bg_height, in dev)
+            pgpu.GpuBindGroup.destroy(inout bg_vel, in dev)
+            pgpu.GpuBuffer.destroy(inout vels_buf, in dev)
+            pgpu.GpuBuffer.destroy(inout heights_buf, in dev)
+            pgpu.GpuComputePipeline.destroy(inout height_pipeline, in dev)
+            pgpu.GpuComputePipeline.destroy(inout vel_pipeline, in dev)
+            pgpu.GpuPipelineLayout.destroy(inout pl, in dev)
+            pgpu.GpuBindGroupLayout.destroy(inout bgl, in dev)
+            fail e
+        }
+
+        Self.{
+            bgl: move bgl,
+            pipeline_layout: move pl,
+            vel_pipeline: move vel_pipeline,
+            height_pipeline: move height_pipeline,
+            heights_buf: move heights_buf,
+            vels_buf: move vels_buf,
+            bg_vel: move bg_vel,
+            bg_height: move bg_height,
+            h_bytes: Vec.[u8].with_capacity(INITIAL_WATER_CAP * 4usize),
+            v_bytes: Vec.[u8].with_capacity(INITIAL_WATER_CAP * 4usize),
+            push_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            cap_floats: INITIAL_WATER_CAP,
+        }
+    }
+
+    pub fn capacity_floats(in self: Self) -> usize {
+        self.cap_floats
+    }
+
+    fn ensure_capacity(inout self: Self, in dev: pgpu.GpuDevice, needed_floats: usize) needs Alloc fails rerr.RenderError {
+        if (self.cap_floats == 0usize) or (self.vel_pipeline.inner.handle == 0u64) or (self.height_pipeline.inner.handle == 0u64) {
+            fail rerr.RenderError.from_platform(perr.PlatformError.InvalidState)
+        }
+        if needed_floats <= self.cap_floats {
+            return
+        }
+        if needed_floats > MAX_WATER_FLOATS {
+            fail rerr.RenderError.LimitExceeded
+        }
+        var next_cap = self.cap_floats
+        loop {
+            if next_cap >= needed_floats {
+                break
+            }
+            if next_cap > (MAX_WATER_FLOATS / 2usize) {
+                next_cap = MAX_WATER_FLOATS
+                break
+            }
+            next_cap = next_cap * 2usize
+        }
+        let next_bytes = u64.from(next_cap) * 4u64
+        pgpu.GpuDevice.wait_idle(in dev) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+        var new_h = create_mapped_storage_buffer(in dev, next_bytes)?
+        var new_v = create_mapped_storage_buffer(in dev, next_bytes) catch |e| {
+            pgpu.GpuBuffer.destroy(inout new_h, in dev)
+            fail e
+        }
+        write_water_bind_groups(in self.bg_vel, in self.bg_height, in dev, in new_h, in new_v, next_bytes) catch |e| {
+            let old_bytes = u64.from(self.cap_floats) * 4u64
+            let _ = write_water_bind_groups(in self.bg_vel, in self.bg_height, in dev, in self.heights_buf, in self.vels_buf, old_bytes) catch |_| {}
+            pgpu.GpuBuffer.destroy(inout new_v, in dev)
+            pgpu.GpuBuffer.destroy(inout new_h, in dev)
+            fail e
+        }
+        var old_h = core.replace(inout self.heights_buf, move new_h)
+        var old_v = core.replace(inout self.vels_buf, move new_v)
+        pgpu.GpuBuffer.destroy(inout old_h, in dev)
+        pgpu.GpuBuffer.destroy(inout old_v, in dev)
+        self.cap_floats = next_cap
+        Vec.resize(inout self.h_bytes, next_cap * 4usize, 0u8)
+        Vec.clear(inout self.h_bytes)
+        Vec.resize(inout self.v_bytes, next_cap * 4usize, 0u8)
+        Vec.clear(inout self.v_bytes)
+    }
+
+    pub fn step_water(
+        inout self: Self,
+        in dev: pgpu.GpuDevice,
+        inout water: env_mod.Water,
+    ) needs Alloc fails rerr.RenderError {
+        if (self.cap_floats == 0usize) or (self.vel_pipeline.inner.handle == 0u64) or (self.height_pipeline.inner.handle == 0u64) {
+            fail rerr.RenderError.from_platform(perr.PlatformError.InvalidState)
+        }
+        if (!water.enabled) or water.calm {
+            return
+        }
+        let n = Vec.len(water.heights)
+        if (n == 0usize) or (Vec.len(water.vels) < n) {
+            return
+        }
+        if n > MAX_WATER_FLOATS {
+            fail rerr.RenderError.LimitExceeded
+        }
+        let nu = u32.trunc(n)
+        let wg_x = (nu + 3u32) / 4u32
+        if (dev.info.limits.max_compute_workgroup_x > 0u32) and (wg_x > dev.info.limits.max_compute_workgroup_x) {
+            fail rerr.RenderError.LimitExceeded
+        }
+
+        Self.ensure_capacity(inout self, in dev, n)?
+
+        pack_f32_slice(Vec.as_slice(water.heights), inout self.h_bytes)
+        pack_f32_slice(Slice.sub(Vec.as_slice(water.vels), 0usize, n), inout self.v_bytes)
+
+        var pm = Slice.as_mut(inout self.push_bytes)
+        bin.write_u32_le(inout pm, 0usize, nu)
+        bin.write_f32_le(inout pm, 4usize, WATER_K_SPRING)
+        bin.write_f32_le(inout pm, 8usize, water.wave_speed)
+        bin.write_f32_le(inout pm, 12usize, water.damping)
+
+        let byte_len_u64 = u64.from(n) * 4u64
+        if (byte_len_u64 > self.heights_buf.size) or (byte_len_u64 > self.vels_buf.size) {
+            fail rerr.RenderError.LimitExceeded
+        }
+        let h_addr = self.heights_buf.inner.memory.mapped_addr
+        let v_addr = self.vels_buf.inner.memory.mapped_addr
+        vk_disp.DeviceDispatch.write_mapped_bytes(h_addr, 0u64, Vec.as_slice(self.h_bytes)) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        vk_disp.DeviceDispatch.write_mapped_bytes(v_addr, 0u64, Vec.as_slice(self.v_bytes)) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+
+        let rec = vk_rec.begin_recording(in dev.vk_device, in dev.immediate_cmd, true) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+
+        // Pass 1: velocity update (binding 0 = heights RO, binding 1 = vels RW).
+        vk_rec.RecordingCmd.bind_compute_pipeline(in rec, in self.vel_pipeline.inner)
+        vk_rec.RecordingCmd.bind_descriptor_set(
+            in rec,
+            raw_en.VK_PIPELINE_BIND_POINT_COMPUTE,
+            in self.pipeline_layout.inner,
+            0u32,
+            self.bg_vel.set,
+        ) catch |e| {
+            abort_recording(move rec)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        vk_rec.RecordingCmd.push_constants_bytes(
+            in rec,
+            in self.pipeline_layout.inner,
+            pgt.STAGE_COMPUTE,
+            0u32,
+            Slice.as_view(self.push_bytes),
+        ) catch |e| {
+            abort_recording(move rec)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        vk_rec.RecordingCmd.dispatch(in rec, wg_x, 1u32, 1u32)
+
+        // RAW barrier on vels_buf (Pass 1 write -> Pass 2 read) and WAR barrier on heights_buf (Pass 1 read -> Pass 2 write).
+        let vel_raw_barrier = vk_rec.BufferBarrierDesc.{
+            buffer: self.vels_buf.inner.handle,
+            offset: 0u64,
+            size: byte_len_u64,
+            src_stage: raw_en.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            src_access: raw_en.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            dst_stage: raw_en.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            dst_access: raw_en.VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+        }
+        vk_rec.RecordingCmd.buffer_barrier(in rec, vel_raw_barrier) catch |e| {
+            abort_recording(move rec)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        // Execution barrier for WAR on heights_buf (Pass 1 read -> Pass 2 read/write).
+        let height_war_barrier = vk_rec.BufferBarrierDesc.{
+            buffer: self.heights_buf.inner.handle,
+            offset: 0u64,
+            size: byte_len_u64,
+            src_stage: raw_en.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            src_access: 0u64,
+            dst_stage: raw_en.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            dst_access: 0u64,
+        }
+        vk_rec.RecordingCmd.buffer_barrier(in rec, height_war_barrier) catch |e| {
+            abort_recording(move rec)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+
+        // Pass 2: height integration and [-40, 40] clamp (binding 0 = vels RO, binding 1 = heights RW).
+        vk_rec.RecordingCmd.bind_compute_pipeline(in rec, in self.height_pipeline.inner)
+        vk_rec.RecordingCmd.bind_descriptor_set(
+            in rec,
+            raw_en.VK_PIPELINE_BIND_POINT_COMPUTE,
+            in self.pipeline_layout.inner,
+            0u32,
+            self.bg_height.set,
+        ) catch |e| {
+            abort_recording(move rec)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        vk_rec.RecordingCmd.push_constants_bytes(
+            in rec,
+            in self.pipeline_layout.inner,
+            pgt.STAGE_COMPUTE,
+            0u32,
+            Slice.as_view(self.push_bytes),
+        ) catch |e| {
+            abort_recording(move rec)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        vk_rec.RecordingCmd.dispatch(in rec, wg_x, 1u32, 1u32)
+
+        // Host-readback barriers on heights_buf and vels_buf.
+        let h_host_barrier = vk_rec.BufferBarrierDesc.{
+            buffer: self.heights_buf.inner.handle,
+            offset: 0u64,
+            size: byte_len_u64,
+            src_stage: raw_en.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            src_access: raw_en.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            dst_stage: raw_en.VK_PIPELINE_STAGE_2_HOST_BIT,
+            dst_access: raw_en.VK_ACCESS_2_HOST_READ_BIT,
+        }
+        vk_rec.RecordingCmd.buffer_barrier(in rec, h_host_barrier) catch |e| {
+            abort_recording(move rec)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        let v_host_barrier = vk_rec.BufferBarrierDesc.{
+            buffer: self.vels_buf.inner.handle,
+            offset: 0u64,
+            size: byte_len_u64,
+            src_stage: raw_en.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            src_access: raw_en.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            dst_stage: raw_en.VK_PIPELINE_STAGE_2_HOST_BIT,
+            dst_access: raw_en.VK_ACCESS_2_HOST_READ_BIT,
+        }
+        vk_rec.RecordingCmd.buffer_barrier(in rec, v_host_barrier) catch |e| {
+            abort_recording(move rec)
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+
+        vk_rec.end_recording(move rec) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        pgpu.GpuDevice.submit_with_fence(in dev, dev.immediate_cmd.handle, in dev.immediate_fence, true) catch |e| {
+            fail rerr.RenderError.from_platform(move e)
+        }
+
+        var h_mut = Vec.as_mut_slice(inout self.h_bytes)
+        vk_disp.DeviceDispatch.read_mapped_bytes(h_addr, 0u64, inout h_mut) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+        var v_mut = Vec.as_mut_slice(inout self.v_bytes)
+        vk_disp.DeviceDispatch.read_mapped_bytes(v_addr, 0u64, inout v_mut) catch |e| {
+            fail rerr.RenderError.from_vulkan(move e)
+        }
+
+        let h_raw = Vec.as_slice(self.h_bytes)
+        let v_raw = Vec.as_slice(self.v_bytes)
+        var is_calm = true
+        for i in 0usize..n {
+            let off = i * 4usize
+            let h_val = bin.read_f32_le(h_raw, off)
+            let v_val = bin.read_f32_le(v_raw, off)
+            water.heights[i] = h_val
+            water.vels[i] = v_val
+            if (h_val != 0.0f32) or (v_val != 0.0f32) {
+                is_calm = false
+            }
+        }
+        water.calm = is_calm
+    }
+
+    pub fn destroy(inout self: Self, in dev: pgpu.GpuDevice) {
+        let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+        pgpu.GpuBindGroup.destroy(inout self.bg_height, in dev)
+        pgpu.GpuBindGroup.destroy(inout self.bg_vel, in dev)
+        pgpu.GpuBuffer.destroy(inout self.vels_buf, in dev)
+        pgpu.GpuBuffer.destroy(inout self.heights_buf, in dev)
+        pgpu.GpuComputePipeline.destroy(inout self.height_pipeline, in dev)
+        pgpu.GpuComputePipeline.destroy(inout self.vel_pipeline, in dev)
+        pgpu.GpuPipelineLayout.destroy(inout self.pipeline_layout, in dev)
+        pgpu.GpuBindGroupLayout.destroy(inout self.bgl, in dev)
+        self.cap_floats = 0usize
+    }
+}
+
+test "water compute push packing and f32 slice packing" {
+    let vals: [f32; 3] = [1.5f32, -2.25f32, 0.0f32]
+    var buf = Vec.[u8].with_capacity(12usize)
+    pack_f32_slice(Slice.as_view(vals), inout buf)
+    assert(Vec.len(buf) == 12usize)
+    let raw = Vec.as_slice(buf)
+    assert(bitcast.[u32](bin.read_f32_le(raw, 0usize)) == bitcast.[u32](1.5f32))
+    assert(bitcast.[u32](bin.read_f32_le(raw, 4usize)) == bitcast.[u32](-2.25f32))
+    assert(bitcast.[u32](bin.read_f32_le(raw, 8usize)) == bitcast.[u32](0.0f32))
+}

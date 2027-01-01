@@ -58,6 +58,7 @@ struct ViewCliOptions {
     headless: bool,
     live: bool,
     force_shm: bool,
+    gpu_water: bool,
     backend: pwin.PlatformBackendKind,
     width: u32,
     height: u32,
@@ -88,6 +89,7 @@ impl ViewCliOptions {
             headless: false,
             live: false,
             force_shm: false,
+            gpu_water: false,
             backend: pwin.PlatformBackendKind.Auto,
             width: 1366u32,
             height: 768u32,
@@ -357,6 +359,8 @@ fn parse_args_slice(argv: view [String]) -> ViewCliOptions needs Alloc fails Cli
             opts.live = true
         } else if arg == "--shm" {
             opts.force_shm = true
+        } else if arg == "--gpu-water" {
+            opts.gpu_water = true
         } else if arg == "--backend" {
             if (i + 1usize) >= argc { fail CliParseError.MissingValue(String.from_str("--backend")) }
             let val = String.as_str(argv[i + 1usize])
@@ -529,7 +533,7 @@ pub fn print_help() {
     std_io.write_line("")
     std_io.write_line("Usage:")
     std_io.write_line("  stria-rw [play] [--pack-dir <dir>] [--region <XX>] [--room <name>] [--dlc <name>] [--slugcat <name>]")
-    std_io.write_line("                  [--screen <mode>] [--headless | --live] [--backend <auto|wayland|x11>] [--shm] [--showcase]")
+    std_io.write_line("                  [--screen <mode>] [--headless | --live] [--backend <auto|wayland|x11>] [--shm] [--gpu-water] [--showcase]")
     std_io.write_line("                  [--width <px>] [--height <px>] [--frames <N>] [--out-png <path>] [--verify-determinism] [--bench] [--help]")
     std_io.write_line("")
     std_io.write_line("Options:")
@@ -549,6 +553,7 @@ pub fn print_help() {
     std_io.write_line("  --live                 Open a live Wayland or X11 window (auto-selects Wayland then X11) with 40 Hz sim and audio")
     std_io.write_line("  --backend <name>       Display backend for --live mode: auto, wayland, x11 (default: auto; honors STRIA_VIDEO_DRIVER)")
     std_io.write_line("  --shm                  Force SHM presentation (wl_shm on Wayland, MIT-SHM on X11) in --live mode")
+    std_io.write_line("  --gpu-water            Step active room water waves via Vulkan @compute SPIR-V kernels in --live mode")
     std_io.write_line("  --showcase             Stage demo framing and showcase creatures/actors in SL_AI, SS_AI, SU_C04, and Echo rooms")
     std_io.write_line("  --width <px>           Viewport width in [64..4096] (default: 1366)")
     std_io.write_line("  --height <px>          Viewport height in [64..4096] (default: 768)")
@@ -677,27 +682,8 @@ fn find_safe_floor_spawn(in sc: scen.Scenario, in rm: pworld.RoomEntry, pref_x: 
 
 // Mirrors Rain World's AbstractRoom.RealizeRoom: keeps only the active room (plus direct exit neighbors in live mode)
 // ticking full 40 Hz physics so off-screen rooms in large regions like Shoreline do not stall frame time.
-fn sync_active_rooms(inout world: rwsim.SimWorld, in sc: scen.Scenario, include_neighbors: bool) {
-    for i in 0usize..Vec.len(world.rooms) {
-        world.rooms[i].active = false
-    }
-    let pr = world.meta.player_room_idx
-    match rwsim.SimWorld.room_slot(in world, pr) {
-        .Some(pslot) => {
-            world.rooms[pslot].active = true
-            if include_neighbors {
-                let rm = world.rooms[pslot].rm
-                for ei in 0u32..rm.exit_count {
-                    let ex = scen.Scenario.exit(in sc, rm.exit_first + ei) catch |_| { continue }
-                    match rwsim.SimWorld.room_slot(in world, ex.target_room_idx) {
-                        .Some(nslot) => { world.rooms[nslot].active = true }
-                        .None => {},
-                    }
-                }
-            }
-        }
-        .None => {},
-    }
+fn sync_active_rooms(inout world: rwsim.SimWorld, in sc: scen.Scenario, include_neighbors: bool) needs Alloc {
+    rwsim.SimWorld.sync_active_rooms(inout world, in sc, include_neighbors)
 }
 
 fn resolve_arena_room_idx(in sc: scen.Scenario, in opts: ViewCliOptions) -> Option[u32] {
@@ -1120,6 +1106,7 @@ fn run_benchmark(in opts: ViewCliOptions) -> i32 needs Alloc {
         headless: true,
         live: false,
         force_shm: false,
+        gpu_water: false,
         backend: opts.backend,
         width: opts.width,
         height: opts.height,
@@ -1504,12 +1491,38 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
             loop {
                 if !ptime.FixedStep.consume_step(inout fixed) { break }
                 let prev_r = world.meta.player_room_idx
+                var gpu_water_slot: Option[usize] = .None
+                if opts.gpu_water {
+                    match rwsim.SimWorld.room_slot(in world, prev_r) {
+                        .Some(ps) => {
+                            if world.rooms[ps].active and world.rooms[ps].water.enabled {
+                                var gpu_ok = true
+                                rwren.VulkanStageRenderer.step_water_gpu(inout renderer, in plat.gpu, inout world.rooms[ps].water) catch |_| {
+                                    gpu_ok = false
+                                }
+                                if gpu_ok {
+                                    world.rooms[ps].skip_cpu_water_step = true
+                                    gpu_water_slot = .Some(ps)
+                                }
+                            }
+                        }
+                        .None => {},
+                    }
+                }
                 if world.meta.player_count > 1u8 {
                     rwsim.SimWorld.step_sequential_multi(inout world, in sc, in p_inputs)
                 } else {
                     rwsim.SimWorld.step_sequential(inout world, in sc, in p_inp)
                 }
-                if world.meta.player_room_idx != prev_r {
+                match gpu_water_slot {
+                    .Some(ps) => {
+                        if ps < Vec.len(world.rooms) {
+                            world.rooms[ps].skip_cpu_water_step = false
+                        }
+                    }
+                    .None => {},
+                }
+                if (world.meta.player_room_idx != prev_r) or (world.meta.player_count > 1u8) {
                     sync_active_rooms(inout world, in sc, true)
                 }
                 rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
@@ -2023,11 +2036,12 @@ test "rwview cli parsing validation esc menu state machine and headless render s
     Vec.push(inout b_argv, String.from_str("--live"))
     Vec.push(inout b_argv, String.from_str("--backend"))
     Vec.push(inout b_argv, String.from_str("x11"))
+    Vec.push(inout b_argv, String.from_str("--gpu-water"))
     let b_opts = parse_args_slice(Vec.as_slice(b_argv)) catch |_| {
         assert(false)
         ViewCliOptions.default_opts()
     }
-    assert(b_opts.live and match b_opts.backend { .X11 => true, _ => false })
+    assert(b_opts.live and b_opts.gpu_water and match b_opts.backend { .X11 => true, _ => false })
     assert(present_path_label(pwin.PresentPath.X11Dri3Present) == "x11-dri3")
     assert(present_path_label(pwin.PresentPath.X11Shm) == "x11-shm")
     assert(present_path_label(pwin.PresentPath.X11PutImage) == "x11-putimage")

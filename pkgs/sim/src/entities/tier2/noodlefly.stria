@@ -427,6 +427,164 @@ impl BigNeedleState {
         }
     }
 
+    // Fast path using pre-decoded RoomTileGrid (bit-exact with step).
+    pub fn step_grid(
+        inout self: Self,
+        room_idx: u32,
+        head_chunk: u32,
+        has_target: bool,
+        target_pos: rwc.Vec2,
+        target_rad: f32,
+        water_y: f32,
+        inout chunks: pchunks.BodyChunkTable,
+        in grid: rwc.RoomTileGrid,
+        inout out_cmds: Vec[rcmd.RoomCmd],
+    ) -> NeedleStrikeResult needs Alloc {
+        if self.lunge_cooldown > 0u16 {
+            self.lunge_cooldown = self.lunge_cooldown - 1u16
+        }
+        if self.rage_ticks > 0u16 {
+            self.rage_ticks = self.rage_ticks - 1u16
+            if self.rage_ticks == 0u16 {
+                self.rage_active = false
+            }
+        }
+        let hu = usize.from(head_chunk)
+        if (hu >= Vec.len(chunks.alive)) or (!chunks.alive[hu]) {
+            return NeedleStrikeResult.none()
+        }
+        let head = rwc.Vec2.new(chunks.pos_x[hu], chunks.pos_y[hu])
+        if !math.is_finite_f32(head.x) or !math.is_finite_f32(head.y) {
+            return NeedleStrikeResult.none()
+        }
+        let safe_target = has_target and math.is_finite_f32(target_pos.x) and math.is_finite_f32(target_pos.y)
+
+        self.hover_phase = self.hover_phase + 0.18f32
+        if self.hover_phase > 6.283185f32 {
+            self.hover_phase = self.hover_phase - 6.283185f32
+        }
+
+        match self.lunge_state {
+            .Idle => {
+                let wave = math.sin_f32(self.hover_phase) * 1.8f32
+                let safe_wy = if math.is_finite_f32(water_y) { water_y } else { -10000.0f32 }
+                var hover_vy = wave + 0.9f32
+                if head.y < (safe_wy + 45.0f32) {
+                    hover_vy = hover_vy + 2.2f32
+                }
+                if self.rage_active and safe_target {
+                    let to_t = rwc.Vec2.sub(target_pos, head)
+                    let d = rwc.Vec2.len(to_t)
+                    let dir = rwc.Vec2.normalized(to_t)
+                    chunks.vel_x[hu] = rwc.lerp(chunks.vel_x[hu], dir.x * 6.2f32, 0.28f32)
+                    chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], (dir.y * 5.2f32) + hover_vy, 0.28f32)
+                    if (self.lunge_cooldown == 0u16) and (d >= 26.0f32) and (d <= 320.0f32) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, head, target_pos) {
+                        self.lunge_state = NeedleLungeState.Aiming
+                        self.aim_ticks = 18u16
+                        self.lunge_dir_x = dir.x
+                        self.lunge_dir_y = dir.y
+                        Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                            room_idx: room_idx,
+                            sound_kind: rcmd.SOUND_HINT_NOODLE_SCREAM,
+                            pad0: 0u16,
+                            pos_x: head.x,
+                            pos_y: head.y,
+                            volume: 0.95f32,
+                        }))
+                    }
+                } else {
+                    chunks.vel_y[hu] = rwc.lerp(chunks.vel_y[hu], hover_vy, 0.22f32)
+                }
+                NeedleStrikeResult.none()
+            }
+            .Aiming => {
+                if safe_target {
+                    let dir = rwc.Vec2.normalized(rwc.Vec2.sub(target_pos, head))
+                    if (dir.x != 0.0f32) or (dir.y != 0.0f32) {
+                        self.lunge_dir_x = dir.x
+                        self.lunge_dir_y = dir.y
+                    }
+                }
+                chunks.vel_x[hu] = -self.lunge_dir_x * 1.4f32
+                chunks.vel_y[hu] = (-self.lunge_dir_y * 1.4f32) + 0.9f32
+                if self.aim_ticks > 1u16 {
+                    self.aim_ticks = self.aim_ticks - 1u16
+                } else {
+                    self.aim_ticks = 0u16
+                    self.lunge_state = NeedleLungeState.Lunging
+                    self.lunge_ticks = 16u16
+                }
+                NeedleStrikeResult.none()
+            }
+            .Lunging => {
+                let speed = 26.0f32
+                let next_pos = rwc.Vec2.new(head.x + (self.lunge_dir_x * speed), head.y + (self.lunge_dir_y * speed))
+                let ray_clear = rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, head, next_pos)
+                let next_tile = rwc.pos_to_tile(next_pos)
+                let next_terr = rwc.RoomTileGrid.terrain(in grid, next_tile.x, next_tile.y)
+                let hit_wall = (!ray_clear) or (next_terr == pworld.TERRAIN_SOLID)
+
+                if safe_target {
+                    let safe_rad = if math.is_finite_f32(target_rad) and (target_rad > 1.0f32) { target_rad } else { 8.0f32 }
+                    let hit_r = safe_rad + 11.0f32
+                    let seg_d2 = Self.point_seg_dist_sq(target_pos, head, next_pos)
+                    if (seg_d2 <= (hit_r * hit_r)) and rwc.RoomTileGrid.ray_trace_tiles_for_terrain(in grid, head, target_pos) {
+                        chunks.vel_x[hu] = self.lunge_dir_x * 6.0f32
+                        chunks.vel_y[hu] = self.lunge_dir_y * 6.0f32
+                        self.lunge_state = NeedleLungeState.Idle
+                        self.lunge_ticks = 0u16
+                        self.lunge_cooldown = 45u16
+                        return NeedleStrikeResult.{ hit_target: true, stuck_in_wall: false, pad0: 0u16 }
+                    }
+                }
+
+                if hit_wall {
+                    self.lunge_state = NeedleLungeState.StuckInWall
+                    self.stuck_ticks = 52u16
+                    self.stuck_x = head.x
+                    self.stuck_y = head.y
+                    chunks.vel_x[hu] = 0.0f32
+                    chunks.vel_y[hu] = 0.9f32
+                    Vec.push(inout out_cmds, rcmd.RoomCmd.EmitSoundHint(rcmd.SoundHintCmd.{
+                        room_idx: room_idx,
+                        sound_kind: rcmd.SOUND_HINT_SPEAR_STICK_IN_WALL,
+                        pad0: 0u16,
+                        pos_x: head.x,
+                        pos_y: head.y,
+                        volume: 0.85f32,
+                    }))
+                    return NeedleStrikeResult.{ hit_target: false, stuck_in_wall: true, pad0: 0u16 }
+                }
+
+                chunks.vel_x[hu] = self.lunge_dir_x * speed
+                chunks.vel_y[hu] = (self.lunge_dir_y * speed) + 0.9f32
+                if self.lunge_ticks > 1u16 {
+                    self.lunge_ticks = self.lunge_ticks - 1u16
+                } else {
+                    self.lunge_ticks = 0u16
+                    self.lunge_state = NeedleLungeState.Idle
+                    self.lunge_cooldown = 40u16
+                }
+                NeedleStrikeResult.none()
+            }
+            .StuckInWall => {
+                pchunks.BodyChunkTable.set_pos(inout chunks, head_chunk, self.stuck_x, self.stuck_y)
+                chunks.vel_x[hu] = 0.0f32
+                chunks.vel_y[hu] = 0.9f32
+                if self.stuck_ticks > 1u16 {
+                    self.stuck_ticks = self.stuck_ticks - 1u16
+                } else {
+                    self.stuck_ticks = 0u16
+                    self.lunge_state = NeedleLungeState.Idle
+                    self.lunge_cooldown = 35u16
+                    chunks.vel_x[hu] = -self.lunge_dir_x * 4.0f32
+                    chunks.vel_y[hu] = (-self.lunge_dir_y * 4.0f32) + 1.5f32
+                }
+                NeedleStrikeResult.none()
+            }
+        }
+    }
+
     pub fn hash_into(in self: Self, inout h: rwc.StateHasher) {
         rwc.StateHasher.write_bool(inout h, self.alive)
         if !self.alive {
