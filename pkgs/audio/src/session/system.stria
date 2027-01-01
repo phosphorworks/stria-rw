@@ -9,6 +9,7 @@ import audio as saudio
 import audio/core/command as scmd
 import audio/core/format as sfmt
 import audio/dsp/limiter as slim
+import audio/mixer/voice as svoice
 import audio/offline/renderer as soffline
 import core/error as rerr
 import core/math as cmath
@@ -27,9 +28,13 @@ import sim/ai/world as sw
 import sim/entities/creatures/slot as cslot
 import sim/entities/player as player_mod
 import sim/session/game as game_mod
+import sim/story/echo as echo_mod
 import sim/world/cmd as rcmd
 import std/core as core
 import std/hash/fnv as fnv
+import std/math as math
+import std/math/exp as mexp
+import std/text/str as str_mod
 
 pub const TICKS_PER_SECOND: u32 = 40u32
 pub const DEFAULT_CLIP_POOL_SAMPLES: usize = 33554432usize
@@ -106,6 +111,27 @@ pub struct RwAudioSystem {
     trigger_rng: sid.AudioRng,
     fired_triggers: Vec[u64],
     inside_triggers: Vec[u64],
+    normal_rain_loop: emit.EmitterHandle,
+    heavy_rain_loop: emit.EmitterHandle,
+    death_rain_loop: emit.EmitterHandle,
+    death_rain_underground: bool,
+    underwater_loop: emit.EmitterHandle,
+}
+
+// Exact GhostWorldPresence.cs:190-247 Echo proximity song mapping.
+pub fn ghost_song_name_for_echo(echo_id: u8) -> Str {
+    if echo_id == echo_mod.ECHO_CC { return "NA_32 - Else1" }
+    if echo_id == echo_mod.ECHO_SI { return "NA_38 - Else7" }
+    if echo_id == echo_mod.ECHO_LF { return "NA_36 - Else5" }
+    if echo_id == echo_mod.ECHO_SH { return "NA_34 - Else3" }
+    if echo_id == echo_mod.ECHO_SB { return "NA_33 - Else2" }
+    if echo_id == echo_mod.ECHO_UW { return "NA_35 - Else4" }
+    if echo_id == echo_mod.ECHO_LC { return "NA_37 - Else6" }
+    if echo_id == echo_mod.ECHO_UG { return "NA_06 - Past Echoes" }
+    if echo_id == echo_mod.ECHO_SL { return "NA_42 - Else8" }
+    if echo_id == echo_mod.ECHO_CL { return "NA_35 - Else4" }
+    if echo_id == echo_mod.ECHO_MS { return "NA_35 - Else4" }
+    "NA_32 - Else1"
 }
 
 fn build_mixer_config(cfg: RwAudioConfig) -> saudio.MixerConfig fails rerr.RwAudioError {
@@ -197,6 +223,11 @@ impl RwAudioSystem {
             trigger_rng: sid.AudioRng.new(cfg.rng_seed ^ 0x5452_4947_5F30_3031u64),
             fired_triggers: Vec.[u64].new(),
             inside_triggers: Vec.[u64].new(),
+            normal_rain_loop: emit.EmitterHandle.invalid(),
+            heavy_rain_loop: emit.EmitterHandle.invalid(),
+            death_rain_loop: emit.EmitterHandle.invalid(),
+            death_rain_underground: false,
+            underwater_loop: emit.EmitterHandle.invalid(),
         }
         Self.set_bus_volumes(inout sys, mods.BusVolumes.default())?
         move sys
@@ -236,6 +267,11 @@ impl RwAudioSystem {
             trigger_rng: sid.AudioRng.new(cfg.rng_seed ^ 0x5452_4947_5F30_3031u64),
             fired_triggers: Vec.[u64].new(),
             inside_triggers: Vec.[u64].new(),
+            normal_rain_loop: emit.EmitterHandle.invalid(),
+            heavy_rain_loop: emit.EmitterHandle.invalid(),
+            death_rain_loop: emit.EmitterHandle.invalid(),
+            death_rain_underground: false,
+            underwater_loop: emit.EmitterHandle.invalid(),
         }
         Self.set_bus_volumes(inout sys, mods.BusVolumes.default()) catch |e| {
             Self.shutdown(inout sys)
@@ -292,11 +328,97 @@ impl RwAudioSystem {
         proc_mod.ProceduralMusic.set_subregion(inout self.music.procedural, subregion)
     }
 
-    // Resets per-cycle song flags, room transition history, and room trigger state on hibernation, death retry, or story start.
-    pub fn on_new_cycle(inout self: Self) {
-        mplayer.MusicPlayer.on_new_cycle(inout self.music)
+    fn stop_env_loops(inout self: Self) needs Alloc {
+        var mic = core.replace(inout self.mic, vmic.VirtualMicrophone.empty())
+        var loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        let h_nr = self.normal_rain_loop
+        let h_hr = self.heavy_rain_loop
+        let h_dr = self.death_rain_loop
+        let h_uw = self.underwater_loop
+        if emit.EmitterHandle.is_valid(h_nr) {
+            let _ = vmic.VirtualMicrophone.stop_emitter(inout mic, inout self.control, inout loader, h_nr) catch |_| {}
+            self.normal_rain_loop = emit.EmitterHandle.invalid()
+        }
+        if emit.EmitterHandle.is_valid(h_hr) {
+            let _ = vmic.VirtualMicrophone.stop_emitter(inout mic, inout self.control, inout loader, h_hr) catch |_| {}
+            self.heavy_rain_loop = emit.EmitterHandle.invalid()
+        }
+        if emit.EmitterHandle.is_valid(h_dr) {
+            let _ = vmic.VirtualMicrophone.stop_emitter(inout mic, inout self.control, inout loader, h_dr) catch |_| {}
+            self.death_rain_loop = emit.EmitterHandle.invalid()
+        }
+        if emit.EmitterHandle.is_valid(h_uw) {
+            let _ = vmic.VirtualMicrophone.stop_emitter(inout mic, inout self.control, inout loader, h_uw) catch |_| {}
+            self.underwater_loop = emit.EmitterHandle.invalid()
+        }
+        self.death_rain_underground = false
+        self.mic = move mic
+        self.loader = move loader
+    }
+
+    fn sync_env_loop_handle(
+        inout mic: vmic.VirtualMicrophone,
+        inout control: saudio.MixerControl,
+        inout loader: sid.SoundLoader,
+        in pack: paudio.AudioPack,
+        inout handle: emit.EmitterHandle,
+        sound_name: Str,
+        target_vol: f32,
+    ) needs Alloc {
+        let v = cmath.clamp01_f32(target_vol)
+        if v <= 0.005f32 {
+            if emit.EmitterHandle.is_valid(handle) {
+                let _ = vmic.VirtualMicrophone.stop_emitter(inout mic, inout control, inout loader, handle) catch |_| {}
+                handle = emit.EmitterHandle.invalid()
+            }
+            return
+        }
+        if emit.EmitterHandle.is_valid(handle) and vmic.VirtualMicrophone.is_emitter_alive(in mic, handle) {
+            let _ = vmic.VirtualMicrophone.set_emitter_base_volume(inout mic, handle, v)
+            return
+        }
+        handle = vmic.VirtualMicrophone.play_disembodied_on_bus(
+            inout mic,
+            inout control,
+            inout loader,
+            in pack,
+            sound_name,
+            v,
+            1.0f32,
+            true,
+            svoice.BUS_AMBIENCE,
+        ) catch |_| emit.EmitterHandle.invalid()
+    }
+
+    // Resets per-cycle song flags, room transition history, environmental loops, and room trigger state on hibernation, death retry, or story start.
+    pub fn on_new_cycle(inout self: Self) needs Alloc {
+        Self.stop_env_loops(inout self)
+        var music = core.replace(inout self.music, mplayer.MusicPlayer.empty())
+        var loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        let _ = mplayer.MusicPlayer.stop_ghost_song(inout music, inout self.control, inout loader) catch |_| {}
+        mplayer.MusicPlayer.on_new_cycle(inout music)
+        self.music = move music
+        self.loader = move loader
         self.synced_room_idx = perr.INVALID_INDEX
         self.last_last_room_idx = perr.INVALID_INDEX
+        self.was_player_alive = true
+        self.has_last_listener = false
+        Vec.clear(inout self.fired_triggers)
+        Vec.clear(inout self.inside_triggers)
+    }
+
+    // Handles a Karma Gate region transition: fades out gate-stopping songs, stops GhostSong, and resets region/room audio sync.
+    pub fn on_gate_transition(inout self: Self) needs Alloc {
+        Self.stop_env_loops(inout self)
+        var music = core.replace(inout self.music, mplayer.MusicPlayer.empty())
+        var loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        let _ = mplayer.MusicPlayer.stop_ghost_song(inout music, inout self.control, inout loader) catch |_| {}
+        mplayer.MusicPlayer.on_gate_transition(inout music)
+        self.music = move music
+        self.loader = move loader
+        self.synced_room_idx = perr.INVALID_INDEX
+        self.last_last_room_idx = perr.INVALID_INDEX
+        self.synced_region_idx = perr.INVALID_INDEX
         self.was_player_alive = true
         self.has_last_listener = false
         Vec.clear(inout self.fired_triggers)
@@ -666,8 +788,12 @@ impl RwAudioSystem {
         listener_y: f32,
     ) -> u32 needs Alloc fails rerr.RwAudioError {
         let pr = sim.meta.player_room_idx
-        let paused = game_mod.process_state_id(sim.meta.process_state) == game_mod.process_state_id(game_mod.ProcessState.Paused)
-        let in_shelter = game_mod.process_state_id(sim.meta.process_state) == game_mod.process_state_id(game_mod.ProcessState.SleepScreen)
+        let pstate_id = game_mod.process_state_id(sim.meta.process_state)
+        let paused = pstate_id == game_mod.process_state_id(game_mod.ProcessState.Paused)
+        let in_shelter = pstate_id == game_mod.process_state_id(game_mod.ProcessState.SleepScreen)
+        let in_death_state = (pstate_id == game_mod.process_state_id(game_mod.ProcessState.DeathScreen)) or
+            (pstate_id == game_mod.process_state_id(game_mod.ProcessState.StarveScreen)) or
+            (pstate_id == game_mod.process_state_id(game_mod.ProcessState.ExpeditionGameOver))
         let rain_i = sim.meta.global_rain.intensity
 
         // 1. Resolve player world position, room water level, and exact underwater submersion (VirtualMicrophone.cs:813).
@@ -676,11 +802,37 @@ impl RwAudioSystem {
         var has_water = false
         var water_y = -10000.0f32
         var underwater_fac = 0.0f32
+        var water_submersion = 0.0f32
         var ghost_mode = 0.0f32
+        var echo_id_now: u8 = 0u8
         var bkg_drone_vol = 0.3f32
+        var danger_type = pworld.DANGER_RAIN
+        var room_rain_cap = 1.0f32
         var music_allowed = true
         var any_player_alive = false
         var saw_players = false
+
+        // Scan all loaded rooms so split-room JollyCoop players keep alive state accurate.
+        let total_slots = Vec.len(sim.rooms)
+        for rs_i in 0usize..total_slots {
+            let pcount_r = Vec.len(sim.rooms[rs_i].players.players)
+            if pcount_r > 0usize {
+                saw_players = true
+                for pi_r in 0usize..pcount_r {
+                    if sim.rooms[rs_i].players.players[pi_r].alive and (!sim.rooms[rs_i].players.players[pi_r].dead) {
+                        any_player_alive = true
+                        break
+                    }
+                }
+            }
+        }
+        if self.was_player_alive and ((saw_players and (!any_player_alive)) or in_death_state) {
+            threat_mod.ThreatTracker.on_player_death(inout self.threat)
+            mplayer.MusicPlayer.on_player_death(inout self.music)
+            self.was_player_alive = false
+        } else if (!in_death_state) and saw_players {
+            self.was_player_alive = any_player_alive
+        }
 
         match game_mod.SimWorld.room_slot(in sim, pr) {
             .Some(pslot) => {
@@ -689,10 +841,8 @@ impl RwAudioSystem {
                     water_y = sim.rooms[pslot].water.current_level
                 }
                 let pcount = Vec.len(sim.rooms[pslot].players.players)
-                saw_players = pcount > 0usize
                 for pi in 0usize..pcount {
-                    if sim.rooms[pslot].players.players[pi].alive {
-                        any_player_alive = true
+                    if sim.rooms[pslot].players.players[pi].alive and (!sim.rooms[pslot].players.players[pi].dead) {
                         let hc = usize.from(sim.rooms[pslot].players.players[pi].head_chunk)
                         if hc < Vec.len(sim.rooms[pslot].chunks.pos_x) {
                             player_x = sim.rooms[pslot].chunks.pos_x[hc]
@@ -701,18 +851,13 @@ impl RwAudioSystem {
                         break
                     }
                 }
-                if saw_players {
-                    if self.was_player_alive and (!any_player_alive) {
-                        threat_mod.ThreatTracker.on_player_death(inout self.threat)
-                        mplayer.MusicPlayer.on_player_death(inout self.music)
-                    }
-                    self.was_player_alive = any_player_alive
-                }
                 if has_water {
-                    underwater_fac = mods.inverse_lerp_f32(water_y + 30.0f32, water_y - 30.0f32, player_y)
+                    water_submersion = mods.inverse_lerp_f32(water_y + 30.0f32, water_y - 30.0f32, player_y)
+                    underwater_fac = water_submersion
                 }
                 if sim.rooms[pslot].echo.enabled and (sim.rooms[pslot].echo.fade_progress > 0.0f32) {
                     ghost_mode = sim.rooms[pslot].echo.fade_progress
+                    echo_id_now = sim.rooms[pslot].echo.echo_id
                     let g_uw = if underwater_fac > 0.9f32 { underwater_fac } else { 0.9f32 }
                     underwater_fac = mods.lerp_f32(underwater_fac, g_uw, ghost_mode)
                 }
@@ -764,10 +909,18 @@ impl RwAudioSystem {
             .None => {},
         }
 
-        // Read room settings for BkgDroneVolume & rain danger type.
+        // Read room settings for BkgDroneVolume, rain danger type, and room rain intensity cap (RoomRain.cs:319-330).
         match scen.Scenario.room_settings(in sc, pr) catch |_| Option.[pworld.RoomSettingsEntry].None {
             .Some(rs) => {
                 bkg_drone_vol = rs.bkg_drone_volume
+                danger_type = rs.danger_type
+                room_rain_cap = if rs.danger_type == pworld.DANGER_BLIZZARD {
+                    0.0f32
+                } else if rs.danger_type == pworld.DANGER_AERIE_BLIZZARD {
+                    1.0f32
+                } else {
+                    cmath.clamp01_f32(rs.rain_intensity)
+                }
                 if (rain_i > 0.6f32) and (rs.danger_type != pworld.DANGER_NONE) {
                     music_allowed = false
                 }
@@ -776,6 +929,26 @@ impl RwAudioSystem {
         }
         threat_mod.ThreatTracker.set_room_music_params(inout self.threat, bkg_drone_vol, music_allowed)
         threat_mod.ThreatTracker.set_environment(inout self.threat, 1.0f32, ghost_mode, in_shelter, rain_i)
+
+        // Wire GhostSong proximity playback (PlayerThreatTracker.cs:119-150 / GhostWorldPresence.cs).
+        if ghost_mode > 0.0f32 {
+            let gsong = ghost_song_name_for_echo(echo_id_now)
+            let need_start = (!mplayer.MusicPlayer.has_ghost_song(in self.music)) or
+                (!str_mod.eq_ignore_ascii_case(String.as_str(self.music.ghost_song.name), gsong))
+            if need_start {
+                let _ = Self.start_ghost_song(inout self, in sc.audio, gsong, ghost_mode) catch |_| false
+            }
+            mplayer.MusicPlayer.set_ghost_proximity(inout self.music, ghost_mode)
+        } else if mplayer.MusicPlayer.has_ghost_song(in self.music) {
+            mplayer.MusicPlayer.set_ghost_proximity(inout self.music, 0.0f32)
+            if mplayer.MusicPlayer.ghost_song_volume(in self.music) <= 0.001f32 {
+                var g_music = core.replace(inout self.music, mplayer.MusicPlayer.empty())
+                var g_loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+                let _ = mplayer.MusicPlayer.stop_ghost_song(inout g_music, inout self.control, inout g_loader) catch |_| {}
+                self.music = move g_music
+                self.loader = move g_loader
+            }
+        }
 
         // 3. Handle room & region transitions: sync AmbientSounds, subregion, procedural bank, and Song room_transitions.
         if pr != self.synced_room_idx {
@@ -965,12 +1138,63 @@ impl RwAudioSystem {
             }
         }
 
-        // 5. Sync camera, water level, environment, live LPF buckets, and step 40 Hz audio tick.
+        // 5. Sync camera, water level, environment, rain/underwater loops, live LPF buckets, and step 40 Hz audio tick.
         vmic.VirtualMicrophone.set_camera(inout self.mic, cam_x, cam_y)
         vmic.VirtualMicrophone.set_water_level(inout self.mic, has_water, water_y)
         vmic.VirtualMicrophone.set_environment(inout self.mic, underwater_fac, rain_i, 0.0f32, 1.0f32, paused)
+
+        // Exact RoomRain.cs:319-330, 391-400 rain layers (Normal_Rain_LOOP, Heavy_Rain_LOOP, Death_Rain_LOOP) and submersion loop.
+        let eff_rain_i = if rain_i < room_rain_cap { rain_i } else { room_rain_cap }
+        let rain_active = (!in_shelter) and (danger_type != pworld.DANGER_NONE) and (eff_rain_i > 0.001f32)
+        let is_underground_rain = danger_type == pworld.DANGER_FLOOD
+        let death_rain_v = if rain_active {
+            let t_d = mods.inverse_lerp_f32(0.35f32, 0.75f32, eff_rain_i)
+            if t_d > 0.0f32 { mexp.pow_f32(t_d, 0.8f32) } else { 0.0f32 }
+        } else {
+            0.0f32
+        }
+        let heavy_rain_v = if rain_active and (!is_underground_rain) {
+            let t_h = mods.inverse_lerp_f32(0.12f32, 0.50f32, eff_rain_i)
+            let h_base = if t_h > 0.0f32 { mexp.pow_f32(t_h, 0.85f32) } else { 0.0f32 }
+            let h_duck = if death_rain_v < 1.0f32 { mexp.pow_f32(1.0f32 - death_rain_v, 0.3f32) } else { 0.0f32 }
+            h_base * h_duck
+        } else {
+            0.0f32
+        }
+        let normal_rain_v = if rain_active and (!is_underground_rain) {
+            let t_n = mods.inverse_lerp_f32(0.001f32, 0.70f32, eff_rain_i)
+            let s_n = cmath.clamp01_f32(math.sin_f32(t_n * 3.14159265f32))
+            0.1f32 + (0.9f32 * (if s_n > 0.0f32 { mexp.pow_f32(s_n, 1.5f32) } else { 0.0f32 }))
+        } else {
+            0.0f32
+        }
+        let uw_loop_v = if has_water and (water_submersion > 0.05f32) { water_submersion } else { 0.0f32 }
+
         var lpf_mic = core.replace(inout self.mic, vmic.VirtualMicrophone.empty())
         var lpf_loader = core.replace(inout self.loader, sid.SoundLoader.empty())
+        var h_nr = self.normal_rain_loop
+        var h_hr = self.heavy_rain_loop
+        var h_dr = self.death_rain_loop
+        var h_uw = self.underwater_loop
+        if (self.death_rain_underground != is_underground_rain) and emit.EmitterHandle.is_valid(h_dr) {
+            let _ = vmic.VirtualMicrophone.stop_emitter(inout lpf_mic, inout self.control, inout lpf_loader, h_dr) catch |_| {}
+            h_dr = emit.EmitterHandle.invalid()
+        }
+        self.death_rain_underground = is_underground_rain
+        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_nr, "Normal_Rain_LOOP", normal_rain_v)
+        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_hr, "Heavy_Rain_LOOP", heavy_rain_v)
+        let dr_name = if is_underground_rain { "Death_Rain_Heard_From_Underground_LOOP" } else { "Death_Rain_LOOP" }
+        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_dr, dr_name, death_rain_v)
+        let uw_name = match paudio.AudioPack.find_sound_id(in sc.audio, "Underwater_LOOP") {
+            .Some(_) => "Underwater_LOOP",
+            .None => "Water_Surface_Calm_LOOP",
+        }
+        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_uw, uw_name, uw_loop_v)
+        self.normal_rain_loop = h_nr
+        self.heavy_rain_loop = h_hr
+        self.death_rain_loop = h_dr
+        self.underwater_loop = h_uw
+
         let _ = vmic.VirtualMicrophone.sync_lpf_buckets(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio)
         self.mic = move lpf_mic
         self.loader = move lpf_loader
