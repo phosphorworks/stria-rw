@@ -39,6 +39,7 @@ import sim/dlc/mods as rw_mods
 import sim/entities/player as rw_player
 import sim/session/game as rw_game
 import sim/session/save as rw_save
+import sim/world/cmd as rw_rcmd
 import stage/stage as stg
 import std/encoding/bin as bin
 import std/env as env
@@ -58,6 +59,10 @@ pub type MenuScreen = mtypes.MenuScreen
 pub type MainMenuItem = mtypes.MainMenuItem
 pub type MenuInput = mtypes.MenuInput
 pub type MenuAction = mtypes.MenuAction
+pub type FadePhase = mtypes.FadePhase
+pub type HoldButtonState = mwidgets.HoldButtonState
+pub type KarmaLadderPhase = msleep.KarmaLadderPhase
+pub type KarmaLadderState = msleep.KarmaLadderState
 pub type ArenaMenuConfig = mtypes.ArenaMenuConfig
 pub type ArenaResultsSummary = mtypes.ArenaResultsSummary
 pub type ExpeditionMenuConfig = mtypes.ExpeditionMenuConfig
@@ -159,8 +164,6 @@ pub struct MenuManager {
     credits_scroll: f32,
     input_settings: minput.InputSettingsState,
     options: EngineOptions,
-    options_reset_armed: bool,
-    options_reset_timer: f32,
     dragging_slider: i8,
     repeat_dir: u8,
     repeat_timer: f32,
@@ -184,6 +187,20 @@ pub struct MenuManager {
     jolly_color_idx: [usize; 4],
     previews: [CampaignPreview; 10],
     summary: SleepDeathSummary,
+    karma_ladder: msleep.KarmaLadderState,
+    hold_btn: mwidgets.HoldButtonState,
+    hold_btn_prev_focus: usize,
+    hold_btn_prev_screen: u8,
+    cursor_x: f32,
+    cursor_y: f32,
+    cursor_fade: f32,
+    mouse_mode_active: bool,
+    fade_enabled: bool,
+    fade_phase: FadePhase,
+    fade_alpha: f32,
+    fade_speed: f32,
+    pending_fade_screen: Option[MenuScreen],
+    pending_fade_action: MenuAction,
     pending_sound: Option[rw_sid.SoundId],
     scene: mscene.MenuScene,
 }
@@ -226,8 +243,6 @@ impl MenuManager {
             credits_scroll: 0.0f32,
             input_settings: minput.InputSettingsState.default_state(),
             options: EngineOptions.default_options(),
-            options_reset_armed: false,
-            options_reset_timer: 0.0f32,
             dragging_slider: -1i8,
             repeat_dir: 0u8,
             repeat_timer: 0.0f32,
@@ -262,6 +277,20 @@ impl MenuManager {
                 CampaignPreview.empty(),
             ],
             summary: SleepDeathSummary.from_save(in def_save, false, false, "OUTSKIRTS"),
+            karma_ladder: msleep.KarmaLadderState.new(),
+            hold_btn: mwidgets.HoldButtonState.new(1.0f32, false),
+            hold_btn_prev_focus: init_focus,
+            hold_btn_prev_screen: MenuScreen.id(initial_screen),
+            cursor_x: ct.CANONICAL_WIDTH * 0.5f32,
+            cursor_y: ct.CANONICAL_HEIGHT * 0.5f32,
+            cursor_fade: 0.0f32,
+            mouse_mode_active: false,
+            fade_enabled: false,
+            fade_phase: FadePhase.Idle,
+            fade_alpha: 0.0f32,
+            fade_speed: 3.2f32,
+            pending_fade_screen: Option.[MenuScreen].None,
+            pending_fade_action: MenuAction.None,
             pending_sound: Option.[rw_sid.SoundId].None,
             scene: mscene.MenuScene.new(),
         }
@@ -456,6 +485,111 @@ impl MenuManager {
         (p.x, p.y)
     }
 
+    pub fn set_fade_transitions(inout self: Self, enabled: bool) {
+        self.fade_enabled = enabled
+        if !enabled {
+            self.fade_phase = FadePhase.Idle
+            self.fade_alpha = 0.0f32
+            self.pending_fade_screen = Option.[MenuScreen].None
+            self.pending_fade_action = MenuAction.None
+        }
+    }
+
+    pub fn request_screen_transition(inout self: Self, target: MenuScreen) {
+        if !self.fade_enabled {
+            Self.set_screen(inout self, target)
+            return
+        }
+        self.fade_phase = FadePhase.FadingOut
+        self.pending_fade_screen = Option.[MenuScreen].Some(target)
+        self.pending_fade_action = MenuAction.None
+    }
+
+    pub fn request_action_transition(
+        inout self: Self,
+        action: MenuAction,
+        target_screen: Option[MenuScreen],
+    ) -> MenuAction {
+        if !self.fade_enabled {
+            match target_screen {
+                .Some(ts) => Self.set_screen(inout self, ts),
+                .None => {},
+            }
+            return action
+        }
+        self.fade_phase = FadePhase.FadingOut
+        self.pending_fade_screen = target_screen
+        self.pending_fade_action = action
+        MenuAction.None
+    }
+
+    pub fn selected_region_code(in self: Self) -> Str {
+        if self.regions_selected < mregions.RegionsCatalog.region_count(in self.regions_catalog) {
+            return String.as_str(self.regions_catalog.region_codes[self.regions_selected])
+        }
+        "SU"
+    }
+
+    fn slugcat_select_scene_id(in self: Self) -> mscene.MenuSceneId {
+        let sel = if self.selected_slugcat < 10usize { self.selected_slugcat } else { 0usize }
+        let has_s = self.previews[sel].has_save
+        let end_u8 = rw_rcmd.campaign_ending_to_u8(self.previews[sel].ending)
+        let asc = self.previews[sel].ascended or (end_u8 == rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.Ascended))
+        if sel == 0usize {
+            if has_s and asc { return mscene.MenuSceneId.GhostWhite }
+            if has_s and (end_u8 == rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.JourneyEnd)) { return mscene.MenuSceneId.AltEndSurvivor }
+            return mscene.MenuSceneId.SlugcatWhite
+        }
+        if sel == 1usize {
+            if has_s and asc { return mscene.MenuSceneId.GhostYellow }
+            if has_s and (end_u8 == rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.JourneyEnd)) { return mscene.MenuSceneId.AltEndMonk }
+            return mscene.MenuSceneId.SlugcatYellow
+        }
+        if sel == 2usize {
+            if has_s and asc { return mscene.MenuSceneId.GhostRed }
+            if has_s and self.previews[sel].hunter_dead { return mscene.MenuSceneId.SlugcatDeadRed }
+            if has_s and (self.previews[sel].cycle >= 15u32) { return mscene.MenuSceneId.SlugcatRedDark }
+            return mscene.MenuSceneId.SlugcatRed
+        }
+        if sel == 3usize {
+            if has_s and asc { return mscene.MenuSceneId.EndGourmand }
+            if has_s and (end_u8 == rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.JourneyEnd)) {
+                return if self.previews[sel].gourmand_quest_full { mscene.MenuSceneId.AltEndGourmandFull } else { mscene.MenuSceneId.AltEndGourmand }
+            }
+            return mscene.MenuSceneId.SlugcatGourmand
+        }
+        if sel == 4usize {
+            if has_s and asc { return mscene.MenuSceneId.EndArtificer }
+            if has_s and (end_u8 == rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.ChieftainKill)) { return mscene.MenuSceneId.AltEndArtificer }
+            if has_s and self.previews[sel].artificer_robo { return mscene.MenuSceneId.SlugcatArtificerRobo }
+            return mscene.MenuSceneId.SlugcatArtificer
+        }
+        if sel == 5usize {
+            if has_s and asc { return mscene.MenuSceneId.EndRivulet }
+            if has_s and (end_u8 == rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.HeartRestored)) { return mscene.MenuSceneId.AltEndRivuletRobe }
+            if has_s and self.previews[sel].rivulet_heart_restored { return mscene.MenuSceneId.SlugcatRivuletCell }
+            return mscene.MenuSceneId.SlugcatRivulet
+        }
+        if sel == 6usize {
+            if has_s and asc { return mscene.MenuSceneId.EndSpear }
+            if has_s and (end_u8 == rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.BroadcastSent)) { return mscene.MenuSceneId.AltEndSpearmaster }
+            return mscene.MenuSceneId.SlugcatSpearmaster
+        }
+        if sel == 7usize {
+            if has_s and (asc or (end_u8 == rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.SaintAscension))) { return mscene.MenuSceneId.EndSaint }
+            if has_s and self.previews[sel].saint_max_karma { return mscene.MenuSceneId.SlugcatSaintMax }
+            return mscene.MenuSceneId.SlugcatSaint
+        }
+        if sel == 8usize {
+            if has_s and asc { return mscene.MenuSceneId.EndInv }
+            return mscene.MenuSceneId.SlugcatInv
+        }
+        if has_s and (end_u8 == rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.WatcherSpinningTop)) { return mscene.MenuSceneId.EndWatcherA }
+        if has_s and (end_u8 == rw_rcmd.campaign_ending_to_u8(rw_rcmd.CampaignEnding.WatcherThrone)) { return mscene.MenuSceneId.EndWatcherB }
+        if has_s and asc { return mscene.MenuSceneId.EndWatcherC }
+        mscene.MenuSceneId.SlugcatWatcher
+    }
+
     pub fn active_scene_id(in self: Self) -> mscene.MenuSceneId {
         match self.screen {
             .MainMenu => {
@@ -464,18 +598,7 @@ impl MenuManager {
                 }
                 if self.enabled_mods.msc { mscene.MenuSceneId.MainMenuDownpour } else { mscene.MenuSceneId.MainMenu }
             }
-            .SlugcatSelect => {
-                if self.selected_slugcat == 1usize { return mscene.MenuSceneId.SlugcatYellow }
-                if self.selected_slugcat == 2usize { return mscene.MenuSceneId.SlugcatRed }
-                if self.selected_slugcat == 3usize { return mscene.MenuSceneId.SlugcatGourmand }
-                if self.selected_slugcat == 4usize { return mscene.MenuSceneId.SlugcatArtificer }
-                if self.selected_slugcat == 5usize { return mscene.MenuSceneId.SlugcatRivulet }
-                if self.selected_slugcat == 6usize { return mscene.MenuSceneId.SlugcatSpearmaster }
-                if self.selected_slugcat == 7usize { return mscene.MenuSceneId.SlugcatSaint }
-                if self.selected_slugcat == 8usize { return mscene.MenuSceneId.SlugcatInv }
-                if self.selected_slugcat == 9usize { return mscene.MenuSceneId.SlugcatWatcher }
-                mscene.MenuSceneId.SlugcatWhite
-            }
+            .SlugcatSelect => Self.slugcat_select_scene_id(in self),
             .SleepScreen => match self.summary.slugcat_class {
                 .Monk => mscene.MenuSceneId.SleepYellow,
                 .Hunter => mscene.MenuSceneId.SleepRed,
@@ -488,8 +611,12 @@ impl MenuManager {
                 .Survivor | .Inv => mscene.MenuSceneId.SleepWhite,
             },
             .StarveScreen => mscene.MenuSceneId.StarveScreen,
-            .DeathScreen | .ExpeditionGameOver => mscene.MenuSceneId.DeathScreen,
-            .OptionsMenu | .Credits | .InputOptions | .Remix | .Regions | .Collections => mscene.MenuSceneId.LandscapeSU,
+            .DeathScreen | .ExpeditionGameOver => match self.summary.slugcat_class {
+                .Watcher => mscene.MenuSceneId.RippleSleepDeath,
+                _ => mscene.MenuSceneId.DeathScreen,
+            },
+            .Regions => mscene.landscape_scene_for_region(Self.selected_region_code(in self)),
+            .OptionsMenu | .Credits | .InputOptions | .Remix | .Collections => mscene.MenuSceneId.LandscapeSU,
             .Arena | .Expedition | .JollySetup | .ArenaResults | .ExpeditionWin => mscene.MenuSceneId.OptionsMenu,
             .PauseMenu | .Hidden => mscene.MenuSceneId.None,
         }
@@ -502,6 +629,10 @@ impl MenuManager {
         in dev: pgpu.GpuDevice,
         inout stage: stg.Stage,
     ) needs Alloc {
+        if MenuScreen.id(self.screen) == MenuScreen.id(MenuScreen.Regions) {
+            let rc = String.from_str(Self.selected_region_code(in self))
+            mscene.MenuScene.set_custom_region_code(inout self.scene, String.as_str(rc))
+        }
         let sid = Self.active_scene_id(in self)
         let show_flower = self.summary.karma_reinforced_before or self.summary.karma_reinforced_after
         mscene.MenuScene.sync_gpu(inout self.scene, sid, show_flower, in scenario, inout renderer, in dev, inout stage)
@@ -513,15 +644,31 @@ impl MenuManager {
             .SlugcatSelect => mtypes.SLUGCAT_BTN_START,
             _ => 0usize,
         }
+        mwidgets.HoldButtonState.reset(inout self.hold_btn)
+        self.hold_btn_prev_focus = self.focus_idx
+        self.hold_btn_prev_screen = MenuScreen.id(s)
         self.dragging_slider = -1i8
-        self.options_reset_armed = false
-        self.options_reset_timer = 0.0f32
+        self.restart_checked = false
+        if MenuScreen.id(s) != MenuScreen.id(MenuScreen.Regions) {
+            self.regions_fast_travel = false
+        }
         self.input_settings.listening_action = -1i8
         match s {
             .MainMenu | .Hidden => {
                 Self.clear_return_stack(inout self)
             }
-            .SleepScreen | .DeathScreen | .StarveScreen => { self.anim_time = 0.0f32 }
+            .SleepScreen | .StarveScreen => {
+                self.anim_time = 0.0f32
+                var kl = self.karma_ladder
+                msleep.KarmaLadderState.reset(inout kl, in self.summary, false)
+                self.karma_ladder = kl
+            }
+            .DeathScreen => {
+                self.anim_time = 0.0f32
+                var kl = self.karma_ladder
+                msleep.KarmaLadderState.reset(inout kl, in self.summary, true)
+                self.karma_ladder = kl
+            }
             .Credits => { self.credits_scroll = 0.0f32 }
             .Remix => {
                 self.remix_scroll = 0usize
@@ -555,6 +702,19 @@ impl MenuManager {
 
     pub fn set_sleep_death_summary(inout self: Self, move summary: SleepDeathSummary) {
         self.summary = move summary
+        match self.screen {
+            .SleepScreen | .StarveScreen => {
+                var kl = self.karma_ladder
+                msleep.KarmaLadderState.reset(inout kl, in self.summary, false)
+                self.karma_ladder = kl
+            }
+            .DeathScreen => {
+                var kl = self.karma_ladder
+                msleep.KarmaLadderState.reset(inout kl, in self.summary, true)
+                self.karma_ladder = kl
+            }
+            _ => {},
+        }
     }
 
     pub fn take_pending_sound(inout self: Self) -> Option[rw_sid.SoundId] {
@@ -642,6 +802,13 @@ impl MenuManager {
         Self.clear_return_stack(inout self)
         self.screen = MenuScreen.PauseMenu
         self.focus_idx = 0usize
+        self.fade_phase = FadePhase.Idle
+        self.fade_alpha = 0.0f32
+        self.pending_fade_screen = Option.[MenuScreen].None
+        self.pending_fade_action = MenuAction.None
+        mwidgets.HoldButtonState.reset(inout self.hold_btn)
+        self.hold_btn_prev_focus = 0usize
+        self.hold_btn_prev_screen = MenuScreen.id(MenuScreen.PauseMenu)
         self.pause_ticks = 0u32
         self.pause_elapsed_sec = 0.0f32
         self.pause_cycle_clock = cycle_clock
@@ -721,26 +888,110 @@ impl MenuManager {
         else if slider_idx == 5usize { self.options.arena_music = v }
     }
 
+    fn active_hold_spec(in self: Self) -> (bool, f32, bool) {
+        match self.screen {
+            .OptionsMenu => if self.focus_idx == 14usize { (true, 2.5f32, true) } else { (false, 1.0f32, false) },
+            .SlugcatSelect => if (self.focus_idx == mtypes.SLUGCAT_BTN_START) and self.restart_checked { (true, 1.2f32, true) } else { (false, 1.0f32, false) },
+            .Expedition => if self.focus_idx == 5usize { (true, 1.0f32, false) } else { (false, 1.0f32, false) },
+            .SleepScreen => if (self.focus_idx == 2usize) and Self.sleep_has_passage(in self) { (true, 1.0f32, false) } else { (false, 1.0f32, false) },
+            .Regions => if (self.focus_idx == 8usize) and Self.is_button_visible(in self, MenuScreen.Regions, 8usize) { (true, 1.0f32, false) } else { (false, 1.0f32, false) },
+            _ => (false, 1.0f32, false),
+        }
+    }
+
+    fn sync_hold_button_reset(inout self: Self) {
+        let cur_sid = MenuScreen.id(self.screen)
+        if (self.focus_idx != self.hold_btn_prev_focus) or (cur_sid != self.hold_btn_prev_screen) {
+            mwidgets.HoldButtonState.reset(inout self.hold_btn)
+            self.hold_btn_prev_focus = self.focus_idx
+            self.hold_btn_prev_screen = cur_sid
+        }
+    }
+
     pub fn update(inout self: Self, in inp: MenuInput, dt_sec: f32) -> MenuAction {
         let safe_dt = if math.is_finite_f32(dt_sec) and (dt_sec >= 0.0f32) { dt_sec } else { 0.0f32 }
         self.anim_time = self.anim_time + safe_dt
-        mscene.MenuScene.update(inout self.scene, inp.mouse_x, inp.mouse_y, inp.mouse_moved, safe_dt)
 
-        if self.options_reset_armed {
-            self.options_reset_timer = self.options_reset_timer + safe_dt
-            if self.options_reset_timer > 3.5f32 {
-                self.options_reset_armed = false
-                self.options_reset_timer = 0.0f32
+        // Update custom MouseCursor visibility & coordinates.
+        let mouse_valid = math.is_finite_f32(inp.mouse_x) and math.is_finite_f32(inp.mouse_y)
+        let mouse_in_bounds = mouse_valid and (inp.mouse_x >= 0.0f32) and (inp.mouse_y >= 0.0f32)
+        if mouse_in_bounds and (inp.mouse_moved or inp.mouse_clicked or inp.mouse_down) {
+            self.cursor_x = math.clamp_f32(inp.mouse_x, 0.0f32, ct.CANONICAL_WIDTH)
+            self.cursor_y = math.clamp_f32(inp.mouse_y, 0.0f32, ct.CANONICAL_HEIGHT)
+            self.mouse_mode_active = true
+        } else if inp.up or inp.down or inp.left or inp.right or inp.confirm or inp.back {
+            self.mouse_mode_active = false
+        }
+        if self.mouse_mode_active {
+            self.cursor_fade = math.min_f32(1.0f32, self.cursor_fade + (safe_dt * 6.0f32))
+        } else {
+            self.cursor_fade = math.max_f32(0.0f32, self.cursor_fade - (safe_dt * 4.5f32))
+        }
+
+        // Step cylindrical KarmaLadder animation on Sleep/Death/Starve screens.
+        match self.screen {
+            .SleepScreen | .DeathScreen | .StarveScreen => {
+                msleep.KarmaLadderState.update(inout self.karma_ladder, safe_dt)
             }
+            _ => {},
+        }
+
+        // Step screen fade transition state machine (gates input during FadingOut and commits at fade_alpha >= 1.0).
+        match self.fade_phase {
+            .FadingOut => {
+                mscene.MenuScene.update_with_hover(inout self.scene, inp.mouse_x, inp.mouse_y, false, false, safe_dt)
+                self.fade_alpha = math.min_f32(1.0f32, self.fade_alpha + (safe_dt * self.fade_speed))
+                if self.fade_alpha >= 1.0f32 {
+                    self.fade_alpha = 1.0f32
+                    match self.pending_fade_screen {
+                        .Some(ts) => Self.set_screen(inout self, ts),
+                        .None => {},
+                    }
+                    let act = self.pending_fade_action
+                    self.pending_fade_screen = Option.[MenuScreen].None
+                    self.pending_fade_action = MenuAction.None
+                    self.fade_phase = FadePhase.FadingIn
+                    return act
+                }
+                return MenuAction.None
+            }
+            .FadingIn => {
+                self.fade_alpha = math.max_f32(0.0f32, self.fade_alpha - (safe_dt * self.fade_speed))
+                if self.fade_alpha <= 0.001f32 {
+                    self.fade_alpha = 0.0f32
+                    self.fade_phase = FadePhase.Idle
+                }
+            }
+            .Idle => {},
         }
 
         let count = Self.item_count_for_screen(in self, self.screen)
         if count == 0usize {
+            mscene.MenuScene.update_with_hover(inout self.scene, inp.mouse_x, inp.mouse_y, inp.mouse_moved, false, safe_dt)
             return MenuAction.None
         }
 
+        // Check whether mouse cursor hovers over any visible button (for MenuScene DOF suppression + HoldButton mouse hold).
+        var mouse_over_any_btn = false
+        var mouse_over_focused_btn = false
+        if mouse_in_bounds {
+            for bi in 0usize..count {
+                if !Self.is_button_visible(in self, self.screen, bi) {
+                    continue
+                }
+                let br = Self.active_button_rect(in self, self.screen, bi)
+                if ct.RectF.contains(in br, inp.mouse_x, inp.mouse_y) {
+                    mouse_over_any_btn = true
+                    if bi == self.focus_idx {
+                        mouse_over_focused_btn = true
+                    }
+                    break
+                }
+            }
+        }
+        mscene.MenuScene.update_with_hover(inout self.scene, inp.mouse_x, inp.mouse_y, inp.mouse_moved, mouse_over_any_btn, safe_dt)
+
         let (eff_up, eff_down, eff_left, eff_right) = Self.resolve_directional_repeat(inout self, in inp, safe_dt)
-        let mouse_valid = math.is_finite_f32(inp.mouse_x) and math.is_finite_f32(inp.mouse_y)
 
         // InputOptions rebind listening intercepts keys before standard navigation.
         if (MenuScreen.id(self.screen) == MenuScreen.id(MenuScreen.InputOptions)) and (self.input_settings.listening_action >= 0i8) {
@@ -789,8 +1040,7 @@ impl MenuManager {
                     if self.pause_confirm_idx == 0usize {
                         self.pause_confirm_exit = false
                         self.last_pause_exit_lost_karma = true
-                        Self.set_screen(inout self, MenuScreen.MainMenu)
-                        return MenuAction.ExitToMainMenu
+                        return Self.request_action_transition(inout self, MenuAction.ExitToMainMenu, Option.[MenuScreen].Some(MenuScreen.MainMenu))
                     }
                     self.pause_confirm_exit = false
                 }
@@ -811,12 +1061,32 @@ impl MenuManager {
                     mouse_hit = true
                     if self.focus_idx != i {
                         self.focus_idx = i
+                        mouse_over_focused_btn = true
                         self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectMouse)
                     }
                     break
                 }
             }
         }
+        Self.sync_hold_button_reset(inout self)
+
+        // Step HoldButton radial progress when focus sits on a HoldButton target.
+        let (is_hold_btn, hold_fill_sec, hold_warn) = Self.active_hold_spec(in self)
+        var hold_triggered = false
+        if is_hold_btn {
+            mwidgets.HoldButtonState.configure(inout self.hold_btn, hold_fill_sec, hold_warn)
+            let holding = inp.confirm_held or (inp.mouse_down and (mouse_over_focused_btn or mouse_hit))
+            let (fired, hsnd) = mwidgets.HoldButtonState.update(inout self.hold_btn, holding, safe_dt)
+            hold_triggered = fired
+            if hsnd == mwidgets.HOLD_SND_START {
+                self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuSliderTick)
+            } else if hsnd == mwidgets.HOLD_SND_COMPLETE {
+                self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+            }
+        } else {
+            mwidgets.HoldButtonState.reset(inout self.hold_btn)
+        }
+
         let activate = inp.confirm or (inp.mouse_clicked and mouse_hit)
 
         match self.screen {
@@ -835,34 +1105,34 @@ impl MenuManager {
                         self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
                         match items[self.focus_idx] {
                             .Story => {
-                                Self.set_screen(inout self, MenuScreen.SlugcatSelect)
+                                Self.request_screen_transition(inout self, MenuScreen.SlugcatSelect)
                             }
                             .Expedition => {
                                 Self.regenerate_expedition_challenges(inout self)
-                                Self.set_screen(inout self, MenuScreen.Expedition)
+                                Self.request_screen_transition(inout self, MenuScreen.Expedition)
                             }
                             .Regions => {
                                 self.regions_fast_travel = false
                                 Self.push_return(inout self, MenuScreen.MainMenu)
-                                Self.set_screen(inout self, MenuScreen.Regions)
+                                Self.request_screen_transition(inout self, MenuScreen.Regions)
                             }
                             .Arena => {
-                                Self.set_screen(inout self, MenuScreen.Arena)
+                                Self.request_screen_transition(inout self, MenuScreen.Arena)
                             }
                             .Remix => {
                                 Self.push_return(inout self, MenuScreen.MainMenu)
-                                Self.set_screen(inout self, MenuScreen.Remix)
+                                Self.request_screen_transition(inout self, MenuScreen.Remix)
                             }
                             .Collection => {
                                 Self.push_return(inout self, MenuScreen.MainMenu)
-                                Self.set_screen(inout self, MenuScreen.Collections)
+                                Self.request_screen_transition(inout self, MenuScreen.Collections)
                             }
                             .Options => {
                                 Self.push_return(inout self, MenuScreen.MainMenu)
-                                Self.set_screen(inout self, MenuScreen.OptionsMenu)
+                                Self.request_screen_transition(inout self, MenuScreen.OptionsMenu)
                             }
                             .Exit => {
-                                return MenuAction.QuitApp
+                                return Self.request_action_transition(inout self, MenuAction.QuitApp, Option.[MenuScreen].None)
                             }
                         }
                     }
@@ -960,8 +1230,15 @@ impl MenuManager {
 
                 if inp.back {
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
-                    Self.set_screen(inout self, MenuScreen.MainMenu)
-                } else if activate {
+                    Self.request_screen_transition(inout self, MenuScreen.MainMenu)
+                } else if hold_triggered and (self.focus_idx == mtypes.SLUGCAT_BTN_START) and self.restart_checked {
+                    let sel_idx = vis_list[vis_pos]
+                    let cls = rw_player.slugcat_class_from_u8(u8.trunc(sel_idx))
+                    if !self.fade_enabled {
+                        self.restart_checked = false
+                    }
+                    return Self.request_action_transition(inout self, MenuAction.StartStory(cls, true), Option.[MenuScreen].None)
+                } else if activate and !((self.focus_idx == mtypes.SLUGCAT_BTN_START) and self.restart_checked) {
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
                     if self.focus_idx == mtypes.SLUGCAT_BTN_PREV {
                         vis_pos = if vis_pos == 0usize { vis_cnt - 1usize } else { vis_pos - 1usize }
@@ -975,17 +1252,16 @@ impl MenuManager {
                         self.custom_colors_enabled = !self.custom_colors_enabled
                     } else if self.focus_idx == mtypes.SLUGCAT_BTN_RESTART {
                         self.restart_checked = !self.restart_checked
-                    } else if self.focus_idx == mtypes.SLUGCAT_BTN_START {
+                    } else if (self.focus_idx == mtypes.SLUGCAT_BTN_START) and (!self.restart_checked) {
                         let sel_idx = vis_list[vis_pos]
                         let cls = rw_player.slugcat_class_from_u8(u8.trunc(sel_idx))
-                        let is_new = (!self.previews[sel_idx].has_save) or self.restart_checked
-                        self.restart_checked = false
-                        return MenuAction.StartStory(cls, is_new)
+                        let is_new = !self.previews[sel_idx].has_save
+                        return Self.request_action_transition(inout self, MenuAction.StartStory(cls, is_new), Option.[MenuScreen].None)
                     } else if self.enabled_mods.jolly and (self.focus_idx == mtypes.SLUGCAT_BTN_JOLLY) {
                         Self.push_return(inout self, MenuScreen.SlugcatSelect)
-                        Self.set_screen(inout self, MenuScreen.JollySetup)
-                    } else {
-                        Self.set_screen(inout self, MenuScreen.MainMenu)
+                        Self.request_screen_transition(inout self, MenuScreen.JollySetup)
+                    } else if self.focus_idx == mtypes.SLUGCAT_BTN_BACK {
+                        Self.request_screen_transition(inout self, MenuScreen.MainMenu)
                     }
                 }
             }
@@ -1002,20 +1278,19 @@ impl MenuManager {
                 }
                 if inp.back {
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
-                    Self.set_screen(inout self, MenuScreen.MainMenu)
-                    return MenuAction.ExitToMainMenu
+                    return Self.request_action_transition(inout self, MenuAction.ExitToMainMenu, Option.[MenuScreen].Some(MenuScreen.MainMenu))
                 }
-                if activate {
-                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                if hold_triggered and (self.focus_idx == 2usize) and Self.sleep_has_passage(in self) {
+                    self.regions_fast_travel = true
+                    Self.push_return(inout self, MenuScreen.SleepScreen)
+                    Self.request_screen_transition(inout self, MenuScreen.Regions)
+                } else if activate {
                     if self.focus_idx == 0usize {
-                        return MenuAction.ContinueAfterSleep
-                    } else if (self.focus_idx == 2usize) and Self.sleep_has_passage(in self) {
-                        self.regions_fast_travel = true
-                        Self.push_return(inout self, MenuScreen.SleepScreen)
-                        Self.set_screen(inout self, MenuScreen.Regions)
-                    } else {
-                        Self.set_screen(inout self, MenuScreen.MainMenu)
-                        return MenuAction.ExitToMainMenu
+                        self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                        return Self.request_action_transition(inout self, MenuAction.ContinueAfterSleep, Option.[MenuScreen].None)
+                    } else if self.focus_idx == 1usize {
+                        self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
+                        return Self.request_action_transition(inout self, MenuAction.ExitToMainMenu, Option.[MenuScreen].Some(MenuScreen.MainMenu))
                     }
                 }
             }
@@ -1026,16 +1301,14 @@ impl MenuManager {
                 }
                 if inp.back {
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
-                    Self.set_screen(inout self, MenuScreen.MainMenu)
-                    return MenuAction.ExitToMainMenu
+                    return Self.request_action_transition(inout self, MenuAction.ExitToMainMenu, Option.[MenuScreen].Some(MenuScreen.MainMenu))
                 }
                 if activate {
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
                     if self.focus_idx == 0usize {
-                        return MenuAction.ContinueAfterDeath
+                        return Self.request_action_transition(inout self, MenuAction.ContinueAfterDeath, Option.[MenuScreen].None)
                     } else {
-                        Self.set_screen(inout self, MenuScreen.MainMenu)
-                        return MenuAction.ExitToMainMenu
+                        return Self.request_action_transition(inout self, MenuAction.ExitToMainMenu, Option.[MenuScreen].Some(MenuScreen.MainMenu))
                     }
                 }
             }
@@ -1141,9 +1414,10 @@ impl MenuManager {
                 if inp.back or (activate and (self.focus_idx == 17usize)) {
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
                     let ret = Self.pop_return(inout self)
-                    Self.set_screen(inout self, ret)
-                    return MenuAction.OptionsSaved
-                } else if activate and (self.focus_idx >= 6usize) {
+                    return Self.request_action_transition(inout self, MenuAction.OptionsSaved, Option.[MenuScreen].Some(ret))
+                } else if hold_triggered and (self.focus_idx == 14usize) {
+                    return MenuAction.ResetSaveSlot(self.options.save_slot)
+                } else if activate and (self.focus_idx >= 6usize) and (self.focus_idx != 14usize) {
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
                     if self.focus_idx == 6usize { self.options.fullscreen = !self.options.fullscreen }
                     else if self.focus_idx == 7usize {
@@ -1159,22 +1433,13 @@ impl MenuManager {
                     } else if (self.focus_idx >= 11usize) and (self.focus_idx <= 13usize) {
                         let new_slot = u8.trunc(self.focus_idx - 11usize)
                         self.options.save_slot = new_slot
-                        self.options_reset_armed = false
                         return MenuAction.SaveSlotChanged(new_slot)
-                    } else if self.focus_idx == 14usize {
-                        if self.options_reset_armed {
-                            self.options_reset_armed = false
-                            self.options_reset_timer = 0.0f32
-                            return MenuAction.ResetSaveSlot(self.options.save_slot)
-                        }
-                        self.options_reset_armed = true
-                        self.options_reset_timer = 0.0f32
                     } else if self.focus_idx == 15usize {
                         Self.push_return(inout self, MenuScreen.OptionsMenu)
-                        Self.set_screen(inout self, MenuScreen.InputOptions)
+                        Self.request_screen_transition(inout self, MenuScreen.InputOptions)
                     } else if self.focus_idx == 16usize {
                         Self.push_return(inout self, MenuScreen.OptionsMenu)
-                        Self.set_screen(inout self, MenuScreen.Credits)
+                        Self.request_screen_transition(inout self, MenuScreen.Credits)
                     }
                 }
             }
@@ -1282,10 +1547,10 @@ impl MenuManager {
 
                 if inp.back or (activate and (self.focus_idx == 12usize)) {
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
-                    Self.set_screen(inout self, MenuScreen.MainMenu)
+                    Self.request_screen_transition(inout self, MenuScreen.MainMenu)
                 } else if activate and (self.focus_idx == 11usize) {
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
-                    return MenuAction.StartArena(self.arena_cfg)
+                    return Self.request_action_transition(inout self, MenuAction.StartArena(self.arena_cfg), Option.[MenuScreen].None)
                 }
             }
             .Expedition => {
@@ -1390,14 +1655,13 @@ impl MenuManager {
 
                 if inp.back or (activate and (self.focus_idx == 6usize)) {
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
-                    Self.set_screen(inout self, MenuScreen.MainMenu)
+                    Self.request_screen_transition(inout self, MenuScreen.MainMenu)
                 } else if activate and (self.focus_idx == 4usize) {
                     self.expedition_cfg.seed = self.expedition_cfg.seed + 1u32
                     Self.regenerate_expedition_challenges(inout self)
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
-                } else if activate and (self.focus_idx == 5usize) {
-                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
-                    return MenuAction.StartExpedition(self.expedition_cfg)
+                } else if hold_triggered and (self.focus_idx == 5usize) {
+                    return Self.request_action_transition(inout self, MenuAction.StartExpedition(self.expedition_cfg), Option.[MenuScreen].None)
                 }
             }
             .JollySetup => {
@@ -1650,18 +1914,18 @@ impl MenuManager {
                 if inp.back or (activate and (self.focus_idx == 9usize)) {
                     self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
                     let ret = Self.pop_return(inout self)
-                    self.regions_fast_travel = false
-                    Self.set_screen(inout self, ret)
-                } else if activate and self.regions_fast_travel and ((self.focus_idx == 8usize) or (self.focus_idx < vis)) {
+                    Self.request_screen_transition(inout self, ret)
+                } else if hold_triggered and (self.focus_idx == 8usize) and Self.is_button_visible(in self, MenuScreen.Regions, 8usize) {
                     match mregions.RegionsCatalog.shelter_room_at(in self.regions_catalog, self.regions_selected, self.regions_shelter_idx) {
                         .Some(room_idx) => {
                             self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonStandardPressed)
-                            self.regions_fast_travel = false
-                            Self.set_screen(inout self, MenuScreen.Hidden)
-                            return MenuAction.FastTravel(room_idx)
+                            return Self.request_action_transition(inout self, MenuAction.FastTravel(room_idx), Option.[MenuScreen].Some(MenuScreen.Hidden))
                         }
                         .None => {},
                     }
+                } else if inp.confirm and (self.focus_idx < vis) and Self.is_button_visible(in self, MenuScreen.Regions, 8usize) {
+                    self.focus_idx = 8usize
+                    self.pending_sound = Option.[rw_sid.SoundId].Some(rw_sid.SoundId.MenuButtonSelectGamepad)
                 }
             }
             .Collections => {
@@ -1776,16 +2040,21 @@ impl MenuManager {
             }
             .Hidden => {},
         }
+        Self.sync_hold_button_reset(inout self)
         MenuAction.None
     }
 
     pub fn draw(in self: Self, inout stage: stg.Stage) needs Alloc {
         match self.screen {
-            .Hidden => { return }
+            .Hidden => {
+                mwidgets.draw_fade_overlay(self.fade_alpha, inout stage)
+                return
+            }
             .MainMenu => mmain.draw_main_menu(in self.scene, in self.enabled_mods, self.focus_idx, self.anim_time, inout stage),
             .SlugcatSelect => mslug.draw_slugcat_select(
                 in self.scene,
                 in self.previews,
+                in self.hold_btn,
                 self.selected_slugcat,
                 self.enabled_mods.msc,
                 self.enabled_mods.watcher,
@@ -1797,16 +2066,17 @@ impl MenuManager {
                 self.anim_time,
                 inout stage,
             ),
-            .SleepScreen => msleep.draw_sleep_or_death(in self.scene, in self.summary, false, self.enabled_mods.msc, Self.sleep_has_passage(in self), self.focus_idx, self.anim_time, inout stage),
-            .StarveScreen => msleep.draw_sleep_or_death(in self.scene, in self.summary, false, self.enabled_mods.msc, false, self.focus_idx, self.anim_time, inout stage),
-            .DeathScreen => msleep.draw_sleep_or_death(in self.scene, in self.summary, true, self.enabled_mods.msc, false, self.focus_idx, self.anim_time, inout stage),
+            .SleepScreen => msleep.draw_sleep_or_death(in self.scene, in self.summary, in self.karma_ladder, in self.hold_btn, false, self.enabled_mods.msc, Self.sleep_has_passage(in self), self.focus_idx, self.anim_time, inout stage),
+            .StarveScreen => msleep.draw_sleep_or_death(in self.scene, in self.summary, in self.karma_ladder, in self.hold_btn, false, self.enabled_mods.msc, false, self.focus_idx, self.anim_time, inout stage),
+            .DeathScreen => msleep.draw_sleep_or_death(in self.scene, in self.summary, in self.karma_ladder, in self.hold_btn, true, self.enabled_mods.msc, false, self.focus_idx, self.anim_time, inout stage),
             .PauseMenu => mpause.draw_pause_menu(self.focus_idx, self.pause_ticks, self.pause_confirm_exit, self.pause_confirm_idx, self.anim_time, inout stage),
-            .OptionsMenu => mopts.draw_options_menu(in self.scene, in self.options, self.options_reset_armed, self.focus_idx, self.anim_time, inout stage),
+            .OptionsMenu => mopts.draw_options_menu(in self.scene, in self.options, in self.hold_btn, self.focus_idx, self.anim_time, inout stage),
             .Arena => marena.draw_arena_menu(in self.scene, in self.arena_cfg, in self.arena_levels, self.enabled_mods.msc, self.focus_idx, self.anim_time, inout stage),
             .Expedition => mexp.draw_expedition_menu(
                 in self.scene,
                 in self.expedition_cfg,
                 in self.expedition_challenges,
+                in self.hold_btn,
                 self.expedition_challenge_count,
                 self.expedition_perk_cursor,
                 self.expedition_burden_cursor,
@@ -1820,11 +2090,13 @@ impl MenuManager {
             .ExpeditionWin => mexp.draw_expedition_outcome(in self.scene, in self.expedition_outcome, true, self.focus_idx, self.anim_time, inout stage),
             .ExpeditionGameOver => mexp.draw_expedition_outcome(in self.scene, in self.expedition_outcome, false, self.focus_idx, self.anim_time, inout stage),
             .Remix => mremix.draw_remix_menu(in self.scene, in self.mod_registry, self.remix_scroll, self.remix_selected, self.focus_idx, self.anim_time, inout stage),
-            .Regions => mregions.draw_regions_menu(in self.scene, in self.regions_catalog, self.regions_scroll, self.regions_selected, self.regions_shelter_idx, self.regions_fast_travel, self.focus_idx, self.anim_time, inout stage),
+            .Regions => mregions.draw_regions_menu(in self.scene, in self.regions_catalog, in self.hold_btn, self.regions_scroll, self.regions_selected, self.regions_shelter_idx, self.regions_fast_travel, self.focus_idx, self.anim_time, inout stage),
             .Collections => mcoll.draw_collections_menu(in self.scene, in self.collections_catalog, self.collections_scroll, self.collections_selected, self.focus_idx, self.anim_time, inout stage),
             .Credits => mcred.draw_credits_menu(in self.scene, self.credits_scroll, self.focus_idx, self.anim_time, inout stage),
             .InputOptions => minput.draw_input_options(in self.scene, in self.input_settings, self.focus_idx, self.anim_time, inout stage),
         }
+        mwidgets.draw_mouse_cursor(self.cursor_x, self.cursor_y, self.cursor_fade, inout stage)
+        mwidgets.draw_fade_overlay(self.fade_alpha, inout stage)
     }
 }
 
@@ -2428,4 +2700,423 @@ test "review regressions return stack pause 144hz timing modinfo strict json cli
     MenuManager.draw(in mm, inout stage)
     stg.Stage.compile_batches(inout stage)
     assert(stg.Stage.vertex_count(in stage) > 20usize)
+}
+
+test "phase 2 karma ladder phases reinforceSave capBump sleepKills endgameTokens" {
+    // 1. Standard Karma increase: Resting -> Deselecting -> MovingA -> MovingB -> Bump -> Settling.
+    var sv = rw_save.SaveState.new(0u8, "SU_S01")
+    sv.karma = 3i32
+    sv.karma_cap = 4i32
+    sv.passages[rw_save.PASSAGE_SURVIVOR] = 5i32
+    sv.passages[rw_save.PASSAGE_OUTLAW] = 4i32
+    var sum = SleepDeathSummary.from_save_ex(in sv, false, false, false, "OUTSKIRTS")
+    var p_before = sv.passages
+    p_before[rw_save.PASSAGE_SURVIVOR] = 4i32
+    p_before[rw_save.PASSAGE_OUTLAW] = 2i32
+    let msc_before = sum.msc_passages
+    let kills_arr: [u8; 5] = [1u8, 1u8, 1u8, 38u8, 11u8]
+    SleepDeathSummary.set_cycle_data(inout sum, p_before, msc_before, Slice.as_view(kills_arr))
+    assert(sum.kill_count == 5usize)
+    assert(Str.eq(msleep.creature_kill_sprite_name(1u8), "Kill_Standard_Lizard"))
+    assert(Str.eq(msleep.creature_kill_sprite_name(38u8), "Kill_Vulture"))
+    assert(Str.eq(msleep.creature_kill_sprite_name(11u8), "Kill_Centipede"))
+
+    var kl = KarmaLadderState.new()
+    KarmaLadderState.reset(inout kl, in sum, false)
+    assert(KarmaLadderPhase.id(kl.phase) == KarmaLadderPhase.id(KarmaLadderPhase.Resting))
+    assert(kl.display_karma == 2i32)
+
+    var saw_desel = false
+    var saw_mov_a = false
+    var saw_mov_b = false
+    var saw_bump = false
+    var saw_settle = false
+    for _ in 0usize..120usize {
+        KarmaLadderState.update(inout kl, 0.025f32)
+        match kl.phase {
+            .Deselecting => { saw_desel = true }
+            .MovingA => { saw_mov_a = true }
+            .MovingB => { saw_mov_b = true }
+            .Bump => { saw_bump = true }
+            .Settling => { saw_settle = true }
+            _ => {}
+        }
+    }
+    assert(saw_desel and saw_mov_a and saw_mov_b and saw_bump and saw_settle)
+    assert(kl.movement_done and (kl.display_karma == 3i32))
+    assert((kl.kills_reveal_time > 0.5f32) and (kl.token_fade > 0.5f32))
+
+    // 2. ReinforceSave path: death with karma_reinforced_before == true and karma_reinforced_after == false.
+    var sv_r = rw_save.SaveState.new(0u8, "SU_S01")
+    sv_r.karma = 3i32
+    sv_r.karma_cap = 4i32
+    sv_r.karma_reinforced = false
+    let sum_r = SleepDeathSummary.from_save_ex(in sv_r, false, true, true, "OUTSKIRTS")
+    KarmaLadderState.reset(inout kl, in sum_r, true)
+    var saw_reinf = false
+    for _ in 0usize..80usize {
+        KarmaLadderState.update(inout kl, 0.025f32)
+        if KarmaLadderPhase.id(kl.phase) == KarmaLadderPhase.id(KarmaLadderPhase.ReinforceSave) {
+            saw_reinf = true
+        }
+    }
+    assert(saw_reinf and kl.movement_done and (kl.reinforce_alpha <= 0.01f32) and (kl.reinforce_shatter >= 0.9f32))
+
+    // 3. CappedMovement -> CapBump path: sleep already at karma_cap.
+    var sv_c = rw_save.SaveState.new(0u8, "SU_S01")
+    sv_c.karma = 4i32
+    sv_c.karma_cap = 4i32
+    var sum_c = SleepDeathSummary.from_save_ex(in sv_c, false, false, false, "OUTSKIRTS")
+    sum_c.karma_before = 4i32
+    sum_c.karma_after = 4i32
+    KarmaLadderState.reset(inout kl, in sum_c, false)
+    var saw_capped = false
+    var saw_cap_bump = false
+    for _ in 0usize..80usize {
+        KarmaLadderState.update(inout kl, 0.025f32)
+        if KarmaLadderPhase.id(kl.phase) == KarmaLadderPhase.id(KarmaLadderPhase.CappedMovement) { saw_capped = true }
+        if KarmaLadderPhase.id(kl.phase) == KarmaLadderPhase.id(KarmaLadderPhase.CapBump) { saw_cap_bump = true }
+    }
+    assert(saw_capped and saw_cap_bump and kl.movement_done)
+
+    // 4. Consumed passage mask hides consumed tokens while keeping remaining ones active; SleepScreen renders cleanly.
+    var mm = MenuManager.new(MenuScreen.SleepScreen)
+    MenuManager.set_sleep_death_summary(inout mm, move sum)
+    assert(mwidgets.has_unlocked_passage(in mm.summary, false))
+    for _ in 0usize..100usize {
+        let _ = MenuManager.update(inout mm, in MenuInput.neutral(), 0.025f32)
+    }
+    var stage = stg.Stage.new()
+    stg.Stage.begin_frame(inout stage)
+    MenuManager.draw(in mm, inout stage)
+    stg.Stage.compile_batches(inout stage)
+    assert(stg.Stage.vertex_count(in stage) > 200usize)
+
+    // Consuming PASSAGE_SURVIVOR clears has_unlocked_passage when it is the only completed passage.
+    mm.summary.passages_consumed_mask = 1u16 << u16.trunc(rw_save.PASSAGE_SURVIVOR)
+    assert(!mwidgets.has_unlocked_passage(in mm.summary, false))
+}
+
+test "phase 2 holdButtons mouseCursor fadeTransitions regionsLandscape and slugcatVariantScenes" {
+    // 1. HoldButtonState unit behavior: early release decays + cancel sound, full hold triggers once + cooldown.
+    var hb = HoldButtonState.new(1.0f32, true)
+    let (t0, s0) = HoldButtonState.update(inout hb, true, 0.08f32)
+    let (t0b, _) = HoldButtonState.update(inout hb, true, 0.08f32)
+    let (t0c, _) = HoldButtonState.update(inout hb, true, 0.08f32)
+    assert((!t0) and (!t0b) and (!t0c) and (s0 == mwidgets.HOLD_SND_START) and (hb.filled > 0.2f32))
+    let (t1, s1) = HoldButtonState.update(inout hb, false, 0.05f32)
+    assert((!t1) and (s1 == mwidgets.HOLD_SND_CANCEL) and (hb.filled < 0.24f32))
+    HoldButtonState.reset(inout hb)
+    var fired = false
+    for _ in 0usize..45usize {
+        let (tr, _) = HoldButtonState.update(inout hb, true, 0.025f32)
+        if tr { fired = true }
+    }
+    assert(fired and hb.has_signalled)
+    // Holding continuously after signalling does NOT double-fire before release!
+    let (t_again, _) = HoldButtonState.update(inout hb, true, 0.025f32)
+    assert(!t_again)
+
+    // 2. OptionsMenu RESET PROGRESS requires 2.5s hold (tap does nothing, focus change resets progress).
+    var mm = MenuManager.new(MenuScreen.OptionsMenu)
+    let all_m = rw_mods.EnabledMods.all()
+    MenuManager.set_enabled_mods(inout mm, in all_m)
+    mm.focus_idx = 14usize
+    var tap = MenuInput.neutral()
+    tap.confirm = true
+    match MenuManager.update(inout mm, in tap, 0.025f32) {
+        .None => {},
+        _ => assert(false),
+    }
+    var hold = MenuInput.neutral()
+    hold.confirm_held = true
+    for _ in 0usize..40usize {
+        let _ = MenuManager.update(inout mm, in hold, 0.025f32) // 1.0s < 2.5s
+    }
+    assert(mm.hold_btn.filled > 0.35f32)
+    // Moving focus resets hold_btn cleanly!
+    var mv_dn = MenuInput.neutral()
+    mv_dn.down = true
+    let _ = MenuManager.update(inout mm, in mv_dn, 0.025f32)
+    assert(mm.hold_btn.filled == 0.0f32)
+    mm.focus_idx = 14usize
+    var got_reset = false
+    for _ in 0usize..110usize {
+        match MenuManager.update(inout mm, in hold, 0.025f32) {
+            .ResetSaveSlot(_) => { got_reset = true }
+            _ => {}
+        }
+    }
+    assert(got_reset)
+
+    // 3. SlugcatSelect START: instant when restart_checked == false, requires 1.2s hold when restart_checked == true!
+    MenuManager.set_screen(inout mm, MenuScreen.SlugcatSelect)
+    mm.focus_idx = mtypes.SLUGCAT_BTN_START
+    mm.restart_checked = false
+    match MenuManager.update(inout mm, in tap, 0.025f32) {
+        .StartStory(_, _) => {},
+        _ => assert(false),
+    }
+    mm.restart_checked = true
+    match MenuManager.update(inout mm, in tap, 0.025f32) {
+        .None => {},
+        _ => assert(false),
+    }
+    var got_restart_story = false
+    for _ in 0usize..55usize {
+        match MenuManager.update(inout mm, in hold, 0.025f32) {
+            .StartStory(_, is_new) => {
+                assert(is_new)
+                got_restart_story = true
+            }
+            _ => {}
+        }
+    }
+    assert(got_restart_story)
+
+    // 4. Expedition START EXPEDITION requires 1.0s hold.
+    MenuManager.set_screen(inout mm, MenuScreen.Expedition)
+    mm.focus_idx = 5usize
+    match MenuManager.update(inout mm, in tap, 0.025f32) {
+        .None => {},
+        _ => assert(false),
+    }
+    var got_exp = false
+    for _ in 0usize..45usize {
+        match MenuManager.update(inout mm, in hold, 0.025f32) {
+            .StartExpedition(_) => { got_exp = true }
+            _ => {}
+        }
+    }
+    assert(got_exp)
+
+    // 5. SleepScreen PASSAGE (1.0s hold -> Regions fast travel) & Regions FAST TRAVEL (1.0s hold -> FastTravel action).
+    var sv_p = rw_save.SaveState.new(0u8, "SU_S01")
+    sv_p.passages[rw_save.PASSAGE_SURVIVOR] = 5i32
+    MenuManager.set_sleep_death_summary(inout mm, SleepDeathSummary.from_save_ex(in sv_p, false, false, false, "OUTSKIRTS"))
+    MenuManager.set_screen(inout mm, MenuScreen.SleepScreen)
+    mm.focus_idx = 2usize // PASSAGE
+    match MenuManager.update(inout mm, in tap, 0.025f32) {
+        .None => {},
+        _ => assert(false),
+    }
+    assert(MenuScreen.id(mm.screen) == MenuScreen.id(MenuScreen.SleepScreen))
+    for _ in 0usize..45usize {
+        let _ = MenuManager.update(inout mm, in hold, 0.025f32)
+    }
+    assert((MenuScreen.id(mm.screen) == MenuScreen.id(MenuScreen.Regions)) and mm.regions_fast_travel)
+
+    // Seed RegionsCatalog with CC, OE, WARA and test active_scene_id + FAST TRAVEL hold.
+    mregions.RegionsCatalog.clear(inout mm.regions_catalog)
+    let rcs: [Str; 3] = ["CC", "OE", "WARA"]
+    for ri in 0usize..3usize {
+        Vec.push(inout mm.regions_catalog.region_codes, String.from_str(rcs[ri]))
+        Vec.push(inout mm.regions_catalog.region_names, String.from_str(rcs[ri]))
+        Vec.push(inout mm.regions_catalog.region_first_shelter, ri)
+        Vec.push(inout mm.regions_catalog.region_shelter_count, 1usize)
+        Vec.push(inout mm.regions_catalog.region_visited, true)
+        Vec.push(inout mm.regions_catalog.shelter_names, String.from_str("S01"))
+        Vec.push(inout mm.regions_catalog.shelter_room_idxs, u32.trunc(10usize + ri))
+    }
+    mm.regions_selected = 0usize
+    assert(mscene.MenuSceneId.id(MenuManager.active_scene_id(in mm)) == mscene.MenuSceneId.id(mscene.MenuSceneId.LandscapeCC))
+    mm.regions_selected = 1usize
+    assert(mscene.MenuSceneId.id(MenuManager.active_scene_id(in mm)) == mscene.MenuSceneId.id(mscene.MenuSceneId.LandscapeOE))
+    mm.regions_selected = 2usize
+    assert(mscene.MenuSceneId.id(MenuManager.active_scene_id(in mm)) == mscene.MenuSceneId.id(mscene.MenuSceneId.CustomLandscape))
+
+    mm.focus_idx = 8usize // FAST TRAVEL
+    var got_ft = false
+    for _ in 0usize..45usize {
+        match MenuManager.update(inout mm, in hold, 0.025f32) {
+            .FastTravel(ridx) => {
+                assert(ridx == 12u32)
+                got_ft = true
+            }
+            _ => {}
+        }
+    }
+    assert(got_ft)
+
+    // 6. SlugcatSelect active_scene_id picks Ghost/End/AltEnd/DeadRed based on CampaignPreview!
+    MenuManager.set_screen(inout mm, MenuScreen.SlugcatSelect)
+    var p0 = CampaignPreview.empty()
+    p0.has_save = true
+    p0.ascended = true
+    MenuManager.set_campaign_preview(inout mm, 0usize, move p0)
+    mm.selected_slugcat = 0usize
+    assert(mscene.MenuSceneId.id(MenuManager.active_scene_id(in mm)) == mscene.MenuSceneId.id(mscene.MenuSceneId.GhostWhite))
+    var p2 = CampaignPreview.empty()
+    p2.has_save = true
+    p2.hunter_dead = true
+    MenuManager.set_campaign_preview(inout mm, 2usize, move p2)
+    mm.selected_slugcat = 2usize
+    assert(mscene.MenuSceneId.id(MenuManager.active_scene_id(in mm)) == mscene.MenuSceneId.id(mscene.MenuSceneId.SlugcatDeadRed))
+    var p3 = CampaignPreview.empty()
+    p3.has_save = true
+    p3.ending = rw_rcmd.CampaignEnding.JourneyEnd
+    p3.gourmand_quest_full = true
+    MenuManager.set_campaign_preview(inout mm, 3usize, move p3)
+    mm.selected_slugcat = 3usize
+    assert(mscene.MenuSceneId.id(MenuManager.active_scene_id(in mm)) == mscene.MenuSceneId.id(mscene.MenuSceneId.AltEndGourmandFull))
+    var p9 = CampaignPreview.empty()
+    p9.has_save = true
+    p9.ending = rw_rcmd.CampaignEnding.WatcherSpinningTop
+    MenuManager.set_campaign_preview(inout mm, 9usize, move p9)
+    mm.selected_slugcat = 9usize
+    assert(mscene.MenuSceneId.id(MenuManager.active_scene_id(in mm)) == mscene.MenuSceneId.id(mscene.MenuSceneId.EndWatcherA))
+
+    // 7. Custom MouseCursor fades in on mouse movement and fades out on keyboard navigation!
+    MenuManager.set_screen(inout mm, MenuScreen.MainMenu)
+    var mmove = MenuInput.neutral()
+    mmove.mouse_x = 320.0f32
+    mmove.mouse_y = 240.0f32
+    mmove.mouse_moved = true
+    for _ in 0usize..12usize {
+        let _ = MenuManager.update(inout mm, in mmove, 0.025f32)
+    }
+    assert(mm.mouse_mode_active and (mm.cursor_fade > 0.9f32))
+    var kdn = MenuInput.neutral()
+    kdn.down = true
+    let _ = MenuManager.update(inout mm, in kdn, 0.025f32)
+    assert(!mm.mouse_mode_active)
+    for _ in 0usize..15usize {
+        let _ = MenuManager.update(inout mm, in MenuInput.neutral(), 0.025f32)
+    }
+    assert(mm.cursor_fade < 0.05f32)
+
+    // 8. FadePhase transitions: gates input during FadingOut, commits screen at fade_alpha >= 1.0, fades back to Idle!
+    MenuManager.set_screen(inout mm, MenuScreen.MainMenu)
+    MenuManager.set_fade_transitions(inout mm, true)
+    mm.focus_idx = 0usize // STORY
+    let _ = MenuManager.update(inout mm, in tap, 0.025f32)
+    match mm.fade_phase { .FadingOut => {}, _ => assert(false) }
+    assert(MenuScreen.id(mm.screen) == MenuScreen.id(MenuScreen.MainMenu))
+    // Navigation input during FadingOut is gated!
+    let _ = MenuManager.update(inout mm, in kdn, 0.025f32)
+    assert(mm.focus_idx == 0usize)
+    // Advance until commit (>0.35s) -> switches to SlugcatSelect & enters FadingIn!
+    for _ in 0usize..15usize {
+        let _ = MenuManager.update(inout mm, in MenuInput.neutral(), 0.025f32)
+    }
+    assert(MenuScreen.id(mm.screen) == MenuScreen.id(MenuScreen.SlugcatSelect))
+    // Finish FadingIn back to Idle!
+    for _ in 0usize..20usize {
+        let _ = MenuManager.update(inout mm, in MenuInput.neutral(), 0.025f32)
+    }
+    match mm.fade_phase { .Idle => {}, _ => assert(false) }
+    assert(mm.fade_alpha == 0.0f32)
+
+    // 9. Regression: karma == 0 death triggers CappedMovement -> CapBump with negative bump_offset!
+    var sv_k0 = rw_save.SaveState.new(0u8, "SU_S01")
+    sv_k0.karma = 0i32
+    sv_k0.karma_cap = 4i32
+    var sum_k0 = SleepDeathSummary.from_save_ex(in sv_k0, false, true, false, "OUTSKIRTS")
+    SleepDeathSummary.set_karma_before(inout sum_k0, 0i32)
+    var kl0 = KarmaLadderState.new()
+    KarmaLadderState.reset(inout kl0, in sum_k0, true)
+    var saw_k0_cap = false
+    var saw_k0_bump = false
+    var saw_neg_offset = false
+    for _ in 0usize..80usize {
+        KarmaLadderState.update(inout kl0, 0.025f32)
+        if KarmaLadderPhase.id(kl0.phase) == KarmaLadderPhase.id(KarmaLadderPhase.CappedMovement) {
+            saw_k0_cap = true
+            if kl0.bump_offset < -0.01f32 { saw_neg_offset = true }
+        }
+        if KarmaLadderPhase.id(kl0.phase) == KarmaLadderPhase.id(KarmaLadderPhase.CapBump) {
+            saw_k0_bump = true
+        }
+    }
+    assert(saw_k0_cap and saw_k0_bump and saw_neg_offset and kl0.movement_done)
+
+    // 10. Regression: HoldButtonState post-signal release immediately clears filled to 0.0!
+    var hb2 = HoldButtonState.new(0.5f32, false)
+    for _ in 0usize..25usize {
+        let _ = HoldButtonState.update(inout hb2, true, 0.025f32)
+    }
+    assert(hb2.has_signalled and (hb2.filled >= 1.0f32))
+    let (_, _) = HoldButtonState.update(inout hb2, false, 0.025f32)
+    assert((!hb2.has_signalled) and (hb2.filled == 0.0f32))
+
+    // 11. Regression: Regions fast-travel row click does NOT bypass HoldButton; keyboard confirm jumps focus to 8usize!
+    MenuManager.set_fade_transitions(inout mm, false)
+    mm.regions_fast_travel = true
+    MenuManager.set_screen(inout mm, MenuScreen.Regions)
+    mm.regions_fast_travel = true
+    let r0_c = ct.RectF.center(in mtypes.button_rect(MenuScreen.Regions, 0usize))
+    var click_r0 = MenuInput.neutral()
+    click_r0.mouse_x = r0_c.x
+    click_r0.mouse_y = r0_c.y
+    click_r0.mouse_clicked = true
+    match MenuManager.update(inout mm, in click_r0, 0.025f32) {
+        .None => {},
+        _ => assert(false),
+    }
+    assert(MenuScreen.id(mm.screen) == MenuScreen.id(MenuScreen.Regions))
+    match MenuManager.update(inout mm, in tap, 0.025f32) {
+        .None => {},
+        _ => assert(false),
+    }
+    assert(mm.focus_idx == 8usize)
+
+    // 12. Regression: SlugcatSelect restart_checked frame-1 hold preserves MenuSliderTick sound!
+    MenuManager.set_screen(inout mm, MenuScreen.SlugcatSelect)
+    mm.focus_idx = mtypes.SLUGCAT_BTN_START
+    mm.restart_checked = true
+    let _ = MenuManager.take_pending_sound(inout mm)
+    var press_and_hold = MenuInput.neutral()
+    press_and_hold.confirm = true
+    press_and_hold.confirm_held = true
+    let _ = MenuManager.update(inout mm, in press_and_hold, 0.025f32)
+    match MenuManager.take_pending_sound(inout mm) {
+        .Some(.MenuSliderTick) => {},
+        _ => assert(false),
+    }
+
+    // 13. Regression: FadePhase decays smoothly while MenuScreen.Hidden (in gameplay) and open_pause_at_clock clears stale fade!
+    MenuManager.set_fade_transitions(inout mm, true)
+    MenuManager.set_screen(inout mm, MenuScreen.SlugcatSelect)
+    mm.focus_idx = mtypes.SLUGCAT_BTN_START
+    mm.restart_checked = false
+    let _ = MenuManager.update(inout mm, in tap, 0.025f32)
+    var started_story = false
+    for _ in 0usize..20usize {
+        match MenuManager.update(inout mm, in MenuInput.neutral(), 0.025f32) {
+            .StartStory(_, _) => { started_story = true }
+            _ => {}
+        }
+    }
+    assert(started_story)
+    match mm.fade_phase { .FadingIn => {}, _ => assert(false) }
+    MenuManager.set_screen(inout mm, MenuScreen.Hidden)
+    // Stepping neutral input in Hidden decays fade_alpha cleanly to 0.0 / Idle!
+    for _ in 0usize..20usize {
+        let _ = MenuManager.update(inout mm, in MenuInput.neutral(), 0.025f32)
+    }
+    match mm.fade_phase { .Idle => {}, _ => assert(false) }
+    assert(mm.fade_alpha == 0.0f32)
+
+    // open_pause_at_clock clears any in-progress fade immediately so PauseMenu never flashes stale black.
+    mm.fade_phase = FadePhase.FadingIn
+    mm.fade_alpha = 0.85f32
+    var pm_f = rw_game.ProcessManager.new()
+    MenuManager.open_pause_at_clock(inout mm, inout pm_f, 0i32)
+    match mm.fade_phase { .Idle => {}, _ => assert(false) }
+    assert(mm.fade_alpha == 0.0f32)
+
+    // 14. Regression: Watcher SleepScreen non-finite / out-of-order ripple levels render with strictly finite geometry!
+    var sv_w = rw_save.SaveState.new(9u8, "SU_S01")
+    sv_w.ripple_level = 0.0f32 / 0.0f32
+    sv_w.max_ripple_level = 1.0f32 / 0.0f32
+    MenuManager.set_sleep_death_summary(inout mm, SleepDeathSummary.from_save_ex(in sv_w, false, false, false, "WATCHER"))
+    MenuManager.set_screen(inout mm, MenuScreen.SleepScreen)
+    var st_w = stg.Stage.new()
+    stg.Stage.begin_frame(inout st_w)
+    MenuManager.draw(in mm, inout st_w)
+    stg.Stage.compile_batches(inout st_w)
+    assert(stg.Stage.vertex_count(in st_w) > 20usize)
+    for vi in 0usize..Vec.len(st_w.vertices) {
+        assert(math.is_finite_f32(st_w.vertices[vi].pos_x) and math.is_finite_f32(st_w.vertices[vi].pos_y))
+    }
 }
