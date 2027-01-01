@@ -11,6 +11,7 @@ import std/collections/str_map as strmap
 import std/fs/ops as fs_ops
 import std/fs/path as fs_path
 import std/mem as mem
+import std/regex as regex
 import std/strconv as strconv
 import std/text/str as str_mod
 
@@ -138,444 +139,30 @@ fn push_expanded_lines(inout dst: Vec[String], text: Str) needs Alloc {
     }
 }
 
-// ---- Lightweight regex matcher for [FINDREGEX] and [FINDLINEREGEX] ----
+// ---- Regex matcher for [FINDREGEX] and [FINDLINEREGEX] backed by std/regex ----
 
-@flat
-struct RegexMatch {
-    start: usize,
-    end: usize,
+fn regex_find_from(text: Str, pat: Str, from: usize) -> Option[regex.Match] needs Alloc {
+    if Slice.len(pat) == 0usize {
+        return Option.[regex.Match].None
+    }
+    let re = regex.Regex.compile(pat) catch |_| {
+        return Option.[regex.Match].None
+    }
+    regex.Regex.find_from(in re, text, from)
 }
 
-fn is_ascii_word(ch: u8) -> bool {
-    ((ch >= 48u8) and (ch <= 57u8)) or
-        ((ch >= 65u8) and (ch <= 90u8)) or
-        ((ch >= 97u8) and (ch <= 122u8)) or
-        (ch == 95u8)
+fn regex_find_all(text: Str, pat: Str) -> Vec[regex.Match] needs Alloc {
+    if Slice.len(pat) == 0usize {
+        return Vec.[regex.Match].new()
+    }
+    let re = regex.Regex.compile(pat) catch |_| {
+        return Vec.[regex.Match].new()
+    }
+    regex.Regex.find_all(in re, text)
 }
 
-fn is_ascii_space(ch: u8) -> bool {
-    (ch == 32u8) or (ch == 9u8) or (ch == 10u8) or (ch == 13u8)
-}
-
-fn is_word_boundary(text: Str, pos: usize) -> bool {
-    let n = Slice.len(text)
-    let left_w = if pos > 0usize { is_ascii_word(text[pos - 1usize]) } else { false }
-    let right_w = if pos < n { is_ascii_word(text[pos]) } else { false }
-    left_w != right_w
-}
-
-fn match_char_class(pat: Str, cls_start: usize, cls_end: usize, ch: u8) -> bool {
-    var pos = cls_start
-    var negate = false
-    if (pos < cls_end) and (pat[pos] == 94u8) {
-        negate = true
-        pos = pos + 1usize
-    }
-    var matched = false
-    loop {
-        if pos >= cls_end {
-            break
-        }
-        var c_lo = pat[pos]
-        if (c_lo == 92u8) and ((pos + 1usize) < cls_end) {
-            let esc = pat[pos + 1usize]
-            pos = pos + 2usize
-            if esc == 100u8 {
-                if (ch >= 48u8) and (ch <= 57u8) { matched = true }
-                continue
-            } else if esc == 68u8 {
-                if !((ch >= 48u8) and (ch <= 57u8)) { matched = true }
-                continue
-            } else if esc == 119u8 {
-                if is_ascii_word(ch) { matched = true }
-                continue
-            } else if esc == 87u8 {
-                if !is_ascii_word(ch) { matched = true }
-                continue
-            } else if esc == 115u8 {
-                if is_ascii_space(ch) { matched = true }
-                continue
-            } else if esc == 83u8 {
-                if !is_ascii_space(ch) { matched = true }
-                continue
-            }
-            c_lo = esc
-        } else {
-            pos = pos + 1usize
-        }
-        if ((pos + 1usize) < cls_end) and (pat[pos] == 45u8) {
-            var c_hi = pat[pos + 1usize]
-            if (c_hi == 92u8) and ((pos + 2usize) < cls_end) {
-                c_hi = pat[pos + 2usize]
-                pos = pos + 3usize
-            } else {
-                pos = pos + 2usize
-            }
-            if (ch >= c_lo) and (ch <= c_hi) {
-                matched = true
-            }
-        } else if ch == c_lo {
-            matched = true
-        }
-    }
-    if negate { !matched } else { matched }
-}
-
-// Finds the closing ')' for '(' at open_pos, respecting escapes and [...].
-fn find_group_end(pat: Str, open_pos: usize, limit: usize) -> usize {
-    var depth: usize = 1usize
-    var p = open_pos + 1usize
-    var in_cls = false
-    loop {
-        if p >= limit {
-            return limit
-        }
-        let ch = pat[p]
-        if ch == 92u8 {
-            p = p + 2usize
-            continue
-        }
-        if in_cls {
-            if ch == 93u8 { in_cls = false }
-            p = p + 1usize
-            continue
-        }
-        if ch == 91u8 {
-            in_cls = true
-        } else if ch == 40u8 {
-            depth = depth + 1usize
-        } else if ch == 41u8 {
-            depth = depth - 1usize
-            if depth == 0usize {
-                return p
-            }
-        }
-        p = p + 1usize
-    }
-}
-
-fn find_class_end(pat: Str, open_pos: usize, limit: usize) -> usize {
-    var p = open_pos + 1usize
-    if (p < limit) and (pat[p] == 94u8) { p = p + 1usize }
-    if (p < limit) and (pat[p] == 93u8) { p = p + 1usize }
-    loop {
-        if p >= limit { return limit }
-        if pat[p] == 92u8 {
-            p = p + 2usize
-            continue
-        }
-        if pat[p] == 93u8 {
-            return p
-        }
-        p = p + 1usize
-    }
-}
-
-// Matches a single non-group atom at pat[pi] against text[ti] and returns true on match.
-fn match_atom_byte(pat: Str, pi: usize, atom_end: usize, ch: u8) -> bool {
-    let c = pat[pi]
-    if c == 46u8 {
-        return ch != 10u8
-    }
-    if c == 91u8 {
-        return match_char_class(pat, pi + 1usize, atom_end - 1usize, ch)
-    }
-    if (c == 92u8) and ((pi + 1usize) < atom_end) {
-        let esc = pat[pi + 1usize]
-        if esc == 100u8 { return (ch >= 48u8) and (ch <= 57u8) }
-        if esc == 68u8 { return !((ch >= 48u8) and (ch <= 57u8)) }
-        if esc == 119u8 { return is_ascii_word(ch) }
-        if esc == 87u8 { return !is_ascii_word(ch) }
-        if esc == 115u8 { return is_ascii_space(ch) }
-        if esc == 83u8 { return !is_ascii_space(ch) }
-        return ch == esc
-    }
-    ch == c
-}
-
-// Recursive backtracking regex engine for a branch pat[p_start..p_end] anchored at text[ti].
-fn regex_match_alt(pat: Str, p_start: usize, p_end: usize, text: Str, ti: usize, depth: usize) -> Option[usize] needs Alloc {
-    if depth > 64usize {
-        return Option.[usize].None
-    }
-    // Split top-level '|' alternations inside [p_start, p_end).
-    var b_start = p_start
-    var p = p_start
-    var paren: usize = 0usize
-    var in_cls = false
-    loop {
-        if p >= p_end {
-            return regex_match_seq(pat, b_start, p_end, text, ti, depth + 1usize)
-        }
-        let ch = pat[p]
-        if ch == 92u8 {
-            p = p + 2usize
-            continue
-        }
-        if in_cls {
-            if ch == 93u8 { in_cls = false }
-            p = p + 1usize
-            continue
-        }
-        if ch == 91u8 {
-            in_cls = true
-        } else if ch == 40u8 {
-            paren = paren + 1usize
-        } else if (ch == 41u8) and (paren > 0usize) {
-            paren = paren - 1usize
-        } else if (ch == 124u8) and (paren == 0usize) {
-            match regex_match_seq(pat, b_start, p, text, ti, depth + 1usize) {
-                .Some(end_pos) => { return Option.[usize].Some(end_pos) }
-                .None => {},
-            }
-            b_start = p + 1usize
-        }
-        p = p + 1usize
-    }
-}
-
-fn regex_match_seq(pat: Str, pi: usize, p_end: usize, text: Str, ti: usize, depth: usize) -> Option[usize] needs Alloc {
-    if depth > 64usize {
-        return Option.[usize].None
-    }
-    if pi >= p_end {
-        return Option.[usize].Some(ti)
-    }
-    let ch = pat[pi]
-    let tlen = Slice.len(text)
-
-    // Zero-width assertions.
-    if ch == 94u8 {
-        if ti != 0usize { return Option.[usize].None }
-        return regex_match_seq(pat, pi + 1usize, p_end, text, ti, depth + 1usize)
-    }
-    if ch == 36u8 {
-        if ti != tlen { return Option.[usize].None }
-        return regex_match_seq(pat, pi + 1usize, p_end, text, ti, depth + 1usize)
-    }
-    if (ch == 92u8) and ((pi + 1usize) < p_end) and (pat[pi + 1usize] == 98u8) {
-        if !is_word_boundary(text, ti) { return Option.[usize].None }
-        return regex_match_seq(pat, pi + 2usize, p_end, text, ti, depth + 1usize)
-    }
-
-    // Parse atom span [pi, atom_end) and optional quantifier.
-    var is_group = false
-    var atom_end = pi + 1usize
-    if ch == 40u8 {
-        let gend = find_group_end(pat, pi, p_end)
-        atom_end = if gend < p_end { gend + 1usize } else { p_end }
-        is_group = true
-    } else if ch == 91u8 {
-        let cend = find_class_end(pat, pi, p_end)
-        atom_end = if cend < p_end { cend + 1usize } else { p_end }
-    } else if (ch == 92u8) and ((pi + 1usize) < p_end) {
-        atom_end = pi + 2usize
-    }
-
-    var quant: u8 = 0u8
-    var lazy = false
-    var next_pi = atom_end
-    if atom_end < p_end {
-        let q = pat[atom_end]
-        if (q == 42u8) or (q == 43u8) or (q == 63u8) {
-            quant = q
-            next_pi = atom_end + 1usize
-            // Record optional non-greedy '?' after quantifier.
-            if (next_pi < p_end) and (pat[next_pi] == 63u8) {
-                lazy = true
-                next_pi = next_pi + 1usize
-            }
-        }
-    }
-
-    if is_group {
-        var inner_start = pi + 1usize
-        let inner_end = if atom_end > inner_start { atom_end - 1usize } else { inner_start }
-        // Support non-capturing (?:...) group prefix.
-        if ((inner_start + 1usize) < inner_end) and (pat[inner_start] == 63u8) and (pat[inner_start + 1usize] == 58u8) {
-            inner_start = inner_start + 2usize
-        }
-        if quant == 63u8 {
-            if lazy {
-                match regex_match_seq(pat, next_pi, p_end, text, ti, depth + 1usize) {
-                    .Some(end_p) => { return Option.[usize].Some(end_p) }
-                    .None => {},
-                }
-                match regex_match_alt(pat, inner_start, inner_end, text, ti, depth + 1usize) {
-                    .Some(mid) => { return regex_match_seq(pat, next_pi, p_end, text, mid, depth + 1usize) }
-                    .None => { return Option.[usize].None }
-                }
-            }
-            match regex_match_alt(pat, inner_start, inner_end, text, ti, depth + 1usize) {
-                .Some(mid) => match regex_match_seq(pat, next_pi, p_end, text, mid, depth + 1usize) {
-                    .Some(end_p) => { return Option.[usize].Some(end_p) }
-                    .None => {},
-                },
-                .None => {},
-            }
-            return regex_match_seq(pat, next_pi, p_end, text, ti, depth + 1usize)
-        }
-        if (quant == 42u8) or (quant == 43u8) {
-            // Collect all repetition end positions (bounded to avoid zero-width loops).
-            var ends = Vec.[usize].new()
-            var cur = ti
-            if quant == 42u8 {
-                Vec.push(inout ends, ti)
-            }
-            loop {
-                if Vec.len(ends) >= 258usize {
-                    break
-                }
-                match regex_match_alt(pat, inner_start, inner_end, text, cur, depth + 1usize) {
-                    .Some(nxt) => {
-                        if nxt <= cur {
-                            break
-                        }
-                        Vec.push(inout ends, nxt)
-                        cur = nxt
-                    }
-                    .None => { break }
-                }
-            }
-            let end_cnt = Vec.len(ends)
-            if end_cnt == 0usize {
-                return Option.[usize].None
-            }
-            if lazy {
-                for k in 0usize..end_cnt {
-                    match regex_match_seq(pat, next_pi, p_end, text, ends[k], depth + 1usize) {
-                        .Some(end_p) => { return Option.[usize].Some(end_p) }
-                        .None => {},
-                    }
-                }
-            } else {
-                var k = end_cnt
-                loop {
-                    if k == 0usize {
-                        break
-                    }
-                    k = k - 1usize
-                    match regex_match_seq(pat, next_pi, p_end, text, ends[k], depth + 1usize) {
-                        .Some(end_p) => { return Option.[usize].Some(end_p) }
-                        .None => {},
-                    }
-                }
-            }
-            return Option.[usize].None
-        }
-        match regex_match_alt(pat, inner_start, inner_end, text, ti, depth + 1usize) {
-            .Some(mid) => { return regex_match_seq(pat, next_pi, p_end, text, mid, depth + 1usize) }
-            .None => { return Option.[usize].None }
-        }
-    }
-
-    if quant == 0u8 {
-        if (ti < tlen) and match_atom_byte(pat, pi, atom_end, text[ti]) {
-            return regex_match_seq(pat, next_pi, p_end, text, ti + 1usize, depth + 1usize)
-        }
-        return Option.[usize].None
-    }
-    if quant == 63u8 {
-        if lazy {
-            match regex_match_seq(pat, next_pi, p_end, text, ti, depth + 1usize) {
-                .Some(end_p) => { return Option.[usize].Some(end_p) }
-                .None => {},
-            }
-            if (ti < tlen) and match_atom_byte(pat, pi, atom_end, text[ti]) {
-                return regex_match_seq(pat, next_pi, p_end, text, ti + 1usize, depth + 1usize)
-            }
-            return Option.[usize].None
-        }
-        if (ti < tlen) and match_atom_byte(pat, pi, atom_end, text[ti]) {
-            match regex_match_seq(pat, next_pi, p_end, text, ti + 1usize, depth + 1usize) {
-                .Some(end_p) => { return Option.[usize].Some(end_p) }
-                .None => {},
-            }
-        }
-        return regex_match_seq(pat, next_pi, p_end, text, ti, depth + 1usize)
-    }
-
-    // '*' or '+' single-byte atom: iterate upward when lazy, downward when greedy.
-    let min_rep: usize = if quant == 43u8 { 1usize } else { 0usize }
-    var max_ti = ti
-    loop {
-        if (max_ti >= tlen) or !match_atom_byte(pat, pi, atom_end, text[max_ti]) {
-            break
-        }
-        max_ti = max_ti + 1usize
-    }
-    if (max_ti - ti) < min_rep {
-        return Option.[usize].None
-    }
-    if lazy {
-        var try_ti = ti + min_rep
-        loop {
-            match regex_match_seq(pat, next_pi, p_end, text, try_ti, depth + 1usize) {
-                .Some(end_p) => { return Option.[usize].Some(end_p) }
-                .None => {},
-            }
-            if try_ti >= max_ti {
-                break
-            }
-            try_ti = try_ti + 1usize
-        }
-        return Option.[usize].None
-    }
-    var try_ti = max_ti
-    loop {
-        match regex_match_seq(pat, next_pi, p_end, text, try_ti, depth + 1usize) {
-            .Some(end_p) => { return Option.[usize].Some(end_p) }
-            .None => {},
-        }
-        if try_ti <= (ti + min_rep) {
-            break
-        }
-        try_ti = try_ti - 1usize
-    }
-    Option.[usize].None
-}
-
-fn regex_find_from(text: Str, pat: Str, from: usize) -> Option[RegexMatch] needs Alloc {
-    let tlen = Slice.len(text)
-    let plen = Slice.len(pat)
-    if plen == 0usize {
-        return Option.[RegexMatch].None
-    }
-    var start = from
-    loop {
-        if start > tlen {
-            break
-        }
-        match regex_match_alt(pat, 0usize, plen, text, start, 0usize) {
-            .Some(end_p) => { return Option.[RegexMatch].Some(RegexMatch.{ start: start, end: end_p }) }
-            .None => {},
-        }
-        start = start + 1usize
-    }
-    Option.[RegexMatch].None
-}
-
-fn regex_find_all(text: Str, pat: Str) -> Vec[RegexMatch] needs Alloc {
-    var out = Vec.[RegexMatch].new()
-    let tlen = Slice.len(text)
-    var pos: usize = 0usize
-    loop {
-        if pos > tlen {
-            break
-        }
-        match regex_find_from(text, pat, pos) {
-            .Some(m) => {
-                Vec.push(inout out, m)
-                pos = if m.end > m.start { m.end } else { m.start + 1usize }
-            }
-            .None => { break }
-        }
-    }
-    move out
-}
-
-fn substr_find_all(text: Str, needle: Str) -> Vec[RegexMatch] needs Alloc {
-    var out = Vec.[RegexMatch].new()
+fn substr_find_all(text: Str, needle: Str) -> Vec[regex.Match] needs Alloc {
+    var out = Vec.[regex.Match].new()
     let nlen = Slice.len(needle)
     let tlen = Slice.len(text)
     if nlen == 0usize {
@@ -590,7 +177,7 @@ fn substr_find_all(text: Str, needle: Str) -> Vec[RegexMatch] needs Alloc {
         match str_mod.find(tail, needle) {
             .Some(rel) => {
                 let s = pos + rel
-                Vec.push(inout out, RegexMatch.{ start: s, end: s + nlen })
+                Vec.push(inout out, regex.Match.{ start: s, end: s + nlen })
                 pos = s + nlen
             }
             .None => { break }
@@ -599,16 +186,16 @@ fn substr_find_all(text: Str, needle: Str) -> Vec[RegexMatch] needs Alloc {
     move out
 }
 
-fn substr_find_all_word_bounded(text: Str, needle: Str) -> Vec[RegexMatch] needs Alloc {
-    let raw = substr_find_all(text, needle)
-    var out = Vec.[RegexMatch].new()
-    for i in 0usize..Vec.len(raw) {
-        let m = raw[i]
-        if is_word_boundary(text, m.start) and is_word_boundary(text, m.end) {
-            Vec.push(inout out, m)
-        }
+fn substr_find_all_word_bounded(text: Str, needle: Str) -> Vec[regex.Match] needs Alloc {
+    if Slice.len(needle) == 0usize {
+        return Vec.[regex.Match].new()
     }
-    move out
+    let esc = regex.escape(needle)
+    var pat = String.with_capacity(String.len(esc) + 4usize)
+    String.push_str(inout pat, "\\b")
+    String.push_str(inout pat, String.as_str(esc))
+    String.push_str(inout pat, "\\b")
+    regex_find_all(text, String.as_str(pat))
 }
 
 // ---- [MERGE] handlers (world_*.txt sections & RoomSettings list-union merge) ----
@@ -912,7 +499,7 @@ fn apply_line_rep(source_line: Str, rep_with: Str, rep_kind: u8) -> String needs
     String.from_str(source_line)
 }
 
-fn apply_single_match_rep(source: Str, m: RegexMatch, rep_with: Str, rep_kind: u8) -> String needs Alloc {
+fn apply_single_match_rep(source: Str, m: regex.Match, rep_with: Str, rep_kind: u8) -> String needs Alloc {
     let prefix = Slice.sub(source, 0usize, m.start)
     let matched = Slice.sub(source, m.start, m.end)
     let suffix = Slice.sub(source, m.end, Slice.len(source))
@@ -931,7 +518,7 @@ fn apply_single_match_rep(source: Str, m: RegexMatch, rep_with: Str, rep_kind: u
     move out
 }
 
-fn apply_all_matches_rep(source: Str, in matches: Vec[RegexMatch], rep_with: Str, rep_kind: u8) -> String needs Alloc {
+fn apply_all_matches_rep(source: Str, in matches: Vec[regex.Match], rep_with: Str, rep_kind: u8) -> String needs Alloc {
     if Vec.len(matches) == 0usize {
         return String.from_str(source)
     }
@@ -1562,13 +1149,6 @@ fn lower_bound_resolved(in files: Vec[LayerFile], prefix: Str) -> usize {
     lo
 }
 
-fn path_basename_slice(p: Str) -> Str {
-    match str_mod.rfind(p, "/") {
-        .Some(pos) => Slice.sub(p, pos + 1usize, Slice.len(p)),
-        .None => p,
-    }
-}
-
 // One enabled mod's folder tiers ordered highest-to-lowest priority:
 // [mods/<mod>/<game_version>/, mods/<mod>/newest/, mods/<mod>/].
 struct ModLayer {
@@ -1923,7 +1503,10 @@ impl LayeredVfs {
                 continue
             }
             if Slice.len(name_pfx) > 0usize {
-                let base_low = path_basename_slice(rlow)
+                let base_low = match fs_path.file_name(rlow) {
+                    .Some(bn) => bn,
+                    .None => rlow,
+                }
                 if !str_mod.starts_with(base_low, name_pfx) {
                     continue
                 }
