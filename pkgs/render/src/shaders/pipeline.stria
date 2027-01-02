@@ -701,19 +701,24 @@ pub fn frag_smoke_spores_steam(
 ) -> f32x4 {
     let d_vec = (uv - f32x2.new(0.5f32, 0.5f32)) * 2.0f32
     let dist = gpu.length(d_vec)
+    if dist >= 1.0f32 {
+        gpu.discard()
+    }
     let t = ubo.extra.x
     let mode = params.w
     let scroll_speed = if mode > 1.5f32 { 0.45f32 } else if mode > 0.5f32 { 0.2f32 } else { 0.12f32 }
     let n_uv = f32x2.new(gpu.fract((uv.x * 2.5f32) + (t * scroll_speed * 0.3f32)), gpu.fract((uv.y * 2.5f32) + (t * scroll_speed)))
     let n_val = Sampler2D.sample(noise_tex, n_uv).r
     let edge = dist + ((n_val - 0.5f32) * 0.55f32)
-    let mask = 1.0f32 - gpu.smoothstep(0.2f32, 1.0f32, edge)
+    let radial_fade = 1.0f32 - gpu.smoothstep(0.72f32, 1.0f32, dist)
+    let mask = (1.0f32 - gpu.smoothstep(0.2f32, 1.0f32, edge)) * radial_fade
     let alpha = mask * color.a
     if alpha <= 0.01f32 {
         gpu.discard()
     }
-    let pal_fog = sample_palette(pal_tex, 1.5f32 / 32.0f32, 0.5f32 / 16.0f32, ubo.env1.z)
-    let pal_eff = sample_palette(pal_tex, 30.5f32 / 32.0f32, 2.5f32 / 16.0f32, ubo.env1.z)
+    let darkness = gpu.clamp(ubo.env0.z, 0.0f32, 1.0f32)
+    let pal_fog = sample_palette_dark(pal_tex, 1.5f32 / 32.0f32, 0.0f32, ubo.env1.z, darkness)
+    let pal_eff = sample_palette_dark(pal_tex, 30.5f32 / 32.0f32, 2.0f32, ubo.env1.z, darkness)
     let base_rgb = if mode > 1.5f32 {
         // Steam: bright wispy mist
         gpu.mix(pal_fog, f32x3.new(0.95f32, 0.97f32, 1.0f32), 0.55f32)
@@ -741,9 +746,13 @@ pub fn frag_shock_wave(
 ) -> f32x4 {
     let rel = (uv - f32x2.new(0.5f32, 0.5f32)) * 2.0f32
     let dist = gpu.length(rel)
+    if dist >= 1.0f32 {
+        gpu.discard()
+    }
     let radius = gpu.clamp(params.x, 0.05f32, 0.95f32)
     let thickness = gpu.max(params.y, 0.08f32)
-    let ring = 1.0f32 - gpu.smoothstep(0.0f32, thickness, gpu.abs(dist - radius))
+    let edge_fade = 1.0f32 - gpu.smoothstep(0.82f32, 1.0f32, dist)
+    let ring = (1.0f32 - gpu.smoothstep(0.0f32, thickness, gpu.abs(dist - radius))) * edge_fade
     if ring <= 0.01f32 {
         gpu.discard()
     }
@@ -1271,6 +1280,37 @@ pub fn fragment_spirv(id: ct.ShaderId) -> view [u32] {
     }
 }
 
+fn cpu_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 {
+        return if x >= edge1 { 1.0f32 } else { 0.0f32 }
+    }
+    let raw = (x - edge0) / (edge1 - edge0)
+    let t = if raw < 0.0f32 { 0.0f32 } else if raw > 1.0f32 { 1.0f32 } else { raw }
+    t * t * (3.0f32 - (2.0f32 * t))
+}
+
+// Exact CPU mirror of frag_smoke_spores_steam radial edge fade & noise mask for unit verification.
+pub fn smoke_spores_edge_mask(dist: f32, n_val: f32) -> f32 {
+    if dist >= 1.0f32 {
+        return 0.0f32
+    }
+    let edge = dist + ((n_val - 0.5f32) * 0.55f32)
+    let radial_fade = 1.0f32 - cpu_smoothstep(0.72f32, 1.0f32, dist)
+    (1.0f32 - cpu_smoothstep(0.2f32, 1.0f32, edge)) * radial_fade
+}
+
+// Exact CPU mirror of frag_shock_wave ring mask with outer quad edge fade.
+pub fn shock_wave_edge_ring(dist: f32, radius: f32, thickness: f32) -> f32 {
+    if dist >= 1.0f32 {
+        return 0.0f32
+    }
+    let r = if radius < 0.05f32 { 0.05f32 } else if radius > 0.95f32 { 0.95f32 } else { radius }
+    let th = if thickness < 0.08f32 { 0.08f32 } else { thickness }
+    let d = if dist >= r { dist - r } else { r - dist }
+    let edge_fade = 1.0f32 - cpu_smoothstep(0.82f32, 1.0f32, dist)
+    (1.0f32 - cpu_smoothstep(0.0f32, th, d)) * edge_fade
+}
+
 test "all 30 rain world shaders emit valid spirv 1.5 word streams" {
     let vs = vertex_spirv()
     assert(Slice.len(vs) > 16usize)
@@ -1287,4 +1327,21 @@ test "all 30 rain world shaders emit valid spirv 1.5 word streams" {
     RoomUniformData.encode_std140(in u, inout um)
     assert(bin.read_f32_le(Slice.as_view(ubuf.bytes), 0usize) == 1366.0f32)
     assert(bin.read_f32_le(Slice.as_view(ubuf.bytes), 4usize) == 768.0f32)
+}
+
+test "frag_smoke_spores_steam and frag_shock_wave guarantee zero alpha at quad edge dist >= 1.0" {
+    let noise_samples: [f32; 5] = [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    for ni in 0usize..5usize {
+        let nv = noise_samples[ni]
+        // At quad edge (dist == 1.0) and corner (dist == 1.414), alpha MUST be strictly 0.0 for all noise values!
+        assert(smoke_spores_edge_mask(1.0f32, nv) == 0.0f32)
+        assert(smoke_spores_edge_mask(1.4142f32, nv) == 0.0f32)
+        // Near edge (dist == 0.98) fades softly near 0 while center (dist == 0.0) remains strong!
+        assert(smoke_spores_edge_mask(0.98f32, nv) < 0.05f32)
+        assert(smoke_spores_edge_mask(0.0f32, nv) > 0.75f32)
+    }
+    // ShockWave fades cleanly to 0 at dist >= 1.0 even when ring radius approaches outer border (0.95)!
+    assert(shock_wave_edge_ring(1.0f32, 0.95f32, 0.24f32) == 0.0f32)
+    assert(shock_wave_edge_ring(1.25f32, 0.95f32, 0.24f32) == 0.0f32)
+    assert(shock_wave_edge_ring(0.55f32, 0.55f32, 0.20f32) > 0.95f32)
 }
