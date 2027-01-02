@@ -1088,11 +1088,25 @@ fn drain_live_quit_events(inout plat: papp.Platform) -> bool {
     papp.Platform.should_quit(in plat)
 }
 
-fn live_target_frame_ns(vsync: bool, frames_set: bool, compositor_paced: bool) -> u64 {
-    if frames_set or (!vsync) or compositor_paced {
+fn live_target_frame_ns_with_cap(vsync: bool, fps_cap: u32, frames_set: bool, compositor_paced: bool) -> u64 {
+    if frames_set {
         return 0u64
     }
-    LIVE_TARGET_FRAME_NS
+    if vsync {
+        if compositor_paced {
+            return 0u64
+        }
+        return LIVE_TARGET_FRAME_NS
+    }
+    if fps_cap == 0u32 {
+        return 0u64
+    }
+    let clamped = if fps_cap < 40u32 { 40u32 } else if fps_cap > 120u32 { 120u32 } else { fps_cap }
+    1_000_000_000u64 / u64.from(clamped)
+}
+
+fn live_target_frame_ns(vsync: bool, frames_set: bool, compositor_paced: bool) -> u64 {
+    live_target_frame_ns_with_cap(vsync, 0u32, frames_set, compositor_paced)
 }
 
 // Monotonic wall-clock delta timer and frame pacer for run_live_viewer.
@@ -2796,6 +2810,7 @@ fn poll_player_input_with_bindings_slot_ex(
     in bind: rwren.PlayerInputBindings,
     is_p0: bool,
     allow_any_gamepad0: bool,
+    analog_sensitivity: f32,
 ) -> rwsim.PlayerInput {
     if bind.device_kind == 5u8 {
         // Options.ControlToUse.ANY (Options.cs:197): accept keyboard AND gamepad 0 simultaneously unless another active player claimed Gamepad 1!
@@ -2803,18 +2818,18 @@ fn poll_player_input_with_bindings_slot_ex(
         if !allow_any_gamepad0 {
             return kb
         }
-        let gp = poll_gamepad_player_input(in inp, 0usize)
+        let gp = poll_gamepad_player_input_ex(in inp, 0usize, in bind, analog_sensitivity)
         return merge_player_inputs(in kb, in gp)
     }
     if (bind.device_kind >= 1u8) and (bind.device_kind <= 4u8) {
-        return poll_gamepad_player_input(in inp, usize.from(bind.device_kind - 1u8))
+        return poll_gamepad_player_input_ex(in inp, usize.from(bind.device_kind - 1u8), in bind, analog_sensitivity)
     }
     // Keyboard-only player (device_kind == 0): read keyboard keys only so Gamepad 0 never drives a keyboard-only player!
     poll_keyboard_player_input(in inp, in bind, is_p0)
 }
 
 fn poll_player_input_with_bindings_slot(in inp: pstate.InputState, in bind: rwren.PlayerInputBindings, is_p0: bool) -> rwsim.PlayerInput {
-    poll_player_input_with_bindings_slot_ex(in inp, in bind, is_p0, true)
+    poll_player_input_with_bindings_slot_ex(in inp, in bind, is_p0, true, 1.0f32)
 }
 
 fn poll_player_input_with_bindings(in inp: pstate.InputState, in bind: rwren.PlayerInputBindings) -> rwsim.PlayerInput {
@@ -2826,27 +2841,43 @@ fn poll_player_input(in inp: pstate.InputState) -> rwsim.PlayerInput {
     poll_player_input_with_bindings(in inp, in def_b)
 }
 
-fn poll_gamepad_player_input(in inp: pstate.InputState, pad_idx: usize) -> rwsim.PlayerInput {
+fn poll_gamepad_player_input_ex(
+    in inp: pstate.InputState,
+    pad_idx: usize,
+    in bind: rwren.PlayerInputBindings,
+    analog_sensitivity: f32,
+) -> rwsim.PlayerInput {
     var pi = rwsim.PlayerInput.neutral()
     let left = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.DpadLeft)
     let right = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.DpadRight)
     let up = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.DpadUp)
     let down = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.DpadDown)
-    let (sx, sy) = pstate.InputState.gamepad_stick(in inp, pad_idx, true, 0.25f32)
+    let sens = if math.is_finite_f32(analog_sensitivity) {
+        math.clamp_f32(analog_sensitivity, 0.51f32, 3.0f32)
+    } else {
+        1.0f32
+    }
+    let (raw_sx, raw_sy) = pstate.InputState.gamepad_stick(in inp, pad_idx, true, 0.25f32)
+    let sx = (if bind.x_invert { -raw_sx } else { raw_sx }) * sens
+    let sy = (if bind.y_invert { -raw_sy } else { raw_sy }) * sens
     let gx_neg = (left and (!right)) or (sx < -0.35f32)
     let gx_pos = (right and (!left)) or (sx > 0.35f32)
     let gy_pos = (up and (!down)) or (sy < -0.35f32)
     let gy_neg = (down and (!up)) or (sy > 0.35f32)
     if gx_neg and (!gx_pos) { pi.x = -1i8 } else if gx_pos and (!gx_neg) { pi.x = 1i8 }
     if gy_pos and (!gy_neg) { pi.y = 1i8 } else if gy_neg and (!gy_pos) { pi.y = -1i8 }
-    // Canonical Rain World gamepad bindings (Menu/ControlMap.cs:209-219, 258-270):
-    // South=Jump, West=PickUp, East=Throw, RightBumper(RB/R1)=Map, North(Y/Triangle)=Special.
-    pi.jmp = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.South)
-    pi.pckp = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.West)
-    pi.thrw = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.East)
-    pi.mp = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.RightBumper)
-    pi.spec = pstate.InputState.is_gamepad_down(in inp, pad_idx, pinput.GamepadButton.North)
+    // Custom or canonical Rain World gamepad bindings (0:Pause, 1:Map, 2:PickUp, 3:Jump, 4:Throw, 5:Special).
+    pi.mp = pstate.InputState.is_gamepad_down(in inp, pad_idx, rwren.gamepad_button_from_u8(bind.gp_buttons[1usize]))
+    pi.pckp = pstate.InputState.is_gamepad_down(in inp, pad_idx, rwren.gamepad_button_from_u8(bind.gp_buttons[2usize]))
+    pi.jmp = pstate.InputState.is_gamepad_down(in inp, pad_idx, rwren.gamepad_button_from_u8(bind.gp_buttons[3usize]))
+    pi.thrw = pstate.InputState.is_gamepad_down(in inp, pad_idx, rwren.gamepad_button_from_u8(bind.gp_buttons[4usize]))
+    pi.spec = pstate.InputState.is_gamepad_down(in inp, pad_idx, rwren.gamepad_button_from_u8(bind.gp_buttons[5usize]))
     pi
+}
+
+fn poll_gamepad_player_input(in inp: pstate.InputState, pad_idx: usize) -> rwsim.PlayerInput {
+    let def_b = rwren.PlayerInputBindings.default_for_player(0usize)
+    poll_gamepad_player_input_ex(in inp, pad_idx, in def_b, 1.0f32)
 }
 
 // Matches Player.cs:6075-6086 (standStillOnMapButton): holding Map suppresses sim movement/actions while panning RegionMap.
@@ -2866,10 +2897,11 @@ fn sim_input_for_map_standstill(in p: rwsim.PlayerInput) -> rwsim.PlayerInput {
     }
 }
 
-fn poll_multi_player_inputs_with_settings(
+fn poll_multi_player_inputs_with_settings_ex(
     in inp: pstate.InputState,
     player_count: u8,
     in settings: rwren.InputSettingsState,
+    analog_sensitivity: f32,
 ) -> [rwsim.PlayerInput; 4] {
     let cnt = if usize.from(player_count) > 4usize { 4usize } else if player_count == 0u8 { 1usize } else { usize.from(player_count) }
     var pad0_claimed = false
@@ -2880,15 +2912,23 @@ fn poll_multi_player_inputs_with_settings(
     }
     let allow_any_pad0 = !pad0_claimed
     var out: [rwsim.PlayerInput; 4] = [
-        poll_player_input_with_bindings_slot_ex(in inp, in settings.players[0usize], true, allow_any_pad0),
+        poll_player_input_with_bindings_slot_ex(in inp, in settings.players[0usize], true, allow_any_pad0, analog_sensitivity),
         rwsim.PlayerInput.neutral(),
         rwsim.PlayerInput.neutral(),
         rwsim.PlayerInput.neutral(),
     ]
     for pi in 1usize..cnt {
-        out[pi] = poll_player_input_with_bindings_slot_ex(in inp, in settings.players[pi], false, allow_any_pad0)
+        out[pi] = poll_player_input_with_bindings_slot_ex(in inp, in settings.players[pi], false, allow_any_pad0, analog_sensitivity)
     }
     out
+}
+
+fn poll_multi_player_inputs_with_settings(
+    in inp: pstate.InputState,
+    player_count: u8,
+    in settings: rwren.InputSettingsState,
+) -> [rwsim.PlayerInput; 4] {
+    poll_multi_player_inputs_with_settings_ex(in inp, player_count, in settings, 1.0f32)
 }
 
 fn sync_menus_from_sim_process_state(inout menus: rwren.MenuManager, in world: rwsim.SimWorld, in sc: scen.Scenario) needs Alloc {
@@ -3129,10 +3169,49 @@ fn poll_pressed_rebind_key(in inp: pstate.InputState) -> u32 {
     0u32
 }
 
+fn poll_pressed_rebind_gamepad_button(in inp: pstate.InputState) -> i8 {
+    for pad in 0usize..4usize {
+        for b in 0u8..15u8 {
+            if pstate.InputState.is_gamepad_pressed(in inp, pad, rwren.gamepad_button_from_u8(b)) {
+                return i8.trunc(b)
+            }
+        }
+    }
+    -1i8
+}
+
 fn poll_gamepad_start_pressed(in inp: pstate.InputState) -> bool {
     for pad in 0usize..4usize {
         if pstate.InputState.is_gamepad_pressed(in inp, pad, pinput.GamepadButton.Start) {
             return true
+        }
+    }
+    false
+}
+
+fn poll_pause_toggle_pressed_with_settings(in inp: pstate.InputState, in settings: rwren.InputSettingsState) -> bool {
+    if pstate.InputState.is_key_pressed(in inp, pinput.KEY_ESCAPE) {
+        return true
+    }
+    let pk = settings.players[0usize].pause_key
+    if (pk != 0u32) and pstate.InputState.is_key_pressed(in inp, pk) {
+        return true
+    }
+    if poll_gamepad_start_pressed(in inp) {
+        return true
+    }
+    for pi in 0usize..4usize {
+        let dev = settings.players[pi].device_kind
+        let gp_pause = rwren.gamepad_button_from_u8(settings.players[pi].gp_buttons[0usize])
+        if dev == 5u8 {
+            if pstate.InputState.is_gamepad_pressed(in inp, 0usize, gp_pause) {
+                return true
+            }
+        } else if (dev >= 1u8) and (dev <= 4u8) {
+            let pad_idx = usize.from(dev - 1u8)
+            if pstate.InputState.is_gamepad_pressed(in inp, pad_idx, gp_pause) {
+                return true
+            }
         }
     }
     false
@@ -3183,6 +3262,7 @@ fn poll_menu_input(in inp: pstate.InputState, inout stick_edge: MenuStickEdgeSta
         mouse_clicked: pstate.InputState.is_mouse_pressed(in inp, pinput.MouseButton.Left),
         mouse_down: pstate.InputState.is_mouse_down(in inp, pinput.MouseButton.Left),
         key_code_pressed: poll_pressed_rebind_key(in inp),
+        gamepad_button_pressed: poll_pressed_rebind_gamepad_button(in inp),
     }
 }
 
@@ -3253,6 +3333,36 @@ fn step_live_menu_input_at_clock(
     act
 }
 
+fn is_arena_session(in world: rwsim.SimWorld) -> bool {
+    match world.meta.session_mode {
+        .ArenaCompetitive | .ArenaSandbox => true,
+        _ => false,
+    }
+}
+
+fn slugcat_tip_tag(cls: rw_player.SlugcatClass) -> Str {
+    match cls {
+        .Monk => "Yellow",
+        .Hunter => "Red",
+        .Gourmand => "Gourmand",
+        .Artificer => "Artificer",
+        .Rivulet => "Rivulet",
+        .Spearmaster => "Spear",
+        .Saint => "Saint",
+        .Inv => "Inv",
+        .Watcher => "Watcher",
+        .Survivor => "White",
+    }
+}
+
+fn effective_bus_volumes(in opts: rwren.EngineOptions, in_arena: bool) -> rwa.BusVolumes {
+    var vols = opts.volumes
+    if in_arena {
+        vols.music = vols.music * opts.arena_music
+    }
+    vols
+}
+
 fn apply_audio_pause_damp(inout audio_sys: rwa.RwAudioSystem, in vols: rwa.BusVolumes, paused: bool) {
     if !paused {
         let _ = rwa.RwAudioSystem.set_bus_volumes(inout audio_sys, vols) catch |_| {}
@@ -3264,6 +3374,11 @@ fn apply_audio_pause_damp(inout audio_sys: rwa.RwAudioSystem, in vols: rwa.BusVo
     damped.music = vols.music * d
     damped.ambient = vols.ambient * d
     let _ = rwa.RwAudioSystem.set_bus_volumes(inout audio_sys, damped) catch |_| {}
+}
+
+fn apply_live_audio_volumes(inout audio_sys: rwa.RwAudioSystem, in opts: rwren.EngineOptions, paused: bool, in_arena: bool) {
+    let eff = effective_bus_volumes(in opts, in_arena)
+    apply_audio_pause_damp(inout audio_sys, in eff, paused)
 }
 
 fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
@@ -3409,12 +3524,14 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
     }
     defer rwa.RwAudioSystem.shutdown(inout audio_sys)
     var audio_damped = false
-    let _ = rwa.RwAudioSystem.set_bus_volumes(inout audio_sys, menus.options.volumes) catch |_| {}
+    apply_live_audio_volumes(inout audio_sys, in menus.options, false, is_arena_session(in world))
 
+    let active_present_mode = pcfg.window.present_mode
+    var options_dirty = false
     var rendered: u32 = 0u32
     let max_f = if opts.frames_set { opts.frames } else { 0u32 }
-    let init_compositor_paced = is_compositor_fifo_paced(pwin.Window.present_path(in plat.window), pcfg.window.present_mode)
-    var pacer = LiveFramePacer.new(live_target_frame_ns(menus.options.vsync, opts.frames_set, init_compositor_paced))
+    let init_compositor_paced = is_compositor_fifo_paced(pwin.Window.present_path(in plat.window), active_present_mode)
+    var pacer = LiveFramePacer.new(live_target_frame_ns_with_cap(menus.options.vsync, menus.options.fps_cap, opts.frames_set, init_compositor_paced))
     loop {
         if papp.Platform.should_quit(in plat) {
             break
@@ -3428,6 +3545,12 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
             return 1
         }
         if drain_live_quit_events(inout plat) {
+            if options_dirty or menus.options_dirty {
+                let opt_path = rwren.default_options_path()
+                let _ = rwren.EngineOptions.save_to_file(in menus.options, String.as_str(opt_path)) catch |_| {}
+                options_dirty = false
+                menus.options_dirty = false
+            }
             break
         }
 
@@ -3435,8 +3558,8 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
         let ww = u32.trunc(pwin.Window.width(in plat.window))
         let wh = u32.trunc(pwin.Window.height(in plat.window))
         var m_inp = poll_menu_input(in plat.input, inout stick_edge, ww, wh)
-        let pause_pressed = poll_pause_toggle_pressed(in plat.input)
-        if (rwren.MenuScreen.id(menus.screen) == rwren.MenuScreen.id(rwren.MenuScreen.PauseMenu)) and poll_gamepad_start_pressed(in plat.input) {
+        let pause_pressed = poll_pause_toggle_pressed_with_settings(in plat.input, in menus.input_settings)
+        if (rwren.MenuScreen.id(menus.screen) == rwren.MenuScreen.id(rwren.MenuScreen.PauseMenu)) and pause_pressed {
             m_inp.back = true
         }
 
@@ -3464,6 +3587,7 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                 pm.state = rwsim.ProcessState.Game
                 rwren.MenuManager.populate_from_scenario(inout menus, in sc, in world.meta.save)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
+                apply_live_audio_volumes(inout audio_sys, in menus.options, false, false)
             }
             .StartArena(acfg) => {
                 world = load_arena_from_menu_cfg(in sc, in opts, in menus, in acfg)
@@ -3474,6 +3598,7 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                 rwren.HudState.sync_scenario(inout hud, in world, in sc)
                 rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
+                apply_live_audio_volumes(inout audio_sys, in menus.options, false, true)
             }
             .StartExpedition(ecfg) => {
                 world = load_expedition_from_menu_cfg(in sc, in opts, in ecfg, in menus.jolly_options, in menus.enabled_mods, is_real)
@@ -3485,6 +3610,7 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                 rwren.HudState.sync_scenario(inout hud, in world, in sc)
                 rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
+                apply_live_audio_volumes(inout audio_sys, in menus.options, false, false)
             }
             .ContinueAfterArena => {
                 world = load_arena_next_round_from_world(inout world, in sc, in opts, inout menus)
@@ -3506,19 +3632,26 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
             .ContinueAfterSleep => {
-                let was_starve_sleep = world.meta.save.malnourished or menus.summary.starved
-                rwsim.SimWorld.complete_hibernation(inout world)
-                pm.state = rwsim.ProcessState.Game
-                if is_story_session(in world) and (!was_starve_sleep) {
-                    persist_campaign_save(in world.meta.save, active_story_slot, active_story_cls)
-                    let ui_slot = menus.options.save_slot
-                    refresh_campaign_previews(inout menus, in sc, ui_slot)
+                let from_sleep = rwren.MenuScreen.id(menus.screen) == rwren.MenuScreen.id(rwren.MenuScreen.SleepScreen)
+                if menus.options.show_tips and from_sleep {
+                    let tip_tag = slugcat_tip_tag(world.meta.slugcat_class)
+                    let tip_seed = world.meta.save.cycle_number +% 1u32
+                    rwren.MenuManager.open_tip_screen(inout menus, "", tip_tag, tip_seed, rwren.MenuAction.ContinueAfterSleep)
+                } else {
+                    let was_starve_sleep = world.meta.save.malnourished or menus.summary.starved
+                    rwsim.SimWorld.complete_hibernation(inout world)
+                    pm.state = rwsim.ProcessState.Game
+                    if is_story_session(in world) and (!was_starve_sleep) {
+                        persist_campaign_save(in world.meta.save, active_story_slot, active_story_cls)
+                        let ui_slot = menus.options.save_slot
+                        refresh_campaign_previews(inout menus, in sc, ui_slot)
+                    }
+                    rwren.MenuManager.populate_from_scenario(inout menus, in sc, in world.meta.save)
+                    rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
+                    rwren.HudState.sync_scenario(inout hud, in world, in sc)
+                    rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
+                    rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
                 }
-                rwren.MenuManager.populate_from_scenario(inout menus, in sc, in world.meta.save)
-                rwa.RwAudioSystem.on_new_cycle(inout audio_sys)
-                rwren.HudState.sync_scenario(inout hud, in world, in sc)
-                rwren.RoomCamera.update_from_sim(inout cam, in world, in sc, 0.025f32)
-                rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
             .ContinueAfterDeath => {
                 let is_exp_death = match world.meta.session_mode {
@@ -3570,21 +3703,48 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                 }
                 rwa.RwAudioSystem.stop_gameplay_audio(inout audio_sys)
                 audio_damped = false
-                apply_audio_pause_damp(inout audio_sys, in menus.options.volumes, false)
+                apply_live_audio_volumes(inout audio_sys, in menus.options, false, false)
             }
             .ResumeGame => {
                 rwren.MenuManager.set_screen(inout menus, rwren.MenuScreen.Hidden)
             }
             .QuitApp => {
+                if options_dirty or menus.options_dirty {
+                    let opt_path = rwren.default_options_path()
+                    let _ = rwren.EngineOptions.save_to_file(in menus.options, String.as_str(opt_path)) catch |_| {}
+                    options_dirty = false
+                    menus.options_dirty = false
+                }
                 papp.Platform.request_quit(inout plat)
+            }
+            .OptionsChanged => {
+                options_dirty = true
+                apply_live_audio_volumes(inout audio_sys, in menus.options, audio_damped, is_arena_session(in world))
+                rwren.RoomCamera.set_quality(inout cam, menus.options.quality)
+                let live_compositor_paced = is_compositor_fifo_paced(pwin.Window.present_path(in plat.window), active_present_mode)
+                LiveFramePacer.set_target_frame_ns(inout pacer, live_target_frame_ns_with_cap(menus.options.vsync, menus.options.fps_cap, opts.frames_set, live_compositor_paced))
+                if menus.options.fullscreen != applied_fullscreen {
+                    applied_fullscreen = menus.options.fullscreen
+                    let _ = papp.Platform.set_fullscreen(inout plat, menus.options.fullscreen) catch |_| {}
+                }
+                if menus.options.resolution_idx != applied_res_idx {
+                    applied_res_idx = menus.options.resolution_idx
+                    let (rw, rh) = rwren.EngineOptions.resolution_dims(in menus.options)
+                    if papp.Platform.is_headless(in plat) {
+                        let _ = papp.Platform.resize_headless(inout plat, rw, rh) catch |_| {}
+                        let _ = rwren.VulkanStageRenderer.resize(inout renderer, in plat.gpu, rw, rh) catch |_| {}
+                    }
+                }
             }
             .OptionsSaved => {
                 let opt_path = rwren.default_options_path()
                 let _ = rwren.EngineOptions.save_to_file(in menus.options, String.as_str(opt_path)) catch |_| {}
-                apply_audio_pause_damp(inout audio_sys, in menus.options.volumes, audio_damped)
+                options_dirty = false
+                menus.options_dirty = false
+                apply_live_audio_volumes(inout audio_sys, in menus.options, audio_damped, is_arena_session(in world))
                 rwren.RoomCamera.set_quality(inout cam, menus.options.quality)
-                let live_compositor_paced = is_compositor_fifo_paced(pwin.Window.present_path(in plat.window), pcfg.window.present_mode)
-                LiveFramePacer.set_target_frame_ns(inout pacer, live_target_frame_ns(menus.options.vsync, opts.frames_set, live_compositor_paced))
+                let live_compositor_paced = is_compositor_fifo_paced(pwin.Window.present_path(in plat.window), active_present_mode)
+                LiveFramePacer.set_target_frame_ns(inout pacer, live_target_frame_ns_with_cap(menus.options.vsync, menus.options.fps_cap, opts.frames_set, live_compositor_paced))
                 if menus.options.fullscreen != applied_fullscreen {
                     applied_fullscreen = menus.options.fullscreen
                     let _ = papp.Platform.set_fullscreen(inout plat, menus.options.fullscreen) catch |_| {}
@@ -3605,6 +3765,8 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
             .SaveSlotChanged(slot) => {
                 let opt_path = rwren.default_options_path()
                 let _ = rwren.EngineOptions.save_to_file(in menus.options, String.as_str(opt_path)) catch |_| {}
+                options_dirty = false
+                menus.options_dirty = false
                 refresh_campaign_previews(inout menus, in sc, slot)
             }
             .ResetSaveSlot(slot) => {
@@ -3698,7 +3860,7 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
         let is_pause_audio = rwren.MenuManager.is_in_pause_hierarchy(in menus)
         if is_pause_audio != audio_damped {
             audio_damped = is_pause_audio
-            apply_audio_pause_damp(inout audio_sys, in menus.options.volumes, audio_damped)
+            apply_live_audio_volumes(inout audio_sys, in menus.options, audio_damped, is_arena_session(in world))
         }
         rwren.HudState.set_force_visible(inout hud, opts.showcase or is_paused_now)
 
@@ -3823,7 +3985,7 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                     }
                 }
             }
-            let raw_p_inputs = poll_multi_player_inputs_with_settings(in plat.input, world.meta.player_count, in menus.input_settings)
+            let raw_p_inputs = poll_multi_player_inputs_with_settings_ex(in plat.input, world.meta.player_count, in menus.input_settings, menus.options.analog_sensitivity)
             latch_player_inputs(inout input_latches, inout prev_render_inputs, in raw_p_inputs)
             let p0_mask_map = !(world.meta.enabled_mods.jolly and (world.meta.player_count > 1u8))
             // Rising-edge detection on restart confirm (RainWorldGame.cs:1410): force last_any_key true during the
@@ -4033,6 +4195,10 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                 LiveFramePacer.pace_after_present(inout pacer)
             }
         }
+    }
+    if options_dirty or menus.options_dirty {
+        let opt_path = rwren.default_options_path()
+        let _ = rwren.EngineOptions.save_to_file(in menus.options, String.as_str(opt_path)) catch |_| {}
     }
     0
 }
@@ -5871,4 +6037,92 @@ test "drain_live_quit_events exits cleanly on WindowCloseRequested and Quit with
     papp.Platform.push_event(inout plat, pinput.Event.WindowCloseRequested)
     assert(drain_live_quit_events(inout plat))
     assert(papp.Platform.should_quit(in plat))
+}
+
+test "live fps cap pacing analog sensitivity gamepad rebind and arena music scaling" {
+    // 1. live_target_frame_ns_with_cap respects VSync, fps_cap (40..120 or 0=unlimited), compositor_paced, and frames_set.
+    assert(live_target_frame_ns_with_cap(true, 60u32, false, true) == 0u64) // compositor FIFO handles pacing
+    assert(live_target_frame_ns_with_cap(true, 60u32, false, false) == LIVE_TARGET_FRAME_NS) // non-compositor VSync falls back to 60Hz
+    assert(live_target_frame_ns_with_cap(false, 0u32, false, false) == 0u64) // Unlimited FPS
+    assert(live_target_frame_ns_with_cap(false, 100u32, false, false) == 10_000_000u64) // 100 FPS = 10ms
+    assert(live_target_frame_ns_with_cap(false, 40u32, false, false) == 25_000_000u64) // 40 FPS = 25ms
+    assert(live_target_frame_ns_with_cap(false, 120u32, false, false) == 8_333_333u64) // 120 FPS = 8.33ms
+    assert(live_target_frame_ns_with_cap(false, 60u32, true, false) == 0u64) // --frames overrides pacing
+
+    // 2. analog_sensitivity scales stick deflection cleanly before the 0.35 threshold, and x_invert flips axis!
+    var inp_s = pstate.InputState.new()
+    // Stick at +0.40 -> post-0.25 deadzone = (0.40 - 0.25) / 0.75 = 0.20 (below 0.35 at 1.0x, above 0.35 at 2.5x!).
+    pstate.InputState.apply_event(inout inp_s, pinput.Event.GamepadAxisMotion(pinput.GamepadAxisData.{
+        gamepad_id: 0u32,
+        axis: pinput.GamepadAxis.LeftX,
+        value: 0.40f32,
+    }))
+    var bind_s = rwren.PlayerInputBindings.default_for_player(0usize)
+    let pi_1x = poll_gamepad_player_input_ex(in inp_s, 0usize, in bind_s, 1.0f32)
+    assert(pi_1x.x == 0i8)
+    let pi_hi = poll_gamepad_player_input_ex(in inp_s, 0usize, in bind_s, 2.5f32)
+    assert(pi_hi.x == 1i8)
+    bind_s.x_invert = true
+    let pi_inv = poll_gamepad_player_input_ex(in inp_s, 0usize, in bind_s, 2.5f32)
+    assert(pi_inv.x == -1i8)
+
+    // 3. Custom rebound gamepad buttons drive jump/throw/pickup/map/special!
+    bind_s.gp_buttons[3usize] = rwren.gamepad_button_to_u8(pinput.GamepadButton.LeftBumper) // Jump -> LB
+    var inp_btn = pstate.InputState.new()
+    pstate.InputState.apply_event(inout inp_btn, pinput.Event.GamepadButtonDown(pinput.GamepadButtonData.{
+        gamepad_id: 0u32,
+        button: pinput.GamepadButton.LeftBumper,
+    }))
+    let pi_reb = poll_gamepad_player_input_ex(in inp_btn, 0usize, in bind_s, 1.0f32)
+    assert(pi_reb.jmp)
+    // Default South no longer jumps after rebinding Jump to LB!
+    var inp_south = pstate.InputState.new()
+    pstate.InputState.apply_event(inout inp_south, pinput.Event.GamepadButtonDown(pinput.GamepadButtonData.{
+        gamepad_id: 0u32,
+        button: pinput.GamepadButton.South,
+    }))
+    let pi_south = poll_gamepad_player_input_ex(in inp_south, 0usize, in bind_s, 1.0f32)
+    assert(!pi_south.jmp)
+
+    // 4. effective_bus_volumes scales music by arena_music only in Arena sessions!
+    var opts_a = rwren.EngineOptions.default_options()
+    opts_a.volumes.music = 0.8f32
+    opts_a.arena_music = 0.5f32
+    let story_v = effective_bus_volumes(in opts_a, false)
+    let arena_v = effective_bus_volumes(in opts_a, true)
+    assert(math.abs_f32(story_v.music - 0.8f32) < 0.001f32)
+    assert(math.abs_f32(arena_v.music - 0.4f32) < 0.001f32)
+
+    // 5. poll_pause_toggle_pressed_with_settings checks custom pause_key and each player's assigned gamepad slot!
+    var iset_p = rwren.InputSettingsState.default_state()
+    iset_p.players[0usize].pause_key = pinput.KEY_P
+    iset_p.players[0usize].device_kind = 2u8 // Gamepad 2 (pad index 1)
+    iset_p.players[0usize].gp_buttons[0usize] = rwren.gamepad_button_to_u8(pinput.GamepadButton.Back)
+    var inp_pk = pstate.InputState.new()
+    pstate.InputState.apply_event(inout inp_pk, pinput.Event.KeyDown(pinput.KeyEventData.{
+        key: pinput.KeyCode.from_raw(pinput.KEY_P),
+        keysym: 0u32,
+        mods: pinput.KeyMods.empty(),
+        repeat: false,
+        timestamp_ms: 0u32,
+    }))
+    assert(poll_pause_toggle_pressed_with_settings(in inp_pk, in iset_p))
+
+    // Pressing Back on pad 0 (not assigned to P0) does NOT pause; pressing Back on pad 1 (assigned to P0) DOES pause!
+    var inp_p0_wrong = pstate.InputState.new()
+    pstate.InputState.apply_event(inout inp_p0_wrong, pinput.Event.GamepadButtonDown(pinput.GamepadButtonData.{
+        gamepad_id: 0u32,
+        button: pinput.GamepadButton.Back,
+    }))
+    assert(!poll_pause_toggle_pressed_with_settings(in inp_p0_wrong, in iset_p))
+
+    var inp_p1_right = pstate.InputState.new()
+    // Ensure gamepad_id 0 occupies slot 0 and gamepad_id 1 occupies slot 1!
+    pstate.InputState.apply_event(inout inp_p1_right, pinput.Event.GamepadAdded(0u32))
+    pstate.InputState.apply_event(inout inp_p1_right, pinput.Event.GamepadAdded(1u32))
+    pstate.InputState.apply_event(inout inp_p1_right, pinput.Event.GamepadButtonDown(pinput.GamepadButtonData.{
+        gamepad_id: 1u32,
+        button: pinput.GamepadButton.Back,
+    }))
+    assert(poll_pause_toggle_pressed_with_settings(in inp_p1_right, in iset_p))
 }
