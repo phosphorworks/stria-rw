@@ -20,8 +20,12 @@ import mic/virtual as vmic
 import music/player as mplayer
 import music/procedural as proc_mod
 import music/threat as threat_mod
+import pack/atlases as patlas
 import pack/audio as paudio
 import pack/error as perr
+import pack/images as pimg
+import pack/mmap/blob as mblob
+import pack/screens as pscr
 import pack/world as pworld
 import scenario as scen
 import sim/ai/world as sw
@@ -37,7 +41,8 @@ import std/math/exp as mexp
 import std/text/str as str_mod
 
 pub const TICKS_PER_SECOND: u32 = 40u32
-pub const DEFAULT_CLIP_POOL_SAMPLES: usize = 33554432usize
+pub const DEFAULT_CLIP_POOL_SAMPLES: usize = 134217728usize
+const ENV_LOOP_RETRY_COOLDOWN_TICKS: u16 = 40u16
 
 @flat
 pub struct RwAudioConfig {
@@ -116,6 +121,10 @@ pub struct RwAudioSystem {
     death_rain_loop: emit.EmitterHandle,
     death_rain_underground: bool,
     underwater_loop: emit.EmitterHandle,
+    normal_rain_cooldown: u16,
+    heavy_rain_cooldown: u16,
+    death_rain_cooldown: u16,
+    underwater_cooldown: u16,
 }
 
 // Exact GhostWorldPresence.cs:190-247 Echo proximity song mapping.
@@ -201,12 +210,15 @@ impl RwAudioSystem {
         let (ctl, eng) = saudio.create_mixer(mcfg) catch |e| {
             fail rerr.RwAudioError.MixerError(move e)
         }
+        var loader = sid.SoundLoader.new()
+        let eff_pool = if cfg.clip_pool_samples < 1024usize { 1024usize } else { cfg.clip_pool_samples }
+        sid.SoundLoader.set_pool_capacity(inout loader, eff_pool)
         var sys = Self.{
             cfg: cfg,
             control: move ctl,
             runtime: AudioRuntime.Offline(move eng),
             live_mode: false,
-            loader: sid.SoundLoader.new(),
+            loader: move loader,
             mic: vmic.VirtualMicrophone.new(cfg.rng_seed),
             menu_mic: vmic.MenuMicrophone.new(cfg.rng_seed),
             threat: threat_mod.ThreatTracker.new(),
@@ -228,6 +240,10 @@ impl RwAudioSystem {
             death_rain_loop: emit.EmitterHandle.invalid(),
             death_rain_underground: false,
             underwater_loop: emit.EmitterHandle.invalid(),
+            normal_rain_cooldown: 0u16,
+            heavy_rain_cooldown: 0u16,
+            death_rain_cooldown: 0u16,
+            underwater_cooldown: 0u16,
         }
         Self.set_bus_volumes(inout sys, mods.BusVolumes.default())?
         move sys
@@ -245,12 +261,15 @@ impl RwAudioSystem {
         let out = saudio.AudioOutput.start(backend_kind, "stria-rw", move eng) catch |e| {
             fail rerr.RwAudioError.MixerError(move e)
         }
+        var loader = sid.SoundLoader.new()
+        let eff_pool = if cfg.clip_pool_samples < 1024usize { 1024usize } else { cfg.clip_pool_samples }
+        sid.SoundLoader.set_pool_capacity(inout loader, eff_pool)
         var sys = Self.{
             cfg: cfg,
             control: move ctl,
             runtime: AudioRuntime.Live(move out),
             live_mode: true,
-            loader: sid.SoundLoader.new(),
+            loader: move loader,
             mic: vmic.VirtualMicrophone.new(cfg.rng_seed),
             menu_mic: vmic.MenuMicrophone.new(cfg.rng_seed),
             threat: threat_mod.ThreatTracker.new(),
@@ -272,6 +291,10 @@ impl RwAudioSystem {
             death_rain_loop: emit.EmitterHandle.invalid(),
             death_rain_underground: false,
             underwater_loop: emit.EmitterHandle.invalid(),
+            normal_rain_cooldown: 0u16,
+            heavy_rain_cooldown: 0u16,
+            death_rain_cooldown: 0u16,
+            underwater_cooldown: 0u16,
         }
         Self.set_bus_volumes(inout sys, mods.BusVolumes.default()) catch |e| {
             Self.shutdown(inout sys)
@@ -364,8 +387,16 @@ impl RwAudioSystem {
             self.underwater_loop = emit.EmitterHandle.invalid()
         }
         self.death_rain_underground = false
+        Self.reset_env_loop_cooldowns(inout self)
         self.mic = move mic
         self.loader = move loader
+    }
+
+    fn reset_env_loop_cooldowns(inout self: Self) {
+        self.normal_rain_cooldown = 0u16
+        self.heavy_rain_cooldown = 0u16
+        self.death_rain_cooldown = 0u16
+        self.underwater_cooldown = 0u16
     }
 
     fn sync_env_loop_handle(
@@ -374,11 +405,13 @@ impl RwAudioSystem {
         inout loader: sid.SoundLoader,
         in pack: paudio.AudioPack,
         inout handle: emit.EmitterHandle,
+        inout cooldown: u16,
         sound_name: Str,
         target_vol: f32,
     ) needs Alloc {
         let v = cmath.clamp01_f32(target_vol)
         if v <= 0.005f32 {
+            cooldown = 0u16
             if emit.EmitterHandle.is_valid(handle) {
                 let _ = vmic.VirtualMicrophone.stop_emitter(inout mic, inout control, inout loader, handle) catch |_| {}
                 handle = emit.EmitterHandle.invalid()
@@ -386,7 +419,12 @@ impl RwAudioSystem {
             return
         }
         if emit.EmitterHandle.is_valid(handle) and vmic.VirtualMicrophone.is_emitter_alive(in mic, handle) {
+            cooldown = 0u16
             let _ = vmic.VirtualMicrophone.set_emitter_base_volume(inout mic, handle, v)
+            return
+        }
+        if cooldown > 0u16 {
+            cooldown = cooldown - 1u16
             return
         }
         handle = vmic.VirtualMicrophone.play_disembodied_on_bus(
@@ -400,6 +438,9 @@ impl RwAudioSystem {
             true,
             svoice.BUS_AMBIENCE,
         ) catch |_| emit.EmitterHandle.invalid()
+        if !emit.EmitterHandle.is_valid(handle) {
+            cooldown = ENV_LOOP_RETRY_COOLDOWN_TICKS
+        }
     }
 
     // Stops all gameplay audio: env loops, ALL room ambient & SFX emitters, GhostSong, ProceduralMusic, and active Song.
@@ -981,6 +1022,7 @@ impl RwAudioSystem {
             let is_bounce = (self.synced_room_idx != perr.INVALID_INDEX) and (pr == self.last_last_room_idx)
             self.last_last_room_idx = self.synced_room_idx
             self.synced_room_idx = pr
+            Self.reset_env_loop_cooldowns(inout self)
             Vec.clear(inout self.fired_triggers)
             Vec.clear(inout self.inside_triggers)
             vmic.VirtualMicrophone.new_room(inout self.mic, pr, player_x, player_y)
@@ -1202,24 +1244,35 @@ impl RwAudioSystem {
         var h_hr = self.heavy_rain_loop
         var h_dr = self.death_rain_loop
         var h_uw = self.underwater_loop
-        if (self.death_rain_underground != is_underground_rain) and emit.EmitterHandle.is_valid(h_dr) {
-            let _ = vmic.VirtualMicrophone.stop_emitter(inout lpf_mic, inout self.control, inout lpf_loader, h_dr) catch |_| {}
-            h_dr = emit.EmitterHandle.invalid()
+        var cd_nr = self.normal_rain_cooldown
+        var cd_hr = self.heavy_rain_cooldown
+        var cd_dr = self.death_rain_cooldown
+        var cd_uw = self.underwater_cooldown
+        if self.death_rain_underground != is_underground_rain {
+            cd_dr = 0u16
+            if emit.EmitterHandle.is_valid(h_dr) {
+                let _ = vmic.VirtualMicrophone.stop_emitter(inout lpf_mic, inout self.control, inout lpf_loader, h_dr) catch |_| {}
+                h_dr = emit.EmitterHandle.invalid()
+            }
         }
         self.death_rain_underground = is_underground_rain
-        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_nr, "Normal_Rain_LOOP", normal_rain_v)
-        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_hr, "Heavy_Rain_LOOP", heavy_rain_v)
+        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_nr, inout cd_nr, "Normal_Rain_LOOP", normal_rain_v)
+        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_hr, inout cd_hr, "Heavy_Rain_LOOP", heavy_rain_v)
         let dr_name = if is_underground_rain { "Death_Rain_Heard_From_Underground_LOOP" } else { "Death_Rain_LOOP" }
-        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_dr, dr_name, death_rain_v)
+        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_dr, inout cd_dr, dr_name, death_rain_v)
         let uw_name = match paudio.AudioPack.find_sound_id(in sc.audio, "Underwater_LOOP") {
             .Some(_) => "Underwater_LOOP",
             .None => "Water_Surface_Calm_LOOP",
         }
-        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_uw, uw_name, uw_loop_v)
+        Self.sync_env_loop_handle(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio, inout h_uw, inout cd_uw, uw_name, uw_loop_v)
         self.normal_rain_loop = h_nr
         self.heavy_rain_loop = h_hr
         self.death_rain_loop = h_dr
         self.underwater_loop = h_uw
+        self.normal_rain_cooldown = cd_nr
+        self.heavy_rain_cooldown = cd_hr
+        self.death_rain_cooldown = cd_dr
+        self.underwater_cooldown = cd_uw
 
         let _ = vmic.VirtualMicrophone.sync_lpf_buckets(inout lpf_mic, inout self.control, inout lpf_loader, in sc.audio)
         self.mic = move lpf_mic
@@ -1331,4 +1384,128 @@ test "is_live on live audio runtime never copies or drops AudioOutput handle" {
     assert(RwAudioSystem.is_live(in sys))
     RwAudioSystem.shutdown(inout sys)
     assert(!RwAudioSystem.is_live(in sys))
+}
+
+test "rw audio system wires loader pool capacity and backs off failed env loop retries" {
+    var cfg = RwAudioConfig.offline_compact(48000u32)
+    cfg.clip_pool_samples = 20480usize
+    var sys = RwAudioSystem.new_offline(cfg) catch |_| {
+        assert(false)
+        return
+    }
+    assert(sid.SoundLoader.pool_capacity(in sys.loader) == 20480usize)
+    assert(DEFAULT_CLIP_POOL_SAMPLES >= 134217728usize)
+
+    // Verify clip_pool_samples == 0 clamps to ClipBank's 1024-sample minimum instead of disabling pre-checks.
+    var cfg_zero = RwAudioConfig.offline_compact(48000u32)
+    cfg_zero.clip_pool_samples = 0usize
+    var sys_zero = RwAudioSystem.new_offline(cfg_zero) catch |_| {
+        assert(false)
+        return
+    }
+    assert(sid.SoundLoader.pool_capacity(in sys_zero.loader) == 1024usize)
+
+    // Verify sync_env_loop_handle enters cooldown on missing SoundID instead of spinning at 40 Hz,
+    // and resets cooldown immediately when target volume drops to zero.
+    var pb = paudio.AudioPackBuilder.new()
+    let raw = paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
+    let plim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in plim) catch |_| mblob.MmapBlob.empty()
+    var pack = paudio.AudioPack.open_blob(move blob, in plim) catch |_| {
+        assert(false)
+        return
+    }
+    defer paudio.AudioPack.close(inout pack)
+
+    var h = emit.EmitterHandle.invalid()
+    var cd: u16 = 0u16
+    var mic = core.replace(inout sys.mic, vmic.VirtualMicrophone.empty())
+    var loader = core.replace(inout sys.loader, sid.SoundLoader.empty())
+    RwAudioSystem.sync_env_loop_handle(inout mic, inout sys.control, inout loader, in pack, inout h, inout cd, "Missing_Loop", 0.8f32)
+    assert(!emit.EmitterHandle.is_valid(h))
+    assert(cd == ENV_LOOP_RETRY_COOLDOWN_TICKS)
+    RwAudioSystem.sync_env_loop_handle(inout mic, inout sys.control, inout loader, in pack, inout h, inout cd, "Missing_Loop", 0.8f32)
+    assert(cd == (ENV_LOOP_RETRY_COOLDOWN_TICKS - 1u16))
+    RwAudioSystem.sync_env_loop_handle(inout mic, inout sys.control, inout loader, in pack, inout h, inout cd, "Missing_Loop", 0.0f32)
+    assert(cd == 0u16)
+    sys.mic = move mic
+    sys.loader = move loader
+
+    // Verify stop_env_loops clears all 4 env-loop cooldowns.
+    sys.normal_rain_cooldown = 12u16
+    sys.heavy_rain_cooldown = 13u16
+    sys.death_rain_cooldown = 14u16
+    sys.underwater_cooldown = 15u16
+    RwAudioSystem.stop_env_loops(inout sys)
+    assert((sys.normal_rain_cooldown == 0u16) and (sys.heavy_rain_cooldown == 0u16))
+    assert((sys.death_rain_cooldown == 0u16) and (sys.underwater_cooldown == 0u16))
+
+    // Verify entering a new room clears all 4 env-loop cooldowns and retries immediately while all 4 loops are active.
+    var wb = pworld.WorldPackBuilder.new()
+    let _ = pworld.WorldPackBuilder.add_region(inout wb, "SU", pworld.RegionEntry.{
+        code_off: 0u32, code_len: 0u32, display_name_off: 0u32, display_name_len: 0u32,
+        default_palette: 0i32, water_palette: 0i32, first_prop: 0u32, prop_count: 0u32,
+        first_room: 0u32, room_count: 2u32, first_gate: 0u32, gate_count: 0u32,
+        first_shelter: 0u32, shelter_count: 0u32, first_subregion: 0u32, subregion_count: 0u32,
+        first_template: 0u32, template_count: 0u32,
+    }) catch |_| 0u32
+    for r_i in 0u32..2u32 {
+        let rname = if r_i == 0u32 { "SU_R0" } else { "SU_R1" }
+        let _ = pworld.WorldPackBuilder.add_room(inout wb, rname, pworld.RoomEntry.{
+            name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+            width: 4u32, height: 12u32, water_level: 10i32, default_water: 10i32,
+            flags: pworld.ROOM_FLAG_HAS_WATER,
+            camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: 0u32,
+            exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+            node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+            effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+            spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+            settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+        }) catch |_| 0u32
+    }
+    let ab = patlas.AtlasPackBuilder.new()
+    let apb = paudio.AudioPackBuilder.new()
+    let ib = pimg.ImagePackBuilder.new()
+    let sb = pscr.ScreenPackBuilder.new()
+    var sc = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        patlas.AtlasPackBuilder.build(in ab) catch |_| Vec.[u8].new(),
+        paudio.AudioPackBuilder.build(in apb) catch |_| Vec.[u8].new(),
+        pimg.ImagePackBuilder.build(in ib) catch |_| Vec.[u8].new(),
+        pscr.ScreenPackBuilder.build(in sb) catch |_| Vec.[u8].new(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc)
+    var sim = game_mod.SimWorld.load_region(in sc, 0u32, player_mod.SlugcatClass.Survivor, 1200i32)
+    sim.meta.global_rain.intensity = 0.5f32
+    if !Vec.is_empty(sim.rooms) {
+        sim.rooms[0usize].water.enabled = true
+        sim.rooms[0usize].water.current_level = 200.0f32
+        if !Vec.is_empty(sim.rooms[0usize].players.players) {
+            let hc = usize.from(sim.rooms[0usize].players.players[0usize].head_chunk)
+            if hc < Vec.len(sim.rooms[0usize].chunks.pos_y) {
+                sim.rooms[0usize].chunks.pos_y[hc] = 40.0f32
+            }
+        }
+    }
+    // Same room: all 4 loops have active volume > 0.005 so cooldowns decrement by 1 instead of resetting.
+    sys.synced_room_idx = 0u32
+    sys.normal_rain_cooldown = 21u16
+    sys.heavy_rain_cooldown = 22u16
+    sys.death_rain_cooldown = 23u16
+    sys.underwater_cooldown = 24u16
+    let _ = RwAudioSystem.step_from_sim_full(inout sys, in sim, in sc, 0.0f32, 0.0f32, 100.0f32, 40.0f32) catch |_| 0u32
+    assert((sys.normal_rain_cooldown == 20u16) and (sys.heavy_rain_cooldown == 21u16))
+    assert((sys.death_rain_cooldown == 22u16) and (sys.underwater_cooldown == 23u16))
+
+    // Room transition (1 -> 0): clears cooldowns and triggers immediate retry against the empty pack (re-arming to 40).
+    sys.synced_room_idx = 1u32
+    let _ = RwAudioSystem.step_from_sim_full(inout sys, in sim, in sc, 0.0f32, 0.0f32, 100.0f32, 40.0f32) catch |_| 0u32
+    assert(sys.synced_room_idx == 0u32)
+    assert(sys.normal_rain_cooldown == ENV_LOOP_RETRY_COOLDOWN_TICKS)
+    assert(sys.heavy_rain_cooldown == ENV_LOOP_RETRY_COOLDOWN_TICKS)
+    assert(sys.death_rain_cooldown == ENV_LOOP_RETRY_COOLDOWN_TICKS)
+    assert(sys.underwater_cooldown == ENV_LOOP_RETRY_COOLDOWN_TICKS)
 }

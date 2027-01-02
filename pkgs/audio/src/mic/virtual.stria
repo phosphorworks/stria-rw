@@ -1234,11 +1234,21 @@ impl VirtualMicrophone {
             if m.lpf_bucket == slot_snap.lpf_bucket {
                 self.emitters.slots[i].lpf_pending_bucket = m.lpf_bucket
                 self.emitters.slots[i].lpf_debounce_ticks = 0u8
+                self.emitters.slots[i].lpf_fail_count = 0u8
+                self.emitters.slots[i].lpf_retry_cooldown = 0u16
                 continue
             }
             if m.lpf_bucket != slot_snap.lpf_pending_bucket {
                 self.emitters.slots[i].lpf_pending_bucket = m.lpf_bucket
                 self.emitters.slots[i].lpf_debounce_ticks = 1u8
+                self.emitters.slots[i].lpf_fail_count = 0u8
+                self.emitters.slots[i].lpf_retry_cooldown = 0u16
+                continue
+            }
+            if slot_snap.lpf_retry_cooldown > 0u16 {
+                if slot_snap.lpf_retry_cooldown != u16.MAX {
+                    self.emitters.slots[i].lpf_retry_cooldown = slot_snap.lpf_retry_cooldown - 1u16
+                }
                 continue
             }
             let ticks = slot_snap.lpf_debounce_ticks + 1u8
@@ -1260,11 +1270,20 @@ impl VirtualMicrophone {
                 slot_snap.clip_idx,
                 m.lpf_bucket,
                 true,
-            ) catch |_| {
+            ) catch |e| {
                 if !is_cached {
                     uncached_builds = uncached_builds + 1u32
                 }
                 self.emitters.slots[i].lpf_debounce_ticks = 0u8
+                if !is_transient_lpf_error(move e) {
+                    self.emitters.slots[i].lpf_fail_count = 7u8
+                    self.emitters.slots[i].lpf_retry_cooldown = u16.MAX
+                } else {
+                    let fc = if slot_snap.lpf_fail_count < 7u8 { slot_snap.lpf_fail_count + 1u8 } else { 7u8 }
+                    self.emitters.slots[i].lpf_fail_count = fc
+                    let has_retiring = saudio.MixerControl.retiring_clip_count(in mixer) > 0usize
+                    self.emitters.slots[i].lpf_retry_cooldown = lpf_backoff_ticks(fc, has_retiring)
+                }
                 continue
             }
             if !is_cached {
@@ -1285,6 +1304,10 @@ impl VirtualMicrophone {
             pp.spatial = false
             let new_vid = saudio.MixerControl.play(inout mixer, pp) catch |_| {
                 sid.SoundLoader.unpin_clip_bucket(inout loader, slot_snap.clip_idx, m.lpf_bucket)
+                self.emitters.slots[i].lpf_debounce_ticks = 0u8
+                let fc = if slot_snap.lpf_fail_count < 7u8 { slot_snap.lpf_fail_count + 1u8 } else { 7u8 }
+                self.emitters.slots[i].lpf_fail_count = fc
+                self.emitters.slots[i].lpf_retry_cooldown = lpf_backoff_ticks(fc, false)
                 continue
             }
             let old_vid = slot_snap.voice_id
@@ -1293,6 +1316,8 @@ impl VirtualMicrophone {
             self.emitters.slots[i].lpf_bucket = m.lpf_bucket
             self.emitters.slots[i].lpf_pending_bucket = m.lpf_bucket
             self.emitters.slots[i].lpf_debounce_ticks = 0u8
+            self.emitters.slots[i].lpf_fail_count = 0u8
+            self.emitters.slots[i].lpf_retry_cooldown = 0u16
             self.emitters.slots[i].last_gain = target_gain
             self.emitters.slots[i].last_pan = m.pan
             self.emitters.slots[i].last_pitch = m.pitch
@@ -1320,6 +1345,26 @@ impl VirtualMicrophone {
         }
         Self.step_40hz_no_drain(inout self, inout mixer, inout loader, in pack)?
     }
+}
+
+fn is_transient_lpf_error(move e: rerr.RwAudioError) -> bool {
+    match move e {
+        .MixerError(me) => match move me {
+            .ClipTableFull | .CommandQueueFull | .VoicePoolExhausted => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+@no_drop_alloc
+fn lpf_backoff_ticks(fail_count: u8, has_retiring: bool) -> u16 {
+    if (fail_count <= 1u8) and has_retiring {
+        return 0u16
+    }
+    // Exponential backoff from 8 ticks (0.2s) up to 256 ticks (6.4s at 40 Hz).
+    let shift = if fail_count > 6u8 { 6u8 } else { fail_count }
+    4u16 << u16.from(shift)
 }
 
 fn hash_ascii_lower(s: Str) -> u64 {
@@ -1869,4 +1914,163 @@ test "virtual microphone underwater biquad lpf ignore_effects bypass and omni di
     assert((uratio > 0.25) and (uratio < 0.33))
 
     paudio.AudioPack.close(inout pack)
+}
+
+test "sync_lpf_buckets backoff on pool pressure permanent error latch and multi-eviction recovery" {
+    var pb = paudio.AudioPackBuilder.new()
+    var pcm4096 = cmedia.AudioPcmF32.new(48000u32, 1u16)
+    for i in 0usize..4096usize {
+        let ph = (math.TAU * 440.0 * f64.from(i)) / 48000.0
+        Vec.push(inout pcm4096.samples, f32.trunc(math.sin(ph)) * 0.4f32)
+    }
+    var pcm2560 = cmedia.AudioPcmF32.new(48000u32, 1u16)
+    for i in 0usize..2560usize {
+        Vec.push(inout pcm2560.samples, 0.3f32)
+    }
+    var pcm1536 = cmedia.AudioPcmF32.new(48000u32, 1u16)
+    for i in 0usize..1536usize {
+        Vec.push(inout pcm1536.samples, 0.2f32)
+    }
+    var pcm1024 = cmedia.AudioPcmF32.new(48000u32, 1u16)
+    for i in 0usize..1024usize {
+        Vec.push(inout pcm1024.samples, 0.25f32)
+    }
+
+    let wa = codecs.encode_wav_pcm16(in pcm4096) catch |_| Vec.[u8].new()
+    let wb = codecs.encode_wav_pcm16(in pcm4096) catch |_| Vec.[u8].new()
+    let w_med = codecs.encode_wav_pcm16(in pcm2560) catch |_| Vec.[u8].new()
+    let w_sm = codecs.encode_wav_pcm16(in pcm1024) catch |_| Vec.[u8].new()
+    let w_u0 = codecs.encode_wav_pcm16(in pcm1536) catch |_| Vec.[u8].new()
+    let w_u1 = codecs.encode_wav_pcm16(in pcm1536) catch |_| Vec.[u8].new()
+    let w_u2 = codecs.encode_wav_pcm16(in pcm1536) catch |_| Vec.[u8].new()
+
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "amb_big_a", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_AMBIENT, 1u8, 16u8, 48000u32, 85u32, move wa) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "amb_big_b", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_AMBIENT, 1u8, 16u8, 48000u32, 85u32, move wb) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "amb_med", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_AMBIENT, 1u8, 16u8, 48000u32, 53u32, move w_med) catch |_| 0u32
+    let _ = paudio.AudioPackBuilder.add_clip(inout pb, "amb_small", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_AMBIENT, 1u8, 16u8, 48000u32, 21u32, move w_sm) catch |_| 0u32
+    let cu0 = paudio.AudioPackBuilder.add_clip(inout pb, "sfx_u0", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 32u32, move w_u0) catch |_| 0u32
+    let cu1 = paudio.AudioPackBuilder.add_clip(inout pb, "sfx_u1", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 32u32, move w_u1) catch |_| 0u32
+    let cu2 = paudio.AudioPackBuilder.add_clip(inout pb, "sfx_u2", paudio.AUDIO_FMT_WAV, paudio.AUDIO_CAT_SFX, 1u8, 16u8, 48000u32, 32u32, move w_u2) catch |_| 0u32
+
+    let raw = paudio.AudioPackBuilder.build(in pb) catch |_| Vec.[u8].new()
+    let plim = perr.PackLimits.default_limits()
+    let blob = mblob.MmapBlob.from_vec(move raw, in plim) catch |_| mblob.MmapBlob.empty()
+    var pack = paudio.AudioPack.open_blob(move blob, in plim) catch |_| {
+        assert(false)
+        return
+    }
+    defer paudio.AudioPack.close(inout pack)
+
+    // 1. Pinned pool exhaustion (exact DS_RIVSTART pattern): 4096+4096+1024 = 9216 pinned in a 10240 pool.
+    //    Big ambients cannot fit in UNDERWATER -> they enter exponential backoff without re-decoding AND without starving amb_small!
+    var mcfg1 = saudio.MixerConfig.default()
+    mcfg1.clip_pool_samples = 10240usize
+    let (mc1, me1) = saudio.create_mixer(mcfg1) catch |_| {
+        assert(false)
+        return
+    }
+    var mix1 = move mc1
+    var eng1 = move me1
+    var ld1 = sid.SoundLoader.new()
+    sid.SoundLoader.set_pool_capacity(inout ld1, 10240usize)
+    var vm1 = VirtualMicrophone.new(101u64)
+    VirtualMicrophone.new_room(inout vm1, 0u32, 500.0f32, 300.0f32)
+    VirtualMicrophone.set_environment(inout vm1, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+
+    let ha = VirtualMicrophone.play_ambient_omni(inout vm1, inout mix1, inout ld1, in pack, "amb_big_a", 0u32, 0.5f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    let hb = VirtualMicrophone.play_ambient_omni(inout vm1, inout mix1, inout ld1, in pack, "amb_big_b", 0u32, 0.5f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    let hs = VirtualMicrophone.play_ambient_omni(inout vm1, inout mix1, inout ld1, in pack, "amb_small", 0u32, 0.5f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    assert(emit.EmitterHandle.is_valid(ha) and emit.EmitterHandle.is_valid(hb) and emit.EmitterHandle.is_valid(hs))
+    assert(sid.SoundLoader.decode_count(in ld1) == 3u64)
+
+    VirtualMicrophone.set_environment(inout vm1, 1.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    var blk = Vec.[f32].new()
+    Vec.resize(inout blk, 512usize, 0.0f32)
+    var max_cd_a: u16 = 0u16
+    for _ in 0..40 {
+        let _ = VirtualMicrophone.sync_lpf_buckets(inout vm1, inout mix1, inout ld1, in pack)
+        let cd_now = vm1.emitters.slots[usize.from(ha.index)].lpf_retry_cooldown
+        if cd_now > max_cd_a {
+            max_cd_a = cd_now
+        }
+        var bm = Vec.as_mut_slice(inout blk)
+        saudio.MixerEngine.render_block(inout eng1, inout bm)
+    }
+    // amb_small (1024) fit in the 1024 remaining samples and swapped cleanly despite big_a & big_b failing!
+    assert(vm1.emitters.slots[usize.from(hs.index)].lpf_bucket == lpf_mod.LPF_BUCKET_UNDERWATER)
+    // big_a and big_b stayed dry, never re-decoded, and backed off exponentially (cooldown >= 16 ticks, not 2-tick thrash!).
+    assert(vm1.emitters.slots[usize.from(ha.index)].lpf_bucket == lpf_mod.LPF_BUCKET_DRY)
+    assert(vm1.emitters.slots[usize.from(hb.index)].lpf_bucket == lpf_mod.LPF_BUCKET_DRY)
+    assert(vm1.emitters.slots[usize.from(ha.index)].lpf_fail_count >= 2u8)
+    assert(max_cd_a >= 16u16)
+    assert(sid.SoundLoader.decode_count(in ld1) == 3u64)
+
+    // 2. Transient unpinned pool pressure: 3 unpinned 1536-sample clips (4608) + 1 pinned 2560-sample ambient = 7168/8192.
+    //    Diving triggers multi-eviction + fast retry after RT retirement and completes the UNDERWATER swap cleanly!
+    var mcfg2 = saudio.MixerConfig.default()
+    mcfg2.clip_pool_samples = 8192usize
+    let (mc2, me2) = saudio.create_mixer(mcfg2) catch |_| {
+        assert(false)
+        return
+    }
+    var mix2 = move mc2
+    var eng2 = move me2
+    var ld2 = sid.SoundLoader.new()
+    sid.SoundLoader.set_pool_capacity(inout ld2, 8192usize)
+    let _ = sid.SoundLoader.ensure_clip(inout ld2, inout mix2, in pack, cu0, false) catch |_| saudio.ClipId.invalid()
+    sid.SoundLoader.advance_tick(inout ld2)
+    let _ = sid.SoundLoader.ensure_clip(inout ld2, inout mix2, in pack, cu1, false) catch |_| saudio.ClipId.invalid()
+    sid.SoundLoader.advance_tick(inout ld2)
+    let _ = sid.SoundLoader.ensure_clip(inout ld2, inout mix2, in pack, cu2, false) catch |_| saudio.ClipId.invalid()
+    sid.SoundLoader.advance_tick(inout ld2)
+
+    var vm2 = VirtualMicrophone.new(102u64)
+    VirtualMicrophone.new_room(inout vm2, 0u32, 500.0f32, 300.0f32)
+    VirtualMicrophone.set_environment(inout vm2, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let hm = VirtualMicrophone.play_ambient_omni(inout vm2, inout mix2, inout ld2, in pack, "amb_med", 0u32, 0.5f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    assert(emit.EmitterHandle.is_valid(hm))
+    let dec2_before = sid.SoundLoader.decode_count(in ld2)
+
+    VirtualMicrophone.set_environment(inout vm2, 1.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    var swapped_m = false
+    for _ in 0..6 {
+        let sw = VirtualMicrophone.sync_lpf_buckets(inout vm2, inout mix2, inout ld2, in pack)
+        if sw > 0u32 {
+            swapped_m = true
+        }
+        var bm = Vec.as_mut_slice(inout blk)
+        saudio.MixerEngine.render_block(inout eng2, inout bm)
+    }
+    assert(swapped_m)
+    assert(vm2.emitters.slots[usize.from(hm.index)].lpf_bucket == lpf_mod.LPF_BUCKET_UNDERWATER)
+    assert(vm2.emitters.slots[usize.from(hm.index)].lpf_fail_count == 0u8)
+    assert(vm2.emitters.slots[usize.from(hm.index)].lpf_retry_cooldown == 0u16)
+    assert(sid.SoundLoader.decode_count(in ld2) == dec2_before)
+
+    // 3. Permanent error latches cooldown to u16.MAX until target bucket changes.
+    var vm3 = VirtualMicrophone.new(103u64)
+    var ld3 = sid.SoundLoader.new()
+    let (mc3, _me3) = saudio.create_mixer(saudio.MixerConfig.default()) catch |_| {
+        assert(false)
+        return
+    }
+    var mix3 = move mc3
+    VirtualMicrophone.new_room(inout vm3, 0u32, 500.0f32, 300.0f32)
+    VirtualMicrophone.set_environment(inout vm3, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let hp = VirtualMicrophone.play_ambient_omni(inout vm3, inout mix3, inout ld3, in pack, "amb_small", 0u32, 0.5f32, 1.0f32) catch |_| emit.EmitterHandle.invalid()
+    assert(emit.EmitterHandle.is_valid(hp))
+    vm3.emitters.slots[usize.from(hp.index)].clip_idx = 99999u32
+    VirtualMicrophone.set_environment(inout vm3, 1.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let _ = VirtualMicrophone.sync_lpf_buckets(inout vm3, inout mix3, inout ld3, in pack)
+    let _ = VirtualMicrophone.sync_lpf_buckets(inout vm3, inout mix3, inout ld3, in pack)
+    assert(vm3.emitters.slots[usize.from(hp.index)].lpf_retry_cooldown == u16.MAX)
+    for _ in 0..20 {
+        let _ = VirtualMicrophone.sync_lpf_buckets(inout vm3, inout mix3, inout ld3, in pack)
+    }
+    assert(vm3.emitters.slots[usize.from(hp.index)].lpf_retry_cooldown == u16.MAX)
+    // Surfacing back to DRY resets the latched cooldown cleanly.
+    VirtualMicrophone.set_environment(inout vm3, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    let _ = VirtualMicrophone.sync_lpf_buckets(inout vm3, inout mix3, inout ld3, in pack)
+    assert(vm3.emitters.slots[usize.from(hp.index)].lpf_retry_cooldown == 0u16)
+    assert(vm3.emitters.slots[usize.from(hp.index)].lpf_fail_count == 0u8)
 }
