@@ -285,6 +285,65 @@ fn wall_bounce_speed(impact_speed: f32, bounce: f32) -> f32 {
     if b < dz { 0.0f32 } else { b }
 }
 
+@no_drop_alloc
+fn tile_coord(v: f32) -> i32 {
+    f32.to_i32_sat(math.floor_f32(v * rwc.INV_TILE_SIZE))
+}
+
+@no_drop_alloc
+fn scenario_is_solid(
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    in overrides: rwc.TileSolidOverrides,
+    gx: i32,
+    gy: i32,
+) -> bool {
+    rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy).terrain == pworld.TERRAIN_SOLID
+}
+
+@no_drop_alloc
+fn scenario_is_solid_floor(
+    in scenario: scen.Scenario,
+    in rm: pworld.RoomEntry,
+    in overrides: rwc.TileSolidOverrides,
+    gx: i32,
+    gy: i32,
+    go_thru: bool,
+    last_ty: i32,
+) -> bool {
+    let terr = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy).terrain
+    if terr == pworld.TERRAIN_SOLID {
+        return true
+    }
+    (terr == pworld.TERRAIN_FLOOR) and (!go_thru) and (last_ty > gy)
+}
+
+@no_drop_alloc
+fn grid_is_solid(
+    in grid: rwc.RoomTileGrid,
+    in overrides: rwc.TileSolidOverrides,
+    gx: i32,
+    gy: i32,
+) -> bool {
+    u8.trunc(rwc.RoomTileGrid.cell_packed_with_overrides(in grid, in overrides, gx, gy) & 0xFFu32) == pworld.TERRAIN_SOLID
+}
+
+@no_drop_alloc
+fn grid_is_solid_floor(
+    in grid: rwc.RoomTileGrid,
+    in overrides: rwc.TileSolidOverrides,
+    gx: i32,
+    gy: i32,
+    go_thru: bool,
+    last_ty: i32,
+) -> bool {
+    let terr = u8.trunc(rwc.RoomTileGrid.cell_packed_with_overrides(in grid, in overrides, gx, gy) & 0xFFu32)
+    if terr == pworld.TERRAIN_SOLID {
+        return true
+    }
+    (terr == pworld.TERRAIN_FLOOR) and (!go_thru) and (last_ty > gy)
+}
+
 // BodyChunk.cs:535: floor contact horizontal damping Clamp(surfaceFriction * 2, 0, 1).
 @no_drop_alloc
 fn floor_friction_factor(surface_friction: f32) -> f32 {
@@ -491,239 +550,34 @@ pub fn step_chunk_terrain_with_overrides(
     if !chunks.alive[idx] {
         return
     }
-    if chunks.kinematic[idx] {
-        chunks.last_pos_x[idx] = chunks.pos_x[idx]
-        chunks.last_pos_y[idx] = chunks.pos_y[idx]
-        chunks.vel_x[idx] = 0.0f32
-        chunks.vel_y[idx] = 0.0f32
-        chunks.contact_x[idx] = 0i8
-        chunks.contact_y[idx] = 0i8
-        return
-    }
-    let rad = chunks.rad[idx]
-    let sub = chunks.submersion[idx]
-
     chunks.last_pos_x[idx] = chunks.pos_x[idx]
     chunks.last_pos_y[idx] = chunks.pos_y[idx]
-
-    var vx = chunks.vel_x[idx]
-    var vy = chunks.vel_y[idx]
+    chunks.contact_x[idx] = 0i8
+    chunks.contact_y[idx] = 0i8
+    if chunks.kinematic[idx] {
+        chunks.vel_x[idx] = 0.0f32
+        chunks.vel_y[idx] = 0.0f32
+        return
+    }
 
     // Gravity and per-chunk water buoyancy/drag (bit-exact with integrate_chunks_simd).
     let _ = water_friction
-    let _ = bounce
-    let _ = surface_friction
+    let sub = chunks.submersion[idx]
     let buoy = chunks.buoyancy[idx]
     let wf = chunks.water_friction[idx]
-    let ch_bounce = chunks.bounce[idx]
-    let floor_fric = floor_friction_factor(chunks.surface_friction[idx])
     let eff_grav = gravity * (1.0f32 - (buoy * sub))
-    vy = vy - eff_grav
+    let vy_g = chunks.vel_y[idx] - eff_grav
     let drag = air_friction + ((wf - air_friction) * sub)
-    vx = vx * drag
-    vy = vy * drag
-
-    // Clamp extreme velocities for numerical stability (min/max nesting matches SIMD f32x4 lane semantics on NaN).
-    vx = math.max_f32(-80.0f32, math.min_f32(80.0f32, vx))
-    vy = math.max_f32(-80.0f32, math.min_f32(80.0f32, vy))
-
-    var px = chunks.pos_x[idx] + vx
-    var py = chunks.pos_y[idx] + vy
-    let old_y = chunks.last_pos_y[idx]
-    var cx: i8 = 0i8
-    var cy: i8 = 0i8
-
-    if chunks.collide_with_terrain[idx] {
-        let tx = f32.to_i32_sat(math.floor_f32(px * rwc.INV_TILE_SIZE))
-        let ty = f32.to_i32_sat(math.floor_f32(py * rwc.INV_TILE_SIZE))
-        let rw = i32.trunc(rm.width)
-        let rh = i32.trunc(rm.height)
-        let span = f32.to_i32_sat(math.ceil_f32(rad * rwc.INV_TILE_SIZE)) + 1i32
-
-        // TerrainProximity fast early-out: skip neighborhood scan only when no door/gate overrides are active and prox > span.
-        var skip_scan = false
-        if (!overrides.has_any) and (span >= 0i32) and (span < 255i32) and (tx >= 0i32) and (ty >= 0i32) and (tx < rw) and (ty < rh) {
-            let prox = rwc.query_room_terrain_prox(in scenario, in rm, tx, ty)
-            let min_safe = u8.trunc(span)
-            let border_solid = (rm.flags & pworld.ROOM_FLAG_BORDER_SOLID) != 0u32
-            let near_border = border_solid and ((tx <= span) or (ty <= span) or ((rw - 1i32 - tx) <= span) or ((rh - 1i32 - ty) <= span))
-            if (prox > min_safe) and !near_border {
-                skip_scan = true
-                chunks.proximity_skips = chunks.proximity_skips + 1u64
-            }
-        }
-
-        if !skip_scan {
-            let clamped_span = if span < 1i32 { 1i32 } else if span > 32i32 { 32i32 } else { span }
-            let min_x = tx - clamped_span
-            let max_x = tx + clamped_span
-            let min_y = ty - clamped_span
-            let max_y = ty + clamped_span
-            let go_thru = chunks.go_through_floors[idx]
-            let do_slopes = chunks.collide_with_slopes[idx]
-
-            // Pass 1: horizontal solid tile push-out.
-            var gy = min_y
-            loop {
-                if gy > max_y {
-                    break
-                }
-                var gx = min_x
-                loop {
-                    if gx > max_x {
-                        break
-                    }
-                    let cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy)
-                    if cell.terrain == pworld.TERRAIN_SOLID {
-                        let left = f32.from(gx) * rwc.TILE_SIZE
-                        let right = left + rwc.TILE_SIZE
-                        let bottom = f32.from(gy) * rwc.TILE_SIZE
-                        let top = bottom + rwc.TILE_SIZE
-                        if (py > (bottom + 1.0f32)) and (py < (top - 1.0f32)) {
-                            if (px < left) and ((px + rad) > left) {
-                                px = left - rad
-                                if vx > 0.0f32 {
-                                    vx = -wall_bounce_speed(vx, ch_bounce)
-                                }
-                                cx = 1i8
-                            } else if (px > right) and ((px - rad) < right) {
-                                px = right + rad
-                                if vx < 0.0f32 {
-                                    vx = wall_bounce_speed(-vx, ch_bounce)
-                                }
-                                cx = -1i8
-                            }
-                        }
-                    }
-                    gx = gx + 1i32
-                }
-                gy = gy + 1i32
-            }
-
-            // Pass 2: vertical solid tiles, one-way Floor platforms, and exact right-triangle slopes.
-            gy = min_y
-            loop {
-                if gy > max_y {
-                    break
-                }
-                var gx = min_x
-                loop {
-                    if gx > max_x {
-                        break
-                    }
-                    let cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy)
-                    let left = f32.from(gx) * rwc.TILE_SIZE
-                    let right = left + rwc.TILE_SIZE
-                    let bottom = f32.from(gy) * rwc.TILE_SIZE
-                    let top = bottom + rwc.TILE_SIZE
-                    if cell.terrain == pworld.TERRAIN_SOLID {
-                        if (px > (left - rad + 0.5f32)) and (px < (right + rad - 0.5f32)) {
-                            let near_x = math.clamp_f32(px, left, right)
-                            let near_y = math.clamp_f32(py, bottom, top)
-                            let dx = px - near_x
-                            let dy = py - near_y
-                            let d2 = (dx * dx) + (dy * dy)
-                            if (d2 > 1.0e-6f32) and (d2 < (rad * rad)) {
-                                let d = math.sqrt_f32(d2)
-                                let pen = rad - d
-                                let nx = dx / d
-                                let ny = dy / d
-                                px = px + (nx * pen)
-                                py = py + (ny * pen)
-                                if ny > 0.5f32 {
-                                    if vy < 0.0f32 {
-                                        vy = floor_bounce_speed(-vy, ch_bounce, gravity)
-                                    }
-                                    vx = vx * floor_fric
-                                    cy = -1i8
-                                } else if ny < -0.5f32 {
-                                    if vy > 0.0f32 {
-                                        vy = -wall_bounce_speed(vy, ch_bounce)
-                                    }
-                                    cy = 1i8
-                                }
-                                if nx > 0.5f32 {
-                                    if vx < 0.0f32 {
-                                        vx = wall_bounce_speed(-vx, ch_bounce)
-                                    }
-                                    cx = -1i8
-                                } else if nx < -0.5f32 {
-                                    if vx > 0.0f32 {
-                                        vx = -wall_bounce_speed(vx, ch_bounce)
-                                    }
-                                    cx = 1i8
-                                }
-                            } else if (px >= left) and (px <= right) and (py >= bottom) and (py <= top) {
-                                let old_x = chunks.last_pos_x[idx]
-                                let top_s = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy + 1i32).terrain == pworld.TERRAIN_SOLID
-                                let bot_s = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy - 1i32).terrain == pworld.TERRAIN_SOLID
-                                let left_s = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx - 1i32, gy).terrain == pworld.TERRAIN_SOLID
-                                let right_s = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx + 1i32, gy).terrain == pworld.TERRAIN_SOLID
-                                let d_top = if (!top_s) and (old_y >= top) { 0.0f32 } else { (top - py) + (if top_s { 1000.0f32 } else { 0.0f32 }) }
-                                let d_bot = if (!bot_s) and (old_y <= bottom) { 0.0f32 } else { (py - bottom) + (if bot_s { 1000.0f32 } else { 0.0f32 }) }
-                                let d_left = if (!left_s) and (old_x <= left) { 0.0f32 } else { (px - left) + (if left_s { 1000.0f32 } else { 0.0f32 }) }
-                                let d_right = if (!right_s) and (old_x >= right) { 0.0f32 } else { (right - px) + (if right_s { 1000.0f32 } else { 0.0f32 }) }
-                                if (d_top <= d_bot) and (d_top <= d_left) and (d_top <= d_right) {
-                                    py = top + rad
-                                    if vy < 0.0f32 { vy = 0.0f32 }
-                                    cy = -1i8
-                                } else if (d_bot <= d_left) and (d_bot <= d_right) {
-                                    py = bottom - rad
-                                    if vy > 0.0f32 { vy = 0.0f32 }
-                                    cy = 1i8
-                                } else if d_left <= d_right {
-                                    px = left - rad
-                                    if vx > 0.0f32 { vx = 0.0f32 }
-                                    cx = 1i8
-                                } else {
-                                    px = right + rad
-                                    if vx < 0.0f32 { vx = 0.0f32 }
-                                    cx = -1i8
-                                }
-                            }
-                        }
-                    } else if (cell.terrain == pworld.TERRAIN_FLOOR) and !go_thru {
-                        // One-way platform: only collide when descending from above tile top.
-                        if (px > (left - (rad * 0.5f32))) and (px < (right + (rad * 0.5f32))) {
-                            let prev_feet = old_y - rad
-                            let cur_feet = py - rad
-                            if (vy <= 0.0f32) and (prev_feet >= (top - 2.0f32)) and (cur_feet < top) {
-                                py = top + rad
-                                vy = 0.0f32
-                                vx = vx * floor_fric
-                                cy = -1i8
-                            }
-                        }
-                    } else if (cell.terrain == pworld.TERRAIN_SLOPE) and do_slopes {
-                        resolve_slope(
-                            cell.slope_dir,
-                            gx,
-                            gy,
-                            rad,
-                            ch_bounce,
-                            floor_fric,
-                            gravity,
-                            inout px,
-                            inout py,
-                            inout vx,
-                            inout vy,
-                            inout cx,
-                            inout cy,
-                        )
-                    }
-                    gx = gx + 1i32
-                }
-                gy = gy + 1i32
-            }
-        }
-    }
-
-    chunks.pos_x[idx] = px
-    chunks.pos_y[idx] = py
+    let vx = math.max_f32(-80.0f32, math.min_f32(80.0f32, chunks.vel_x[idx] * drag))
+    let vy = math.max_f32(-80.0f32, math.min_f32(80.0f32, vy_g * drag))
     chunks.vel_x[idx] = vx
     chunks.vel_y[idx] = vy
-    chunks.contact_x[idx] = cx
-    chunks.contact_y[idx] = cy
+    chunks.pos_x[idx] = chunks.pos_x[idx] + vx
+    chunks.pos_y[idx] = chunks.pos_y[idx] + vy
+
+    if chunks.collide_with_terrain[idx] {
+        resolve_chunk_terrain_with_overrides(inout chunks, idx, in scenario, in rm, in overrides, gravity, bounce, surface_friction)
+    }
 }
 
 // Stage 0 SIMD pass: integrates velocity, gravity, water drag, [-80, 80] clamp, and position across 8 chunks at a time
@@ -1000,7 +854,8 @@ pub fn integrate_chunks_simd(
     }
 }
 
-// Stage 1: Resolves terrain, one-way platform, and slope collisions for an already-integrated dynamic chunk.
+// Stage 1: Rain World BodyChunk axis-separated directional terrain collision
+// (CheckVerticalCollision -> slopes -> CheckHorizontalCollision) with 1px edge inset & exposed-face gating.
 fn resolve_chunk_terrain_with_overrides(
     inout chunks: BodyChunkTable,
     idx: usize,
@@ -1017,18 +872,24 @@ fn resolve_chunk_terrain_with_overrides(
         return
     }
     let rad = chunks.rad[idx]
+    let t_rad = math.max_f32(rad, 1.0f32)
     let ch_bounce = chunks.bounce[idx]
     let floor_fric = floor_friction_factor(chunks.surface_friction[idx])
     var px = chunks.pos_x[idx]
     var py = chunks.pos_y[idx]
     var vx = chunks.vel_x[idx]
     var vy = chunks.vel_y[idx]
+    let old_x = chunks.last_pos_x[idx]
     let old_y = chunks.last_pos_y[idx]
     var cx: i8 = 0i8
     var cy: i8 = 0i8
 
-    let tx = f32.to_i32_sat(math.floor_f32(px * rwc.INV_TILE_SIZE))
-    let ty = f32.to_i32_sat(math.floor_f32(py * rwc.INV_TILE_SIZE))
+    if !(math.is_finite_f32(px) and math.is_finite_f32(py) and math.is_finite_f32(old_x) and math.is_finite_f32(old_y) and math.is_finite_f32(rad) and (rad >= 0.0f32) and (rad < 1.0e7f32) and (math.abs_f32(px) < 1.0e9f32) and (math.abs_f32(py) < 1.0e9f32) and (math.abs_f32(old_x) < 1.0e9f32) and (math.abs_f32(old_y) < 1.0e9f32)) {
+        return
+    }
+
+    let tx = tile_coord(px)
+    let ty = tile_coord(py)
     let rw = i32.trunc(rm.width)
     let rh = i32.trunc(rm.height)
     let span = f32.to_i32_sat(math.ceil_f32(rad * rwc.INV_TILE_SIZE)) + 1i32
@@ -1044,145 +905,259 @@ fn resolve_chunk_terrain_with_overrides(
         }
     }
 
-    let clamped_span = if span < 1i32 { 1i32 } else if span > 32i32 { 32i32 } else { span }
-    let min_x = tx - clamped_span
-    let max_x = tx + clamped_span
-    let min_y = ty - clamped_span
-    let max_y = ty + clamped_span
     let go_thru = chunks.go_through_floors[idx]
     let do_slopes = chunks.collide_with_slopes[idx]
+    let last_tx = tile_coord(old_x)
+    let last_ty = tile_coord(old_y)
+    let last_in_solid = scenario_is_solid(in scenario, in rm, in overrides, last_tx, last_ty)
+    // BodyChunk.cs: 1px orthogonal edge inset (TerrainRad - 1); corridor-sized creatures (rad <= 10)
+    // apply Rain World's terrainSqueeze equivalent so 9.5px creatures clear 20px (1-tile) corridor lips.
+    let inset_rad = if (chunks.owner_kind[idx] == OWNER_CREATURE) and (t_rad <= 10.0f32) {
+        math.min_f32(t_rad - 1.0f32, 5.5f32)
+    } else {
+        t_rad - 1.0f32
+    }
 
-    // Pass 1: horizontal solid tile push-out.
-    var gy = min_y
-    loop {
-        if gy > max_y { break }
-        var gx = min_x
+    // Pass 1: CheckVerticalCollision (BodyChunk.cs:456-546) with 1px horizontal inset and exposed-face gating.
+    if (py > old_y) or ((py == old_y) and (vy > 0.0f32)) {
+        let y_end = tile_coord(py + t_rad + 0.01f32)
+        let y_start = tile_coord(old_y + t_rad)
+        let x_min = tile_coord(px - inset_rad)
+        let x_max = tile_coord(px + inset_rad)
+        var gy = y_start
+        var hit_v = false
+        var rep = 0i32
         loop {
-            if gx > max_x { break }
-            let cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy)
-            if cell.terrain == pworld.TERRAIN_SOLID {
-                let left = f32.from(gx) * rwc.TILE_SIZE
-                let right = left + rwc.TILE_SIZE
-                let bottom = f32.from(gy) * rwc.TILE_SIZE
-                let top = bottom + rwc.TILE_SIZE
-                if (py > (bottom + 1.0f32)) and (py < (top - 1.0f32)) {
-                    if (px < left) and ((px + rad) > left) {
-                        px = left - rad
-                        if vx > 0.0f32 { vx = -wall_bounce_speed(vx, ch_bounce) }
-                        cx = 1i8
-                    } else if (px > right) and ((px - rad) < right) {
-                        px = right + rad
-                        if vx < 0.0f32 { vx = wall_bounce_speed(-vx, ch_bounce) }
+            if (gy > y_end) or hit_v or (rep > 1024i32) { break }
+            var gx = x_min
+            loop {
+                if (gx > x_max) or hit_v or (rep > 1024i32) { break }
+                if scenario_is_solid(in scenario, in rm, in overrides, gx, gy) and
+                    (!scenario_is_solid(in scenario, in rm, in overrides, gx, gy - 1i32)) and
+                    ((last_ty < gy) or last_in_solid) {
+                    py = (f32.from(gy) * rwc.TILE_SIZE) - t_rad
+                    cy = 1i8
+                    vy = -wall_bounce_speed(math.abs_f32(vy), ch_bounce)
+                    if chunks.owner_kind[idx] != OWNER_CREATURE {
+                        vx = vx * floor_fric
+                    }
+                    hit_v = true
+                }
+                gx = gx + 1i32
+                rep = rep + 1i32
+            }
+            gy = gy + 1i32
+        }
+    } else if (py < old_y) or ((py == old_y) and (vy < 0.0f32)) {
+        let y_end = tile_coord(py - t_rad - 0.01f32)
+        let y_start = tile_coord(old_y - t_rad)
+        let x_min = tile_coord(px - inset_rad)
+        let x_max = tile_coord(px + inset_rad)
+        var gy = y_start
+        var hit_v = false
+        var rep = 0i32
+        loop {
+            if (gy < y_end) or hit_v or (rep > 1024i32) { break }
+            var gx = x_min
+            loop {
+                if (gx > x_max) or hit_v or (rep > 1024i32) { break }
+                if scenario_is_solid_floor(in scenario, in rm, in overrides, gx, gy, go_thru, last_ty) and
+                    (!scenario_is_solid_floor(in scenario, in rm, in overrides, gx, gy + 1i32, go_thru, last_ty)) and
+                    ((last_ty > gy) or last_in_solid) {
+                    py = (f32.from(gy + 1i32) * rwc.TILE_SIZE) + t_rad
+                    cy = -1i8
+                    vy = floor_bounce_speed(math.abs_f32(vy), ch_bounce, gravity)
+                    vx = vx * floor_fric
+                    hit_v = true
+                }
+                gx = gx + 1i32
+                rep = rep + 1i32
+            }
+            gy = gy - 1i32
+        }
+    }
+
+    // Pass 2: Right-triangle slopes before horizontal check so ascending a slope clears top ledges cleanly.
+    if do_slopes {
+        let cur_tx_s = tile_coord(px)
+        let cur_ty_s = tile_coord(py)
+        let clamped_span = if span < 1i32 { 1i32 } else if span > 32i32 { 32i32 } else { span }
+        if (cur_tx_s > -1_000_000_000i32) and (cur_tx_s < 1_000_000_000i32) and (cur_ty_s > -1_000_000_000i32) and (cur_ty_s < 1_000_000_000i32) {
+            let bound_min_x = cur_tx_s - clamped_span
+            let bound_max_x = cur_tx_s + clamped_span
+            let bound_min_y = cur_ty_s - clamped_span
+            let bound_max_y = cur_ty_s + clamped_span
+            let raw_min_x = tile_coord(px - rad) - 1i32
+            let raw_max_x = tile_coord(px + rad) + 1i32
+            let raw_min_y = tile_coord(py - rad) - 1i32
+            let raw_max_y = tile_coord(py + rad) + 1i32
+            let s_min_x = if raw_min_x > bound_min_x { raw_min_x } else { bound_min_x }
+            let s_max_x = if raw_max_x < bound_max_x { raw_max_x } else { bound_max_x }
+            let s_min_y = if raw_min_y > bound_min_y { raw_min_y } else { bound_min_y }
+            let s_max_y = if raw_max_y < bound_max_y { raw_max_y } else { bound_max_y }
+            var gy = s_min_y
+            loop {
+                if gy > s_max_y { break }
+                var gx = s_min_x
+                loop {
+                    if gx > s_max_x { break }
+                    let cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy)
+                    if cell.terrain == pworld.TERRAIN_SLOPE {
+                        resolve_slope(
+                            cell.slope_dir,
+                            gx,
+                            gy,
+                            rad,
+                            ch_bounce,
+                            floor_fric,
+                            gravity,
+                            inout px,
+                            inout py,
+                            inout vx,
+                            inout vy,
+                            inout cx,
+                            inout cy,
+                        )
+                    }
+                    gx = gx + 1i32
+                }
+                gy = gy + 1i32
+            }
+        }
+    }
+
+    // Pass 3: CheckHorizontalCollision (BodyChunk.cs:352-448) with 1px vertical inset and exposed-face gating.
+    if (vx > 0.0f32) or ((vx == 0.0f32) and (px > old_x)) {
+        let x_end = tile_coord(px + t_rad + 0.01f32)
+        let x_start = tile_coord(old_x + t_rad)
+        let y_max = tile_coord(py + inset_rad)
+        let y_min = tile_coord(py - inset_rad)
+        var gx = x_start
+        var hit_h = false
+        var rep = 0i32
+        loop {
+            if (gx > x_end) or hit_h or (rep > 1024i32) { break }
+            var gy = y_min
+            loop {
+                if (gy > y_max) or hit_h or (rep > 1024i32) { break }
+                if scenario_is_solid(in scenario, in rm, in overrides, gx, gy) and
+                    (!scenario_is_solid(in scenario, in rm, in overrides, gx - 1i32, gy)) and
+                    ((last_tx < gx) or last_in_solid) {
+                    px = (f32.from(gx) * rwc.TILE_SIZE) - t_rad
+                    cx = 1i8
+                    vx = -wall_bounce_speed(math.abs_f32(vx), ch_bounce)
+                    if chunks.owner_kind[idx] != OWNER_CREATURE {
+                        vy = vy * floor_fric
+                    }
+                    hit_h = true
+                }
+                gy = gy + 1i32
+                rep = rep + 1i32
+            }
+            gx = gx + 1i32
+        }
+    } else if (vx < 0.0f32) or ((vx == 0.0f32) and (px < old_x)) {
+        let x_end = tile_coord(px - t_rad - 0.01f32)
+        let x_start = tile_coord(old_x - t_rad)
+        let y_max = tile_coord(py + inset_rad)
+        let y_min = tile_coord(py - inset_rad)
+        var gx = x_start
+        var hit_h = false
+        var rep = 0i32
+        loop {
+            if (gx < x_end) or hit_h or (rep > 1024i32) { break }
+            var gy = y_min
+            loop {
+                if (gy > y_max) or hit_h or (rep > 1024i32) { break }
+                if scenario_is_solid(in scenario, in rm, in overrides, gx, gy) and
+                    (!scenario_is_solid(in scenario, in rm, in overrides, gx + 1i32, gy)) and
+                    ((last_tx > gx) or last_in_solid) {
+                    px = (f32.from(gx + 1i32) * rwc.TILE_SIZE) + t_rad
+                    cx = -1i8
+                    vx = wall_bounce_speed(math.abs_f32(vx), ch_bounce)
+                    if chunks.owner_kind[idx] != OWNER_CREATURE {
+                        vy = vy * floor_fric
+                    }
+                    hit_h = true
+                }
+                gy = gy + 1i32
+                rep = rep + 1i32
+            }
+            gx = gx - 1i32
+        }
+    }
+
+    // Pass 4: Embedded-inside-solid safety eject & interior solid-floor de-penetration (own column only, never snags lips).
+    let emb_tx = tile_coord(px)
+    let emb_ty = tile_coord(py)
+    if scenario_is_solid(in scenario, in rm, in overrides, emb_tx, emb_ty) {
+        let left = f32.from(emb_tx) * rwc.TILE_SIZE
+        let right = left + rwc.TILE_SIZE
+        let bottom = f32.from(emb_ty) * rwc.TILE_SIZE
+        let top = bottom + rwc.TILE_SIZE
+        let top_s = scenario_is_solid(in scenario, in rm, in overrides, emb_tx, emb_ty + 1i32)
+        let bot_s = scenario_is_solid(in scenario, in rm, in overrides, emb_tx, emb_ty - 1i32)
+        let left_s = scenario_is_solid(in scenario, in rm, in overrides, emb_tx - 1i32, emb_ty)
+        let right_s = scenario_is_solid(in scenario, in rm, in overrides, emb_tx + 1i32, emb_ty)
+        let d_top = if (!top_s) and (old_y >= top) { 0.0f32 } else { (top - py) + (if top_s { 1000.0f32 } else { 0.0f32 }) }
+        let d_bot = if (!bot_s) and (old_y <= bottom) { 0.0f32 } else { (py - bottom) + (if bot_s { 1000.0f32 } else { 0.0f32 }) }
+        let d_left = if (!left_s) and (old_x <= left) { 0.0f32 } else { (px - left) + (if left_s { 1000.0f32 } else { 0.0f32 }) }
+        let d_right = if (!right_s) and (old_x >= right) { 0.0f32 } else { (right - px) + (if right_s { 1000.0f32 } else { 0.0f32 }) }
+        if (d_top <= d_bot) and (d_top <= d_left) and (d_top <= d_right) {
+            py = top + t_rad
+            if vy < 0.0f32 { vy = 0.0f32 }
+            cy = -1i8
+        } else if (d_bot <= d_left) and (d_bot <= d_right) {
+            py = bottom - t_rad
+            if vy > 0.0f32 { vy = 0.0f32 }
+            cy = 1i8
+        } else if d_left <= d_right {
+            px = left - t_rad
+            if vx > 0.0f32 { vx = 0.0f32 }
+            cx = 1i8
+        } else {
+            px = right + t_rad
+            if vx < 0.0f32 { vx = 0.0f32 }
+            cx = -1i8
+        }
+    } else if chunks.owner_kind[idx] == OWNER_CREATURE {
+        if cy == 0i8 {
+            let bot_ty = tile_coord(py - t_rad)
+            if (bot_ty < emb_ty) and scenario_is_solid(in scenario, in rm, in overrides, emb_tx, bot_ty) and (!scenario_is_solid(in scenario, in rm, in overrides, emb_tx, bot_ty + 1i32)) {
+                let floor_top = f32.from(bot_ty + 1i32) * rwc.TILE_SIZE
+                let push_y = floor_top + t_rad
+                let ceil_ok = (!scenario_is_solid(in scenario, in rm, in overrides, emb_tx, emb_ty + 1i32)) or (push_y <= ((f32.from(emb_ty + 1i32) * rwc.TILE_SIZE) - t_rad))
+                if ceil_ok and (py < push_y) {
+                    py = push_y
+                    if vy < 0.0f32 { vy = 0.0f32 }
+                    vx = vx * floor_fric
+                    cy = -1i8
+                }
+            }
+        }
+        if cx == 0i8 {
+            let right_tx = tile_coord(px + t_rad)
+            if (right_tx > emb_tx) and scenario_is_solid(in scenario, in rm, in overrides, right_tx, emb_ty) and (!scenario_is_solid(in scenario, in rm, in overrides, right_tx - 1i32, emb_ty)) {
+                let push_x = (f32.from(right_tx) * rwc.TILE_SIZE) - t_rad
+                let left_ok = (!scenario_is_solid(in scenario, in rm, in overrides, emb_tx - 1i32, emb_ty)) or (push_x >= ((f32.from(emb_tx) * rwc.TILE_SIZE) + t_rad))
+                if left_ok and (px > push_x) {
+                    px = push_x
+                    if vx > 0.0f32 { vx = 0.0f32 }
+                    cx = 1i8
+                }
+            } else {
+                let left_tx = tile_coord(px - t_rad)
+                if (left_tx < emb_tx) and scenario_is_solid(in scenario, in rm, in overrides, left_tx, emb_ty) and (!scenario_is_solid(in scenario, in rm, in overrides, left_tx + 1i32, emb_ty)) {
+                    let push_x = (f32.from(left_tx + 1i32) * rwc.TILE_SIZE) + t_rad
+                    let right_ok = (!scenario_is_solid(in scenario, in rm, in overrides, emb_tx + 1i32, emb_ty)) or (push_x <= ((f32.from(emb_tx + 1i32) * rwc.TILE_SIZE) - t_rad))
+                    if right_ok and (px < push_x) {
+                        px = push_x
+                        if vx < 0.0f32 { vx = 0.0f32 }
                         cx = -1i8
                     }
                 }
             }
-            gx = gx + 1i32
         }
-        gy = gy + 1i32
-    }
-
-    // Pass 2: vertical solid tiles, one-way Floor platforms, and exact right-triangle slopes.
-    gy = min_y
-    loop {
-        if gy > max_y { break }
-        var gx = min_x
-        loop {
-            if gx > max_x { break }
-            let cell = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy)
-            let left = f32.from(gx) * rwc.TILE_SIZE
-            let right = left + rwc.TILE_SIZE
-            let bottom = f32.from(gy) * rwc.TILE_SIZE
-            let top = bottom + rwc.TILE_SIZE
-            if cell.terrain == pworld.TERRAIN_SOLID {
-                if (px > (left - rad + 0.5f32)) and (px < (right + rad - 0.5f32)) {
-                    let near_x = math.clamp_f32(px, left, right)
-                    let near_y = math.clamp_f32(py, bottom, top)
-                    let dx = px - near_x
-                    let dy = py - near_y
-                    let d2 = (dx * dx) + (dy * dy)
-                    if (d2 > 1.0e-6f32) and (d2 < (rad * rad)) {
-                        let d = math.sqrt_f32(d2)
-                        let pen = rad - d
-                        let nx = dx / d
-                        let ny = dy / d
-                        px = px + (nx * pen)
-                        py = py + (ny * pen)
-                        if ny > 0.5f32 {
-                            if vy < 0.0f32 { vy = floor_bounce_speed(-vy, ch_bounce, gravity) }
-                            vx = vx * floor_fric
-                            cy = -1i8
-                        } else if ny < -0.5f32 {
-                            if vy > 0.0f32 { vy = -wall_bounce_speed(vy, ch_bounce) }
-                            cy = 1i8
-                        }
-                        if nx > 0.5f32 {
-                            if vx < 0.0f32 { vx = wall_bounce_speed(-vx, ch_bounce) }
-                            cx = -1i8
-                        } else if nx < -0.5f32 {
-                            if vx > 0.0f32 { vx = -wall_bounce_speed(vx, ch_bounce) }
-                            cx = 1i8
-                        }
-                    } else if (px >= left) and (px <= right) and (py >= bottom) and (py <= top) {
-                        let old_x = chunks.last_pos_x[idx]
-                        let top_s = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy + 1i32).terrain == pworld.TERRAIN_SOLID
-                        let bot_s = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx, gy - 1i32).terrain == pworld.TERRAIN_SOLID
-                        let left_s = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx - 1i32, gy).terrain == pworld.TERRAIN_SOLID
-                        let right_s = rwc.query_room_tile_with_overrides(in scenario, in rm, in overrides, gx + 1i32, gy).terrain == pworld.TERRAIN_SOLID
-                        let d_top = if (!top_s) and (old_y >= top) { 0.0f32 } else { (top - py) + (if top_s { 1000.0f32 } else { 0.0f32 }) }
-                        let d_bot = if (!bot_s) and (old_y <= bottom) { 0.0f32 } else { (py - bottom) + (if bot_s { 1000.0f32 } else { 0.0f32 }) }
-                        let d_left = if (!left_s) and (old_x <= left) { 0.0f32 } else { (px - left) + (if left_s { 1000.0f32 } else { 0.0f32 }) }
-                        let d_right = if (!right_s) and (old_x >= right) { 0.0f32 } else { (right - px) + (if right_s { 1000.0f32 } else { 0.0f32 }) }
-                        if (d_top <= d_bot) and (d_top <= d_left) and (d_top <= d_right) {
-                            py = top + rad
-                            if vy < 0.0f32 { vy = 0.0f32 }
-                            cy = -1i8
-                        } else if (d_bot <= d_left) and (d_bot <= d_right) {
-                            py = bottom - rad
-                            if vy > 0.0f32 { vy = 0.0f32 }
-                            cy = 1i8
-                        } else if d_left <= d_right {
-                            px = left - rad
-                            if vx > 0.0f32 { vx = 0.0f32 }
-                            cx = 1i8
-                        } else {
-                            px = right + rad
-                            if vx < 0.0f32 { vx = 0.0f32 }
-                            cx = -1i8
-                        }
-                    }
-                }
-            } else if (cell.terrain == pworld.TERRAIN_FLOOR) and !go_thru {
-                if (px > (left - (rad * 0.5f32))) and (px < (right + (rad * 0.5f32))) {
-                    let prev_feet = old_y - rad
-                    let cur_feet = py - rad
-                    if (vy <= 0.0f32) and (prev_feet >= (top - 2.0f32)) and (cur_feet < top) {
-                        py = top + rad
-                        vy = 0.0f32
-                        vx = vx * floor_fric
-                        cy = -1i8
-                    }
-                }
-            } else if (cell.terrain == pworld.TERRAIN_SLOPE) and do_slopes {
-                resolve_slope(
-                    cell.slope_dir,
-                    gx,
-                    gy,
-                    rad,
-                    ch_bounce,
-                    floor_fric,
-                    gravity,
-                    inout px,
-                    inout py,
-                    inout vx,
-                    inout vy,
-                    inout cx,
-                    inout cy,
-                )
-            }
-            gx = gx + 1i32
-        }
-        gy = gy + 1i32
     }
 
     chunks.pos_x[idx] = px
@@ -1193,7 +1168,7 @@ fn resolve_chunk_terrain_with_overrides(
     chunks.contact_y[idx] = cy
 }
 
-// Stage 1 (cached RoomTileGrid + exact AABB tile pruning): bit-exact parity with resolve_chunk_terrain_with_overrides.
+// Stage 1 (cached RoomTileGrid): bit-exact parity with resolve_chunk_terrain_with_overrides.
 pub fn resolve_chunk_terrain_grid(
     inout chunks: BodyChunkTable,
     idx: usize,
@@ -1220,18 +1195,24 @@ fn resolve_chunk_terrain_grid_with_gravity(
         return
     }
     let rad = chunks.rad[idx]
+    let t_rad = math.max_f32(rad, 1.0f32)
     let ch_bounce = chunks.bounce[idx]
     let floor_fric = floor_friction_factor(chunks.surface_friction[idx])
     var px = chunks.pos_x[idx]
     var py = chunks.pos_y[idx]
     var vx = chunks.vel_x[idx]
     var vy = chunks.vel_y[idx]
+    let old_x = chunks.last_pos_x[idx]
     let old_y = chunks.last_pos_y[idx]
     var cx: i8 = 0i8
     var cy: i8 = 0i8
 
-    let tx = f32.to_i32_sat(math.floor_f32(px * rwc.INV_TILE_SIZE))
-    let ty = f32.to_i32_sat(math.floor_f32(py * rwc.INV_TILE_SIZE))
+    if !(math.is_finite_f32(px) and math.is_finite_f32(py) and math.is_finite_f32(old_x) and math.is_finite_f32(old_y) and math.is_finite_f32(rad) and (rad >= 0.0f32) and (rad < 1.0e7f32) and (math.abs_f32(px) < 1.0e9f32) and (math.abs_f32(py) < 1.0e9f32) and (math.abs_f32(old_x) < 1.0e9f32) and (math.abs_f32(old_y) < 1.0e9f32)) {
+        return
+    }
+
+    let tx = tile_coord(px)
+    let ty = tile_coord(py)
     let rw = grid.width
     let rh = grid.height
     let span = f32.to_i32_sat(math.ceil_f32(rad * rwc.INV_TILE_SIZE)) + 1i32
@@ -1246,184 +1227,258 @@ fn resolve_chunk_terrain_grid_with_gravity(
         }
     }
 
-    let clamped_span = if span < 1i32 { 1i32 } else if span > 32i32 { 32i32 } else { span }
-    let min_x = tx - clamped_span
-    let max_x = tx + clamped_span
-    let min_y = ty - clamped_span
-    let max_y = ty + clamped_span
     let go_thru = chunks.go_through_floors[idx]
     let do_slopes = chunks.collide_with_slopes[idx]
-    let finite_pos = math.is_finite_f32(px) and math.is_finite_f32(py) and math.is_finite_f32(rad) and (rad >= 0.0f32)
+    let last_tx = tile_coord(old_x)
+    let last_ty = tile_coord(old_y)
+    let last_in_solid = grid_is_solid(in grid, in overrides, last_tx, last_ty)
+    let inset_rad = if (chunks.owner_kind[idx] == OWNER_CREATURE) and (t_rad <= 10.0f32) {
+        math.min_f32(t_rad - 1.0f32, 5.5f32)
+    } else {
+        t_rad - 1.0f32
+    }
 
-    // Pass 1: horizontal solid tile push-out.
-    // py is invariant in Pass 1 and (py > bottom + 1) and (py < top - 1) can match at most ONE row (p1_gy).
-    if finite_pos {
-        let p1_gy = if (ty > min_y) and ((f32.from(ty) * rwc.TILE_SIZE) > py) { ty - 1i32 } else { ty }
-        if (p1_gy >= min_y) and (p1_gy <= max_y) {
-            let p1_bottom = f32.from(p1_gy) * rwc.TILE_SIZE
-            let p1_top = p1_bottom + rwc.TILE_SIZE
-            if (py > (p1_bottom + 1.0f32)) and (py < (p1_top - 1.0f32)) {
-                var gx = f32.to_i32_sat(math.floor_f32((px - rad) * rwc.INV_TILE_SIZE))
-                if (gx > min_x) and ((f32.from(gx) * rwc.TILE_SIZE) >= (px - rad)) {
-                    gx = gx - 1i32
+    // Pass 1: CheckVerticalCollision (BodyChunk.cs:456-546) with 1px horizontal inset and exposed-face gating.
+    if (py > old_y) or ((py == old_y) and (vy > 0.0f32)) {
+        let y_end = tile_coord(py + t_rad + 0.01f32)
+        let y_start = tile_coord(old_y + t_rad)
+        let x_min = tile_coord(px - inset_rad)
+        let x_max = tile_coord(px + inset_rad)
+        var gy = y_start
+        var hit_v = false
+        var rep = 0i32
+        loop {
+            if (gy > y_end) or hit_v or (rep > 1024i32) { break }
+            var gx = x_min
+            loop {
+                if (gx > x_max) or hit_v or (rep > 1024i32) { break }
+                if grid_is_solid(in grid, in overrides, gx, gy) and
+                    (!grid_is_solid(in grid, in overrides, gx, gy - 1i32)) and
+                    ((last_ty < gy) or last_in_solid) {
+                    py = (f32.from(gy) * rwc.TILE_SIZE) - t_rad
+                    cy = 1i8
+                    vy = -wall_bounce_speed(math.abs_f32(vy), ch_bounce)
+                    if chunks.owner_kind[idx] != OWNER_CREATURE {
+                        vx = vx * floor_fric
+                    }
+                    hit_v = true
                 }
-                if gx < min_x {
-                    gx = min_x
+                gx = gx + 1i32
+                rep = rep + 1i32
+            }
+            gy = gy + 1i32
+        }
+    } else if (py < old_y) or ((py == old_y) and (vy < 0.0f32)) {
+        let y_end = tile_coord(py - t_rad - 0.01f32)
+        let y_start = tile_coord(old_y - t_rad)
+        let x_min = tile_coord(px - inset_rad)
+        let x_max = tile_coord(px + inset_rad)
+        var gy = y_start
+        var hit_v = false
+        var rep = 0i32
+        loop {
+            if (gy < y_end) or hit_v or (rep > 1024i32) { break }
+            var gx = x_min
+            loop {
+                if (gx > x_max) or hit_v or (rep > 1024i32) { break }
+                if grid_is_solid_floor(in grid, in overrides, gx, gy, go_thru, last_ty) and
+                    (!grid_is_solid_floor(in grid, in overrides, gx, gy + 1i32, go_thru, last_ty)) and
+                    ((last_ty > gy) or last_in_solid) {
+                    py = (f32.from(gy + 1i32) * rwc.TILE_SIZE) + t_rad
+                    cy = -1i8
+                    vy = floor_bounce_speed(math.abs_f32(vy), ch_bounce, gravity)
+                    vx = vx * floor_fric
+                    hit_v = true
                 }
+                gx = gx + 1i32
+                rep = rep + 1i32
+            }
+            gy = gy - 1i32
+        }
+    }
+
+    // Pass 2: Right-triangle slopes before horizontal check so ascending a slope clears top ledges cleanly.
+    if do_slopes {
+        let cur_tx_s = tile_coord(px)
+        let cur_ty_s = tile_coord(py)
+        let clamped_span = if span < 1i32 { 1i32 } else if span > 32i32 { 32i32 } else { span }
+        if (cur_tx_s > -1_000_000_000i32) and (cur_tx_s < 1_000_000_000i32) and (cur_ty_s > -1_000_000_000i32) and (cur_ty_s < 1_000_000_000i32) {
+            let bound_min_x = cur_tx_s - clamped_span
+            let bound_max_x = cur_tx_s + clamped_span
+            let bound_min_y = cur_ty_s - clamped_span
+            let bound_max_y = cur_ty_s + clamped_span
+            let raw_min_x = tile_coord(px - rad) - 1i32
+            let raw_max_x = tile_coord(px + rad) + 1i32
+            let raw_min_y = tile_coord(py - rad) - 1i32
+            let raw_max_y = tile_coord(py + rad) + 1i32
+            let s_min_x = if raw_min_x > bound_min_x { raw_min_x } else { bound_min_x }
+            let s_max_x = if raw_max_x < bound_max_x { raw_max_x } else { bound_max_x }
+            let s_min_y = if raw_min_y > bound_min_y { raw_min_y } else { bound_min_y }
+            let s_max_y = if raw_max_y < bound_max_y { raw_max_y } else { bound_max_y }
+            var gy = s_min_y
+            loop {
+                if gy > s_max_y { break }
+                var gx = s_min_x
                 loop {
-                    if gx > max_x {
-                        break
-                    }
-                    let left = f32.from(gx) * rwc.TILE_SIZE
-                    if (px + rad) <= left {
-                        break
-                    }
-                    let packed = rwc.RoomTileGrid.cell_packed_with_overrides(in grid, in overrides, gx, p1_gy)
-                    if u8.trunc(packed & 0xFFu32) == pworld.TERRAIN_SOLID {
-                        let right = left + rwc.TILE_SIZE
-                        if (px < left) and ((px + rad) > left) {
-                            px = left - rad
-                            if vx > 0.0f32 { vx = -wall_bounce_speed(vx, ch_bounce) }
-                            cx = 1i8
-                        } else if (px > right) and ((px - rad) < right) {
-                            px = right + rad
-                            if vx < 0.0f32 { vx = wall_bounce_speed(-vx, ch_bounce) }
-                            cx = -1i8
-                        }
+                    if gx > s_max_x { break }
+                    let packed = rwc.RoomTileGrid.cell_packed_with_overrides(in grid, in overrides, gx, gy)
+                    if u8.trunc(packed & 0xFFu32) == pworld.TERRAIN_SLOPE {
+                        let slope_dir = u8.trunc((packed >> 24u32) & 0xFFu32)
+                        resolve_slope(
+                            slope_dir,
+                            gx,
+                            gy,
+                            rad,
+                            ch_bounce,
+                            floor_fric,
+                            gravity,
+                            inout px,
+                            inout py,
+                            inout vx,
+                            inout vy,
+                            inout cx,
+                            inout cy,
+                        )
                     }
                     gx = gx + 1i32
                 }
+                gy = gy + 1i32
             }
         }
     }
 
-    // Pass 2: vertical solid tiles, one-way Floor platforms, and exact right-triangle slopes with exact AABB pruning.
-    var gy = min_y
-    loop {
-        if gy > max_y { break }
-        let bottom = f32.from(gy) * rwc.TILE_SIZE
-        let top = bottom + rwc.TILE_SIZE
-        if finite_pos {
-            let y_hit_solid_slope = (py >= (bottom - rad)) and (py <= (top + rad))
-            let y_hit_floor = (!go_thru) and (vy <= 0.0f32) and ((old_y - rad) >= (top - 2.0f32)) and ((py - rad) < top)
-            if (!y_hit_solid_slope) and (!y_hit_floor) {
-                gy = gy + 1i32
-                continue
-            }
-        }
-        var gx = min_x
-        if finite_pos and math.is_finite_f32(px) {
-            var r_gx = f32.to_i32_sat(math.floor_f32((px - rad) * rwc.INV_TILE_SIZE))
-            if (r_gx > gx) and ((f32.from(r_gx) * rwc.TILE_SIZE) >= (px - rad)) {
-                r_gx = r_gx - 1i32
-            }
-            if r_gx > gx {
-                gx = r_gx
-            }
-        }
+    // Pass 3: CheckHorizontalCollision (BodyChunk.cs:352-448) with 1px vertical inset and exposed-face gating.
+    if (vx > 0.0f32) or ((vx == 0.0f32) and (px > old_x)) {
+        let x_end = tile_coord(px + t_rad + 0.01f32)
+        let x_start = tile_coord(old_x + t_rad)
+        let y_max = tile_coord(py + inset_rad)
+        let y_min = tile_coord(py - inset_rad)
+        var gx = x_start
+        var hit_h = false
+        var rep = 0i32
         loop {
-            if gx > max_x { break }
-            let left = f32.from(gx) * rwc.TILE_SIZE
-            if finite_pos and (px < (left - rad)) {
-                break
-            }
-            let packed = rwc.RoomTileGrid.cell_packed_with_overrides(in grid, in overrides, gx, gy)
-            let terr = u8.trunc(packed & 0xFFu32)
-            if terr == pworld.TERRAIN_AIR {
-                gx = gx + 1i32
-                continue
-            }
-            let right = left + rwc.TILE_SIZE
-            if terr == pworld.TERRAIN_SOLID {
-                if (px > (left - rad + 0.5f32)) and (px < (right + rad - 0.5f32)) {
-                    let near_x = math.clamp_f32(px, left, right)
-                    let near_y = math.clamp_f32(py, bottom, top)
-                    let dx = px - near_x
-                    let dy = py - near_y
-                    let d2 = (dx * dx) + (dy * dy)
-                    if (d2 > 1.0e-6f32) and (d2 < (rad * rad)) {
-                        let d = math.sqrt_f32(d2)
-                        let pen = rad - d
-                        let nx = dx / d
-                        let ny = dy / d
-                        px = px + (nx * pen)
-                        py = py + (ny * pen)
-                        if ny > 0.5f32 {
-                            if vy < 0.0f32 { vy = floor_bounce_speed(-vy, ch_bounce, gravity) }
-                            vx = vx * floor_fric
-                            cy = -1i8
-                        } else if ny < -0.5f32 {
-                            if vy > 0.0f32 { vy = -wall_bounce_speed(vy, ch_bounce) }
-                            cy = 1i8
-                        }
-                        if nx > 0.5f32 {
-                            if vx < 0.0f32 { vx = wall_bounce_speed(-vx, ch_bounce) }
-                            cx = -1i8
-                        } else if nx < -0.5f32 {
-                            if vx > 0.0f32 { vx = -wall_bounce_speed(vx, ch_bounce) }
-                            cx = 1i8
-                        }
-                    } else if (px >= left) and (px <= right) and (py >= bottom) and (py <= top) {
-                        let old_x = chunks.last_pos_x[idx]
-                        let top_s = u8.trunc(rwc.RoomTileGrid.cell_packed_with_overrides(in grid, in overrides, gx, gy + 1i32) & 0xFFu32) == pworld.TERRAIN_SOLID
-                        let bot_s = u8.trunc(rwc.RoomTileGrid.cell_packed_with_overrides(in grid, in overrides, gx, gy - 1i32) & 0xFFu32) == pworld.TERRAIN_SOLID
-                        let left_s = u8.trunc(rwc.RoomTileGrid.cell_packed_with_overrides(in grid, in overrides, gx - 1i32, gy) & 0xFFu32) == pworld.TERRAIN_SOLID
-                        let right_s = u8.trunc(rwc.RoomTileGrid.cell_packed_with_overrides(in grid, in overrides, gx + 1i32, gy) & 0xFFu32) == pworld.TERRAIN_SOLID
-                        let d_top = if (!top_s) and (old_y >= top) { 0.0f32 } else { (top - py) + (if top_s { 1000.0f32 } else { 0.0f32 }) }
-                        let d_bot = if (!bot_s) and (old_y <= bottom) { 0.0f32 } else { (py - bottom) + (if bot_s { 1000.0f32 } else { 0.0f32 }) }
-                        let d_left = if (!left_s) and (old_x <= left) { 0.0f32 } else { (px - left) + (if left_s { 1000.0f32 } else { 0.0f32 }) }
-                        let d_right = if (!right_s) and (old_x >= right) { 0.0f32 } else { (right - px) + (if right_s { 1000.0f32 } else { 0.0f32 }) }
-                        if (d_top <= d_bot) and (d_top <= d_left) and (d_top <= d_right) {
-                            py = top + rad
-                            if vy < 0.0f32 { vy = 0.0f32 }
-                            cy = -1i8
-                        } else if (d_bot <= d_left) and (d_bot <= d_right) {
-                            py = bottom - rad
-                            if vy > 0.0f32 { vy = 0.0f32 }
-                            cy = 1i8
-                        } else if d_left <= d_right {
-                            px = left - rad
-                            if vx > 0.0f32 { vx = 0.0f32 }
-                            cx = 1i8
-                        } else {
-                            px = right + rad
-                            if vx < 0.0f32 { vx = 0.0f32 }
-                            cx = -1i8
-                        }
+            if (gx > x_end) or hit_h or (rep > 1024i32) { break }
+            var gy = y_min
+            loop {
+                if (gy > y_max) or hit_h or (rep > 1024i32) { break }
+                if grid_is_solid(in grid, in overrides, gx, gy) and
+                    (!grid_is_solid(in grid, in overrides, gx - 1i32, gy)) and
+                    ((last_tx < gx) or last_in_solid) {
+                    px = (f32.from(gx) * rwc.TILE_SIZE) - t_rad
+                    cx = 1i8
+                    vx = -wall_bounce_speed(math.abs_f32(vx), ch_bounce)
+                    if chunks.owner_kind[idx] != OWNER_CREATURE {
+                        vy = vy * floor_fric
                     }
+                    hit_h = true
                 }
-            } else if (terr == pworld.TERRAIN_FLOOR) and !go_thru {
-                if (px > (left - (rad * 0.5f32))) and (px < (right + (rad * 0.5f32))) {
-                    let prev_feet = old_y - rad
-                    let cur_feet = py - rad
-                    if (vy <= 0.0f32) and (prev_feet >= (top - 2.0f32)) and (cur_feet < top) {
-                        py = top + rad
-                        vy = 0.0f32
-                        vx = vx * floor_fric
-                        cy = -1i8
-                    }
-                }
-            } else if (terr == pworld.TERRAIN_SLOPE) and do_slopes {
-                let slope_dir = u8.trunc((packed >> 24u32) & 0xFFu32)
-                resolve_slope(
-                    slope_dir,
-                    gx,
-                    gy,
-                    rad,
-                    ch_bounce,
-                    floor_fric,
-                    gravity,
-                    inout px,
-                    inout py,
-                    inout vx,
-                    inout vy,
-                    inout cx,
-                    inout cy,
-                )
+                gy = gy + 1i32
+                rep = rep + 1i32
             }
             gx = gx + 1i32
         }
-        gy = gy + 1i32
+    } else if (vx < 0.0f32) or ((vx == 0.0f32) and (px < old_x)) {
+        let x_end = tile_coord(px - t_rad - 0.01f32)
+        let x_start = tile_coord(old_x - t_rad)
+        let y_max = tile_coord(py + inset_rad)
+        let y_min = tile_coord(py - inset_rad)
+        var gx = x_start
+        var hit_h = false
+        var rep = 0i32
+        loop {
+            if (gx < x_end) or hit_h or (rep > 1024i32) { break }
+            var gy = y_min
+            loop {
+                if (gy > y_max) or hit_h or (rep > 1024i32) { break }
+                if grid_is_solid(in grid, in overrides, gx, gy) and
+                    (!grid_is_solid(in grid, in overrides, gx + 1i32, gy)) and
+                    ((last_tx > gx) or last_in_solid) {
+                    px = (f32.from(gx + 1i32) * rwc.TILE_SIZE) + t_rad
+                    cx = -1i8
+                    vx = wall_bounce_speed(math.abs_f32(vx), ch_bounce)
+                    if chunks.owner_kind[idx] != OWNER_CREATURE {
+                        vy = vy * floor_fric
+                    }
+                    hit_h = true
+                }
+                gy = gy + 1i32
+                rep = rep + 1i32
+            }
+            gx = gx - 1i32
+        }
+    }
+
+    // Pass 4: Embedded-inside-solid safety eject & interior solid-floor de-penetration (own column only, never snags lips).
+    let emb_tx = tile_coord(px)
+    let emb_ty = tile_coord(py)
+    if grid_is_solid(in grid, in overrides, emb_tx, emb_ty) {
+        let left = f32.from(emb_tx) * rwc.TILE_SIZE
+        let right = left + rwc.TILE_SIZE
+        let bottom = f32.from(emb_ty) * rwc.TILE_SIZE
+        let top = bottom + rwc.TILE_SIZE
+        let top_s = grid_is_solid(in grid, in overrides, emb_tx, emb_ty + 1i32)
+        let bot_s = grid_is_solid(in grid, in overrides, emb_tx, emb_ty - 1i32)
+        let left_s = grid_is_solid(in grid, in overrides, emb_tx - 1i32, emb_ty)
+        let right_s = grid_is_solid(in grid, in overrides, emb_tx + 1i32, emb_ty)
+        let d_top = if (!top_s) and (old_y >= top) { 0.0f32 } else { (top - py) + (if top_s { 1000.0f32 } else { 0.0f32 }) }
+        let d_bot = if (!bot_s) and (old_y <= bottom) { 0.0f32 } else { (py - bottom) + (if bot_s { 1000.0f32 } else { 0.0f32 }) }
+        let d_left = if (!left_s) and (old_x <= left) { 0.0f32 } else { (px - left) + (if left_s { 1000.0f32 } else { 0.0f32 }) }
+        let d_right = if (!right_s) and (old_x >= right) { 0.0f32 } else { (right - px) + (if right_s { 1000.0f32 } else { 0.0f32 }) }
+        if (d_top <= d_bot) and (d_top <= d_left) and (d_top <= d_right) {
+            py = top + t_rad
+            if vy < 0.0f32 { vy = 0.0f32 }
+            cy = -1i8
+        } else if (d_bot <= d_left) and (d_bot <= d_right) {
+            py = bottom - t_rad
+            if vy > 0.0f32 { vy = 0.0f32 }
+            cy = 1i8
+        } else if d_left <= d_right {
+            px = left - t_rad
+            if vx > 0.0f32 { vx = 0.0f32 }
+            cx = 1i8
+        } else {
+            px = right + t_rad
+            if vx < 0.0f32 { vx = 0.0f32 }
+            cx = -1i8
+        }
+    } else if chunks.owner_kind[idx] == OWNER_CREATURE {
+        if cy == 0i8 {
+            let bot_ty = tile_coord(py - t_rad)
+            if (bot_ty < emb_ty) and grid_is_solid(in grid, in overrides, emb_tx, bot_ty) and (!grid_is_solid(in grid, in overrides, emb_tx, bot_ty + 1i32)) {
+                let floor_top = f32.from(bot_ty + 1i32) * rwc.TILE_SIZE
+                let push_y = floor_top + t_rad
+                let ceil_ok = (!grid_is_solid(in grid, in overrides, emb_tx, emb_ty + 1i32)) or (push_y <= ((f32.from(emb_ty + 1i32) * rwc.TILE_SIZE) - t_rad))
+                if ceil_ok and (py < push_y) {
+                    py = push_y
+                    if vy < 0.0f32 { vy = 0.0f32 }
+                    vx = vx * floor_fric
+                    cy = -1i8
+                }
+            }
+        }
+        if cx == 0i8 {
+            let right_tx = tile_coord(px + t_rad)
+            if (right_tx > emb_tx) and grid_is_solid(in grid, in overrides, right_tx, emb_ty) and (!grid_is_solid(in grid, in overrides, right_tx - 1i32, emb_ty)) {
+                let push_x = (f32.from(right_tx) * rwc.TILE_SIZE) - t_rad
+                let left_ok = (!grid_is_solid(in grid, in overrides, emb_tx - 1i32, emb_ty)) or (push_x >= ((f32.from(emb_tx) * rwc.TILE_SIZE) + t_rad))
+                if left_ok and (px > push_x) {
+                    px = push_x
+                    if vx > 0.0f32 { vx = 0.0f32 }
+                    cx = 1i8
+                }
+            } else {
+                let left_tx = tile_coord(px - t_rad)
+                if (left_tx < emb_tx) and grid_is_solid(in grid, in overrides, left_tx, emb_ty) and (!grid_is_solid(in grid, in overrides, left_tx + 1i32, emb_ty)) {
+                    let push_x = (f32.from(left_tx + 1i32) * rwc.TILE_SIZE) + t_rad
+                    let right_ok = (!grid_is_solid(in grid, in overrides, emb_tx + 1i32, emb_ty)) or (push_x <= ((f32.from(emb_tx + 1i32) * rwc.TILE_SIZE) - t_rad))
+                    if right_ok and (px < push_x) {
+                        px = push_x
+                        if vx < 0.0f32 { vx = 0.0f32 }
+                        cx = -1i8
+                    }
+                }
+            }
+        }
     }
 
     chunks.pos_x[idx] = px
@@ -1928,6 +1983,49 @@ pub fn connect_chunks(
     if d <= 1.0e-5f32 {
         chunks.pos_y[ia] = chunks.pos_y[ia] + (target_dist * 0.5f32)
         chunks.pos_y[ib] = chunks.pos_y[ib] - (target_dist * 0.5f32)
+        return
+    }
+    let diff = (d - target_dist) * elasticity
+    let nx = dx / d
+    let ny = dy / d
+    let wa = math.clamp_f32(weight_ratio, 0.0f32, 1.0f32)
+    let wb = 1.0f32 - wa
+
+    let ox = nx * diff
+    let oy = ny * diff
+    chunks.pos_x[ia] = chunks.pos_x[ia] + (ox * wa)
+    chunks.pos_y[ia] = chunks.pos_y[ia] + (oy * wa)
+    chunks.vel_x[ia] = chunks.vel_x[ia] + (ox * wa)
+    chunks.vel_y[ia] = chunks.vel_y[ia] + (oy * wa)
+
+    chunks.pos_x[ib] = chunks.pos_x[ib] - (ox * wb)
+    chunks.pos_y[ib] = chunks.pos_y[ib] - (oy * wb)
+    chunks.vel_x[ib] = chunks.vel_x[ib] - (ox * wb)
+    chunks.vel_y[ib] = chunks.vel_y[ib] - (oy * wb)
+}
+
+// Rain World BodyChunkConnection.Type.Pull constraint: pulls chunks together only when d > target_dist
+// (used during CorridorTurn so head and body can pass through each other inside a 1-tile tunnel).
+pub fn connect_chunks_pull(
+    inout chunks: BodyChunkTable,
+    a: u32,
+    b: u32,
+    target_dist: f32,
+    elasticity: f32,
+    weight_ratio: f32,
+) {
+    let ia = usize.from(a)
+    let ib = usize.from(b)
+    if (ia == ib) or (ia >= Vec.len(chunks.alive)) or (ib >= Vec.len(chunks.alive)) {
+        return
+    }
+    if (!chunks.alive[ia]) or (!chunks.alive[ib]) {
+        return
+    }
+    let dx = chunks.pos_x[ib] - chunks.pos_x[ia]
+    let dy = chunks.pos_y[ib] - chunks.pos_y[ia]
+    let d = math.sqrt_f32((dx * dx) + (dy * dy))
+    if !(d > target_dist) or (d <= 1.0e-5f32) {
         return
     }
     let diff = (d - target_dist) * elasticity
@@ -2980,4 +3078,84 @@ test "per-chunk water_friction surface_friction bounce deadzone and simd parity"
     assert(c_emb.contact_y[e_a] == -1i8)
     assert(math.approx_eq_f32(c_emb_grid.pos_y[e_b], 28.0f32, 1.0e-3f32))
     assert(c_emb_grid.contact_y[e_b] == -1i8)
+}
+
+test "axis-separated 1px edge inset glides into 1-tile horizontal tunnel without lip snag" {
+    // 16x8 room with solid floor (sy=0) and 1-tile horizontal tunnel at x=6..13, sy=1 (ceiling solid at x=6..13, sy=2).
+    var wb = pworld.WorldPackBuilder.new()
+    let w: u32 = 16u32
+    let h: u32 = 8u32
+    for x in 0u32..w {
+        for py in 0u32..h {
+            let sy = rwc.pack_y_to_sim_ty(i32.trunc(py), h)
+            var cell = pworld.TileCell.air()
+            if (sy == 0i32) or (sy == 7i32) or (x == 0u32) or (x == 15u32) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            if (x >= 6u32) and (x <= 13u32) and (sy == 2i32) {
+                cell.terrain = pworld.TERRAIN_SOLID
+            }
+            Vec.push(inout wb.tiles, cell)
+            Vec.push(inout wb.terrain_prox, if cell.terrain == pworld.TERRAIN_SOLID { 0u8 } else { 1u8 })
+            Vec.push(inout wb.aimap, 0u8)
+        }
+    }
+    let _ = pworld.WorldPackBuilder.add_room(inout wb, "SYN_TUN", pworld.RoomEntry.{
+        name_off: 0u32, name_len: 0u32, region_idx: 0u32, subregion_idx: 0xFFFF_FFFFu32,
+        width: w, height: h, water_level: -1i32, default_water: -1i32, flags: pworld.ROOM_FLAG_BORDER_SOLID,
+        camera_first: 0u32, camera_count: 0u32, tile_offset: 0u32, tile_len: w * h,
+        exit_first: 0u32, exit_count: 0u32, shortcut_first: 0u32, shortcut_count: 0u32,
+        node_first: 0u32, node_count: 0u32, placed_obj_first: 0u32, placed_obj_count: 0u32,
+        effect_first: 0u32, effect_count: 0u32, ambient_sound_first: 0u32, ambient_sound_count: 0u32,
+        spawn_first: 0u32, spawn_count: 0u32, settings_template_idx: 0xFFFF_FFFFu32,
+        settings_idx: 0xFFFF_FFFFu32, terrain_prox_offset: 0u32, aimap_offset: 0u32, reserved: 0u32,
+    }) catch |_| 0u32
+    var sc = scen.Scenario.from_buffers(
+        pworld.WorldPackBuilder.build(in wb) catch |_| Vec.[u8].new(),
+        pack_empty_atlas(), pack_empty_audio(), pack_empty_images(), pack_empty_screens(),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    defer scen.Scenario.close(inout sc)
+    let rm = scen.Scenario.room(in sc, 0u32) catch |_| {
+        assert(false)
+        return
+    }
+    let grid = rwc.RoomTileGrid.from_room(in sc, in rm)
+    let ov = rwc.TileSolidOverrides.empty()
+
+    // 9px Slugcat head approaching at y=29.0 (floor-grazing, off-center) and y=31.0 (ceiling-grazing, off-center).
+    var c_sc = BodyChunkTable.new()
+    var c_gr = BodyChunkTable.new()
+    let lo_s = usize.from(BodyChunkTable.add_chunk(inout c_sc, 90.0f32, 29.0f32, 9.0f32, 0.35f32, OWNER_PLAYER, 0u32, 0u8))
+    let hi_s = usize.from(BodyChunkTable.add_chunk(inout c_sc, 90.0f32, 31.0f32, 9.0f32, 0.35f32, OWNER_PLAYER, 1u32, 0u8))
+    let lo_g = usize.from(BodyChunkTable.add_chunk(inout c_gr, 90.0f32, 29.0f32, 9.0f32, 0.35f32, OWNER_PLAYER, 0u32, 0u8))
+    let hi_g = usize.from(BodyChunkTable.add_chunk(inout c_gr, 90.0f32, 31.0f32, 9.0f32, 0.35f32, OWNER_PLAYER, 1u32, 0u8))
+    c_sc.collide_with_objects[lo_s] = false
+    c_sc.collide_with_objects[hi_s] = false
+    c_gr.collide_with_objects[lo_g] = false
+    c_gr.collide_with_objects[hi_g] = false
+
+    var scr_s = scratch.RoomScratch.with_capacity(8usize, 8usize, 64usize)
+    var scr_g = scratch.RoomScratch.with_capacity(8usize, 8usize, 64usize)
+    for _ in 0u32..35u32 {
+        c_sc.vel_x[lo_s] = 4.0f32
+        c_sc.vel_x[hi_s] = 4.0f32
+        c_gr.vel_x[lo_g] = 4.0f32
+        c_gr.vel_x[hi_g] = 4.0f32
+        scratch.RoomScratch.reset(inout scr_s)
+        scratch.RoomScratch.reset(inout scr_g)
+        step_all_chunks_with_overrides(inout c_sc, inout scr_s, in sc, in rm, in ov, 0.0f32, 0.96f32)
+        step_all_chunks_grid(inout c_gr, inout scr_g, in grid, in ov, 0.0f32, 0.96f32)
+        // Must NEVER hit horizontal lip or internal tunnel seam!
+        assert((c_sc.contact_x[lo_s] == 0i8) and (c_sc.contact_x[hi_s] == 0i8))
+        assert((c_gr.contact_x[lo_g] == 0i8) and (c_gr.contact_x[hi_g] == 0i8))
+    }
+    assert((c_sc.pos_x[lo_s] > 220.0f32) and (c_sc.pos_x[hi_s] > 220.0f32))
+    var hs = rwc.StateHasher.new()
+    var hg = rwc.StateHasher.new()
+    BodyChunkTable.hash_into(in c_sc, inout hs)
+    BodyChunkTable.hash_into(in c_gr, inout hg)
+    assert(rwc.StateHasher.finish(in hs) == rwc.StateHasher.finish(in hg))
 }
