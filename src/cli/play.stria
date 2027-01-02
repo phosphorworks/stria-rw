@@ -17,6 +17,7 @@ import platform/app/platform as papp
 import platform/core/error as perr
 import platform/core/time as ptime
 import platform/gpu/device as pgpu
+import platform/gpu/types as pgt
 import platform/input/state as pstate
 import platform/input/types as pinput
 import platform/platform/window as pwin
@@ -1046,6 +1047,107 @@ fn load_arena_next_round_from_world(
 }
 
 const LIVE_SIM_STEP_HZ: f64 = 40.0
+const LIVE_MAX_DT_NS: u64 = 100_000_000u64
+const LIVE_TARGET_FRAME_NS: u64 = 16_666_667u64
+const LIVE_SKIP_SLEEP_NS: u64 = 1_000_000u64
+
+// Returns true when the active presenter already paces frames to display vblank via FIFO.
+fn is_compositor_fifo_paced(path: pwin.PresentPath, mode: pgt.PresentMode) -> bool {
+    let is_fifo = match mode {
+        .Fifo => true,
+        .Mailbox | .Immediate => false,
+    }
+    if !is_fifo {
+        return false
+    }
+    match path {
+        .WaylandDmaBuf | .WaylandShm | .X11Dri3Present => true,
+        .X11Shm | .X11PutImage | .HeadlessOffscreen => false,
+    }
+}
+
+fn live_target_frame_ns(vsync: bool, frames_set: bool, compositor_paced: bool) -> u64 {
+    if frames_set or (!vsync) or compositor_paced {
+        return 0u64
+    }
+    LIVE_TARGET_FRAME_NS
+}
+
+// Monotonic wall-clock delta timer and frame pacer for run_live_viewer.
+@flat
+struct LiveFramePacer {
+    last_tick_at: instant.Instant,
+    last_present_at: instant.Instant,
+    max_dt_ns: u64,
+    target_frame_ns: u64,
+    skip_sleep_ns: u64,
+}
+
+impl LiveFramePacer {
+    fn new(target_frame_ns: u64) -> Self {
+        let now = instant.Instant.now()
+        Self.{
+            last_tick_at: now,
+            last_present_at: now,
+            max_dt_ns: LIVE_MAX_DT_NS,
+            target_frame_ns: target_frame_ns,
+            skip_sleep_ns: LIVE_SKIP_SLEEP_NS,
+        }
+    }
+
+    fn set_target_frame_ns(inout self: Self, target_frame_ns: u64) {
+        self.target_frame_ns = target_frame_ns
+    }
+
+    fn clamp_dt_ns(in self: Self, elapsed_ns: u64) -> u64 {
+        if elapsed_ns > self.max_dt_ns {
+            return self.max_dt_ns
+        }
+        elapsed_ns
+    }
+
+    // Converts real monotonic elapsed nanoseconds to clamped seconds without fabricating a fallback for 0.
+    fn dt_sec_from_elapsed_ns(in self: Self, elapsed_ns: u64) -> f64 {
+        f64.from(Self.clamp_dt_ns(in self, elapsed_ns)) / ptime.NANOS_PER_SEC_F64
+    }
+
+    // Computes remaining nanoseconds up to target_frame_ns, or 0 when disabled or already over budget.
+    fn pacing_sleep_ns(in self: Self, elapsed_since_present_ns: u64) -> u64 {
+        if (self.target_frame_ns == 0u64) or (elapsed_since_present_ns >= self.target_frame_ns) {
+            return 0u64
+        }
+        self.target_frame_ns - elapsed_since_present_ns
+    }
+
+    fn skip_sleep_ns_value(in self: Self) -> u64 {
+        self.skip_sleep_ns
+    }
+
+    fn tick_dt_sec(inout self: Self) -> f64 {
+        let now = instant.Instant.now()
+        let elapsed_ns = dur.Duration.as_nanos(instant.Instant.duration_since(now, self.last_tick_at))
+        self.last_tick_at = now
+        Self.dt_sec_from_elapsed_ns(in self, elapsed_ns)
+    }
+
+    fn sleep_on_skip(in self: Self) {
+        if self.skip_sleep_ns > 0u64 {
+            instant.sleep(dur.Duration.from_nanos(self.skip_sleep_ns))
+        }
+    }
+
+    fn pace_after_present(inout self: Self) {
+        let now = instant.Instant.now()
+        let elapsed_ns = dur.Duration.as_nanos(instant.Instant.duration_since(now, self.last_present_at))
+        let rem_ns = Self.pacing_sleep_ns(in self, elapsed_ns)
+        if rem_ns > 0u64 {
+            instant.sleep(dur.Duration.from_nanos(rem_ns))
+            self.last_present_at = instant.Instant.now()
+        } else {
+            self.last_present_at = now
+        }
+    }
+}
 
 @flat
 struct RelocatedItemSnap {
@@ -3289,6 +3391,8 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
 
     var rendered: u32 = 0u32
     let max_f = if opts.frames_set { opts.frames } else { 0u32 }
+    let init_compositor_paced = is_compositor_fifo_paced(pwin.Window.present_path(in plat.window), pcfg.window.present_mode)
+    var pacer = LiveFramePacer.new(live_target_frame_ns(menus.options.vsync, opts.frames_set, init_compositor_paced))
     loop {
         if papp.Platform.should_quit(in plat) {
             break
@@ -3314,8 +3418,7 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
             break
         }
 
-        let dt = ptime.FrameTimer.dt_sec(in plat.timer)
-        let safe_dt = if dt > 0.0 { dt } else { 0.016 }
+        let safe_dt = LiveFramePacer.tick_dt_sec(inout pacer)
         let ww = u32.trunc(pwin.Window.width(in plat.window))
         let wh = u32.trunc(pwin.Window.height(in plat.window))
         var m_inp = poll_menu_input(in plat.input, inout stick_edge, ww, wh)
@@ -3467,6 +3570,8 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                 let _ = rwren.EngineOptions.save_to_file(in menus.options, String.as_str(opt_path)) catch |_| {}
                 apply_audio_pause_damp(inout audio_sys, in menus.options.volumes, audio_damped)
                 rwren.RoomCamera.set_quality(inout cam, menus.options.quality)
+                let live_compositor_paced = is_compositor_fifo_paced(pwin.Window.present_path(in plat.window), pcfg.window.present_mode)
+                LiveFramePacer.set_target_frame_ns(inout pacer, live_target_frame_ns(menus.options.vsync, opts.frames_set, live_compositor_paced))
                 if menus.options.fullscreen != applied_fullscreen {
                     applied_fullscreen = menus.options.fullscreen
                     let _ = papp.Platform.set_fullscreen(inout plat, menus.options.fullscreen) catch |_| {}
@@ -3636,7 +3741,7 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                     let my_world = rm_h_px - (((pstate.InputState.mouse_y(in plat.input) * sy_m) - ov_m.y) + cam.cam_y)
                     let mouse_moved = (pstate.InputState.mouse_dx(in plat.input) != 0.0f32) or (pstate.InputState.mouse_dy(in plat.input) != 0.0f32)
                     if !world.meta.arena_state[0usize].sandbox_play_mode {
-                        let dt_scale = math.clamp_f32(f32.trunc(safe_dt) * 40.0f32, 0.25f32, 2.0f32)
+                        let dt_scale = math.clamp_f32(f32.trunc(safe_dt) * 40.0f32, 0.0f32, 2.0f32)
                         let mut_dx = (if pstate.InputState.is_key_down(in plat.input, pinput.KEY_RIGHT) or pstate.InputState.is_key_down(in plat.input, pinput.KEY_D) { 1.0f32 } else { 0.0f32 }) -
                         (if pstate.InputState.is_key_down(in plat.input, pinput.KEY_LEFT) or pstate.InputState.is_key_down(in plat.input, pinput.KEY_A) { 1.0f32 } else { 0.0f32 })
                         let mut_dy = (if pstate.InputState.is_key_down(in plat.input, pinput.KEY_UP) { 1.0f32 } else { 0.0f32 }) -
@@ -3883,21 +3988,23 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
         let active_screen = menu_screen_to_mode(menus.screen)
         rwren.RoomCamera.sync_gpu_assets(inout cam, in sc, inout renderer, in plat.gpu) catch |_| {}
         rwren.MenuManager.sync_gpu_assets(inout menus, in sc, inout renderer, in plat.gpu, inout stage)
-        compose_frame(in sc, in world, inout cam, in hud, in menus, inout stage, active_screen)
-        var u = rwren.RoomCamera.build_uniforms(in cam, in world)
-        match active_screen {
-            .Game | .Pause => {},
-            _ => {
-                let (mcx, mcy) = rwren.MenuManager.scene_cam_pos(in menus)
-                u.screen_offset_x = mcx
-                u.screen_offset_y = mcy
-            }
-        }
 
         let acq = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
         match move acq {
-            .Skip => {}
+            .Skip => {
+                LiveFramePacer.sleep_on_skip(in pacer)
+            }
             .Ready(frame) => {
+                compose_frame(in sc, in world, inout cam, in hud, in menus, inout stage, active_screen)
+                var u = rwren.RoomCamera.build_uniforms(in cam, in world)
+                match active_screen {
+                    .Game | .Pause => {},
+                    _ => {
+                        let (mcx, mcy) = rwren.MenuManager.scene_cam_pos(in menus)
+                        u.screen_offset_x = mcx
+                        u.screen_offset_y = mcy
+                    }
+                }
                 let done_f = rwren.VulkanStageRenderer.render_to_swapchain(inout renderer, inout plat, move frame, in stage, in u) catch |e| {
                     let msg = rwren.RenderError.describe(move e)
                     let err_msg = String.fmt("stria-rw play: render failed: {}", String.as_str(msg))
@@ -3910,6 +4017,7 @@ fn run_live_viewer(in opts: ViewCliOptions) -> i32 needs Alloc, Threads {
                     return 1
                 }
                 rendered = rendered + 1u32
+                LiveFramePacer.pace_after_present(inout pacer)
             }
         }
     }
@@ -5624,4 +5732,110 @@ test "audit-rooms cli flag parsing and mutual exclusion validation" {
         ViewCliOptions.default_opts()
     }
     assert(rej_out)
+}
+
+test "live frame pacer wall-clock dt and pacing" {
+    // 0. Compositor FIFO pacing detection across all PresentPath x PresentMode combinations.
+    assert(is_compositor_fifo_paced(pwin.PresentPath.WaylandDmaBuf, pgt.PresentMode.Fifo))
+    assert(is_compositor_fifo_paced(pwin.PresentPath.WaylandShm, pgt.PresentMode.Fifo))
+    assert(is_compositor_fifo_paced(pwin.PresentPath.X11Dri3Present, pgt.PresentMode.Fifo))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.X11Shm, pgt.PresentMode.Fifo))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.X11PutImage, pgt.PresentMode.Fifo))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.HeadlessOffscreen, pgt.PresentMode.Fifo))
+
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.WaylandDmaBuf, pgt.PresentMode.Mailbox))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.WaylandShm, pgt.PresentMode.Mailbox))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.X11Dri3Present, pgt.PresentMode.Mailbox))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.X11Shm, pgt.PresentMode.Mailbox))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.X11PutImage, pgt.PresentMode.Mailbox))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.HeadlessOffscreen, pgt.PresentMode.Mailbox))
+
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.WaylandDmaBuf, pgt.PresentMode.Immediate))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.WaylandShm, pgt.PresentMode.Immediate))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.X11Dri3Present, pgt.PresentMode.Immediate))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.X11Shm, pgt.PresentMode.Immediate))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.X11PutImage, pgt.PresentMode.Immediate))
+    assert(!is_compositor_fifo_paced(pwin.PresentPath.HeadlessOffscreen, pgt.PresentMode.Immediate))
+
+    // Software 60 Hz pacing activates only when VSync is on, --frames is unset, and presenter is not compositor-paced.
+    assert(live_target_frame_ns(true, false, false) == LIVE_TARGET_FRAME_NS)
+    assert(live_target_frame_ns(true, false, true) == 0u64)
+    assert(live_target_frame_ns(false, false, false) == 0u64)
+    assert(live_target_frame_ns(false, false, true) == 0u64)
+    assert(live_target_frame_ns(true, true, false) == 0u64)
+    assert(live_target_frame_ns(true, true, true) == 0u64)
+    assert(live_target_frame_ns(false, true, false) == 0u64)
+    assert(live_target_frame_ns(false, true, true) == 0u64)
+
+    var pacer = LiveFramePacer.new(LIVE_TARGET_FRAME_NS)
+    assert(LiveFramePacer.skip_sleep_ns_value(in pacer) == LIVE_SKIP_SLEEP_NS)
+
+    // 1. Repeated .Skip iterations with tiny real dt (100 * 0.1 ms = 10 ms total) accumulate 0.010 s (0 sim steps).
+    var fs_skip = ptime.FixedStep.new(LIVE_SIM_STEP_HZ, 4u32)
+    var total_dt: f64 = 0.0
+    var skip_steps: u32 = 0u32
+    for _ in 0usize..100usize {
+        let dt = LiveFramePacer.dt_sec_from_elapsed_ns(in pacer, 100_000u64)
+        total_dt = total_dt + dt
+        ptime.FixedStep.accumulate(inout fs_skip, dt)
+        loop {
+            if !ptime.FixedStep.consume_step(inout fs_skip) {
+                break
+            }
+            skip_steps = skip_steps + 1u32
+        }
+    }
+    assert((total_dt > 0.009999) and (total_dt < 0.010001))
+    assert(skip_steps == 0u32)
+
+    // Another 150 iterations of 0.1 ms (15 ms more -> 25 ms total) advances exactly 1 sim step at 40 Hz.
+    for _ in 0usize..150usize {
+        let dt = LiveFramePacer.dt_sec_from_elapsed_ns(in pacer, 100_000u64)
+        ptime.FixedStep.accumulate(inout fs_skip, dt)
+        loop {
+            if !ptime.FixedStep.consume_step(inout fs_skip) {
+                break
+            }
+            skip_steps = skip_steps + 1u32
+        }
+    }
+    assert(skip_steps == 1u32)
+
+    // 2. Zero-elapsed iteration advances 0.0 s (never fabricates 0.016 s).
+    var fs_zero = ptime.FixedStep.new(LIVE_SIM_STEP_HZ, 4u32)
+    for _ in 0usize..1000usize {
+        let z_dt = LiveFramePacer.dt_sec_from_elapsed_ns(in pacer, 0u64)
+        assert(z_dt == 0.0)
+        ptime.FixedStep.accumulate(inout fs_zero, z_dt)
+        assert(!ptime.FixedStep.consume_step(inout fs_zero))
+    }
+
+    // 3. Stall clamp caps huge dt (5.0 s) to 0.1 s (max 4 sim steps at 40 Hz, no spiral of death).
+    let clamped_stall = LiveFramePacer.dt_sec_from_elapsed_ns(in pacer, 5_000_000_000u64)
+    assert((clamped_stall > 0.099999) and (clamped_stall < 0.100001))
+    var fs_stall = ptime.FixedStep.new(LIVE_SIM_STEP_HZ, 4u32)
+    ptime.FixedStep.accumulate(inout fs_stall, clamped_stall)
+    var stall_steps: u32 = 0u32
+    loop {
+        if !ptime.FixedStep.consume_step(inout fs_stall) {
+            break
+        }
+        stall_steps = stall_steps + 1u32
+    }
+    assert(stall_steps == 4u32)
+
+    // 4. Frame pacing sleep calculation returns exact remaining ns up to target_frame_ns, or 0 when over budget.
+    assert(LiveFramePacer.pacing_sleep_ns(in pacer, 0u64) == LIVE_TARGET_FRAME_NS)
+    assert(LiveFramePacer.pacing_sleep_ns(in pacer, 4_000_000u64) == (LIVE_TARGET_FRAME_NS - 4_000_000u64))
+    assert(LiveFramePacer.pacing_sleep_ns(in pacer, LIVE_TARGET_FRAME_NS) == 0u64)
+    assert(LiveFramePacer.pacing_sleep_ns(in pacer, 25_000_000u64) == 0u64)
+
+    // Disabling pacing (VSync off or --frames set) always returns 0 sleep.
+    LiveFramePacer.set_target_frame_ns(inout pacer, 0u64)
+    assert(LiveFramePacer.pacing_sleep_ns(in pacer, 0u64) == 0u64)
+    assert(LiveFramePacer.pacing_sleep_ns(in pacer, 1_000_000u64) == 0u64)
+
+    // Live monotonic tick_dt_sec stays bounded in [0.0, 0.1].
+    let live_dt = LiveFramePacer.tick_dt_sec(inout pacer)
+    assert((live_dt >= 0.0) and (live_dt <= 0.1))
 }
